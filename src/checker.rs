@@ -39,6 +39,9 @@ pub struct Checked {
     /// The type of every expression, keyed by its span. The effect analysis
     /// uses it to find which methods a call can reach.
     pub expression_types: HashMap<Span, Type>,
+    /// Every function declared inside a function body, by the span of its
+    /// name.
+    pub local_functions: HashMap<Span, LocalFunction>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -56,6 +59,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         functions: std::mem::take(&mut checker.functions),
         annotations: std::mem::take(&mut checker.annotations),
         expression_types: std::mem::take(&mut checker.expression_types),
+        local_functions: std::mem::take(&mut checker.local_functions),
     };
     (checked, checker.diagnostics)
 }
@@ -101,6 +105,36 @@ struct Local {
     origin: Option<usize>,
     /// How many loop bodies enclosed the binding.
     loop_depth: usize,
+    /// For a local function, its declaration's name span: the key of its
+    /// entry in `local_functions`.
+    function: Option<Span>,
+}
+
+/// A local function being checked: which outer bindings its body reads.
+struct CaptureFrame {
+    /// Locals with a smaller index belong to the code around it.
+    boundary: usize,
+    /// The function's own key, so that calling itself captures nothing.
+    own: Span,
+    captures: Vec<(String, Type)>,
+}
+
+impl CaptureFrame {
+    fn add(&mut self, name: &str, ty: &Type) {
+        if !self.captures.iter().any(|(known, _)| known == name) {
+            self.captures.push((name.to_string(), ty.clone()));
+        }
+    }
+}
+
+/// A function declared inside another one's body.
+#[derive(Clone, Debug)]
+pub struct LocalFunction {
+    /// The bindings around it that its body reads, in order of first use,
+    /// with their types there. `self` is one when the body uses it.
+    pub captures: Vec<(String, Type)>,
+    /// Its own signature, without the captured values.
+    pub signature: Signature,
 }
 
 /// The function whose body is being checked.
@@ -215,6 +249,9 @@ struct Checker {
     /// Class name spans, for messages.
     class_spans: Vec<Span>,
     locals: Vec<Local>,
+    /// The local functions whose bodies are being checked, outermost first.
+    capture_frames: Vec<CaptureFrame>,
+    local_functions: HashMap<Span, LocalFunction>,
     scopes: Vec<Vec<usize>>,
     context: Option<Context>,
     /// Bindings of each function, in program order, for the summary.
@@ -1401,6 +1438,16 @@ impl Checker {
         let body_type = self.block_contents(&function.body, true);
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
+        self.check_returned(function, signature, &body_type);
+        self.report_unhandled_bindings();
+        let context = self.context.take().expect("function context");
+        self.function_bindings
+            .insert((class, function.name.name.clone()), context.bindings);
+    }
+
+    /// Checks what a body gives back against the declared return type.
+    fn check_returned(&mut self, function: &Function, signature: &Signature, body_type: &Type) {
+        let body_type = body_type.clone();
         let return_type = signature.return_type.clone();
         let end_span = function
             .body
@@ -1450,16 +1497,17 @@ impl Checker {
             }
             self.error(diagnostic);
         }
-        self.report_unhandled_bindings();
-        let context = self.context.take().expect("function context");
-        self.function_bindings
-            .insert((class, function.name.name.clone()), context.bindings);
     }
 
     fn report_unhandled_bindings(&mut self) {
+        self.report_unhandled_bindings_from(0);
+    }
+
+    fn report_unhandled_bindings_from(&mut self, start: usize) {
         let unhandled: Vec<(String, Span, Type)> = self
             .locals
             .iter()
+            .skip(start)
             .filter(|local| {
                 local.origin.is_none() && !local.used && matches!(local.ty, Type::Fallible(..))
             })
@@ -1503,6 +1551,7 @@ impl Checker {
             used: false,
             origin,
             loop_depth: self.loop_depth,
+            function: None,
         });
         let index = self.locals.len() - 1;
         self.scopes
@@ -1636,6 +1685,10 @@ impl Checker {
 
     fn statement(&mut self, statement: &Statement, used: bool) -> Type {
         match statement {
+            Statement::Function(function) => {
+                self.local_function(function);
+                Type::Unit
+            }
             Statement::Binding {
                 name,
                 type_expression,
@@ -1756,7 +1809,12 @@ impl Checker {
             }
             ExpressionKind::Name(name) => self.name(name, span),
             ExpressionKind::SelfValue => match self.context().self_class {
-                Some(class) => Type::Class(class),
+                Some(class) => {
+                    for frame in &mut self.capture_frames {
+                        frame.add("self", &Type::Class(class));
+                    }
+                    Type::Class(class)
+                }
                 // A method written in an enum body: `self` is its parameter.
                 None if self.lookup("self").is_some() => self.name("self", span),
                 None => {
@@ -2044,6 +2102,7 @@ impl Checker {
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::Partial { .. } => Type::Error,
             ExpressionKind::Return(value) => {
                 self.note_lazy_exit(span, "`return`");
                 let return_type = self.context().return_type.clone();
@@ -2117,6 +2176,7 @@ impl Checker {
 
     fn name(&mut self, name: &str, span: Span) -> Type {
         if let Some(index) = self.lookup(name) {
+            self.note_capture(index, span);
             self.mark_used(index);
             self.consume(name, index, span);
             return self.locals[index].ty.clone();
@@ -2175,13 +2235,157 @@ impl Checker {
                     diagnostic = diagnostic.with_help("bindings must be made before they are used");
                 } else {
                     diagnostic = diagnostic.with_help(
-                        "functions only see their parameters, their own bindings, and top-level declarations",
+                        "functions only see their parameters, bindings and local functions declared above the use, and top-level declarations",
                     );
                 }
                 self.error(diagnostic);
                 Type::Error
             }
         }
+    }
+
+    /// A local read inside a local function's body: when it belongs to the
+    /// code around the function, the function captures it. Reading another
+    /// local function captures what that one captures.
+    fn note_capture(&mut self, index: usize, span: Span) {
+        if self.capture_frames.is_empty() {
+            return;
+        }
+        let name = self.locals[index].name.clone();
+        let ty = self.locals[index].ty.clone();
+        let function = self.locals[index].function;
+        let inner = match function {
+            Some(key) => match self.local_functions.get(&key) {
+                Some(info) => Some(info.captures.clone()),
+                None => {
+                    // Still being checked: only the function itself may
+                    // call it.
+                    let own = self.capture_frames.last().map(|frame| frame.own);
+                    if own != Some(key) {
+                        self.error(
+                            Diagnostic::error(
+                                format!("`{name}` cannot be used inside a function declared in it"),
+                                span,
+                            )
+                            .with_label("its body is not finished here")
+                            .with_help(format!(
+                                "a function declared inside `{name}` cannot call it; move this function out of `{name}`, next to it"
+                            )),
+                        );
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        for frame in &mut self.capture_frames {
+            if index >= frame.boundary || function == Some(frame.own) {
+                continue;
+            }
+            match &inner {
+                Some(captures) => {
+                    for (name, ty) in captures {
+                        frame.add(name, ty);
+                    }
+                }
+                None if function.is_none() => frame.add(&name, &ty),
+                None => {}
+            }
+        }
+    }
+
+    /// `fun name(...) { ... }` inside a body: checked where it stands, with
+    /// the bindings around it in view.
+    fn local_function(&mut self, function: &Function) {
+        let key = function.name.span;
+        let (signature, _) = self.signature(function, &[], None);
+        let before = self.locals.len();
+        self.bind(
+            &function.name.name,
+            Type::Function(Rc::new(signature.clone())),
+            function.name.span,
+        );
+        if self.locals.len() > before {
+            let index = self.locals.len() - 1;
+            self.locals[index].function = Some(key);
+            self.locals[index].used = true;
+        }
+        let boundary = self.locals.len();
+        self.capture_frames.push(CaptureFrame {
+            boundary,
+            own: key,
+            captures: Vec::new(),
+        });
+        let enclosing = self.context.take().expect("a body is being checked");
+        self.context = Some(Context {
+            return_type: signature.return_type.clone(),
+            is_script: false,
+            self_class: enclosing.self_class,
+            bindings: Vec::new(),
+        });
+        let consumed = std::mem::take(&mut self.consumed);
+        let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let pushed = function.type_parameters.len();
+        for parameter in &function.type_parameters {
+            let bound = parameter.bound.as_ref().map(|bound| {
+                let errors = self.diagnostics.len();
+                let ty = self.resolve_type(bound, &[]);
+                self.diagnostics.truncate(errors);
+                ty
+            });
+            self.type_parameters.push(Rc::new(TypeParameter {
+                name: parameter.name.name.clone(),
+                bound,
+            }));
+        }
+        self.push_scope();
+        for parameter in &function.parameters {
+            if let Parameter::Named { name, .. } = parameter
+                && let Some((_, ty)) = signature
+                    .parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name)
+            {
+                self.bind(&name.name, ty.clone(), name.span);
+                if let Some(index) = self.lookup(&name.name)
+                    && index >= boundary
+                {
+                    self.locals[index].used = true;
+                }
+            }
+        }
+        let body_type = self.block_contents(&function.body, true);
+        self.check_returned(function, &signature, &body_type);
+        self.report_unhandled_bindings_from(boundary);
+        self.pop_scope();
+        self.locals.truncate(boundary);
+        self.type_parameters
+            .truncate(self.type_parameters.len() - pushed);
+        self.loop_depth = loop_depth;
+        self.consumed = consumed;
+        self.context = Some(enclosing);
+        let frame = self.capture_frames.pop().expect("pushed above");
+        // What this function captures, the functions around it capture too.
+        for outer in &mut self.capture_frames {
+            for (name, ty) in &frame.captures {
+                let outside = name == "self"
+                    || self
+                        .locals
+                        .iter()
+                        .take(outer.boundary)
+                        .any(|local| &local.name == name);
+                if outside {
+                    outer.add(name, ty);
+                }
+            }
+        }
+        self.local_functions.insert(
+            key,
+            LocalFunction {
+                captures: frame.captures,
+                signature,
+            },
+        );
     }
 
     fn binary(
@@ -3918,6 +4122,7 @@ fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
     }
 }
 

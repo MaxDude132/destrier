@@ -154,6 +154,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
     ) -> Result<Value<'ctx>> {
         match statement {
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
             Statement::Binding { name, .. } => {
                 let lowered = self.lower_binding_value(statement)?;
                 let never = lowered.ty == CType::Never;
@@ -198,6 +201,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Ok(lowered)
             }
             Statement::Expression(expression) => self.lower(expression),
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         }
     }
 
@@ -464,6 +470,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Block(block) => {
                 self.state().tail = tail;
                 self.lower_block(block, used)
+            }
+            ExpressionKind::Partial { function, captured } => {
+                self.lower_partial(function, captured, None, span)
             }
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
@@ -1857,6 +1866,7 @@ fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
         match statement {
             Statement::Binding { value, .. } => collect_names(value, names),
             Statement::Expression(expression) => collect_names(expression, names),
+            Statement::Function(_) => {}
         }
     }
 }
@@ -1873,6 +1883,9 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             }
         }
         ExpressionKind::List(items) => items.iter().for_each(|item| collect_names(item, names)),
+        ExpressionKind::Partial { captured, .. } => {
+            captured.iter().for_each(|item| collect_names(item, names))
+        }
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);

@@ -182,6 +182,9 @@ pub enum Statement {
         span: Span,
     },
     Expression(Expression),
+    /// `fun name(...) { ... }` inside a function body: a local function.
+    /// It can read the bindings in scope where it is declared (a closure).
+    Function(Box<Function>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +266,13 @@ pub enum ExpressionKind {
         body: Block,
     },
     Block(Block),
+    /// A local function used as a value, after it was lifted to the top
+    /// level: the lifted function with the values it captured filled in
+    /// first. Never written by hand; made by the lifting pass.
+    Partial {
+        function: String,
+        captured: Vec<Expression>,
+    },
     Return(Option<Box<Expression>>),
     Fail(Box<Expression>),
 }

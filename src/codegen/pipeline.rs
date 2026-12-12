@@ -265,5 +265,6 @@ pub(super) fn body_may_leave(body: &Block) -> bool {
     body.statements.iter().any(|statement| match statement {
         Statement::Binding { value, .. } => super::parallel::may_leave(value),
         Statement::Expression(expression) => super::parallel::may_leave(expression),
+        Statement::Function(_) => false,
     })
 }

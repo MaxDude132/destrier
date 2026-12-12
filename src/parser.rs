@@ -853,6 +853,9 @@ impl Parser {
                 _ => {}
             }
         }
+        if self.at(&TokenKind::Fun) && matches!(self.nth_kind(1), TokenKind::Identifier(_)) {
+            return Ok(Statement::Function(Box::new(self.function()?)));
+        }
         if matches!(
             self.peek_kind(),
             TokenKind::Fun | TokenKind::Class | TokenKind::Type
@@ -863,7 +866,7 @@ impl Parser {
                 self.peek().span,
             )
             .with_label("not allowed inside a block")
-            .with_help("nested declarations and closures are not part of Murmur V1"));
+            .with_help("only functions can be declared inside a block; declare classes and types at the top level"));
         }
         let expression = self.expression()?;
         if self.at(&TokenKind::Equal) {

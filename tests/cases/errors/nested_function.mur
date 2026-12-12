@@ -1,4 +1,0 @@
-fun outer() -> Int {
-    fun inner() -> Int { 1 }
-    inner()
-}

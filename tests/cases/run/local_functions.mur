@@ -1,0 +1,90 @@
+class Shop {
+    name: String
+
+    fun labels(self, items: List<String>) -> List<String> {
+        fun label(item: String) -> String {
+            "{item} from {self.name}"
+        }
+        items.map(label)
+    }
+}
+
+fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+    fun times_factor(number: Int) -> Int {
+        number * factor
+    }
+    numbers.map(times_factor)
+}
+
+fun countdown(start: Int) -> Int {
+    offset = 100
+    fun down(number: Int) -> Int {
+        if number <= 0 { offset } else { down(number - 1) }
+    }
+    fun twice(number: Int) -> Int {
+        down(number) + down(number)
+    }
+    twice(start)
+}
+
+print(scale([1, 2, 3], 10).get(2) ?? 0)
+print(countdown(3))
+print(Shop("Corner").labels(["milk"]).get(0) ?? "")
+fun make_greeter(greeting: String) -> (String) -> String {
+    fun greet(name: String) -> String {
+        "{greeting}, {name}"
+    }
+    greet
+}
+
+fun log_all(prefix: String, items: List<String>) {
+    fun log(item: String) {
+        print("{prefix}{item}")
+    }
+    for item in items {
+        log(item)
+    }
+}
+
+fun nested(base: Int) -> Int {
+    fun outer(step: Int) -> Int {
+        fun inner(value: Int) -> Int {
+            value + base + step
+        }
+        [1, 2].map(inner).fold(0, add)
+    }
+    outer(10)
+}
+
+fun add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fun pick<T>(items: List<T>, fallback: T) -> T {
+    fun or_fallback(item: T?) -> T {
+        item ?? fallback
+    }
+    or_fallback(items.get(5))
+}
+
+fun loops(limit: Int) -> List<Int> {
+    for index in 0..limit {
+        fun shifted(value: Int) -> Int {
+            value + index
+        }
+        shifted(100)
+    }.to_list()
+}
+
+hello = make_greeter("Hello")
+print(hello("Max"))
+print(make_greeter("Bye")("Ana"))
+log_all("- ", ["a", "b"])
+print(nested(100))
+print(pick(["x"], "none"))
+print(loops(3).get(2) ?? 0)
+prefix = "top"
+fun shout(text: String) -> String {
+    "{text}!"
+}
+print(shout(prefix))

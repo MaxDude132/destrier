@@ -1,0 +1,8 @@
+error: `class` declarations must be at the top level
+ --> errors/nested_class.mur:2:5
+  |
+2 |     class Inner {
+  |     ^^^^^ not allowed inside a block
+  = help: only functions can be declared inside a block; declare classes and types at the top level
+
+1 error found in errors/nested_class.mur

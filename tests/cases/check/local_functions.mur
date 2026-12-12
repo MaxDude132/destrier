@@ -1,0 +1,32 @@
+class Shop {
+    name: String
+
+    fun labels(self, items: List<String>) -> List<String> {
+        fun label(item: String) -> String {
+            "{item} from {self.name}"
+        }
+        items.map(label)
+    }
+}
+
+fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+    fun times_factor(number: Int) -> Int {
+        number * factor
+    }
+    numbers.map(times_factor)
+}
+
+fun countdown(start: Int) -> Int {
+    offset = 100
+    fun down(number: Int) -> Int {
+        if number <= 0 { offset } else { down(number - 1) }
+    }
+    fun twice(number: Int) -> Int {
+        down(number) + down(number)
+    }
+    twice(start)
+}
+
+print(scale([1, 2, 3], 10).get(2) ?? 0)
+print(countdown(3))
+print(Shop("Corner").labels(["milk"]).get(0) ?? "")

@@ -2077,7 +2077,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Vec<CType>,
         span: Span,
     ) -> Result<Value<'ctx>> {
-        let mut all = vec![object.ty.clone()];
+        self.partial_closure(vec![object], callable, parameters, span)
+    }
+
+    /// A function value that calls `callable` with the captured values
+    /// first: a bound method (the object captured) or a local function (the
+    /// bindings it reads). The captured values are owned and move into it.
+    fn partial_closure(
+        &mut self,
+        captured: Vec<Value<'ctx>>,
+        callable: Callable,
+        parameters: Vec<CType>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let captured_types: Vec<CType> = captured.iter().map(|value| value.ty.clone()).collect();
+        let mut all = captured_types.clone();
         all.extend(parameters.iter().cloned());
         let instance = self.function_instance(callable, all.clone(), span)?;
         let key = FunctionKey {
@@ -2088,7 +2102,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             parameters: parameters.clone(),
             return_type: instance.return_type.clone(),
         });
-        let layout = self.closure_struct(std::slice::from_ref(&object.ty));
+        let layout = self.closure_struct(&captured_types);
         let code = match self.bound_methods.get(&key) {
             Some(code) => *code,
             None => {
@@ -2102,10 +2116,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let entry = self.context.append_basic_block(code, "entry");
                 self.builder.position_at_end(entry);
                 let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
-                let receiver = self.load_field(layout, closure, 3)?;
-                self.retain(receiver, &object.ty)?;
-                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
-                    vec![receiver.into()];
+                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                for (index, ty) in captured_types.iter().enumerate() {
+                    let value = self.load_field(layout, closure, index as u32 + 3)?;
+                    self.retain(value, ty)?;
+                    arguments.push(value.into());
+                }
                 arguments.extend((0..parameters.len()).map(|index| {
                     inkwell::values::BasicMetadataValueEnum::from(
                         code.get_nth_param(index as u32 + 1).expect("argument"),
@@ -2123,7 +2139,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 code
             }
         };
-        let drop = self.closure_drop(std::slice::from_ref(&object.ty), layout)?;
+        let drop = self.closure_drop(&captured_types, layout)?;
         let closure = self.allocate(layout, drop)?;
         self.store_field(
             layout,
@@ -2131,7 +2147,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             2,
             code.as_global_value().as_pointer_value().into(),
         )?;
-        self.store_field(layout, closure, 3, object.value)?;
+        for (index, value) in captured.iter().enumerate() {
+            self.store_field(layout, closure, index as u32 + 3, value.value)?;
+        }
         Ok(Value {
             value: closure.into(),
             ty: CType::Function(function_type),

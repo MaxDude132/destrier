@@ -778,7 +778,21 @@ impl<'a> Analyzer<'a> {
         self.scopes = vec![parameters];
         self.returns = None;
         let statements: Vec<&Statement> = function.body.statements.iter().collect();
-        let (mut graph, value) = self.block_statements(&statements, true);
+        // A function returning `Unit` discards its last statement's value,
+        // so a `for` there is a statement that runs at once, not a lazy
+        // generator.
+        let returns_value = !matches!(
+            &function.return_type,
+            None | Some(TypeExpression {
+                kind: TypeKind::Unit,
+                ..
+            })
+        ) && !matches!(
+            &function.return_type,
+            Some(TypeExpression { kind: TypeKind::Named { name, arguments }, .. })
+                if name.name == "Unit" && arguments.is_empty()
+        );
+        let (mut graph, value) = self.block_statements(&statements, returns_value);
         graph.span = function.body.span;
         self.scopes.clear();
         let returned = match self.returns.take() {
@@ -825,6 +839,7 @@ impl<'a> Analyzer<'a> {
                 top: Some(match statement {
                     Statement::Binding { value, .. } => value.span,
                     Statement::Expression(expression) => expression.span,
+                    Statement::Function(function) => function.span,
                 }),
                 ..StatementState::default()
             });
@@ -939,6 +954,9 @@ impl<'a> Analyzer<'a> {
                 (Some(name.name.clone()), result)
             }
             Statement::Expression(expression) => (None, self.expression(expression, used)),
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         }
     }
 
@@ -1006,6 +1024,25 @@ impl<'a> Analyzer<'a> {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
+            ExpressionKind::Partial { function, captured } => {
+                // A local function used as a value: calling it later runs
+                // the lifted function with these captured values first.
+                let mut slots = Vec::new();
+                for item in captured {
+                    let result = self.expression(item, true);
+                    value.effects.extend(result.effects);
+                    slots.push(Some(Slot {
+                        value: result.value,
+                        expression: Some(item),
+                    }));
+                }
+                if let Some(&index) = self.function_names.get(function.as_str()) {
+                    let total = parameter_names(self.functions[index]).len();
+                    slots.resize_with(total, || None);
+                    let (effects, _) = self.run(Key::Function(index), &CallSite { slots }, None);
+                    value.value = Abstract::deferred(effects);
+                }
+            }
             ExpressionKind::SelfValue => {
                 if let Some(local) = self.lookup("self") {
                     value.value = local.value.clone();
@@ -2215,6 +2252,7 @@ fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
     }
 }
 
@@ -2224,6 +2262,7 @@ fn statement_names(statement: &Statement, names: &mut BTreeSet<String>) {
     match statement {
         Statement::Binding { value, .. } => expression_names(value, names),
         Statement::Expression(expression) => expression_names(expression, names),
+        Statement::Function(function) => block_names(&function.body, names),
     }
 }
 
@@ -2240,6 +2279,11 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
     match &expression.kind {
         ExpressionKind::Name(name) => {
             names.insert(name.clone());
+        }
+        ExpressionKind::Partial { captured, .. } => {
+            for value in captured {
+                expression_names(value, names);
+            }
         }
         ExpressionKind::String(parts) => {
             for part in parts {

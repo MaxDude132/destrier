@@ -1,0 +1,39 @@
+fun outer(value: Int) -> Int {
+    fun helper(value: Int) -> Int {
+        value + 1
+    }
+    helper(value)
+}
+
+fun too_early() -> Int {
+    early = later(1)
+    fun later(number: Int) -> Int {
+        number
+    }
+    early
+}
+
+fun wrong_return(limit: Int) -> Int {
+    fun half(number: Int) -> Int {
+        "half"
+    }
+    half(limit)
+}
+
+fun self_outside() -> Int {
+    fun broken() -> Int {
+        self.value
+    }
+    broken()
+}
+
+fun nested_use() -> Int {
+    base = 1
+    fun outer_helper(step: Int) -> Int {
+        fun inner_helper() -> Int {
+            outer_helper(step) + base
+        }
+        inner_helper()
+    }
+    outer_helper(1)
+}

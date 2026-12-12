@@ -658,6 +658,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Option<&[CType]>,
     ) -> Result<Value<'ctx>> {
         let span = expression.span;
+        if let ExpressionKind::Partial { function, captured } = &expression.kind {
+            return self.lower_partial(function, captured, parameters, span);
+        }
         let named = match &expression.kind {
             ExpressionKind::Name(name) if self.lookup(name).is_none() => self
                 .function_names
@@ -697,6 +700,51 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let value = self.lower(expression)?;
         self.as_function(value, parameters, span)
+    }
+
+    /// A lifted local function used as a value: a closure holding what it
+    /// captured.
+    pub(super) fn lower_partial(
+        &mut self,
+        function: &str,
+        captured: &[Expression],
+        parameters: Option<&[CType]>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let Some(&index) = self.function_names.get(function) else {
+            return Err(CodegenError::new(
+                format!("internal error: no lifted function `{function}`"),
+                span,
+            ));
+        };
+        let callable = Callable::Function(index);
+        let mut values = Vec::new();
+        for expression in captured {
+            values.push(self.lower(expression)?);
+        }
+        let parameters = match parameters {
+            Some(parameters) => parameters.to_vec(),
+            None => {
+                let signature = self.callable_signature(callable);
+                let mut declared = Vec::new();
+                for (name, ty) in signature.parameters.iter().skip(captured.len()) {
+                    match self.concretize(ty) {
+                        Some(ty) => declared.push(ty),
+                        None => {
+                            return Err(CodegenError::new(
+                                format!(
+                                    "code generation cannot pick a concrete type for parameter `{name}` of `{function}` used as a value"
+                                ),
+                                span,
+                            )
+                            .with_help("pass it where a function type with concrete parameters is expected"));
+                        }
+                    }
+                }
+                declared
+            }
+        };
+        self.partial_closure(values, callable, parameters, span)
     }
 
     /// Turns an object with a `call` method into a function value.

@@ -222,3 +222,22 @@ Build step 5 (the thread pool) needed these.
     - `match` on a `Tree<Int>` names the variants without type arguments, and must cover them all, as for other enums.
     - At run time a value of type `Tree<Int>` remembers its type arguments, so the enum's methods and patterns know what `T` is. `Tree<Int>` and `Tree<String>` values do not share compiled code.
     - Inside a generic function or class, a method of `Tree<T>` called on a `Tree<T>` gives back a `T` (the code's own type parameters stand for themselves).
+
+57. **Local functions and closures (decided).** Decided by Maxime on 2026-12-12, after seeing arrow lambdas (`(n) => n * 2`), anonymous `fun(n: Int) { ... }`, Kotlin-style `{ n -> ... }`, a trailing block `map { number in ... }`, an `it` placeholder and `_` gaps: none of the anonymous forms for now. Instead a `fun` may be declared inside a function body. It is used by name, called or passed as a value, and it reads the bindings around it (a closure):
+
+    ```
+    fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+        fun times_factor(number: Int) -> Int { number * factor }
+        numbers.map(times_factor)
+    }
+    ```
+
+    How the compiler reads the rest:
+    - A local function sees the parameters and bindings declared above it in the enclosing blocks, the local functions declared above it, itself (it may be recursive), and `self` in a method. It cannot be used above its declaration.
+    - Its name and its parameters follow the no-rebinding rule: a parameter may not reuse a name in scope around it.
+    - Values never change, so a closure captures values, not variables; it may outlive the function that made it (`fun make_greeter(...) -> (String) -> String` returning a local function works).
+    - A function declared inside a local function cannot call that local function (it is not finished there); two local functions side by side can call the earlier one.
+    - Local functions may be generic and may use the type parameters of the function around them.
+    - Only functions can be declared inside a body; classes, types and enums stay at the top level.
+    - The compiler moves each local function to the top level, with what it captures as extra leading parameters (`scale.times_factor(factor, number)`). A direct call passes them straight in; using the name as a value makes a closure holding them. Effects are inferred as for any function, so a local function that writes a file the caller named orders by that file.
+    - Found while building this: a `for` loop ending a function that returns `Unit` was treated as a lazy generator by the effect analysis, so its effects could be reordered with the caller's. It is now a statement that runs at once, as code generation already did.

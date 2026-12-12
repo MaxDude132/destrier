@@ -136,6 +136,7 @@ impl Printer {
                 self.nested(|printer| printer.expression(value));
             }
             Statement::Expression(expression) => self.expression(expression),
+            Statement::Function(function) => self.function(function),
         }
     }
 
@@ -291,6 +292,14 @@ impl Printer {
                 });
             }
             ExpressionKind::Block(block) => self.block("Block", block),
+            ExpressionKind::Partial { function, captured } => {
+                self.line(format!("Partial {function}"));
+                self.nested(|printer| {
+                    for value in captured {
+                        printer.expression(value);
+                    }
+                });
+            }
             ExpressionKind::Return(value) => match value {
                 Some(value) => self.labelled("Return", value),
                 None => self.line("Return"),
