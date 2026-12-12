@@ -53,6 +53,8 @@ pub struct PlanNode {
     pub span: Span,
     /// The statement may leave the function (`?`, `return`, `fail`).
     pub may_exit: bool,
+    /// The statement acts on no target.
+    pub pure: bool,
     pub after: Vec<(usize, Vec<Reason>)>,
     pub branches: Option<Branching>,
 }
@@ -73,6 +75,7 @@ fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
         .map(|node| PlanNode {
             span: node.span,
             may_exit: node.may_exit,
+            pure: node.effects.is_empty(),
             after: node
                 .after
                 .iter()
@@ -223,7 +226,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Whether a statement may do enough work to be worth a task of its own.
-    fn does_work(&self, statement: &Statement) -> bool {
+    pub(super) fn does_work(&self, statement: &Statement) -> bool {
         let expression = match statement {
             Statement::Binding { value, .. } => value,
             Statement::Expression(expression) => expression,
@@ -323,7 +326,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let block_name = self.fresh("block");
         let pointer = self.pointer_type();
         let i32_type = self.context.i32_type();
-        let node_type = i32_type.fn_type(&[pointer.into(), pointer.into()], false);
+        let node_type = i32_type.fn_type(&[pointer.into(), pointer.into(), i32_type.into()], false);
 
         let mut functions = Vec::new();
         let mut binding_types: Vec<Option<CType>> = vec![None; count];
@@ -623,6 +626,53 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         drops
     }
 
+    /// A profile for the runtime when calling this function value on many
+    /// values at once cannot change what the program does (it acts on no
+    /// target), or a null pointer.
+    pub(super) fn purity_profile(&mut self, function: &Expression) -> BasicValueEnum<'ctx> {
+        let pure = match &function.kind {
+            ExpressionKind::Name(name) => {
+                self.lookup(name).is_none() && self.pure_functions.contains(name)
+            }
+            ExpressionKind::Field { object, field } => {
+                match self.checked.expression_types.get(&object.span) {
+                    Some(crate::types::Type::Class(class)) => {
+                        let class_name = self.checked.types.classes[*class].name.clone();
+                        self.pure_functions
+                            .contains(&format!("{class_name}.{}", field.name))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if pure {
+            self.new_profile().into()
+        } else {
+            self.pointer_type().const_null().into()
+        }
+    }
+
+    /// Whether every statement of a block acts on no target.
+    pub(super) fn block_is_pure(&self, block: &Block) -> bool {
+        self.plans.get(&block.span).is_some_and(|plan| {
+            plan.nodes.len() == block.statements.len() && plan.nodes.iter().all(|node| node.pure)
+        })
+    }
+
+    /// A zeroed profile the runtime fills with how long calls take.
+    pub(super) fn new_profile(&mut self) -> PointerValue<'ctx> {
+        let i64_type = self.context.i64_type();
+        let profile_type = self
+            .context
+            .struct_type(&[i64_type.into(), i64_type.into()], false);
+        let name = self.fresh("profile");
+        let profile = self.module.add_global(profile_type, None, &name);
+        profile.set_initializer(&profile_type.const_zero());
+        profile.set_linkage(Linkage::Private);
+        profile.as_pointer_value()
+    }
+
     /// Called where the body of a branch starts: in the function of a node,
     /// releases the edges that this branch makes unnecessary.
     pub(super) fn enter_branch(&mut self, span: Span) -> Result<()> {
@@ -748,15 +798,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         nodes_global.set_constant(true);
         nodes_global.set_linkage(Linkage::Private);
         // Written by the runtime: how long the block's runs take.
-        let i64_type = self.context.i64_type();
-        let profile_type = self
-            .context
-            .struct_type(&[i64_type.into(), i64_type.into()], false);
-        let profile = self
-            .module
-            .add_global(profile_type, None, &format!("{name}.profile"));
-        profile.set_initializer(&profile_type.const_zero());
-        profile.set_linkage(Linkage::Private);
+        let profile = self.new_profile();
         let info_type = self.context.struct_type(
             &[
                 i32_type.into(),
@@ -770,7 +812,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             i32_type.const_int(functions.len() as u64, false).into(),
             i32_type.const_int(edges.len() as u64, false).into(),
             nodes_global.as_pointer_value().into(),
-            profile.as_pointer_value().into(),
+            profile.into(),
         ]);
         let global = self.module.add_global(info_type, None, name);
         global.set_initializer(&info);
@@ -863,7 +905,7 @@ fn statement_span(statement: &Statement) -> Span {
     }
 }
 
-fn collect_statement_names(statement: &Statement, names: &mut Vec<String>) {
+pub(super) fn collect_statement_names(statement: &Statement, names: &mut Vec<String>) {
     let mut set = BTreeSet::new();
     let expression = match statement {
         Statement::Binding { value, .. } => value,
@@ -883,6 +925,20 @@ fn collect_statement_names(statement: &Statement, names: &mut Vec<String>) {
 
 /// Calls `f` on an expression and every expression inside it, including
 /// inside nested blocks.
+/// Whether evaluating the expression may leave the function early.
+pub(super) fn may_leave(expression: &Expression) -> bool {
+    let mut found = false;
+    visit(expression, &mut |expression| {
+        if matches!(
+            expression.kind,
+            ExpressionKind::PassUp(_) | ExpressionKind::Return(_) | ExpressionKind::Fail(_)
+        ) {
+            found = true;
+        }
+    });
+    found
+}
+
 pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
     f(expression);
     let block = |block: &Block, f: &mut dyn FnMut(&Expression)| {

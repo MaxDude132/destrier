@@ -1,0 +1,50 @@
+// Loops whose work acts on no target run on the thread pool, ahead of the
+// loop; effects still happen in the order of a one-thread run.
+class Point {
+    x: Int
+    name: String
+}
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun is_even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun noisy(number: Int) -> Int {
+    print("computing {number}")
+    number
+}
+
+fun first_big(limit: Int) -> String? {
+    for n in 10..30 {
+        point = Point(fibonacci(n), "p{n}")
+        if point.x > limit { return point.name }
+        print(point.name)
+    }
+    none
+}
+
+// map, filter and fold over pure functions.
+numbers = (1..=25).to_list()
+values = numbers.map(fibonacci)
+print(values.filter(is_even).fold(0, add))
+print((for n in 1..=25 { fibonacci(n) }).filter(is_even).to_list().length())
+
+// An effectful function keeps its order.
+print([3, 1, 2].map(noisy).fold(0, add))
+
+// A for statement whose first lines are pure runs them ahead.
+offset = 3
+for word in ["alpha", "beta", "gamma", "delta"] {
+    point = Point(fibonacci(word.length() + 15) + offset, word)
+    label = "{point.name}: {point.x}"
+    print(label)
+}
+print(first_big(1000) ?? "nothing")

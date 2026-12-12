@@ -25,7 +25,7 @@ print("fibonacci sum: {a + b}")
 | 2 | Type checker: shapes, structural checks, narrowing, exhaustive match, unhandled failures | Done |
 | 3 | Sequential code generation to LLVM IR | Done |
 | 4 | Effect inference and the dependency graph | Done |
-| 5 | Thread pool runtime running the graph in parallel | Done (loop iterations still run in order, see below) |
+| 5 | Thread pool runtime running the graph in parallel | Done |
 
 The compiler reads a `.max` file, checks it, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`maxlang graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
@@ -215,8 +215,9 @@ The runtime starts one thread per core (or `MAXLANG_THREADS`). In a block where 
 
 - **Ordering.** Effects on the same target follow the graph's edges. A `maybe` edge for a target that only some branches of an `if`, `match` or presence block act on is released as soon as the statement picks a branch that does not act on it. Other `maybe` edges (paths and functions known only at run time) are kept: the later statement waits.
 - **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
-- **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues. Loop iterations run in order for now.
 - **Recursion.** A statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` stops the recursion with any number of threads.
+- **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues.
+- **Loops.** `map` and `filter` with a function that acts on no target, and `for` expressions with such a body, compute many items at once on the pool (a list in chunks, a generator a window of items ahead). A `for` statement whose first lines are pure bindings doing real work (`value = fibonacci(n)`) computes them for items ahead of the loop, and runs the rest of the body (`print(value)`) item after item, in order. `fold` stays in order. A panic in an item computed ahead is raised when the loop reaches that item, so the output is the same as with one thread.
 - **Memory.** Reference counts are atomic, so a value can be shared by statements running on different threads; each statement borrows what it reads from the frame, and the frame keeps every binding alive until the block ends.
 
 The script itself runs on a thread with a 256 MB stack, as do the pool's threads, since a thread waiting for a block may run other statements on top of its own calls.
@@ -264,6 +265,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/codegen/` | Code generation to LLVM IR: concrete types and copies per class (`types.rs`, `mod.rs`), statements and expressions (`lower.rs`), calls (`calls.rs`), `match` (`patterns.rs`) |
 | `src/codegen/parallel.rs` | Blocks run on the thread pool: one function per statement, the frame, and the table of the graph's edges |
 | `src/codegen/recursion.rs` | Which code may call a recursive function, so it never runs ahead of an early exit |
+| `src/codegen/pipeline.rs` | `for` statements whose first lines are pure: those lines run ahead of the loop, on the pool |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/diagnostic.rs` | Error messages and their rendering |

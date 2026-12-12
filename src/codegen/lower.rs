@@ -1496,6 +1496,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         body: &Block,
     ) -> Result<Value<'ctx>> {
         let (source, owned) = self.lower_operand(iterable)?;
+        if self.lower_pipelined_for(variable, &source, owned, body)? {
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            });
+        }
         self.run_for(variable, source, owned, iterable.span, body)
     }
 
@@ -1690,6 +1696,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if matches!(result_type, CType::Unit | CType::Never | CType::None) {
             // A body without a value: the loop runs at once, as a statement.
             unsafe { function.delete() };
+            if self.lower_pipelined_for(variable, &source, owned, body)? {
+                return Ok(Value {
+                    value: self.unit_value(),
+                    ty: CType::Unit,
+                });
+            }
             return self.run_for(variable, source, owned, iterable.span, body);
         }
 
@@ -1709,6 +1721,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.store_field(layout, closure, index as u32 + 3, *value)?;
         }
         let info = self.type_info(&result_type)?;
+        // A body acting on no target may run for many values at once.
+        let profile: BasicValueEnum<'ctx> = if self.block_is_pure(body) {
+            self.new_profile().into()
+        } else {
+            self.null().into()
+        };
         let mapped = self.call_runtime_value(
             "maxlang_generator_map",
             &[
@@ -1716,6 +1734,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 closure.into(),
                 function.as_global_value().as_pointer_value().into(),
                 info.into(),
+                profile,
             ],
         )?;
         self.release(generator, &CType::Generator(Rc::new(element)))?;
@@ -1745,7 +1764,7 @@ fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
     }
 }
 
-fn collect_names(expression: &Expression, names: &mut Vec<String>) {
+pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
     match &expression.kind {
         ExpressionKind::Name(name) => names.push(name.clone()),
         ExpressionKind::SelfValue => names.push("self".to_string()),

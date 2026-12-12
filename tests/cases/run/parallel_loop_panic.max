@@ -1,0 +1,15 @@
+// A panic in the part of an iteration that runs ahead comes after the
+// effects of the iterations before it.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun checked(n: Int) -> Int {
+    if n == 13 { panic("thirteen") }
+    fibonacci(n)
+}
+
+for n in 10..20 {
+    value = checked(n)
+    print(value)
+}

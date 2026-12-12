@@ -1,0 +1,10 @@
+// The slow, pure line of each iteration runs ahead of the loop, on several
+// threads; the prints still come in order.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+for n in 0..8 {
+    value = fibonacci(27 + n % 2)
+    print("{n} {value}")
+}

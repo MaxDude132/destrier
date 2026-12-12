@@ -31,6 +31,7 @@ mod calls;
 mod lower;
 mod parallel;
 mod patterns;
+mod pipeline;
 mod recursion;
 pub mod types;
 
@@ -240,6 +241,9 @@ pub struct Generator<'ctx, 'program> {
     /// The dependency graph of every block, by the block's span (the default
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
+    /// Functions and methods (`Class.name`) whose effects are none: calling
+    /// them on many values at once cannot change what the program does.
+    pure_functions: std::collections::HashSet<String>,
     counter: usize,
     /// Which code may call a recursive function.
     recursion: recursion::Recursion,
@@ -271,6 +275,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         class_items.push(None);
 
         let module = context.create_module("program");
+        let graph = crate::graph::build(program, checked);
+        let plans = parallel::plans(&graph);
+        let pure_functions = graph
+            .functions
+            .iter()
+            .filter(|function| function.effects.is_empty() && function.name != "top level")
+            .map(|function| function.name.clone())
+            .collect();
         Generator {
             context,
             module,
@@ -294,7 +306,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
             states: Vec::new(),
-            plans: parallel::plans(&crate::graph::build(program, checked)),
+            plans,
+            pure_functions,
             counter: 0,
             recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
@@ -892,10 +905,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
             "maxlang_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "maxlang_list_map" => {
+            "maxlang_list_map" | "maxlang_generator_map" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            }
+            "maxlang_list_filter" | "maxlang_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_list_filter" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "maxlang_list_fold" | "maxlang_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
@@ -904,12 +919,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
             "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
-            "maxlang_generator_map" => {
-                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
-            }
-            "maxlang_generator_filter" => {
-                pointer_return.fn_type(&[pointer, pointer, pointer], false)
-            }
             "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
             "llvm.sadd.with.overflow.i64"
             | "llvm.ssub.with.overflow.i64"

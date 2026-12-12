@@ -228,3 +228,22 @@ fn small_blocks_stop_using_the_pool() {
         "{parallel} blocks used the pool and {sequential} did not"
     );
 }
+
+#[test]
+fn loop_iterations_run_ahead_in_order() {
+    let result = eventually("loop_iterations", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(
+        result.stdout,
+        "0 196418\n1 317811\n2 196418\n3 317811\n4 196418\n5 317811\n6 196418\n7 317811\n"
+    );
+}
+
+#[test]
+fn mapping_a_pure_function_computes_items_at_once() {
+    let result = eventually("mapped_list", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "2056916\n");
+}

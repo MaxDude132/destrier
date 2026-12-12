@@ -990,9 +990,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             } else {
                 "maxlang_list_map"
             };
+            let profile = self.purity_profile(function_expression);
             let value = self.call_runtime_value(
                 runtime,
-                &[sequence, function.value, adapter.into(), info.into()],
+                &[
+                    sequence,
+                    function.value,
+                    adapter.into(),
+                    info.into(),
+                    profile,
+                ],
             )?;
             Value {
                 value,
@@ -1008,8 +1015,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             } else {
                 "maxlang_list_filter"
             };
-            let value =
-                self.call_runtime_value(runtime, &[sequence, function.value, adapter.into()])?;
+            let profile = self.purity_profile(function_expression);
+            let value = self.call_runtime_value(
+                runtime,
+                &[sequence, function.value, adapter.into(), profile],
+            )?;
             Value {
                 value,
                 ty: if lazy {
