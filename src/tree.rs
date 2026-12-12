@@ -45,7 +45,11 @@ impl Printer {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                self.line(format!("Enum {}", enumeration.name.name));
+                self.line(format!(
+                    "Enum {}{}",
+                    enumeration.name.name,
+                    type_parameters_text(&enumeration.type_parameters)
+                ));
                 self.nested(|printer| {
                     printer.line(format!("Variants {}", names(&enumeration.variants)));
                     if !enumeration.methods.is_empty() {
@@ -54,7 +58,11 @@ impl Printer {
                 });
             }
             Item::Class(class) => {
-                self.line(format!("Class {}", class.name.name));
+                self.line(format!(
+                    "Class {}{}",
+                    class.name.name,
+                    type_parameters_text(&class.type_parameters)
+                ));
                 self.nested(|printer| {
                     for field in &class.fields {
                         printer.line(format!(
@@ -92,8 +100,9 @@ impl Printer {
                 format!(" -> {}", type_text(return_type))
             });
         self.line(format!(
-            "Function {}({}){return_type}",
+            "Function {}{}({}){return_type}",
             function.name.name,
+            type_parameters_text(&function.type_parameters),
             parameters_text(&function.parameters)
         ));
         self.nested(|printer| printer.block_contents(&function.body));
@@ -306,6 +315,21 @@ fn parameters_text(parameters: &[Parameter]) -> String {
 }
 
 /// A type in source form, with parentheses wherever grouping is not obvious.
+/// `<T, U: Named>`, or nothing when there are none.
+fn type_parameters_text(parameters: &[crate::syntax::TypeParameterDeclaration]) -> String {
+    if parameters.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = parameters
+        .iter()
+        .map(|parameter| match &parameter.bound {
+            Some(bound) => format!("{}: {}", parameter.name.name, type_text(bound)),
+            None => parameter.name.name.clone(),
+        })
+        .collect();
+    format!("<{}>", parts.join(", "))
+}
+
 pub fn type_text(type_expression: &TypeExpression) -> String {
     match &type_expression.kind {
         TypeKind::Named { name, arguments } => {

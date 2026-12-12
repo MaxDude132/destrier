@@ -1,0 +1,14 @@
+class Node {
+    value: Int
+    next: Node?
+
+    fun total(self) -> Int {
+        match self.next {
+            none => self.value
+            next => self.value + next.total()
+        }
+    }
+}
+
+chain = Node(3, Node(2, Node(1, none)))
+print(chain.total())

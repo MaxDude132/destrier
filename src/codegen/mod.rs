@@ -39,7 +39,7 @@ pub mod types;
 use crate::checker::Checked;
 use crate::source::Span;
 use crate::syntax::*;
-use crate::types::{ClassId, Signature, Type};
+use crate::types::{ClassId, Signature, Type, TypeParameter};
 use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
@@ -225,8 +225,18 @@ pub struct Generator<'ctx, 'program> {
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
     default_instances: HashMap<ClassId, Option<InstanceId>>,
+    /// Generic classes by template and concrete type arguments: `Box<Int>`.
+    generic_instances: HashMap<(ClassId, Vec<CType>), Option<InstanceId>>,
+    /// What the type parameters stand for in each generic class instance.
+    instance_arguments: HashMap<InstanceId, Vec<(String, CType)>>,
+    /// The checker's class for a generic class instance (`Box<Int>`), whose
+    /// members have the type arguments put in.
+    instance_classes: HashMap<InstanceId, ClassId>,
 
     function_instances: HashMap<FunctionKey, FunctionInstance<'ctx>>,
+    /// What the type parameters of the copy being compiled stand for,
+    /// innermost copy last.
+    type_arguments: Vec<Vec<(String, CType)>>,
     /// Functions declared but whose bodies are not compiled yet.
     pending: Vec<FunctionKey>,
     /// Functions whose return type is being inferred, to catch recursion.
@@ -252,6 +262,11 @@ pub struct Generator<'ctx, 'program> {
     /// Shapes whose values can be of several classes (runtime dispatch).
     dynamics: Vec<dynamic::DynamicShape<'ctx>>,
     dynamic_keys: HashMap<String, usize>,
+    /// What the type parameters stand for in a shape value of a generic
+    /// enum (`Tree<Int>`).
+    dynamic_arguments: HashMap<usize, Vec<(String, CType)>>,
+    /// The generic enum a shape value with type arguments belongs to.
+    dynamic_enums: HashMap<usize, usize>,
     /// The table of each (class instance, shape) pair made so far.
     vtables: HashMap<(InstanceId, usize), GlobalValue<'ctx>>,
     /// Functions turning the table of one shape into the table of another,
@@ -306,8 +321,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
+            generic_instances: HashMap::new(),
+            instance_arguments: HashMap::new(),
+            instance_classes: HashMap::new(),
             function_instances: HashMap::new(),
             pending: Vec::new(),
+            type_arguments: Vec::new(),
             inferring: Vec::new(),
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
@@ -322,6 +341,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             exit_narrowing: None,
             dynamics: Vec::new(),
             dynamic_keys: HashMap::new(),
+            dynamic_arguments: HashMap::new(),
+            dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
         }
@@ -1242,10 +1263,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Fallible(success, error) => {
                 CType::fallible(self.concretize(success)?, self.concretize(error)?)
             }
-            Type::Class(id) => CType::Class(self.default_instance(*id)?),
-            Type::Enum(_) => {
+            Type::Class(id) => match self.checked.types.class_arguments(*id) {
+                None => CType::Class(self.default_instance(*id)?),
+                Some((template, arguments)) => {
+                    let mut concrete = Vec::new();
+                    for argument in &arguments {
+                        concrete.push(self.concretize(argument)?);
+                    }
+                    let instance = self.generic_instance(template, concrete)?;
+                    if !self.checked.types.is_generic(ty) {
+                        self.instance_classes.entry(instance).or_insert(*id);
+                    }
+                    CType::Class(instance)
+                }
+            },
+            Type::Enum(id) => {
                 let shape = self.checked.types.enum_shape(ty);
-                return self.dynamic_for(&shape).map(CType::Dynamic);
+                let Some((template, arguments)) = self.checked.types.enum_arguments(*id) else {
+                    return self.dynamic_for(&shape).map(CType::Dynamic);
+                };
+                let mut bindings = Vec::new();
+                let parameters = self.checked.types.enums[template].type_parameters.clone();
+                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                    bindings.push((parameter.name.clone(), self.concretize(argument)?));
+                }
+                return self
+                    .dynamic_for_enum(&shape, template, bindings)
+                    .map(CType::Dynamic);
             }
             Type::Shape(shape) => {
                 // A function type is a shape with only `call`; any other
@@ -1261,6 +1305,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Function(signature) => {
                 CType::Function(Rc::new(self.concretize_signature(signature)?))
             }
+            Type::Parameter(parameter) => return self.type_argument(parameter),
             Type::None => CType::None,
             Type::Never => CType::Never,
             Type::Error => return None,
@@ -1401,6 +1446,117 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         self.finish_instance(id, fields);
         Some(id)
+    }
+
+    /// The instance of a generic class for concrete type arguments: its
+    /// fields with the arguments put in.
+    fn generic_instance(&mut self, template: ClassId, arguments: Vec<CType>) -> Option<InstanceId> {
+        let key = (template, arguments.clone());
+        if let Some(instance) = self.generic_instances.get(&key) {
+            return *instance;
+        }
+        // Reserve the instance first, so recursive classes refer to it.
+        let id = self.instances.len();
+        let name = format!("class.{}", self.checked.types.classes[template].name);
+        let llvm = self.context.opaque_struct_type(&name);
+        self.instances.push(ClassInstance {
+            class: template,
+            fields: Vec::new(),
+            llvm,
+            drop: None,
+        });
+        self.generic_instances.insert(key.clone(), Some(id));
+        let bindings: Vec<(String, CType)> = self.checked.types.classes[template]
+            .type_parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(arguments)
+            .collect();
+        self.instance_arguments.insert(id, bindings.clone());
+        let declared: Vec<Type> = self.checked.types.classes[template]
+            .fields
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect();
+        self.type_arguments.push(bindings);
+        let mut fields = Vec::new();
+        let mut complete = true;
+        for ty in &declared {
+            match self.concretize(ty) {
+                Some(field) => fields.push(field),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        self.type_arguments.pop();
+        if !complete {
+            self.generic_instances.insert(key, None);
+            return None;
+        }
+        // A constructor may already have made an instance with these
+        // fields: use it, so the class has one copy for them.
+        if let Some(&existing) = self.instance_keys.get(&(template, fields.clone())) {
+            self.generic_instances.insert(key, Some(existing));
+            let bindings = self.instance_arguments[&id].clone();
+            self.instance_arguments.entry(existing).or_insert(bindings);
+            self.finish_instance(id, fields);
+            return Some(existing);
+        }
+        self.instance_keys.insert((template, fields.clone()), id);
+        self.finish_instance(id, fields);
+        Some(id)
+    }
+
+    /// What the type parameters of an instance's class stand for, read
+    /// from its concrete fields.
+    fn instance_type_arguments(&self, instance: InstanceId) -> Vec<(String, CType)> {
+        if let Some(bindings) = self.instance_arguments.get(&instance) {
+            return bindings.clone();
+        }
+        // Made from field values alone: read the parameters off the fields
+        // that are a parameter themselves (never through a class, which
+        // could be this one again).
+        let class = self.class_of(instance);
+        let mut bindings = Vec::new();
+        let fields = &self.instances[instance].fields;
+        for ((_, declared), actual) in self.checked.types.classes[class].fields.iter().zip(fields) {
+            if let Type::Parameter(parameter) = declared
+                && !bindings.iter().any(|(name, _)| *name == parameter.name)
+            {
+                bindings.push((parameter.name.clone(), actual.clone()));
+            }
+        }
+        bindings
+    }
+
+    /// The checker's type for values of an instance: for a generic class,
+    /// the filled-in class such as `Box<Int>`.
+    fn instance_type(&self, instance: InstanceId) -> Type {
+        Type::Class(
+            self.instance_classes
+                .get(&instance)
+                .copied()
+                .unwrap_or_else(|| self.class_of(instance)),
+        )
+    }
+
+    /// The instance objects of `class` have inside a shape value: the
+    /// default one, or for a variant of a generic enum the one for the
+    /// enum's type arguments.
+    fn shape_value_instance(&mut self, class: ClassId, shape: usize) -> Option<InstanceId> {
+        if self.checked.types.classes[class].type_parameters.is_empty() {
+            return self.default_instance(class);
+        }
+        let bindings = self.dynamic_arguments.get(&shape)?.clone();
+        self.type_arguments.push(bindings);
+        let instance = self.concretize(&Type::Class(class));
+        self.type_arguments.pop();
+        match instance? {
+            CType::Class(instance) => Some(instance),
+            _ => None,
+        }
     }
 
     /// The instance of a class for the given concrete field types.
@@ -1566,23 +1722,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(instance.clone());
         }
         let signature = self.callable_signature(callable);
-        // A function declared to return a shape returns the class its body
-        // gives when there is one; a shape value only when it gives several
-        // classes, or when it is recursive.
-        let return_type = if mentions_object_shape(&signature.return_type) {
-            match self.infer_return_type(&key, &signature, span) {
-                Ok(ty) => ty,
-                Err(error) => match self.concretize(&signature.return_type) {
-                    Some(ty) if !self.function_instances.contains_key(&key) => ty,
-                    _ => return Err(error),
-                },
-            }
-        } else {
-            match self.concretize(&signature.return_type) {
-                Some(ty) => ty,
-                None => self.infer_return_type(&key, &signature, span)?,
-            }
-        };
+        let arguments = self.type_bindings(&key);
+        self.type_arguments.push(arguments);
+        let return_type = self.instance_return_type(&key, &signature, span);
+        self.type_arguments.pop();
+        let return_type = return_type?;
         if let Some(instance) = self.function_instances.get(&key) {
             return Ok(instance.clone());
         }
@@ -1600,6 +1744,146 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .insert(key.clone(), instance.clone());
         self.pending.push(key);
         Ok(instance)
+    }
+
+    /// What a copy's type parameters stand for, from the concrete types of
+    /// its parameters.
+    fn type_bindings(&self, key: &FunctionKey) -> Vec<(String, CType)> {
+        let signature = self.callable_signature(key.callable);
+        let skip = usize::from(matches!(
+            key.callable,
+            Callable::Method { has_self: true, .. }
+        ));
+        // A method of a generic class: the class's type parameters come
+        // from `self`.
+        let mut bindings = match (key.callable, key.parameters.first()) {
+            (Callable::Method { has_self: true, .. }, Some(CType::Class(instance))) => {
+                self.instance_type_arguments(*instance)
+            }
+            _ => Vec::new(),
+        };
+        for ((_, declared), actual) in signature.parameters.iter().zip(&key.parameters[skip..]) {
+            self.bind_concrete(declared, actual, &mut bindings);
+        }
+        bindings
+    }
+
+    fn bind_concrete(&self, declared: &Type, actual: &CType, bindings: &mut Vec<(String, CType)>) {
+        match (declared, actual) {
+            (Type::Parameter(parameter), _) => {
+                if !matches!(actual, CType::Never | CType::None)
+                    && !bindings.iter().any(|(name, _)| *name == parameter.name)
+                {
+                    bindings.push((parameter.name.clone(), actual.clone()));
+                }
+            }
+            (Type::List(declared), CType::List(actual))
+            | (Type::Generator(declared), CType::Generator(actual))
+            | (Type::Optional(declared), CType::Optional(actual)) => {
+                self.bind_concrete(declared, actual, bindings)
+            }
+            (Type::Optional(declared), _) => self.bind_concrete(declared, actual, bindings),
+            (Type::Fallible(success, error), CType::Fallible(actual_success, actual_error)) => {
+                self.bind_concrete(success, actual_success, bindings);
+                self.bind_concrete(error, actual_error, bindings);
+            }
+            (Type::Fallible(success, _), _) => self.bind_concrete(success, actual, bindings),
+            (Type::Class(class), CType::Class(instance)) => {
+                let Some((template, arguments)) = self.checked.types.class_arguments(*class) else {
+                    return;
+                };
+                if self.class_of(*instance) != template {
+                    return;
+                }
+                let inner = self.instance_type_arguments(*instance);
+                let parameters = &self.checked.types.classes[template].type_parameters;
+                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                    if let Some((_, actual)) =
+                        inner.iter().find(|(name, _)| *name == parameter.name)
+                    {
+                        self.bind_concrete(argument, actual, bindings);
+                    }
+                }
+            }
+            (Type::Enum(enumeration), CType::Dynamic(_) | CType::Class(_)) => {
+                let Some((template, arguments)) = self.checked.types.enum_arguments(*enumeration)
+                else {
+                    return;
+                };
+                let inner = match actual {
+                    CType::Dynamic(id) => match self.dynamic_arguments.get(id) {
+                        Some(inner) => inner.clone(),
+                        None => return,
+                    },
+                    CType::Class(instance) => {
+                        let class = self.class_of(*instance);
+                        let belongs = self.checked.types.classes[class]
+                            .enumeration
+                            .is_some_and(|own| self.checked.types.enum_template(own) == template);
+                        if !belongs {
+                            return;
+                        }
+                        self.instance_type_arguments(*instance)
+                    }
+                    _ => return,
+                };
+                let parameters = &self.checked.types.enums[template].type_parameters;
+                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                    if let Some((_, actual)) =
+                        inner.iter().find(|(name, _)| *name == parameter.name)
+                    {
+                        self.bind_concrete(argument, actual, bindings);
+                    }
+                }
+            }
+            (Type::Shape(shape), CType::Function(function))
+                if shape.fields.is_empty()
+                    && shape.methods.len() == 1
+                    && shape.methods[0].name == "call" =>
+            {
+                let call = &shape.methods[0];
+                for ((_, declared), actual) in call.parameters.iter().zip(&function.parameters) {
+                    self.bind_concrete(declared, actual, bindings);
+                }
+                self.bind_concrete(&call.return_type, &function.return_type, bindings);
+            }
+            _ => {}
+        }
+    }
+
+    /// What a type parameter stands for in the copy being compiled.
+    fn type_argument(&self, parameter: &TypeParameter) -> Option<CType> {
+        self.type_arguments
+            .last()?
+            .iter()
+            .find(|(name, _)| *name == parameter.name)
+            .map(|(_, ty)| ty.clone())
+    }
+
+    fn instance_return_type(
+        &mut self,
+        key: &FunctionKey,
+        signature: &Signature,
+        span: Span,
+    ) -> Result<CType> {
+        let key = key.clone();
+        // A function declared to return a shape returns the class its body
+        // gives when there is one; a shape value only when it gives several
+        // classes, or when it is recursive.
+        Ok(if mentions_object_shape(&signature.return_type) {
+            match self.infer_return_type(&key, signature, span) {
+                Ok(ty) => ty,
+                Err(error) => match self.concretize(&signature.return_type) {
+                    Some(ty) if !self.function_instances.contains_key(&key) => ty,
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            match self.concretize(&signature.return_type) {
+                Some(ty) => ty,
+                None => self.infer_return_type(&key, signature, span)?,
+            }
+        })
     }
 
     /// For a function declared to return a shape: compiles the body into a
@@ -1657,6 +1941,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Compiles the body of a declared function instance.
     fn lower_function_body(&mut self, key: &FunctionKey) -> Result<()> {
+        let arguments = self.type_bindings(key);
+        self.type_arguments.push(arguments);
+        let result = self.lower_function_body_with(key);
+        self.type_arguments.pop();
+        result
+    }
+
+    fn lower_function_body_with(&mut self, key: &FunctionKey) -> Result<()> {
         let instance = self.function_instances[key].clone();
         let item = self.callable_item(key.callable);
         let return_type = instance.return_type.clone();

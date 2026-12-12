@@ -1,0 +1,20 @@
+type Named = { name: String }
+
+class Pair<A, B> {
+    left: A
+    right: B
+
+    fun swap(self) -> Pair<B, A> {
+        Pair(self.right, self.left)
+    }
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+fun greet<T: Named>(thing: T) -> String {
+    "hello {thing.name}"
+}
+
+boxed: Pair<Int, String> = Pair(1, "one")

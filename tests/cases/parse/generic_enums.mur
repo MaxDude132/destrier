@@ -1,0 +1,38 @@
+enum Tree<T> {
+    Leaf { value: T }
+    Branch { left: Tree<T>, right: Tree<T> }
+    Empty
+
+    fun count(self) -> Int {
+        match self {
+            Tree.Leaf { value } => 1
+            Tree.Branch { left, right } => left.count() + right.count()
+            Tree.Empty => 0
+        }
+    }
+
+    fun first(self) -> T? {
+        match self {
+            Tree.Leaf { value } => value
+            Tree.Branch { left, right } => left.first() ?? right.first()
+            Tree.Empty => none
+        }
+    }
+}
+
+fun sum(tree: Tree<Int>) -> Int {
+    match tree {
+        Tree.Leaf { value } => value
+        Tree.Branch { left, right } => sum(left) + sum(right)
+        Tree.Empty => 0
+    }
+}
+
+tree = Tree.Branch(Tree.Leaf(1), Tree.Branch(Tree.Leaf(2), Tree.Empty))
+print(tree.count())
+print(sum(tree))
+print(tree.first() ?? 0)
+words: Tree<String> = Tree.Leaf("hi")
+print(words.first() ?? "none")
+nothing: Tree<Int> = Tree.Empty
+print(nothing.count())

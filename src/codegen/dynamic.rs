@@ -45,6 +45,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// fitting it, or `None` when one of its members has no concrete type.
     pub(super) fn dynamic_for(&mut self, shape: &Rc<Shape>) -> Option<usize> {
         let key = self.shape_key(shape);
+        self.dynamic_for_key(shape, key)
+    }
+
+    /// A value of a generic enum filled in with concrete types: its own
+    /// concrete type, which remembers the type arguments, so that the
+    /// enum's methods and patterns know what `T` is.
+    pub(super) fn dynamic_for_enum(
+        &mut self,
+        shape: &Rc<Shape>,
+        template: usize,
+        bindings: Vec<(String, CType)>,
+    ) -> Option<usize> {
+        let arguments: Vec<String> = bindings.iter().map(|(_, ty)| format!("{ty:?}")).collect();
+        let key = format!("enum {template} <{}>", arguments.join(", "));
+        let id = self.dynamic_for_key(shape, key)?;
+        self.dynamic_arguments.entry(id).or_insert(bindings);
+        self.dynamic_enums.entry(id).or_insert(template);
+        Some(id)
+    }
+
+    fn dynamic_for_key(&mut self, shape: &Rc<Shape>, key: String) -> Option<usize> {
         if let Some(id) = self.dynamic_keys.get(&key) {
             return Some(*id);
         }
@@ -121,7 +142,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// and shape values.
     fn object_type(&self, ty: &CType) -> Option<Type> {
         match ty {
-            CType::Class(instance) => Some(Type::Class(self.class_of(*instance))),
+            CType::Class(instance) => Some(self.instance_type(*instance)),
             CType::Dynamic(id) => Some(Type::Shape(self.dynamics[*id].shape.clone())),
             _ => None,
         }
@@ -142,6 +163,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             && self.checked.types.fits(&first_type, &second_type)
         {
             return Some(second.clone());
+        }
+        // Two variants of an enum make the enum, which for a generic enum
+        // remembers its type arguments.
+        if let Some(joined @ Type::Enum(_)) = self.checked.types.join(&first_type, &second_type)
+            && let Some(ty) = self.concretize(&joined)
+        {
+            return Some(ty);
         }
         let Type::Shape(shape) = self.checked.types.common_shape(&first_type, &second_type) else {
             return None;

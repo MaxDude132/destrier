@@ -1,0 +1,20 @@
+type Showable = { fun to_string(self) -> String }
+enum Maybe<T>
+class Maybe.Just<T>
+  value: T
+class Maybe.Nothing<T>
+fun Maybe.or<T>(self: Maybe<T>, fallback: T) -> T
+fun Maybe.wrap<T>(value: T) -> Maybe<T>
+enum Result<V, E>
+class Result.Ok<V: Showable, E>
+  value: V
+class Result.Err<V: Showable, E>
+  error: E
+fun Result.describe<V: Showable, E>(self: Result<V, E>) -> String
+fun first<T>(items: List<T>) -> Maybe<T>
+fun unwrap(maybe: Maybe<Int>) -> Int
+fun add(a: Int, b: Int) -> Int
+script
+  values: List<Maybe<Int>>
+  empty: List<Int>
+  outcome: Result<Int, String>

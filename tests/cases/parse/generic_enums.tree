@@ -1,0 +1,118 @@
+Enum Tree<T>
+  Variants Leaf, Branch, Empty
+  Methods count, first
+Class Tree.Leaf<T>
+  Field value: T
+Class Tree.Branch<T>
+  Field left: Tree<T>
+  Field right: Tree<T>
+Class Tree.Empty<T>
+Function Tree.count<T>(self: Tree<T>) -> Int
+  Match
+    Self
+    Arm Tree.Leaf { value }
+      Integer 1
+    Arm Tree.Branch { left, right }
+      Binary +
+        Call
+          Field .count
+            Name left
+        Call
+          Field .count
+            Name right
+    Arm Tree.Empty { .. }
+      Integer 0
+Function Tree.first<T>(self: Tree<T>) -> T?
+  Match
+    Self
+    Arm Tree.Leaf { value }
+      Name value
+    Arm Tree.Branch { left, right }
+      Binary ??
+        Call
+          Field .first
+            Name left
+        Call
+          Field .first
+            Name right
+    Arm Tree.Empty { .. }
+      None
+Function sum(tree: Tree<Int>) -> Int
+  Match
+    Name tree
+    Arm Tree.Leaf { value }
+      Name value
+    Arm Tree.Branch { left, right }
+      Binary +
+        Call
+          Name sum
+          Argument
+            Name left
+        Call
+          Name sum
+          Argument
+            Name right
+    Arm Tree.Empty { .. }
+      Integer 0
+Binding tree
+  Call
+    Name Tree.Branch
+    Argument
+      Call
+        Name Tree.Leaf
+        Argument
+          Integer 1
+    Argument
+      Call
+        Name Tree.Branch
+        Argument
+          Call
+            Name Tree.Leaf
+            Argument
+              Integer 2
+        Argument
+          Call
+            Name Tree.Empty
+Call
+  Name print
+  Argument
+    Call
+      Field .count
+        Name tree
+Call
+  Name print
+  Argument
+    Call
+      Name sum
+      Argument
+        Name tree
+Call
+  Name print
+  Argument
+    Binary ??
+      Call
+        Field .first
+          Name tree
+      Integer 0
+Binding words: Tree<String>
+  Call
+    Name Tree.Leaf
+    Argument
+      String "hi"
+Call
+  Name print
+  Argument
+    Binary ??
+      Call
+        Field .first
+          Name words
+      String "none"
+Binding nothing: Tree<Int>
+  Call
+    Name Tree.Empty
+Call
+  Name print
+  Argument
+    Call
+      Field .count
+        Name nothing

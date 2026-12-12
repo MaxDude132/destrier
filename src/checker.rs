@@ -202,6 +202,9 @@ fn rebuild(success: &Type, optional: bool, error: Option<&Type>) -> Type {
 #[derive(Default)]
 struct Checker {
     types: Types,
+    /// The type parameters in scope: a generic function's, and its class's
+    /// for a method.
+    type_parameters: Vec<Rc<TypeParameter>>,
     diagnostics: Vec<Diagnostic>,
     declarations: HashMap<String, Declaration>,
     /// Indexed like the program's type declarations.
@@ -260,13 +263,22 @@ impl Checker {
                     )
                 }
                 Item::Class(class) => {
+                    // Bounds are resolved with the class; the names are
+                    // needed now, to count type arguments.
+                    let type_parameters = class
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| {
+                            Rc::new(TypeParameter {
+                                name: parameter.name.name.clone(),
+                                bound: None,
+                            })
+                        })
+                        .collect();
                     self.types.classes.push(ClassInfo {
                         name: class.name.name.clone(),
-                        fields: Vec::new(),
-                        methods: Vec::new(),
-                        static_methods: Vec::new(),
-                        exposed: Vec::new(),
-                        enumeration: None,
+                        type_parameters,
+                        ..ClassInfo::default()
                     });
                     self.class_spans.push(class.name.span);
                     (
@@ -286,11 +298,20 @@ impl Checker {
                     )
                 }
                 Item::Enum(enumeration) => {
+                    let type_parameters = enumeration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| {
+                            Rc::new(TypeParameter {
+                                name: parameter.name.name.clone(),
+                                bound: None,
+                            })
+                        })
+                        .collect();
                     self.types.enums.push(EnumInfo {
                         name: enumeration.name.name.clone(),
-                        variants: Vec::new(),
-                        methods: Vec::new(),
-                        static_methods: Vec::new(),
+                        type_parameters,
+                        ..EnumInfo::default()
                     });
                     (
                         &enumeration.name,
@@ -354,9 +375,7 @@ impl Checker {
                 parameters: Vec::new(),
                 return_type: Type::String,
             }],
-            static_methods: Vec::new(),
-            exposed: Vec::new(),
-            enumeration: None,
+            ..ClassInfo::default()
         });
         self.declarations.insert(
             "FileError".to_string(),
@@ -383,6 +402,22 @@ impl Checker {
         for index in 0..declarations.len() {
             self.resolve_type_declaration(index, &declarations);
         }
+        // A generic enum's bounds. Its variants and methods declare the same
+        // parameters again, and report any mistake in them.
+        for item in &program.items {
+            if let Item::Enum(enumeration) = item
+                && !enumeration.type_parameters.is_empty()
+                && let Some(Declaration::Enum(id)) =
+                    self.declarations.get(&enumeration.name.name).copied()
+            {
+                let before = self.type_parameters.len();
+                let errors = self.diagnostics.len();
+                self.push_type_parameters(&enumeration.type_parameters, &declarations);
+                self.diagnostics.truncate(errors);
+                self.types.enums[id].type_parameters = self.type_parameters[before..].to_vec();
+                self.type_parameters.truncate(before);
+            }
+        }
 
         let mut class_index = 0;
         let mut function_index = 0;
@@ -400,8 +435,10 @@ impl Checker {
                 _ => {}
             }
         }
+        self.types.finish_templates();
         self.check_exposures(program);
         self.resolve_enum_methods(program);
+        self.types.finish_enums();
     }
 
     /// The methods of an enum are the functions `Enum.method`; those whose
@@ -626,6 +663,19 @@ impl Checker {
     }
 
     fn resolve_class(&mut self, id: ClassId, class: &Class, declarations: &[&TypeDeclaration]) {
+        let before = self.type_parameters.len();
+        self.push_type_parameters(&class.type_parameters, declarations);
+        self.types.classes[id].type_parameters = self.type_parameters[before..].to_vec();
+        self.resolve_class_members(id, class, declarations);
+        self.type_parameters.truncate(before);
+    }
+
+    fn resolve_class_members(
+        &mut self,
+        id: ClassId,
+        class: &Class,
+        declarations: &[&TypeDeclaration],
+    ) {
         let mut fields: Vec<(String, Type)> = Vec::new();
         let mut exposed = Vec::new();
         let mut names: HashMap<String, Span> = HashMap::new();
@@ -638,6 +688,12 @@ impl Checker {
             if field.exposed {
                 match &ty {
                     Type::Class(_) | Type::Shape(_) | Type::Error => exposed.push(fields.len()),
+                    // A type parameter with a bound exposes the bound's
+                    // members; a filled-in class exposes all of its type
+                    // argument's.
+                    Type::Parameter(parameter) if parameter.bound.is_some() => {
+                        exposed.push(fields.len())
+                    }
                     _ => self.error(
                         Diagnostic::error(
                             format!("`{}` cannot be exposed", field.name.name),
@@ -647,7 +703,7 @@ impl Checker {
                         .with_help(if matches!(ty, Type::Optional(_) | Type::Fallible(..)) {
                             "an exposed field must always hold a value: remove `expose` and reach its members through the field"
                         } else {
-                            "only fields whose type is a class or a shape can be exposed"
+                            "only fields whose type is a class, a shape, or a type parameter with a bound can be exposed"
                         }),
                     ),
                 }
@@ -701,12 +757,15 @@ impl Checker {
         declarations: &[&TypeDeclaration],
         class: Option<ClassId>,
     ) -> (Signature, bool) {
+        let pushed = self.push_type_parameters(&function.type_parameters, declarations);
         let (parameters, has_self) =
             self.parameters(&function.parameters, declarations, class.is_some());
         let return_type = match &function.return_type {
             Some(ty) => self.resolve_type(ty, declarations),
             None => Type::Unit,
         };
+        self.type_parameters
+            .truncate(self.type_parameters.len() - pushed);
         (
             Signature {
                 name: function.name.name.clone(),
@@ -715,6 +774,49 @@ impl Checker {
             },
             has_self,
         )
+    }
+
+    /// Brings declared type parameters into scope, resolving their bounds;
+    /// returns how many were added, for the caller to remove.
+    fn push_type_parameters(
+        &mut self,
+        declared: &[TypeParameterDeclaration],
+        declarations: &[&TypeDeclaration],
+    ) -> usize {
+        let mut seen: Vec<&str> = Vec::new();
+        for parameter in declared {
+            if seen.contains(&parameter.name.name.as_str()) {
+                self.error(
+                    Diagnostic::error(
+                        format!("type parameter `{}` is declared twice", parameter.name.name),
+                        parameter.name.span,
+                    )
+                    .with_label("declared again"),
+                );
+            }
+            seen.push(&parameter.name.name);
+            if self.declarations.contains_key(&parameter.name.name)
+                || BUILT_IN_TYPES.contains(&parameter.name.name.as_str())
+            {
+                self.error(
+                    Diagnostic::error(
+                        format!("type parameter `{}` hides a type", parameter.name.name),
+                        parameter.name.span,
+                    )
+                    .with_label("already a type")
+                    .with_help("choose another name for the type parameter"),
+                );
+            }
+            let bound = parameter
+                .bound
+                .as_ref()
+                .map(|bound| self.resolve_type(bound, declarations));
+            self.type_parameters.push(Rc::new(TypeParameter {
+                name: parameter.name.name.clone(),
+                bound,
+            }));
+        }
+        declared.len()
     }
 
     fn parameters(
@@ -927,6 +1029,23 @@ impl Checker {
         declarations: &[&TypeDeclaration],
     ) -> Type {
         let generic = matches!(name.name.as_str(), "List" | "Generator");
+        let generic_class = match self.declarations.get(&name.name) {
+            Some(Declaration::Class(id)) if !self.types.classes[*id].type_parameters.is_empty() => {
+                Some(Generic::Class(*id))
+            }
+            Some(Declaration::Enum(id)) if !self.types.enums[*id].type_parameters.is_empty() => {
+                Some(Generic::Enum(*id))
+            }
+            _ => None,
+        };
+        if let Some(generic) = generic_class
+            && !self
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter.name == name.name)
+        {
+            return self.generic_class_type(generic, name, arguments, span, declarations);
+        }
         let expected_arguments = usize::from(generic);
         if arguments.len() != expected_arguments {
             let message = if generic {
@@ -942,7 +1061,20 @@ impl Checker {
                     span,
                 )
                 .with_label("unexpected `<...>`")
-                .with_help("user-defined generics are planned after V1")
+                .with_help(
+                    if matches!(
+                        self.declarations.get(&name.name),
+                        Some(Declaration::Class(_))
+                    ) {
+                        format!(
+                            "declare type parameters to make it generic, as in `class {}<T>`",
+                            name.name
+                        )
+                    } else {
+                        "only `List`, `Generator` and generic classes take type arguments"
+                            .to_string()
+                    },
+                )
             };
             self.error(message);
             return Type::Error;
@@ -962,6 +1094,14 @@ impl Checker {
                 return Type::Generator(Box::new(element));
             }
             _ => {}
+        }
+        if let Some(parameter) = self
+            .type_parameters
+            .iter()
+            .rev()
+            .find(|parameter| parameter.name == name.name)
+        {
+            return Type::Parameter(parameter.clone());
         }
         match self.declarations.get(&name.name).copied() {
             Some(Declaration::Class(id)) => Type::Class(id),
@@ -1062,6 +1202,89 @@ impl Checker {
 
     // ----- Bodies ----------------------------------------------------------
 
+    /// `Box<Int>`: a generic class with its type arguments.
+    fn generic_class_type(
+        &mut self,
+        generic: Generic,
+        name: &Identifier,
+        arguments: &[TypeExpression],
+        span: Span,
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        let parameters = match generic {
+            Generic::Class(class) => self.types.classes[class].type_parameters.clone(),
+            Generic::Enum(enumeration) => self.types.enums[enumeration].type_parameters.clone(),
+        };
+        if arguments.len() != parameters.len() {
+            let names: Vec<&str> = parameters.iter().map(|p| p.name.as_str()).collect();
+            let count = parameters.len();
+            let noun = if count == 1 {
+                "type argument"
+            } else {
+                "type arguments"
+            };
+            self.error(
+                Diagnostic::error(format!("`{}` needs {count} {noun}", name.name), span)
+                    .with_label(format!("given {}", arguments.len()))
+                    .with_help(format!("write `{}<{}>`", name.name, names.join(", "))),
+            );
+            return Type::Error;
+        }
+        let resolved: Vec<Type> = arguments
+            .iter()
+            .map(|argument| self.resolve_type(argument, declarations))
+            .collect();
+        if resolved.iter().any(|ty| matches!(ty, Type::Error)) {
+            return Type::Error;
+        }
+        let bindings: Vec<(String, Type)> = parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(resolved.iter().cloned())
+            .collect();
+        // Bounds are known once the class is resolved; a use before that
+        // (in an earlier class) is checked at its constructor calls.
+        self.check_bounds(&parameters, &bindings, span);
+        match generic {
+            Generic::Class(class) => Type::Class(self.types.instantiate(class, resolved)),
+            Generic::Enum(enumeration) => {
+                Type::Enum(self.types.instantiate_enum(enumeration, resolved))
+            }
+        }
+    }
+
+    /// Reports each type argument that does not fit its parameter's bound.
+    fn check_bounds(
+        &mut self,
+        parameters: &[Rc<TypeParameter>],
+        bindings: &[(String, Type)],
+        span: Span,
+    ) {
+        for parameter in parameters {
+            let (Some(bound), Some((_, actual))) = (
+                &parameter.bound,
+                bindings.iter().find(|(name, _)| *name == parameter.name),
+            ) else {
+                continue;
+            };
+            let actual = actual.clone();
+            let bound = self.types.substitute(bound, bindings);
+            if !self.types.fits(&actual, &bound) {
+                let actual_name = self.types.display(&actual);
+                let bound_name = self.types.display(&bound);
+                let message = format!(
+                    "`{actual_name}` does not fit `{bound_name}`, the bound of `{}`",
+                    parameter.name
+                );
+                let mut diagnostic = Diagnostic::error(message, span).with_label("bound not met");
+                if let Some(missing) = self.types.missing_member(&actual, &bound) {
+                    diagnostic = diagnostic.with_help(missing);
+                }
+                self.error(diagnostic);
+            }
+        }
+    }
+
     fn check_bodies(&mut self, program: &Program) {
         let mut class_index = 0;
         let mut function_index = 0;
@@ -1073,6 +1296,9 @@ impl Checker {
                     function_index += 1;
                 }
                 Item::Class(class) => {
+                    let before = self.type_parameters.len();
+                    let own = self.types.classes[class_index].type_parameters.clone();
+                    self.type_parameters.extend(own);
                     for method in &class.methods {
                         let info = &self.types.classes[class_index];
                         let signature = info
@@ -1085,6 +1311,7 @@ impl Checker {
                             self.check_function(method, &signature, Some(class_index));
                         }
                     }
+                    self.type_parameters.truncate(before);
                     class_index += 1;
                 }
                 _ => {}
@@ -1142,6 +1369,21 @@ impl Checker {
         self.locals.clear();
         self.consumed.clear();
         self.scopes = vec![Vec::new()];
+        // Type parameters, for annotations in the body. Their bounds were
+        // checked with the signature.
+        let pushed = function.type_parameters.len();
+        for parameter in &function.type_parameters {
+            let bound = parameter.bound.as_ref().map(|bound| {
+                let errors = self.diagnostics.len();
+                let ty = self.resolve_type(bound, &[]);
+                self.diagnostics.truncate(errors);
+                ty
+            });
+            self.type_parameters.push(Rc::new(TypeParameter {
+                name: parameter.name.name.clone(),
+                bound,
+            }));
+        }
         for parameter in &function.parameters {
             if let Parameter::Named { name, .. } = parameter
                 && let Some((_, ty)) = signature
@@ -1157,6 +1399,8 @@ impl Checker {
         }
 
         let body_type = self.block_contents(&function.body, true);
+        self.type_parameters
+            .truncate(self.type_parameters.len() - pushed);
         let return_type = signature.return_type.clone();
         let end_span = function
             .body
@@ -2714,14 +2958,37 @@ impl Checker {
     ) -> Type {
         let parameters = signature.parameters.clone();
         let matched = self.match_arguments(&parameters, arguments, span, description);
-        for ((name, expected), argument) in parameters.iter().zip(matched) {
+        // A generic function: its type parameters come from the arguments.
+        let signature = if self.types.is_generic_signature(signature) {
+            let mut bindings = Vec::new();
+            for ((_, expected), argument) in parameters.iter().zip(&matched) {
+                if let Some((ty, _)) = argument {
+                    self.types.bind(expected, ty, &mut bindings);
+                }
+            }
+            let mut declared = Vec::new();
+            self.types.parameters_in_signature(signature, &mut declared);
+            self.check_bounds(&declared, &bindings, span);
+            // Type parameters of the code being checked stand for
+            // themselves: a method of `Tree<T>` called inside `Tree` gives
+            // back a `T`.
+            for parameter in &self.type_parameters {
+                if !bindings.iter().any(|(name, _)| *name == parameter.name) {
+                    bindings.push((parameter.name.clone(), Type::Parameter(parameter.clone())));
+                }
+            }
+            self.types.substitute_signature(signature, &bindings)
+        } else {
+            signature.clone()
+        };
+        for ((name, expected), argument) in signature.parameters.iter().zip(matched) {
             if let Some((ty, value_span)) = argument
                 && !self.types.fits(&ty, expected)
             {
                 self.mismatch(&ty, expected, value_span, &format!("argument `{name}`"));
             }
         }
-        signature.return_type.clone()
+        signature.return_type
     }
 
     /// Lines arguments up with parameters: positional ones in order, then
@@ -2819,7 +3086,32 @@ impl Checker {
         // declaration order, then named ones.
         let description = format!("`{}`", info.name);
         let matched = self.match_arguments(&info.fields, arguments, span, &description);
-        for ((name, expected), argument) in info.fields.iter().zip(matched) {
+        // A generic class: its type arguments come from the field values,
+        // like a generic function's from its arguments.
+        let (class, fields) = if info.type_parameters.is_empty() || info.instance_of.is_some() {
+            (class, info.fields.clone())
+        } else {
+            let mut bindings = Vec::new();
+            for ((_, expected), argument) in info.fields.iter().zip(&matched) {
+                if let Some((ty, _)) = argument {
+                    self.types.bind(expected, ty, &mut bindings);
+                }
+            }
+            self.check_bounds(&info.type_parameters, &bindings, span);
+            let arguments: Vec<Type> = info
+                .type_parameters
+                .iter()
+                .map(|parameter| {
+                    bindings
+                        .iter()
+                        .find(|(name, _)| *name == parameter.name)
+                        .map_or(Type::Never, |(_, ty)| ty.clone())
+                })
+                .collect();
+            let instance = self.types.instantiate(class, arguments);
+            (instance, self.types.classes[instance].fields.clone())
+        };
+        for ((name, expected), argument) in fields.iter().zip(matched) {
             if let Some((ty, value_span)) = argument
                 && !self.types.fits(&ty, expected)
             {
@@ -3174,7 +3466,8 @@ impl Checker {
             } else if let Type::Enum(id) = success {
                 for (position, variant) in self.types.enums[id].variants.iter().enumerate() {
                     if position >= 128 || covered.variants & (1u128 << position) == 0 {
-                        missing.push(format!("`{}`", self.types.classes[*variant].name));
+                        let template = self.types.template(*variant);
+                        missing.push(format!("`{}`", self.types.classes[template].name));
                     }
                 }
             } else {
@@ -3318,6 +3611,18 @@ impl Checker {
             );
             return Cover::default();
         };
+        // `Box { value }` on a `Box<Int>`: read the filled-in class.
+        let id = match success {
+            Type::Class(actual) if self.types.template(*actual) == id => *actual,
+            // `Tree.Leaf { value }` on a `Tree<Int>`: its `Tree.Leaf<Int>`.
+            Type::Enum(enumeration) => self.types.enums[*enumeration]
+                .variants
+                .iter()
+                .copied()
+                .find(|&variant| self.types.template(variant) == id)
+                .unwrap_or(id),
+            _ => id,
+        };
         let class_type = Type::Class(id);
         let mut covers = false;
         match success {
@@ -3436,6 +3741,33 @@ impl Checker {
 
     // ----- Summary ---------------------------------------------------------
 
+    /// `<T, U: Named>` as declared, for the summary.
+    fn type_parameter_list(
+        &self,
+        declared: &[TypeParameterDeclaration],
+        signature: &Signature,
+    ) -> Option<String> {
+        if declared.is_empty() {
+            return None;
+        }
+        let mut used = Vec::new();
+        self.types.parameters_in_signature(signature, &mut used);
+        let parts: Vec<String> = declared
+            .iter()
+            .map(|declaration| {
+                let bound = used
+                    .iter()
+                    .find(|parameter| parameter.name == declaration.name.name)
+                    .and_then(|parameter| parameter.bound.as_ref());
+                match bound {
+                    Some(bound) => format!("{}: {}", declaration.name.name, self.display(bound)),
+                    None => declaration.name.name.clone(),
+                }
+            })
+            .collect();
+        Some(format!("<{}>", parts.join(", ")))
+    }
+
     fn summary(&self, program: &Program) -> String {
         let mut out = String::new();
         let mut class_index = 0;
@@ -3461,11 +3793,38 @@ impl Checker {
                     type_index += 1;
                 }
                 Item::Enum(enumeration) => {
-                    writeln!(out, "enum {}", enumeration.name.name).unwrap();
+                    let parameters: Vec<&str> = enumeration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.name.as_str())
+                        .collect();
+                    if parameters.is_empty() {
+                        writeln!(out, "enum {}", enumeration.name.name).unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "enum {}<{}>",
+                            enumeration.name.name,
+                            parameters.join(", ")
+                        )
+                        .unwrap();
+                    }
                 }
                 Item::Class(class) => {
                     let info = &self.types.classes[class_index];
-                    writeln!(out, "class {}", info.name).unwrap();
+                    let parameters: Vec<String> = info
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| match &parameter.bound {
+                            Some(bound) => format!("{}: {}", parameter.name, self.display(bound)),
+                            None => parameter.name.clone(),
+                        })
+                        .collect();
+                    if parameters.is_empty() {
+                        writeln!(out, "class {}", info.name).unwrap();
+                    } else {
+                        writeln!(out, "class {}<{}>", info.name, parameters.join(", ")).unwrap();
+                    }
                     for (name, ty) in &info.fields {
                         writeln!(out, "  {name}: {}", self.display(ty)).unwrap();
                     }
@@ -3499,7 +3858,17 @@ impl Checker {
                 }
                 Item::Function(function) => {
                     let signature = &self.functions[function_index];
-                    writeln!(out, "{}", self.types.display_signature(signature, false)).unwrap();
+                    let shown = self.types.display_signature(signature, false);
+                    let shown = match self.type_parameter_list(&function.type_parameters, signature)
+                    {
+                        Some(list) => shown.replacen(
+                            &format!("fun {}", signature.name),
+                            &format!("fun {}{list}", signature.name),
+                            1,
+                        ),
+                        None => shown,
+                    };
+                    writeln!(out, "{shown}").unwrap();
                     if let Some(list) = self
                         .function_bindings
                         .get(&(None, function.name.name.clone()))
@@ -3522,6 +3891,13 @@ impl Checker {
         }
         out
     }
+}
+
+/// A generic class or enum named in a type.
+#[derive(Clone, Copy)]
+enum Generic {
+    Class(ClassId),
+    Enum(EnumId),
 }
 
 enum Member {

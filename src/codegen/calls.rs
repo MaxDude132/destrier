@@ -236,6 +236,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 self.checked.types.classes[class].enumeration?
             }
+            CType::Dynamic(shape) if self.dynamic_enums.contains_key(shape) => {
+                self.dynamic_enums[shape]
+            }
             CType::Dynamic(shape) => {
                 let shape = *shape;
                 let candidates: Vec<usize> = (0..self.checked.types.enums.len())
@@ -253,6 +256,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => return None,
         };
+        let enumeration = self.checked.types.enum_template(enumeration);
         let info = &self.checked.types.enums[enumeration];
         if !info.methods.iter().any(|method| method.name == name) {
             return None;
@@ -470,6 +474,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         arguments: &[Argument],
         span: Span,
     ) -> Result<Value<'ctx>> {
+        if !self.checked.types.classes[class].type_parameters.is_empty() {
+            return self.construct_generic(class, arguments, span);
+        }
         let declared: Vec<(String, Type)> = self.checked.types.classes[class].fields.clone();
         let names: Vec<String> = declared.iter().map(|(name, _)| name.clone()).collect();
         let hints: Vec<Option<CType>> =
@@ -482,6 +489,45 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             field_types.push(self.adapt(ty, &value.ty, span)?);
         }
         let instance = self.instance(class, field_types.clone());
+        self.build_object(instance, values, span)
+    }
+
+    /// `Box(1)`: a generic class's constructor. The checker worked out its
+    /// type arguments; this is the instance for them.
+    fn construct_generic(
+        &mut self,
+        class: usize,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let names: Vec<String> = self.checked.types.classes[class]
+            .fields
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let instance = match checked.as_ref().and_then(|ty| self.concretize(ty)) {
+            Some(CType::Class(instance)) => instance,
+            _ => {
+                return Err(CodegenError::new(
+                    format!(
+                        "code generation cannot pick concrete type arguments for `{}`",
+                        self.checked.types.classes[class].name
+                    ),
+                    span,
+                )
+                .with_help("give the value a concrete type where it is created"));
+            }
+        };
+        let hints: Vec<Option<CType>> = self.instances[instance]
+            .fields
+            .iter()
+            .cloned()
+            .map(Some)
+            .collect();
+        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+            return Ok(self.never());
+        };
         self.build_object(instance, values, span)
     }
 
