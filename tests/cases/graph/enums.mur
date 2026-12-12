@@ -1,0 +1,16 @@
+// Effects of enum methods: the function Enum.method runs for each call.
+enum Job {
+    Print { text: String }
+    Save { path: String, text: String }
+
+    fun run(self) -> Unit ! FileError {
+        match self {
+            Job.Print { text } => print(text)
+            Job.Save { path, text } => write_file(path, text)?
+        }
+    }
+}
+fun go(job: Job) -> Unit ! FileError { job.run() }
+job = Job.Print(text = "hi")
+job.run()?
+go(Job.Save(path = "enums.txt", text = "x"))?

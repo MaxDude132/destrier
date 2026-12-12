@@ -1,0 +1,39 @@
+// Mistakes with enums.
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float }
+    Empty
+
+    fun area(self) -> Float {
+        match self {
+            Shape.Circle { radius } => radius * radius
+            Shape.Square { side } => side * side
+        }
+    }
+}
+
+enum Light {
+    Red {
+        fun name(self) -> String { "red" }
+    }
+    Green
+
+    fun name(self) -> String { "a light" }
+}
+
+class User {
+    name: String
+}
+
+fun use(shape: Shape, user: User) -> Float {
+    triangle = Shape.Triangle(side = 1.0)
+    circle = Shape.Circel(radius = 1.0)
+    as_shape: Shape = user
+    label = match shape {
+        User { name } => name
+        _ => "shape"
+    }
+    shape.area()
+}
+
+value = Shape

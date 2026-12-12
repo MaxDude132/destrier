@@ -685,7 +685,7 @@ impl<'a> Analyzer<'a> {
                     analyzer.classes.push(class);
                 }
                 Item::Statement(statement) => analyzer.script.push(statement),
-                Item::TypeDeclaration(_) => {}
+                Item::TypeDeclaration(_) | Item::Enum(_) => {}
             }
         }
         analyzer
@@ -1722,6 +1722,33 @@ impl<'a> Analyzer<'a> {
         } else {
             (receiver, receiver_type, call_site)
         };
+        // A method of an enum: the function `Enum.method`, with the value as
+        // its first argument.
+        let enumeration = receiver
+            .class
+            .and_then(|class| {
+                self.method(class, method)
+                    .is_none()
+                    .then(|| self.checked.types.classes.get(class)?.enumeration)
+                    .flatten()
+            })
+            .or_else(|| match receiver_type {
+                Some(Type::Enum(id)) if receiver.class.is_none() => Some(*id),
+                _ => None,
+            });
+        if let Some(enumeration) = enumeration {
+            let info = &self.checked.types.enums[enumeration];
+            if info
+                .methods
+                .iter()
+                .any(|signature| signature.name == method)
+                && let Some(&index) = self
+                    .function_names
+                    .get(format!("{}.{method}", info.name).as_str())
+            {
+                return self.run(Key::Function(index), &call_site, result);
+            }
+        }
         if let Some(class) = receiver.class {
             if self.method(class, method).is_none() {
                 // A built-in class such as `FileError`.
@@ -1759,6 +1786,32 @@ impl<'a> Analyzer<'a> {
             returned = Some(match returned {
                 Some(previous) => previous.join(&class_returned),
                 None => class_returned,
+            });
+        }
+        // Enums whose variants fit and that have the method themselves.
+        for info in &self.checked.types.enums {
+            let fits = info.variants.iter().any(|&variant| {
+                receiver_type.is_none_or(|ty| self.checked.types.fits(&Type::Class(variant), ty))
+            });
+            if !fits
+                || !info
+                    .methods
+                    .iter()
+                    .any(|signature| signature.name == method)
+            {
+                continue;
+            }
+            let Some(&index) = self
+                .function_names
+                .get(format!("{}.{method}", info.name).as_str())
+            else {
+                continue;
+            };
+            let (enum_effects, enum_returned) = self.run(Key::Function(index), &call_site, result);
+            effects.extend(enum_effects);
+            returned = Some(match returned {
+                Some(previous) => previous.join(&enum_returned),
+                None => enum_returned,
             });
         }
         (effects, returned.unwrap_or_else(unknown_result))

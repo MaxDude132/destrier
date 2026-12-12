@@ -1,0 +1,50 @@
+error: `match` does not cover every case
+ --> check/errors/enums.mur:8:15
+  |
+8 |         match self {
+  |               ^^^^ missing `Shape.Empty`
+  = help: add arms for the missing cases, or end with `_ => ...`
+
+error: `Light.Red` also defines `name`
+  --> check/errors/enums.mur:16:5
+   |
+16 |     Red {
+   |     ^^^ has its own `name`
+21 |     fun name(self) -> String { "a light" }
+   |         ^^^^ the enum's method
+   = help: a variant cannot replace a method of its enum: rename one of them
+
+error: `Shape` has no variant or function `Triangle`
+  --> check/errors/enums.mur:29:22
+   |
+29 |     triangle = Shape.Triangle(side = 1.0)
+   |                      ^^^^^^^^ not found
+
+error: `Shape` has no variant or function `Circel`
+  --> check/errors/enums.mur:30:20
+   |
+30 |     circle = Shape.Circel(radius = 1.0)
+   |                    ^^^^^^ not found
+   = help: did you mean `Shape.Circle`?
+
+error: expected `Shape`, found `User`
+  --> check/errors/enums.mur:31:23
+   |
+31 |     as_shape: Shape = user
+   |                       ^^^^ `as_shape` is declared as `Shape`
+   = help: only the variants of `Shape` fit it
+
+error: a `Shape` can never be a `User`
+  --> check/errors/enums.mur:33:9
+   |
+33 |         User { name } => name
+   |         ^^^^ can never match
+
+error: `Shape` is an enum, not a value
+  --> check/errors/enums.mur:39:9
+   |
+39 | value = Shape
+   |         ^^^^^ used as a value
+   = help: make one of its variants: `Shape.Variant(...)`
+
+7 errors found in check/errors/enums.mur

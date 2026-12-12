@@ -59,6 +59,15 @@ impl Recursion {
                         functions.push((name, &method.body));
                     }
                 }
+                // `value.area()` may run the function `Shape.area`.
+                Item::Enum(enumeration) => {
+                    for method in &enumeration.methods {
+                        methods
+                            .entry(method.name.clone())
+                            .or_default()
+                            .push(format!("{}.{}", enumeration.name.name, method.name));
+                    }
+                }
                 _ => {}
             }
         }

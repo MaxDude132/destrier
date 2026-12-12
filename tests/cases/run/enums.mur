@@ -1,0 +1,82 @@
+// Enums: variants are classes, methods on the enum and on variants, recursion,
+// to_string and equals, values of several variants, and function values.
+enum Shape {
+    Circle { radius: Float }
+    Square {
+        side: Float
+        fun corners(self) -> Int { 4 }
+    }
+    Empty
+
+    fun area(self) -> Float {
+        match self {
+            Shape.Circle { radius } => 3.0 * radius * radius
+            Shape.Square { side } => side * side
+            Shape.Empty => 0.0
+        }
+    }
+
+    fun unit() -> Shape { Shape.Square(side = 1.0) }
+}
+
+fun describe(shape: Shape) -> String {
+    match shape {
+        Shape.Circle { radius } => "circle of radius {radius}"
+        Shape.Square { side } => "square of side {side}"
+        Shape.Empty => "nothing"
+    }
+}
+
+shapes = [Shape.Circle(radius = 2.0), Shape.Square(side = 3.0), Shape.Empty]
+for shape in shapes {
+    print("{describe(shape)}: {shape.area()}")
+}
+square = Shape.Square(side = 2.0)
+print(square.corners())
+print(square.area())
+print(Shape.unit().area())
+pick = if shapes.length() > 2 { Shape.Circle(radius = 1.0) } else { Shape.Empty }
+print(pick.area())
+
+enum Tree {
+    Leaf
+    Node { value: Int, left: Tree, right: Tree }
+
+    fun total(self) -> Int {
+        match self {
+            Tree.Leaf => 0
+            Tree.Node { value, left, right } => value + left.total() + right.total()
+        }
+    }
+
+    fun to_string(self) -> String {
+        match self {
+            Tree.Leaf => "."
+            Tree.Node { value, left, right } => "({left} {value} {right})"
+        }
+    }
+
+    fun single(value: Int) -> Tree { Tree.Node(value = value, left = Tree.Leaf, right = Tree.Leaf) }
+}
+
+enum Light {
+    Red
+    Green
+    fun equals(self, other: Light) -> Bool {
+        match self {
+            Light.Red => other is Light.Red
+            Light.Green => other is Light.Green
+        }
+    }
+}
+
+tree = Tree.Node(value = 2, left = Tree.single(1), right = Tree.single(3))
+print(tree.total())
+print(tree)
+print("tree: {tree}")
+print(Light.Red == Light.Red)
+print(Light.Red == Light.Green)
+totals = [tree, Tree.Leaf].map(Tree.total)
+for total in totals { print(total) }
+leaf = Tree.Leaf
+print(leaf is Tree.Leaf)

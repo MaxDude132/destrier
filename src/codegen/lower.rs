@@ -829,6 +829,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .call_runtime_value("murmur_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
+            CType::Class(_) | CType::Dynamic(_)
+                if self.enum_method(&left.ty, "equals").is_some() =>
+            {
+                let function = self.enum_method(&left.ty, "equals").expect("checked above");
+                let receiver = self.own(left.clone(), left_owned)?;
+                let argument = self.own(right.clone(), right_owned)?;
+                let result =
+                    self.call_enum_method_values(function, receiver, vec![argument], span)?;
+                return Ok(result.value.into_int_value());
+            }
             CType::Class(_) if self.has_exposed(&left.ty, "equals") => {
                 let (inner, inner_owned) = self.reach_member(left.clone(), left_owned, "equals")?;
                 return self.equal(&inner, right, inner_owned, right_owned, span);
@@ -1429,6 +1439,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn condition(&mut self, expression: &Expression) -> Result<Option<IntValue<'ctx>>> {
         let value = self.lower(expression)?;
         let (value, _) = self.reach_member(value, true, "to_bool")?;
+        if let Some(function) = self.enum_method(&value.ty, "to_bool") {
+            let result =
+                self.call_enum_method_values(function, value, Vec::new(), expression.span)?;
+            return Ok(Some(result.value.into_int_value()));
+        }
         match &value.ty {
             CType::Bool => Ok(Some(value.value.into_int_value())),
             CType::Never => Ok(None),

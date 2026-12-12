@@ -115,6 +115,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if let Some(value) = self.built_in_method(&receiver, owned, field, arguments, span)? {
                 return Ok(value);
             }
+            if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
+                let receiver = self.own(receiver, owned)?;
+                return self.call_enum_method(function, receiver, arguments, span, tail);
+            }
             match receiver.ty.clone() {
                 CType::Class(instance) => {
                     let class = self.class_of(instance);
@@ -218,6 +222,84 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.done_with(&function, owned)?;
             Ok(result)
         }
+    }
+
+    /// The function `Enum.method` that `.method` on a value of this type
+    /// calls, when the value is a variant (or any variant) of an enum with
+    /// that method and the variant does not have it itself.
+    pub(super) fn enum_method(&mut self, ty: &CType, name: &str) -> Option<usize> {
+        let enumeration = match ty {
+            CType::Class(instance) => {
+                let class = self.class_of(*instance);
+                if self.method(class, name).is_some() {
+                    return None;
+                }
+                self.checked.types.classes[class].enumeration?
+            }
+            CType::Dynamic(shape) => {
+                let shape = *shape;
+                let candidates: Vec<usize> = (0..self.checked.types.enums.len())
+                    .filter(|&id| {
+                        self.checked.types.enums[id]
+                            .methods
+                            .iter()
+                            .any(|method| method.name == name)
+                    })
+                    .collect();
+                candidates.into_iter().find(|&id| {
+                    let shape_of_enum = self.checked.types.enum_shape(&Type::Enum(id));
+                    self.dynamic_for(&shape_of_enum) == Some(shape)
+                })?
+            }
+            _ => return None,
+        };
+        let info = &self.checked.types.enums[enumeration];
+        if !info.methods.iter().any(|method| method.name == name) {
+            return None;
+        }
+        self.function_names
+            .get(&format!("{}.{name}", info.name))
+            .copied()
+    }
+
+    /// Calls the function `Enum.method` with the value as `self`.
+    pub(super) fn call_enum_method(
+        &mut self,
+        function: usize,
+        receiver: Value<'ctx>,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        let signature = self.callable_signature(Callable::Function(function));
+        let names: Vec<String> = signature.parameters[1..]
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let hints: Vec<Option<CType>> = signature.parameters[1..]
+            .iter()
+            .map(|(_, ty)| self.concretize(ty))
+            .collect();
+        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+            self.release(receiver.value, &receiver.ty)?;
+            return Ok(self.never());
+        };
+        let mut all = vec![receiver];
+        all.extend(values);
+        self.call_with_values(Callable::Function(function), None, all, span, tail)
+    }
+
+    /// Calls the function `Enum.method` with arguments already evaluated.
+    pub(super) fn call_enum_method_values(
+        &mut self,
+        function: usize,
+        receiver: Value<'ctx>,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let mut all = vec![receiver];
+        all.extend(arguments);
+        self.call_with_values(Callable::Function(function), None, all, span, false)
     }
 
     /// The declared type of a parameter of the function being compiled.
@@ -623,6 +705,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(start, &CType::String)?;
                 self.release(value.value, &value.ty)?;
                 text
+            }
+            CType::Class(_) | CType::Dynamic(_)
+                if self.enum_method(&value.ty, "to_string").is_some() =>
+            {
+                let function = self
+                    .enum_method(&value.ty, "to_string")
+                    .expect("checked above");
+                return self.call_enum_method_values(function, value, Vec::new(), span);
             }
             CType::Class(_) if self.has_exposed(&value.ty, "to_string") => {
                 let (inner, _) = self.reach_member(value, true, "to_string")?;

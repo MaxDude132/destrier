@@ -243,6 +243,18 @@ impl Parser {
                 );
                 continue;
             }
+            if self.at_enum() {
+                match self.enumeration() {
+                    Ok(declared) => {
+                        items.extend(declared);
+                        if let Err(diagnostic) = self.end_of_statement("declaration") {
+                            self.recover(diagnostic);
+                        }
+                    }
+                    Err(diagnostic) => self.recover(diagnostic),
+                }
+                continue;
+            }
             match self.item() {
                 Ok(item) => {
                     items.push(item);
@@ -253,7 +265,9 @@ impl Parser {
                 Err(diagnostic) => self.recover(diagnostic),
             }
         }
-        Program { items }
+        let mut program = Program { items };
+        crate::enums::resolve(&mut program);
+        program
     }
 
     fn item(&mut self) -> Result<Item> {
@@ -348,8 +362,20 @@ impl Parser {
                 "Murmur has no inheritance: reuse behavior by storing another object in a field",
             ));
         }
+        let (fields, methods) = self.class_body("the class", false)?;
+        Ok(Class {
+            name,
+            fields,
+            methods,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `{ fields and methods }` of a class or an enum variant. A variant's
+    /// fields may also be separated by commas: `Save { path: String, text: String }`.
+    fn class_body(&mut self, what: &str, commas: bool) -> Result<(Vec<Field>, Vec<Function>)> {
         let open = self
-            .expect(&TokenKind::LeftBrace, "`{` to start the class body")?
+            .expect(&TokenKind::LeftBrace, &format!("`{{` to start {what} body"))?
             .span;
         self.skip_newlines();
         let mut fields = Vec::new();
@@ -369,18 +395,134 @@ impl Parser {
                 TokenKind::Identifier(_) => self.field().map(|field| fields.push(field)),
                 _ => Err(self.expected("a field (`name: Type`) or a method (`fun`)")),
             };
-            match member.and_then(|()| self.end_of_statement("field and method")) {
+            let separated = member.and_then(|()| {
+                if commas && self.eat(&TokenKind::Comma) {
+                    self.skip_newlines();
+                    Ok(())
+                } else {
+                    self.end_of_statement("field and method")
+                }
+            });
+            match separated {
                 Ok(()) => {}
                 Err(diagnostic) => self.recover(diagnostic),
             }
         }
-        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the class")?;
-        Ok(Class {
-            name,
+        self.expect_closing(&TokenKind::RightBrace, open, &format!("`}}` to end {what}"))?;
+        Ok((fields, methods))
+    }
+
+    /// `Name` or `Enum.Variant`, as one identifier.
+    fn dotted_name(&mut self, what: &str) -> Result<Identifier> {
+        let mut name = self.identifier(what)?;
+        while self.at(&TokenKind::Dot) && matches!(self.nth_kind(1), TokenKind::Identifier(_)) {
+            self.advance();
+            let part = self.identifier(what)?;
+            name.name = format!("{}.{}", name.name, part.name);
+            name.span = Span::new(name.span.start, part.span.end);
+        }
+        Ok(name)
+    }
+
+    /// `enum` is not a reserved word: it starts a declaration only when a
+    /// name follows it.
+    fn at_enum(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "enum")
+            && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+    }
+
+    /// `enum Name { Variant { ... }, Other, fun method(self) { ... } }`: the
+    /// enum item, followed by one class item per variant.
+    fn enumeration(&mut self) -> Result<Vec<Item>> {
+        let start = self.advance().span.start;
+        let name = self.identifier("an enum name")?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the enum body")?
+            .span;
+        self.skip_newlines();
+        let mut variants = Vec::new();
+        let mut classes = Vec::new();
+        let mut methods = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let member =
+                match self.peek_kind() {
+                    TokenKind::Fun => self.function().map(|method| methods.push(method)),
+                    TokenKind::Identifier(_) => self.variant(&name).map(|(variant, class)| {
+                        variants.push(variant);
+                        classes.push(class);
+                    }),
+                    _ => Err(self
+                        .expected("a variant (`Name` or `Name { fields }`) or a method (`fun`)")),
+                };
+            let separated = member.and_then(|()| {
+                if self.eat(&TokenKind::Comma) {
+                    self.skip_newlines();
+                    Ok(())
+                } else {
+                    self.end_of_statement("variant and method")
+                }
+            });
+            if let Err(diagnostic) = separated {
+                self.recover(diagnostic);
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the enum")?;
+        let mut items = vec![Item::Enum(Enum {
+            name: name.clone(),
+            variants,
+            methods: methods.iter().map(|method| method.name.clone()).collect(),
+            span: self.span_from(start),
+        })];
+        items.extend(classes.into_iter().map(Item::Class));
+        // A method of the enum is a function of the enum's values: `self`
+        // becomes a parameter typed by the enum.
+        items.extend(methods.into_iter().map(|mut method| {
+            method.name.name = format!("{}.{}", name.name, method.name.name);
+            for parameter in &mut method.parameters {
+                if let Parameter::SelfParameter(span) = *parameter {
+                    *parameter = Parameter::Named {
+                        name: Identifier {
+                            name: "self".to_string(),
+                            span,
+                        },
+                        type_expression: TypeExpression {
+                            kind: TypeKind::Named {
+                                name: name.clone(),
+                                arguments: Vec::new(),
+                            },
+                            span,
+                        },
+                    };
+                }
+            }
+            Item::Function(method)
+        }));
+        Ok(items)
+    }
+
+    fn variant(&mut self, enumeration: &Identifier) -> Result<(Identifier, Class)> {
+        let variant = self.identifier("a variant name")?;
+        if self.at(&TokenKind::LeftParenthesis) {
+            return Err(self.expected("`{` or the next variant").with_help(format!(
+                "variants hold named fields, like classes: `{} {{ value: Int }}`",
+                variant.name
+            )));
+        }
+        let (fields, methods) = if self.at(&TokenKind::LeftBrace) {
+            self.class_body("the variant", true)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let class = Class {
+            name: Identifier {
+                name: format!("{}.{}", enumeration.name, variant.name),
+                span: variant.span,
+            },
             fields,
             methods,
-            span: self.span_from(start),
-        })
+            span: self.span_from(variant.span.start),
+        };
+        Ok((variant, class))
     }
 
     fn field(&mut self) -> Result<Field> {
@@ -480,7 +622,7 @@ impl Parser {
         let start = self.peek().span.start;
         let kind = match self.peek_kind().clone() {
             TokenKind::Identifier(_) => {
-                let name = self.identifier("a type")?;
+                let name = self.dotted_name("a type")?;
                 let mut arguments = Vec::new();
                 if self.at(&TokenKind::Less) {
                     let open = self.advance().span;
@@ -1272,6 +1414,23 @@ impl Parser {
             TokenKind::Identifier(name) if name == "_" => {
                 self.advance();
                 PatternKind::Wildcard
+            }
+            TokenKind::Identifier(_)
+                if self.nth_kind(1) == &TokenKind::Dot
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(_)) =>
+            {
+                // `Shape.Circle { radius }`, or `Shape.Empty` for any value of
+                // that variant.
+                let identifier = self.dotted_name("a pattern")?;
+                if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                    self.destructure(identifier)?
+                } else {
+                    PatternKind::Destructure {
+                        class: identifier,
+                        fields: Vec::new(),
+                        has_rest: true,
+                    }
+                }
             }
             TokenKind::Identifier(name) => {
                 let identifier = self.identifier("a pattern")?;

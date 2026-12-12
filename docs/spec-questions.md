@@ -184,3 +184,21 @@ Build step 5 (the thread pool) needed these.
     - `with` and patterns reach fields through exposed fields whose type is a class. A field reached through an exposed field typed as a shape cannot be changed by `with` or read by a pattern, since the class behind it is not known; reading it and calling methods on it work.
     - One `with` may not change an exposed field and a member reached through it (`with(owner = u, name = "B")`): the field would change twice.
     - A pattern without `..` must list the class's own fields only, not exposed ones.
+
+54. **Enums (decided).** Decided by Maxime on 2026-12-12:
+    - Variants are classes: `enum Shape { Circle { radius: Float }, Square { side: Float }, Empty }`. Each variant is built and matched like a class.
+    - Variant names are scoped to their enum: `Shape.Circle(radius = 1.0)` and `Shape.Circle { radius } => ...`, so two enums may both have an `Empty`.
+    - A `fun` in the enum body belongs to the enum: its `self` is a `Shape`, and it usually matches on `self`. Variants may define their own methods.
+
+    How the compiler reads the rest:
+    - `enum` is not a reserved word: it starts a declaration only when a name follows it.
+    - Variants are separated by new lines or commas, and so are the fields of a variant (`Save { path: String, text: String }`), unlike a class body, where each member takes its own line.
+    - A variant without fields is written without parentheses: `Shape.Empty` makes one, and the pattern `Shape.Empty` matches it. Any variant name alone is a pattern matching every value of that variant (`Shape.Circle` is `Shape.Circle { .. }`).
+    - Making a variant gives a value of the variant's own type, `Shape.Circle`, which can be used as a type and fits `Shape`. Where two different variants meet (branches of an `if`, items of a list), the type is `Shape`.
+    - Enums are closed: only their variants fit `Shape`, even if another class has the same fields.
+    - A value of type `Shape` has the fields and methods every variant has (as for values of several classes, item 52), plus the enum's methods. A value known to be a `Shape.Circle` also has the enum's methods (told Maxime; he can reverse it).
+    - A variant may not define a method its enum defines.
+    - A `fun` in the enum body without `self` is a function of the enum: `Shape.unit()`. Enum methods are also function values taking the value first: `shapes.map(Shape.area)`.
+    - A `match` on a `Shape` is complete when every variant is covered; the error names the missing ones.
+    - `Shape.Triangle` with no such variant or function is an error at the name.
+    - In a copy of a function compiled for one variant, the arms for other variants are left out (this also fixes the same case for values of several classes).

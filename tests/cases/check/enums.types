@@ -1,0 +1,20 @@
+enum Shape
+class Shape.Circle
+  radius: Float
+class Shape.Square
+  side: Float
+  fun corners(self) -> Int
+class Shape.Empty
+fun Shape.area(self: Shape) -> Float
+fun Shape.unit() -> Shape
+fun only_circles(circle: Shape.Circle) -> Float
+script
+  circle: Shape.Circle
+  empty: Shape.Empty
+  shapes: List<Shape>
+  either: Shape
+  area: Float
+  corners: Int
+  radius: Float
+  unit: Shape
+  areas: List<Float>

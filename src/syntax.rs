@@ -15,6 +15,9 @@ pub struct Program {
 pub enum Item {
     Function(Function),
     Class(Class),
+    /// `enum Name { ... }`, followed by the items of its variants and
+    /// methods (see [`Enum`]).
+    Enum(Enum),
     TypeDeclaration(TypeDeclaration),
     /// A statement written outside any function. Allowed in the entry script,
     /// where top-level statements run as the program; files that are imported
@@ -56,6 +59,22 @@ pub struct Class {
     pub name: Identifier,
     pub fields: Vec<Field>,
     pub methods: Vec<Function>,
+    pub span: Span,
+}
+
+/// `enum Name { Variant { fields and methods }, Other, fun method(self) }`.
+///
+/// The parser follows the enum item with one [`Item::Class`] per variant,
+/// named `Name.Variant`, and one [`Item::Function`] per method, named
+/// `Name.method`, whose `self` parameter is written out as `self: Name`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Enum {
+    pub name: Identifier,
+    /// The variants' own names (`Circle`), in order. Their classes are the
+    /// items right after this one, named `Name.Circle`.
+    pub variants: Vec<Identifier>,
+    /// The names of the methods written in the enum body (`area`).
+    pub methods: Vec<Identifier>,
     pub span: Span,
 }
 

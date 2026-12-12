@@ -11,6 +11,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 pub type ClassId = usize;
+pub type EnumId = usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Type {
@@ -29,6 +30,9 @@ pub enum Type {
     Fallible(Box<Type>, Box<Type>),
     /// An instance of a class.
     Class(ClassId),
+    /// A value of one of an enum's variants. Its members are those every
+    /// variant has, plus the enum's own methods.
+    Enum(EnumId),
     /// A structural type: `{ name: String }`, `Named & Printable`.
     Shape(Rc<Shape>),
     /// A named function used as a value, as in `numbers.map(square)`. It has
@@ -70,6 +74,20 @@ pub struct ClassInfo {
     pub static_methods: Vec<Signature>,
     /// Indices into `fields` of the fields declared with `expose`, in order.
     pub exposed: Vec<usize>,
+    /// The enum this class is a variant of.
+    pub enumeration: Option<EnumId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    /// The variants' classes, in declaration order.
+    pub variants: Vec<ClassId>,
+    /// The methods written in the enum body, without `self`. Each is the
+    /// function named `Enum.method`.
+    pub methods: Vec<Signature>,
+    /// Functions written in the enum body without `self`: `Enum.make()`.
+    pub static_methods: Vec<Signature>,
 }
 
 /// The members a type offers: what a shape can ask of it.
@@ -133,6 +151,7 @@ impl Type {
 #[derive(Default)]
 pub struct Types {
     pub classes: Vec<ClassInfo>,
+    pub enums: Vec<EnumInfo>,
     /// Pairs of classes assumed to fit while checking them, so that recursive
     /// classes are compared without looping forever.
     assumptions: RefCell<Vec<(ClassId, ClassId)>>,
@@ -194,6 +213,38 @@ impl Types {
                         }
                     }
                 }
+                // A variant has its enum's methods.
+                if let Some(enumeration) = class.enumeration {
+                    for method in &self.enums[enumeration].methods {
+                        if !members.has(&method.name) {
+                            members.methods.push(method.clone());
+                        }
+                    }
+                }
+                return Some(members);
+            }
+            Type::Enum(id) => {
+                let info = &self.enums[*id];
+                let mut common: Option<Type> = None;
+                for &variant in &info.variants {
+                    let own = self.own_members(variant);
+                    common = Some(match common {
+                        None => own,
+                        Some(previous) => self.common_shape(&previous, &own),
+                    });
+                }
+                let mut members = match common {
+                    Some(Type::Shape(shape)) => Members {
+                        fields: shape.fields.clone(),
+                        methods: shape.methods.clone(),
+                    },
+                    _ => Members::default(),
+                };
+                for method in &info.methods {
+                    if !members.has(&method.name) {
+                        members.methods.push(method.clone());
+                    }
+                }
                 return Some(members);
             }
             Type::Shape(shape) => {
@@ -213,6 +264,51 @@ impl Types {
             fields: Vec::new(),
             methods,
         })
+    }
+
+    /// The members of a variant without its enum's methods, as a shape: what
+    /// the variants have in common is worked out from these.
+    fn own_members(&self, class: ClassId) -> Type {
+        let mut members = self.members(&Type::Class(class)).unwrap_or_default();
+        if let Some(enumeration) = self.classes[class].enumeration {
+            let shared = &self.enums[enumeration].methods;
+            members
+                .methods
+                .retain(|method| !shared.iter().any(|other| other.name == method.name));
+        }
+        Type::Shape(Rc::new(Shape {
+            name: None,
+            fields: members.fields,
+            methods: members.methods,
+        }))
+    }
+
+    /// An enum's members as a shape named after it, for values whose
+    /// variant is known only at run time.
+    /// The enum's own methods are left out: they are functions, called
+    /// directly rather than through the value's table.
+    pub fn enum_shape(&self, ty: &Type) -> Rc<Shape> {
+        let mut members = self.members(ty).unwrap_or_default();
+        if let Some(id) = self.enum_of(ty) {
+            let shared = &self.enums[id].methods;
+            members
+                .methods
+                .retain(|method| !shared.iter().any(|other| other.name == method.name));
+        }
+        Rc::new(Shape {
+            name: Some(self.display(ty)),
+            fields: members.fields,
+            methods: members.methods,
+        })
+    }
+
+    /// The enum of a class or enum type, if it is one.
+    pub fn enum_of(&self, ty: &Type) -> Option<EnumId> {
+        match ty {
+            Type::Enum(id) => Some(*id),
+            Type::Class(class) => self.classes.get(*class)?.enumeration,
+            _ => None,
+        }
     }
 
     /// When `name` is not a member of the class itself but reaches it
@@ -250,7 +346,7 @@ impl Types {
     /// The members a type requires of the values that fit it.
     fn requirements(&self, ty: &Type) -> Option<Members> {
         match ty {
-            Type::Class(_) | Type::Shape(_) | Type::Function(_) => self.members(ty),
+            Type::Class(_) | Type::Shape(_) | Type::Function(_) | Type::Enum(_) => self.members(ty),
             _ => None,
         }
     }
@@ -279,6 +375,10 @@ impl Types {
             | (Type::None, Type::None) => true,
             (Type::List(actual), Type::List(expected))
             | (Type::Generator(actual), Type::Generator(expected)) => self.fits(actual, expected),
+            // Enums are closed: only their variants and themselves fit.
+            (Type::Class(class), Type::Enum(id)) => self.classes[*class].enumeration == Some(*id),
+            (Type::Enum(actual), Type::Enum(expected)) => actual == expected,
+            (_, Type::Enum(_)) => false,
             (Type::Class(actual_id), Type::Class(expected_id)) => {
                 if actual_id == expected_id {
                     return true;
@@ -306,6 +406,12 @@ impl Types {
     /// Explains why `actual` does not have the shape `expected`, naming the
     /// first member that is missing or different. `None` when it fits.
     pub fn missing_member(&self, actual: &Type, expected: &Type) -> Option<String> {
+        if let Type::Enum(id) = expected {
+            return Some(format!(
+                "only the variants of `{}` fit it",
+                self.enums[*id].name
+            ));
+        }
         let required = self.requirements(expected)?;
         let Some(offered) = self.members(actual) else {
             return Some(format!(
@@ -402,6 +508,13 @@ impl Types {
                 Type::Fallible(..) => None,
                 _ => Some(Type::optional(other.clone())),
             },
+            // Two variants of one enum make the enum.
+            _ if left != right
+                && self.enum_of(left).is_some()
+                && self.enum_of(left) == self.enum_of(right) =>
+            {
+                self.enum_of(left).map(Type::Enum)
+            }
             _ if self.fits(left, right) => Some(right.clone()),
             _ if self.fits(right, left) => Some(left.clone()),
             _ => match (left, right) {
@@ -411,9 +524,10 @@ impl Types {
                 (Type::List(left), Type::List(right)) => self
                     .join(left, right)
                     .map(|element| Type::List(Box::new(element))),
-                (Type::Class(_) | Type::Shape(_), Type::Class(_) | Type::Shape(_)) => {
-                    Some(self.common_shape(left, right))
-                }
+                (
+                    Type::Class(_) | Type::Shape(_) | Type::Enum(_),
+                    Type::Class(_) | Type::Shape(_) | Type::Enum(_),
+                ) => Some(self.common_shape(left, right)),
                 _ => None,
             },
         }
@@ -488,6 +602,7 @@ impl Types {
                 format!("{} ! {}", self.display(success), self.display(error))
             }
             Type::Class(id) => self.classes[*id].name.clone(),
+            Type::Enum(id) => self.enums[*id].name.clone(),
             Type::Shape(shape) => match &shape.name {
                 Some(name) => name.clone(),
                 None => self.display_shape(shape),
@@ -605,6 +720,7 @@ mod tests {
             methods: Vec::new(),
             static_methods: Vec::new(),
             exposed: Vec::new(),
+            enumeration: None,
         });
         let named = shape(&[("name", Type::String)]);
         assert!(types.fits(&Type::Class(0), &named));
