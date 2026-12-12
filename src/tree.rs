@@ -1,0 +1,386 @@
+//! Prints a syntax tree as indented text, for `maxlang parse` and for tests.
+//!
+//! Each node is one line; its children are indented two spaces below it.
+//! Types and patterns are printed inline, in source form.
+
+use crate::syntax::*;
+use std::fmt::Write;
+
+pub fn print_program(program: &Program) -> String {
+    let mut printer = Printer::default();
+    for item in &program.items {
+        printer.item(item);
+    }
+    printer.out
+}
+
+#[derive(Default)]
+struct Printer {
+    out: String,
+    depth: usize,
+}
+
+impl Printer {
+    fn line(&mut self, text: impl AsRef<str>) {
+        for _ in 0..self.depth {
+            self.out.push_str("  ");
+        }
+        self.out.push_str(text.as_ref());
+        self.out.push('\n');
+    }
+
+    fn nested(&mut self, print: impl FnOnce(&mut Self)) {
+        self.depth += 1;
+        print(self);
+        self.depth -= 1;
+    }
+
+    fn item(&mut self, item: &Item) {
+        match item {
+            Item::Function(function) => self.function(function),
+            Item::Class(class) => {
+                self.line(format!("Class {}", class.name.name));
+                self.nested(|printer| {
+                    for field in &class.fields {
+                        printer.line(format!(
+                            "Field {}: {}",
+                            field.name.name,
+                            type_text(&field.type_expression)
+                        ));
+                    }
+                    for method in &class.methods {
+                        printer.function(method);
+                    }
+                });
+            }
+            Item::TypeDeclaration(declaration) => {
+                self.line(format!(
+                    "Type {} = {}",
+                    declaration.name.name,
+                    type_text(&declaration.value)
+                ));
+            }
+            Item::Statement(statement) => self.statement(statement),
+        }
+    }
+
+    fn function(&mut self, function: &Function) {
+        let return_type = function
+            .return_type
+            .as_ref()
+            .map_or(String::new(), |return_type| {
+                format!(" -> {}", type_text(return_type))
+            });
+        self.line(format!(
+            "Function {}({}){return_type}",
+            function.name.name,
+            parameters_text(&function.parameters)
+        ));
+        self.nested(|printer| printer.block_contents(&function.body));
+    }
+
+    fn block_contents(&mut self, block: &Block) {
+        for statement in &block.statements {
+            self.statement(statement);
+        }
+    }
+
+    fn block(&mut self, label: &str, block: &Block) {
+        self.line(label);
+        self.nested(|printer| printer.block_contents(block));
+    }
+
+    fn statement(&mut self, statement: &Statement) {
+        match statement {
+            Statement::Binding {
+                name,
+                type_expression,
+                value,
+                ..
+            } => {
+                let annotation = type_expression
+                    .as_ref()
+                    .map_or(String::new(), |type_expression| {
+                        format!(": {}", type_text(type_expression))
+                    });
+                self.line(format!("Binding {}{annotation}", name.name));
+                self.nested(|printer| printer.expression(value));
+            }
+            Statement::Expression(expression) => self.expression(expression),
+        }
+    }
+
+    fn labelled(&mut self, label: &str, expression: &Expression) {
+        self.line(label);
+        self.nested(|printer| printer.expression(expression));
+    }
+
+    fn expression(&mut self, expression: &Expression) {
+        match &expression.kind {
+            ExpressionKind::Integer(value) => self.line(format!("Integer {value}")),
+            ExpressionKind::Float(value) => self.line(format!("Float {value:?}")),
+            ExpressionKind::Bool(value) => self.line(format!("Bool {value}")),
+            ExpressionKind::None => self.line("None"),
+            ExpressionKind::Unit => self.line("Unit"),
+            ExpressionKind::Name(name) => self.line(format!("Name {name}")),
+            ExpressionKind::SelfValue => self.line("Self"),
+            ExpressionKind::String(parts) => {
+                if let [StringPart::Text(text)] = parts.as_slice() {
+                    self.line(format!("String {text:?}"));
+                    return;
+                }
+                self.line("String");
+                self.nested(|printer| {
+                    for part in parts {
+                        match part {
+                            StringPart::Text(text) => printer.line(format!("Text {text:?}")),
+                            StringPart::Interpolation(inner) => {
+                                printer.labelled("Interpolation", inner)
+                            }
+                        }
+                    }
+                });
+            }
+            ExpressionKind::List(elements) => {
+                self.line("List");
+                self.nested(|printer| {
+                    elements
+                        .iter()
+                        .for_each(|element| printer.expression(element))
+                });
+            }
+            ExpressionKind::Unary { operator, operand } => {
+                self.labelled(&format!("Unary {}", operator.symbol()), operand);
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                self.line(format!("Binary {}", operator.symbol()));
+                self.nested(|printer| {
+                    printer.expression(left);
+                    printer.expression(right);
+                });
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                self.line("Call");
+                self.nested(|printer| {
+                    printer.expression(callee);
+                    for argument in arguments {
+                        match &argument.name {
+                            Some(name) => printer
+                                .labelled(&format!("Argument {}", name.name), &argument.value),
+                            None => printer.labelled("Argument", &argument.value),
+                        }
+                    }
+                });
+            }
+            ExpressionKind::Field { object, field } => {
+                self.labelled(&format!("Field .{}", field.name), object);
+            }
+            ExpressionKind::Index { object, index } => {
+                self.line("Index");
+                self.nested(|printer| {
+                    printer.expression(object);
+                    printer.expression(index);
+                });
+            }
+            ExpressionKind::PassUp(inner) => self.labelled("PassUp ?", inner),
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                self.line("Presence");
+                self.nested(|printer| {
+                    printer.expression(subject);
+                    printer.block("Then", then_block);
+                    if let Some(else_block) = else_block {
+                        printer.block("Else", else_block);
+                    }
+                });
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => {
+                self.line("Choose");
+                self.nested(|printer| {
+                    printer.expression(subject);
+                    printer.labelled("Present", when_present);
+                    printer.labelled("Absent", when_absent);
+                });
+            }
+            ExpressionKind::Is { value, pattern } => {
+                self.line(format!("Is {}", pattern_text(pattern)));
+                self.nested(|printer| printer.expression(value));
+            }
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                self.line("If");
+                self.nested(|printer| {
+                    printer.labelled("Condition", condition);
+                    printer.block("Then", then_block);
+                    if let Some(else_branch) = else_branch {
+                        match &else_branch.kind {
+                            ExpressionKind::Block(block) => printer.block("Else", block),
+                            _ => printer.labelled("Else", else_branch),
+                        }
+                    }
+                });
+            }
+            ExpressionKind::Match { subject, arms } => {
+                self.line("Match");
+                self.nested(|printer| {
+                    printer.expression(subject);
+                    for arm in arms {
+                        let guard = if arm.guard.is_some() { " if" } else { "" };
+                        printer.line(format!("Arm {}{guard}", pattern_text(&arm.pattern)));
+                        printer.nested(|printer| {
+                            if let Some(guard) = &arm.guard {
+                                printer.labelled("Guard", guard);
+                            }
+                            printer.expression(&arm.body);
+                        });
+                    }
+                });
+            }
+            ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } => {
+                self.line(format!("For {}", variable.name));
+                self.nested(|printer| {
+                    printer.labelled("In", iterable);
+                    printer.block("Body", body);
+                });
+            }
+            ExpressionKind::Block(block) => self.block("Block", block),
+            ExpressionKind::Return(value) => match value {
+                Some(value) => self.labelled("Return", value),
+                None => self.line("Return"),
+            },
+            ExpressionKind::Fail(value) => self.labelled("Fail", value),
+        }
+    }
+}
+
+fn parameters_text(parameters: &[Parameter]) -> String {
+    parameters
+        .iter()
+        .map(|parameter| match parameter {
+            Parameter::SelfParameter(_) => "self".to_string(),
+            Parameter::Named {
+                name,
+                type_expression,
+            } => format!("{}: {}", name.name, type_text(type_expression)),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A type in source form, with parentheses wherever grouping is not obvious.
+pub fn type_text(type_expression: &TypeExpression) -> String {
+    match &type_expression.kind {
+        TypeKind::Named { name, arguments } => {
+            if arguments.is_empty() {
+                name.name.clone()
+            } else {
+                let arguments: Vec<_> = arguments.iter().map(type_text).collect();
+                format!("{}<{}>", name.name, arguments.join(", "))
+            }
+        }
+        TypeKind::Unit => "()".to_string(),
+        TypeKind::Shape(members) => {
+            let members: Vec<_> = members
+                .iter()
+                .map(|member| match member {
+                    ShapeMember::Field(field) => {
+                        format!("{}: {}", field.name.name, type_text(&field.type_expression))
+                    }
+                    ShapeMember::Method(signature) => {
+                        let return_type = signature
+                            .return_type
+                            .as_ref()
+                            .map_or(String::new(), |return_type| {
+                                format!(" -> {}", type_text(return_type))
+                            });
+                        format!(
+                            "fun {}({}){return_type}",
+                            signature.name.name,
+                            parameters_text(&signature.parameters)
+                        )
+                    }
+                })
+                .collect();
+            if members.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{ {} }}", members.join(", "))
+            }
+        }
+        TypeKind::Intersection(left, right) => {
+            format!("({} & {})", type_text(left), type_text(right))
+        }
+        TypeKind::Optional(inner) => format!("{}?", type_text(inner)),
+        TypeKind::Fallible { success, error } => {
+            format!("({} ! {})", type_text(success), type_text(error))
+        }
+        TypeKind::Function {
+            parameters,
+            return_type,
+        } => {
+            let parameters: Vec<_> = parameters.iter().map(type_text).collect();
+            let return_type = return_type.as_ref().map_or(String::new(), |return_type| {
+                format!(" -> {}", type_text(return_type))
+            });
+            format!("fun({}){return_type}", parameters.join(", "))
+        }
+    }
+}
+
+/// A pattern in source form.
+pub fn pattern_text(pattern: &Pattern) -> String {
+    match &pattern.kind {
+        PatternKind::Wildcard => "_".to_string(),
+        PatternKind::Binding(name) => name.clone(),
+        PatternKind::Integer(value) => value.to_string(),
+        PatternKind::Float(value) => format!("{value:?}"),
+        PatternKind::String(text) => format!("{text:?}"),
+        PatternKind::Bool(value) => value.to_string(),
+        PatternKind::None => "none".to_string(),
+        PatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            format!("{start}{}{end}", if *inclusive { "..=" } else { ".." })
+        }
+        PatternKind::Failure(inner) => format!("Failure({})", pattern_text(inner)),
+        PatternKind::Destructure {
+            class,
+            fields,
+            has_rest,
+        } => {
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|field| match &field.pattern {
+                    Some(pattern) => format!("{}: {}", field.name.name, pattern_text(pattern)),
+                    None => field.name.name.clone(),
+                })
+                .collect();
+            if *has_rest {
+                parts.push("..".to_string());
+            }
+            let mut text = String::new();
+            write!(text, "{} {{ {} }}", class.name, parts.join(", ")).unwrap();
+            text
+        }
+    }
+}

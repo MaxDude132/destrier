@@ -1,0 +1,8 @@
+error: unterminated string
+ --> errors/unterminated_string.max:1:12
+  |
+1 | greeting = "Hello, world
+  |            ^ this string is never closed
+  = help: close it with `"` on the same line; write \n for a line break
+
+1 error found in errors/unterminated_string.max

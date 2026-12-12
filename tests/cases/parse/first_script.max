@@ -1,0 +1,34 @@
+// The V1 target script from the spec.
+type Named = {
+    name: String
+}
+
+class User {
+    name: String
+    age: Int
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+}
+
+fun describe(thing: Named) -> String {
+    "This is {thing.name}"
+}
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun main() -> Unit ! String {
+    a = fibonacci(30)
+    b = fibonacci(31)
+    max = User(name = "Max", age = parse_age("30")?)
+    print(max.greeting())
+    print(describe(max))
+    print("fibonacci sum: {a + b}")
+}

@@ -1,0 +1,8 @@
+error: comparisons cannot be chained
+ --> errors/chained_comparison.max:2:11
+  |
+2 |     a < b < c
+  |           ^ second comparison
+  = help: combine them with `&&`, for example `a < b && b < c`
+
+1 error found in errors/chained_comparison.max

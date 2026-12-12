@@ -1,0 +1,1 @@
+doubled = numbers.map(fun(n: Int) -> Int { n * 2 })

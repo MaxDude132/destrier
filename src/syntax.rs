@@ -1,0 +1,347 @@
+//! The syntax tree produced by the parser.
+//!
+//! The tree records what was written, not what it means: names are not
+//! resolved and nothing is type checked yet. Every node carries the span of
+//! source text it came from so later phases can report errors precisely.
+
+use crate::source::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Function(Function),
+    Class(Class),
+    TypeDeclaration(TypeDeclaration),
+    /// A statement written outside any function. The spec's examples use these
+    /// for illustration; whether programs may contain them is left to later phases.
+    Statement(Statement),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Identifier {
+    pub name: String,
+    pub span: Span,
+}
+
+/// `fun name(parameters) -> ReturnType { body }`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub name: Identifier,
+    pub parameters: Vec<Parameter>,
+    /// `None` means the function returns Unit.
+    pub return_type: Option<TypeExpression>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Parameter {
+    /// `self`, the receiver of a method.
+    SelfParameter(Span),
+    /// `name: Type`
+    Named {
+        name: Identifier,
+        type_expression: TypeExpression,
+    },
+}
+
+/// `class Name { fields and methods }`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Class {
+    pub name: Identifier,
+    pub fields: Vec<Field>,
+    pub methods: Vec<Function>,
+    pub span: Span,
+}
+
+/// `name: Type`, in a class or a shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: Identifier,
+    pub type_expression: TypeExpression,
+}
+
+/// `type Name = TypeExpression`
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeDeclaration {
+    pub name: Identifier,
+    pub value: TypeExpression,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeExpression {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeKind {
+    /// `Int`, `User`, `List<Int>`
+    Named {
+        name: Identifier,
+        arguments: Vec<TypeExpression>,
+    },
+    /// `()`, the Unit value's type written as a literal.
+    Unit,
+    /// `{ name: String  fun speak(self) -> String }`
+    Shape(Vec<ShapeMember>),
+    /// `A & B`
+    Intersection(Box<TypeExpression>, Box<TypeExpression>),
+    /// `T?`
+    Optional(Box<TypeExpression>),
+    /// `T ! E`
+    Fallible {
+        success: Box<TypeExpression>,
+        error: Box<TypeExpression>,
+    },
+    /// `fun(Int, Int) -> Int`
+    Function {
+        parameters: Vec<TypeExpression>,
+        return_type: Option<Box<TypeExpression>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeMember {
+    Field(Field),
+    Method(MethodSignature),
+}
+
+/// `fun name(self, other: Type) -> ReturnType`, without a body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodSignature {
+    pub name: Identifier,
+    pub parameters: Vec<Parameter>,
+    pub return_type: Option<TypeExpression>,
+    pub span: Span,
+}
+
+/// `{ statements }`. The value of a block is its last statement, when that
+/// statement is an expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub statements: Vec<Statement>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    /// `name = value` or `name: Type = value`
+    Binding {
+        name: Identifier,
+        type_expression: Option<TypeExpression>,
+        value: Expression,
+        span: Span,
+    },
+    Expression(Expression),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expression {
+    pub kind: ExpressionKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExpressionKind {
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+    None,
+    /// `()`
+    Unit,
+    String(Vec<StringPart>),
+    Name(String),
+    SelfValue,
+    /// `[a, b, c]`
+    List(Vec<Expression>),
+    Unary {
+        operator: UnaryOperator,
+        operand: Box<Expression>,
+    },
+    Binary {
+        operator: BinaryOperator,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
+    /// `callee(arguments)`
+    Call {
+        callee: Box<Expression>,
+        arguments: Vec<Argument>,
+    },
+    /// `object.field`
+    Field {
+        object: Box<Expression>,
+        field: Identifier,
+    },
+    /// `list[index]`
+    Index {
+        object: Box<Expression>,
+        index: Box<Expression>,
+    },
+    /// `value?`: passes absence or failure up to the caller.
+    PassUp(Box<Expression>),
+    /// `value? { ... } else { ... }`: runs the block when the value is present.
+    Presence {
+        subject: Box<Expression>,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
+    /// `value ? a : b`: picks a value by presence or success.
+    Choose {
+        subject: Box<Expression>,
+        when_present: Box<Expression>,
+        when_absent: Box<Expression>,
+    },
+    /// `value is Pattern`
+    Is {
+        value: Box<Expression>,
+        pattern: Pattern,
+    },
+    If {
+        condition: Box<Expression>,
+        then_block: Block,
+        /// Either a block or another `if` (for `else if`).
+        else_branch: Option<Box<Expression>>,
+    },
+    Match {
+        subject: Box<Expression>,
+        arms: Vec<MatchArm>,
+    },
+    /// `for name in iterable { body }`
+    For {
+        variable: Identifier,
+        iterable: Box<Expression>,
+        body: Block,
+    },
+    Block(Block),
+    Return(Option<Box<Expression>>),
+    Fail(Box<Expression>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StringPart {
+    Text(String),
+    Interpolation(Expression),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Argument {
+    /// Set for named arguments: `add(a = 1)`.
+    pub name: Option<Identifier>,
+    pub value: Expression,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOperator {
+    Negate,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    And,
+    Or,
+    /// `a ?? b`
+    Default,
+    /// `a..b`
+    RangeExclusive,
+    /// `a..=b`
+    RangeInclusive,
+}
+
+impl BinaryOperator {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOperator::Add => "+",
+            BinaryOperator::Subtract => "-",
+            BinaryOperator::Multiply => "*",
+            BinaryOperator::Divide => "/",
+            BinaryOperator::Remainder => "%",
+            BinaryOperator::Equal => "==",
+            BinaryOperator::NotEqual => "!=",
+            BinaryOperator::Less => "<",
+            BinaryOperator::LessOrEqual => "<=",
+            BinaryOperator::Greater => ">",
+            BinaryOperator::GreaterOrEqual => ">=",
+            BinaryOperator::And => "&&",
+            BinaryOperator::Or => "||",
+            BinaryOperator::Default => "??",
+            BinaryOperator::RangeExclusive => "..",
+            BinaryOperator::RangeInclusive => "..=",
+        }
+    }
+}
+
+impl UnaryOperator {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnaryOperator::Negate => "-",
+            UnaryOperator::Not => "!",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expression>,
+    pub body: Expression,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternKind {
+    /// `_`
+    Wildcard,
+    /// `name`: matches anything and binds it.
+    Binding(String),
+    Integer(i64),
+    Float(f64),
+    String(String),
+    Bool(bool),
+    None,
+    /// `1..9` or `1..=9`
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    /// `Failure(pattern)`
+    Failure(Box<Pattern>),
+    /// `User { name, age: pattern, .. }`
+    Destructure {
+        class: Identifier,
+        fields: Vec<FieldPattern>,
+        has_rest: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldPattern {
+    pub name: Identifier,
+    /// `None` for the shorthand `{ name }`, which binds the field to `name`.
+    pub pattern: Option<Pattern>,
+}

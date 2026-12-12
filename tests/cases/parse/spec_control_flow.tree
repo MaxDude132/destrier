@@ -1,0 +1,89 @@
+Function control_flow(n: Int, numbers: List<Int>, users: List<User>)
+  Binding sign
+    If
+      Condition
+        Binary <
+          Name n
+          Integer 0
+      Then
+        String "negative"
+      Else
+        String "non-negative"
+  Binding squares
+    For n
+      In
+        Binary ..=
+          Integer 1
+          Integer 10
+      Body
+        Binary *
+          Name n
+          Name n
+  For user
+    In
+      Name users
+    Body
+      Call
+        Name print
+        Argument
+          Field .name
+            Name user
+  Binding total
+    Call
+      Field .fold
+        Name numbers
+      Argument
+        Integer 0
+      Argument
+        Name add
+  Binding grade
+    If
+      Condition
+        Binary >
+          Name n
+          Integer 90
+      Then
+        String "A"
+      Else
+        If
+          Condition
+            Binary >
+              Name n
+              Integer 80
+          Then
+            String "B"
+          Else
+            String "C"
+  Binding halves
+    Binary ..
+      Integer 0
+      Name n
+  Binding flags
+    Binary ||
+      Binary &&
+        Unary !
+          Bool true
+        Bool false
+      Binary ==
+        Binary %
+          Name n
+          Integer 2
+        Integer 0
+  Binding negative
+    Binary *
+      Unary -
+        Name n
+      Binary +
+        Integer 2
+        Integer 3
+  Binding first
+    Index
+      Name numbers
+      Integer 0
+  Binding listed
+    List
+      Integer 1
+      Integer 2
+      Integer 3
+  Binding nothing
+    Unit

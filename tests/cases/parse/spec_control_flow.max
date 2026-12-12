@@ -1,0 +1,26 @@
+fun control_flow(n: Int, numbers: List<Int>, users: List<User>) {
+    sign = if n < 0 { "negative" } else { "non-negative" }
+
+    squares = for n in 1..=10 { n * n }        // List<Int>, computed in parallel
+
+    for user in users {                        // body returns Unit: used as a statement
+        print(user.name)
+    }
+
+    total = numbers.fold(0, add)               // accumulate with a named function
+
+    grade = if n > 90 {
+        "A"
+    } else if n > 80 {
+        "B"
+    } else {
+        "C"
+    }
+
+    halves = 0..n
+    flags = !true && false || n % 2 == 0
+    negative = -n * (2 + 3)
+    first = numbers[0]
+    listed = [1, 2, 3,]
+    nothing = ()
+}

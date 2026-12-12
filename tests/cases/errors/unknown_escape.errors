@@ -1,0 +1,8 @@
+error: unknown escape sequence `\q`
+ --> errors/unknown_escape.max:1:23
+  |
+1 | path = "C:\\Users\\max\q"
+  |                       ^^ not a valid escape
+  = help: the escapes are \n, \t, \", \\ and \{ (a literal brace)
+
+1 error found in errors/unknown_escape.max

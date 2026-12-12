@@ -1,0 +1,67 @@
+Class Address
+  Field city: String
+  Field country: String
+Class User
+  Field name: String
+  Field age: Int
+  Field home: Address
+  Function greeting(self) -> String
+    Binary +
+      String "Hello, "
+      Field .name
+        Self
+  Function is_adult(self) -> Bool
+    Binary >=
+      Field .age
+        Self
+      Integer 18
+  Function guest() -> User
+    Call
+      Name User
+      Argument name
+        String "Guest"
+      Argument age
+        Integer 0
+      Argument home
+        Call
+          Name Address
+          Argument city
+            String ""
+          Argument country
+            String ""
+Binding max
+  Call
+    Name User
+    Argument name
+      String "Max"
+    Argument age
+      Integer 30
+    Argument home
+      Call
+        Name Address
+        Argument city
+          String "Montreal"
+        Argument country
+          String "Canada"
+Call
+  Name print
+  Argument
+    Call
+      Field .greeting
+        Name max
+Call
+  Name print
+  Argument
+    Field .city
+      Field .home
+        Name max
+Binding older
+  Call
+    Field .with
+      Name max
+    Argument age
+      Integer 31
+Binding guest
+  Call
+    Field .guest
+      Name User

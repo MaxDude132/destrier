@@ -1,0 +1,16 @@
+// The parser reports every broken statement, not just the first.
+fun main() {
+    a = 1 + * 2
+    print("still parsed")
+    c = )
+    d = [1, 2
+}
+
+fun fine() -> Int {
+    42
+}
+
+class Broken {
+    name String
+    age: Int
+}

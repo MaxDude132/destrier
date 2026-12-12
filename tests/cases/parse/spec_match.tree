@@ -1,0 +1,93 @@
+Binding label
+  Match
+    Name score
+    Arm 0
+      String "zero"
+    Arm 1..=9
+      String "low"
+    Arm n if
+      Guard
+        Binary >
+          Name n
+          Integer 100
+      String "off the charts"
+    Arm _
+      String "high"
+Match
+  Call
+    Name total_age
+  Arm Failure(message)
+    Call
+      Name print
+      Argument
+        String
+          Text "failed: "
+          Interpolation
+            Name message
+  Arm total
+    Call
+      Name print
+      Argument
+        String
+          Text "total: "
+          Interpolation
+            Name total
+Binding greeting
+  Match
+    Call
+      Name find_user
+      Argument
+        Integer 1
+    Arm none
+      String "nobody here"
+    Arm user
+      String
+        Text "hello "
+        Interpolation
+          Field .name
+            Name user
+Match
+  Name user
+  Arm User { name, age } if
+    Guard
+      Binary >=
+        Name age
+        Integer 18
+    Call
+      Name print
+      Argument
+        String
+          Interpolation
+            Name name
+          Text " is an adult"
+  Arm User { name, .. }
+    Call
+      Name print
+      Argument
+        String
+          Interpolation
+            Name name
+          Text " is a minor"
+Match
+  Name reading
+  Arm -1
+    String "unset"
+  Arm -10..0
+    String "below zero"
+  Arm 3.5
+    String "exact"
+  Arm "text"
+    String "string"
+  Arm true
+    String "yes"
+  Arm Point { x: 0, y }
+    Block
+      Call
+        Name print
+        Argument
+          String "on the axis"
+      Name y
+  Arm Failure(Error { code: 404, .. })
+    String "not found"
+  Arm _
+    String "other"

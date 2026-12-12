@@ -1,0 +1,42 @@
+Binding name
+  String "Max"
+Binding age: Int
+  Integer 30
+Function add(a: Int, b: Int) -> Int
+  Binary +
+    Name a
+    Name b
+Function greet(name: String)
+  Call
+    Name print
+    Argument
+      Binary +
+        String "Hello, "
+        Name name
+Function square(n: Int) -> Int
+  Binary *
+    Name n
+    Name n
+Function uses_named_arguments() -> Int
+  Call
+    Name add
+    Argument a
+      Integer 1
+    Argument b
+      Integer 2
+Function takes_a_function(numbers: List<Int>, transform: fun(Int) -> Int) -> List<Int>
+  Call
+    Field .map
+      Name numbers
+    Argument
+      Name transform
+Function early(n: Int) -> Int
+  If
+    Condition
+      Binary <
+        Name n
+        Integer 0
+    Then
+      Return
+        Integer 0
+  Name n

@@ -1,0 +1,25 @@
+type Named = {
+    name: String
+}
+
+type Printable = {
+    fun to_string(self) -> String
+}
+
+type Pet = Named & {
+    species: String
+    fun speak(self) -> String
+}
+
+type Inline = { x: Int, y: Int }
+type Lookup = User? ! DatabaseError
+type Callback = fun(Int, String) -> Bool
+type Nothing = ()
+
+fun describe(thing: Named) -> String {
+    "This is " + thing.name
+}
+
+describe(User(name = "Max", age = 30))   // fits: User has name
+describe(Dog(name = "Rex"))              // fits too
+describe(42)                             // compile error later: Int has no field name

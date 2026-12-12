@@ -1,0 +1,28 @@
+error: expected an expression, found `*`
+ --> errors/recovers_after_errors.max:3:13
+  |
+3 |     a = 1 + * 2
+  |             ^ expected an expression
+
+error: expected an expression, found `)`
+ --> errors/recovers_after_errors.max:5:9
+  |
+5 |     c = )
+  |         ^ expected an expression
+
+error: expected `,` or `]` in the list, found `}`
+ --> errors/recovers_after_errors.max:7:1
+  |
+7 | }
+  | ^ expected `,` or `]` in the list
+6 |     d = [1, 2
+  |         ^ opened here
+
+error: expected `:` and a type, found name `String`
+  --> errors/recovers_after_errors.max:14:10
+   |
+14 |     name String
+   |          ^^^^^^ expected `:` and a type
+   = help: declare a field as `name: Type`
+
+4 errors found in errors/recovers_after_errors.max

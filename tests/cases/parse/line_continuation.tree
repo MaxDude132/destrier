@@ -1,0 +1,89 @@
+Function continuation(numbers: List<Int>) -> Int
+  Binding total
+    Binary +
+      Integer 1
+      Binary *
+        Integer 2
+        Integer 3
+  Binding both
+    Binary &&
+      Binary >
+        Name total
+        Integer 3
+      Binary <
+        Name total
+        Integer 10
+  Binding picked
+    Binary ??
+      Call
+        Name find_user
+        Argument
+          Integer 1
+      Binary ??
+        Call
+          Name find_user
+          Argument
+            Integer 2
+        Name guest
+  Binding chosen
+    Choose
+      Call
+        Name find_user
+        Argument
+          Integer 1
+      Present
+        String "found"
+      Absent
+        String "missing"
+  Binding call
+    Call
+      Name add
+      Argument a
+        Integer 1
+      Argument b
+        Integer 2
+  Binding doubled
+    Call
+      Field .filter
+        Call
+          Field .map
+            Name numbers
+          Argument
+            Name double
+      Argument
+        Name is_even
+  Binding result
+    If
+      Condition
+        Name both
+      Then
+        Name total
+      Else
+        Integer 0
+  Binding quoted
+    String
+      Interpolation
+        Call
+          Field .fold
+            Call
+              Field .map
+                Name numbers
+              Argument
+                Name double
+          Argument
+            Integer 0
+          Argument
+            Name add
+      Text " and {braces} and \"quotes\" \t\\"
+  Binding nested
+    String
+      Text "outer "
+      Interpolation
+        Call
+          Name describe
+          Argument
+            String
+              Text "inner "
+              Interpolation
+                Name total
+  Name result

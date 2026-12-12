@@ -1,0 +1,120 @@
+Function find_user(id: Int) -> User?
+  If
+    Condition
+      Binary ==
+        Name id
+        Integer 1
+    Then
+      Call
+        Name User
+        Argument name
+          String "Max"
+        Argument age
+          Integer 30
+Binding user
+  Call
+    Name find_user
+    Argument
+      Integer 1
+Presence
+  Name user
+  Then
+    Call
+      Name print
+      Argument
+        Field .name
+          Name user
+  Else
+    Call
+      Name print
+      Argument
+        String "nobody"
+Binding name
+  Choose
+    Name user
+    Present
+      Field .name
+        Name user
+    Absent
+      String "nobody"
+Binding fallback
+  Binary ??
+    Call
+      Name find_user
+      Argument
+        Integer 2
+    Name guest
+Function parse_age(text: String) -> (Int ! String)
+  Binary ??
+    Call
+      Field .to_int
+        Name text
+    Fail
+      String
+        Text "not a number: "
+        Interpolation
+          Name text
+Function total_age() -> (Int ! String)
+  Binding first
+    PassUp ?
+      Call
+        Name parse_age
+        Argument
+          String "42"
+  Binding second
+    PassUp ?
+      Call
+        Name parse_age
+        Argument
+          String "7"
+  Binary +
+    Name first
+    Name second
+Binding age
+  Call
+    Name parse_age
+    Argument
+      Name input
+Binding shown
+  Choose
+    Name age
+    Present
+      Call
+        Field .to_string
+          Name age
+    Absent
+      String "invalid"
+Match
+  Name age
+  Arm Failure(message)
+    Call
+      Name print
+      Argument
+        Name message
+  Arm value
+    Call
+      Name print
+      Argument
+        Binary +
+          String "age "
+          Call
+            Field .to_string
+              Name value
+Function first_name(id: Int) -> String?
+  Binding user
+    PassUp ?
+      Call
+        Name find_user
+        Argument
+          Name id
+  Field .name
+    Name user
+Binding checked
+  If
+    Condition
+      Is Failure(message)
+        Name age
+    Then
+      Name message
+    Else
+      String "fine"

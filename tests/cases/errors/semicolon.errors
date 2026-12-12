@@ -1,0 +1,8 @@
+error: unexpected character `;`
+ --> errors/semicolon.max:2:16
+  |
+2 |     print("hi");
+  |                ^ not valid here
+  = help: MaxLang has no semicolons: end a statement with a new line
+
+1 error found in errors/semicolon.max
