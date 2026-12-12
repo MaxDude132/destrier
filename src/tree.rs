@@ -45,7 +45,11 @@ impl Printer {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                self.line(format!("Enum {}", enumeration.name.name));
+                self.line(format!(
+                    "Enum {}{}",
+                    enumeration.name.name,
+                    type_parameters_text(&enumeration.type_parameters)
+                ));
                 self.nested(|printer| {
                     printer.line(format!("Variants {}", names(&enumeration.variants)));
                     if !enumeration.methods.is_empty() {

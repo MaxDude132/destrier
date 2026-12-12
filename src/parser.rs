@@ -468,11 +468,7 @@ impl Parser {
         let start = self.advance().span.start;
         let name = self.identifier("an enum name")?;
         let type_parameters = self.type_parameters()?;
-        if let Some(first) = type_parameters.first() {
-            return Err(Diagnostic::error("generic enums are not supported yet", first.name.span)
-                .with_label("type parameters on an enum")
-                .with_help("use a generic class, or one enum per element type, until generic enums arrive"));
-        }
+
         let open = self
             .expect(&TokenKind::LeftBrace, "`{` to start the enum body")?
             .span;

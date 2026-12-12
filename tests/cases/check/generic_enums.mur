@@ -1,0 +1,53 @@
+type Showable = { fun to_string(self) -> String }
+
+enum Maybe<T> {
+    Just { value: T }
+    Nothing
+
+    fun or(self, fallback: T) -> T {
+        match self {
+            Maybe.Just { value } => value
+            Maybe.Nothing => fallback
+        }
+    }
+
+    fun wrap(value: T) -> Maybe<T> {
+        Maybe.Just(value)
+    }
+}
+
+enum Result<V: Showable, E> {
+    Ok { value: V }
+    Err { error: E }
+
+    fun describe(self) -> String {
+        match self {
+            Result.Ok { value } => "ok {value}"
+            Result.Err { error } => "failed"
+        }
+    }
+}
+
+fun first<T>(items: List<T>) -> Maybe<T> {
+    match items.get(0) {
+        none => Maybe.Nothing
+        item => Maybe.Just(item)
+    }
+}
+
+values = [Maybe.Just(1), Maybe.Nothing, Maybe.wrap(3)]
+print(values.map(unwrap).fold(0, add))
+print(first(["x"]).or("empty"))
+empty: List<Int> = []
+print(first(empty).or(5))
+print(Result.Ok(4).describe())
+outcome: Result<Int, String> = Result.Err("bad")
+print(outcome.describe())
+
+fun unwrap(maybe: Maybe<Int>) -> Int {
+    maybe.or(0)
+}
+
+fun add(a: Int, b: Int) -> Int {
+    a + b
+}

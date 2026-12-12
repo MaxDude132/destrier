@@ -236,6 +236,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 self.checked.types.classes[class].enumeration?
             }
+            CType::Dynamic(shape) if self.dynamic_enums.contains_key(shape) => {
+                self.dynamic_enums[shape]
+            }
             CType::Dynamic(shape) => {
                 let shape = *shape;
                 let candidates: Vec<usize> = (0..self.checked.types.enums.len())
@@ -253,6 +256,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => return None,
         };
+        let enumeration = self.checked.types.enum_template(enumeration);
         let info = &self.checked.types.enums[enumeration];
         if !info.methods.iter().any(|method| method.name == name) {
             return None;

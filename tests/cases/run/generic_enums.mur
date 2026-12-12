@@ -1,0 +1,92 @@
+enum Tree<T> {
+    Leaf { value: T }
+    Branch { left: Tree<T>, right: Tree<T> }
+    Empty
+
+    fun count(self) -> Int {
+        match self {
+            Tree.Leaf { value } => 1
+            Tree.Branch { left, right } => left.count() + right.count()
+            Tree.Empty => 0
+        }
+    }
+
+    fun first(self) -> T? {
+        match self {
+            Tree.Leaf { value } => value
+            Tree.Branch { left, right } => left.first() ?? right.first()
+            Tree.Empty => none
+        }
+    }
+}
+
+fun sum(tree: Tree<Int>) -> Int {
+    match tree {
+        Tree.Leaf { value } => value
+        Tree.Branch { left, right } => sum(left) + sum(right)
+        Tree.Empty => 0
+    }
+}
+
+tree = Tree.Branch(Tree.Leaf(1), Tree.Branch(Tree.Leaf(2), Tree.Empty))
+print(tree.count())
+print(sum(tree))
+print(tree.first() ?? 0)
+words: Tree<String> = Tree.Leaf("hi")
+print(words.first() ?? "none")
+nothing: Tree<Int> = Tree.Empty
+print(nothing.count())
+
+type Showable = { fun to_string(self) -> String }
+
+enum Maybe<T> {
+    Just { value: T }
+    Nothing
+
+    fun or(self, fallback: T) -> T {
+        match self {
+            Maybe.Just { value } => value
+            Maybe.Nothing => fallback
+        }
+    }
+
+    fun wrap(value: T) -> Maybe<T> {
+        Maybe.Just(value)
+    }
+}
+
+enum Result<V: Showable, E> {
+    Ok { value: V }
+    Err { error: E }
+
+    fun describe(self) -> String {
+        match self {
+            Result.Ok { value } => "ok {value}"
+            Result.Err { error } => "failed"
+        }
+    }
+}
+
+fun first_of<T>(items: List<T>) -> Maybe<T> {
+    match items.get(0) {
+        none => Maybe.Nothing
+        item => Maybe.Just(item)
+    }
+}
+
+fun unwrap(maybe: Maybe<Int>) -> Int {
+    maybe.or(0)
+}
+
+fun add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+values = [Maybe.Just(1), Maybe.Nothing, Maybe.wrap(3)]
+print(values.map(unwrap).fold(0, add))
+print(first_of(["x"]).or("empty"))
+no_numbers: List<Int> = []
+print(first_of(no_numbers).or(5))
+print(Result.Ok(4).describe())
+outcome: Result<Int, String> = Result.Err("bad")
+print(outcome.describe())

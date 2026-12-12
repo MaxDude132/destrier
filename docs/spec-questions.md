@@ -213,5 +213,12 @@ Build step 5 (the thread pool) needed these.
     - A field typed by a bounded type parameter may be exposed (`expose value: T` with `T: Named`): inside the class it offers the bound's members, and a `Labeled<User>` offers all of `User`'s.
     - Patterns name the class without type arguments: `Box { value }` matches a `Box<Int>`.
     - Code generation makes one copy of a generic function per set of concrete types it is called with, and one copy of a generic class per set of type arguments, as for the rest of V1 (monomorphization). `Box<Int>` and `Box<String>` are different classes at run time; both fit a shape their members fit.
-    - Not yet: generic enums (`enum Tree<T>` is an error for now and comes next), type arguments written at a call (`first<Int>([])`), and a bound saying "can be compared with `==`" that basic types also fit. A bound for printing already works: `<T: { fun to_string(self) -> String }>` accepts `Int` and `String` as well as classes with `to_string`.
+    - Not yet: type arguments written at a call (`first<Int>([])`), and a bound saying "can be compared with `==`" that basic types also fit. A bound for printing already works: `<T: { fun to_string(self) -> String }>` accepts `Int` and `String` as well as classes with `to_string`.
     - Found while building this: a recursive method on a recursive class (`next.total()` inside `Node`) made the effect analysis loop forever. It now stops when a call reaches a copy it is already applying.
+
+56. **Generic enums.** `enum Tree<T> { Leaf { value: T }, Branch { left: Tree<T>, right: Tree<T> }, Empty }` follows the generics rules of item 55 (decided there):
+    - The enum's type parameters belong to every variant and every method: `Tree.Leaf(1)` is a `Tree.Leaf<Int>`, which is a `Tree<Int>`. Enum methods see `T` and may return it (`fun first(self) -> T?`).
+    - A variant whose fields do not mention a parameter leaves it unknown: `Tree.Empty` is a `Tree<Never>`, which fits every `Tree<...>`, so `nothing: Tree<Int> = Tree.Empty` works and `[Maybe.Just(1), Maybe.Nothing]` is a `List<Maybe<Int>>`. Generic enums are covariant in this way (values never change, so this is safe); generic classes already fit structurally.
+    - `match` on a `Tree<Int>` names the variants without type arguments, and must cover them all, as for other enums.
+    - At run time a value of type `Tree<Int>` remembers its type arguments, so the enum's methods and patterns know what `T` is. `Tree<Int>` and `Tree<String>` values do not share compiled code.
+    - Inside a generic function or class, a method of `Tree<T>` called on a `Tree<T>` gives back a `T` (the code's own type parameters stand for themselves).

@@ -1,0 +1,23 @@
+enum Maybe<T> {
+    Just { value: T }
+    Nothing
+}
+
+enum Labeled<T: { name: String }> {
+    Named { value: T }
+    Unnamed
+}
+
+class Dog {
+    age: Int
+}
+
+fun count(maybe: Maybe<Int>) -> Int {
+    match maybe {
+        Maybe.Just { value } => value
+    }
+}
+
+bare: Maybe = Maybe.Nothing
+wrong: Maybe<Int> = Maybe.Just("text")
+dog = Labeled.Named(Dog(3))

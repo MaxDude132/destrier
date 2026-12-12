@@ -262,6 +262,11 @@ pub struct Generator<'ctx, 'program> {
     /// Shapes whose values can be of several classes (runtime dispatch).
     dynamics: Vec<dynamic::DynamicShape<'ctx>>,
     dynamic_keys: HashMap<String, usize>,
+    /// What the type parameters stand for in a shape value of a generic
+    /// enum (`Tree<Int>`).
+    dynamic_arguments: HashMap<usize, Vec<(String, CType)>>,
+    /// The generic enum a shape value with type arguments belongs to.
+    dynamic_enums: HashMap<usize, usize>,
     /// The table of each (class instance, shape) pair made so far.
     vtables: HashMap<(InstanceId, usize), GlobalValue<'ctx>>,
     /// Functions turning the table of one shape into the table of another,
@@ -336,6 +341,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             exit_narrowing: None,
             dynamics: Vec::new(),
             dynamic_keys: HashMap::new(),
+            dynamic_arguments: HashMap::new(),
+            dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
         }
@@ -1270,9 +1277,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     CType::Class(instance)
                 }
             },
-            Type::Enum(_) => {
+            Type::Enum(id) => {
                 let shape = self.checked.types.enum_shape(ty);
-                return self.dynamic_for(&shape).map(CType::Dynamic);
+                let Some((template, arguments)) = self.checked.types.enum_arguments(*id) else {
+                    return self.dynamic_for(&shape).map(CType::Dynamic);
+                };
+                let mut bindings = Vec::new();
+                let parameters = self.checked.types.enums[template].type_parameters.clone();
+                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                    bindings.push((parameter.name.clone(), self.concretize(argument)?));
+                }
+                return self
+                    .dynamic_for_enum(&shape, template, bindings)
+                    .map(CType::Dynamic);
             }
             Type::Shape(shape) => {
                 // A function type is a shape with only `call`; any other
@@ -1525,6 +1542,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         )
     }
 
+    /// The instance objects of `class` have inside a shape value: the
+    /// default one, or for a variant of a generic enum the one for the
+    /// enum's type arguments.
+    fn shape_value_instance(&mut self, class: ClassId, shape: usize) -> Option<InstanceId> {
+        if self.checked.types.classes[class].type_parameters.is_empty() {
+            return self.default_instance(class);
+        }
+        let bindings = self.dynamic_arguments.get(&shape)?.clone();
+        self.type_arguments.push(bindings);
+        let instance = self.concretize(&Type::Class(class));
+        self.type_arguments.pop();
+        match instance? {
+            CType::Class(instance) => Some(instance),
+            _ => None,
+        }
+    }
+
     /// The instance of a class for the given concrete field types.
     fn instance(&mut self, class: ClassId, fields: Vec<CType>) -> InstanceId {
         if let Some(Some(default)) = self.default_instances.get(&class)
@@ -1763,6 +1797,37 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 let inner = self.instance_type_arguments(*instance);
                 let parameters = &self.checked.types.classes[template].type_parameters;
+                for (parameter, argument) in parameters.iter().zip(&arguments) {
+                    if let Some((_, actual)) =
+                        inner.iter().find(|(name, _)| *name == parameter.name)
+                    {
+                        self.bind_concrete(argument, actual, bindings);
+                    }
+                }
+            }
+            (Type::Enum(enumeration), CType::Dynamic(_) | CType::Class(_)) => {
+                let Some((template, arguments)) = self.checked.types.enum_arguments(*enumeration)
+                else {
+                    return;
+                };
+                let inner = match actual {
+                    CType::Dynamic(id) => match self.dynamic_arguments.get(id) {
+                        Some(inner) => inner.clone(),
+                        None => return,
+                    },
+                    CType::Class(instance) => {
+                        let class = self.class_of(*instance);
+                        let belongs = self.checked.types.classes[class]
+                            .enumeration
+                            .is_some_and(|own| self.checked.types.enum_template(own) == template);
+                        if !belongs {
+                            return;
+                        }
+                        self.instance_type_arguments(*instance)
+                    }
+                    _ => return,
+                };
+                let parameters = &self.checked.types.enums[template].type_parameters;
                 for (parameter, argument) in parameters.iter().zip(&arguments) {
                     if let Some((_, actual)) =
                         inner.iter().find(|(name, _)| *name == parameter.name)

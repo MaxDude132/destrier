@@ -96,7 +96,7 @@ pub struct ClassInfo {
     pub instance_of: Option<(ClassId, Vec<Type>)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct EnumInfo {
     pub name: String,
     /// The variants' classes, in declaration order.
@@ -106,6 +106,12 @@ pub struct EnumInfo {
     pub methods: Vec<Signature>,
     /// Functions written in the enum body without `self`: `Enum.make()`.
     pub static_methods: Vec<Signature>,
+    /// The declared type parameters of a generic enum: the `T` of
+    /// `enum Tree<T>`. Its variants take the same parameters.
+    pub type_parameters: Vec<Rc<TypeParameter>>,
+    /// For a generic enum filled in, such as `Tree<Int>`: the enum it comes
+    /// from and its type arguments.
+    pub instance_of: Option<(EnumId, Vec<Type>)>,
 }
 
 /// The members a type offers: what a shape can ask of it.
@@ -176,6 +182,8 @@ pub struct Types {
     /// Whether every class's own fields and methods are known, so that a
     /// generic class filled in from now on can copy them at once.
     templates_ready: bool,
+    /// The same for enums, whose methods are known after the classes.
+    enums_ready: bool,
 }
 
 impl Types {
@@ -403,8 +411,10 @@ impl Types {
             (Type::List(actual), Type::List(expected))
             | (Type::Generator(actual), Type::Generator(expected)) => self.fits(actual, expected),
             // Enums are closed: only their variants and themselves fit.
-            (Type::Class(class), Type::Enum(id)) => self.classes[*class].enumeration == Some(*id),
-            (Type::Enum(actual), Type::Enum(expected)) => actual == expected,
+            (Type::Class(class), Type::Enum(id)) => self.classes[*class]
+                .enumeration
+                .is_some_and(|enumeration| self.enum_fits(enumeration, *id)),
+            (Type::Enum(actual), Type::Enum(expected)) => self.enum_fits(*actual, *expected),
             // Inside a generic function, a type parameter stands for one
             // unknown type: only itself fits it.
             (Type::Parameter(actual), Type::Parameter(expected)) => actual == expected,
@@ -551,6 +561,9 @@ impl Types {
             Type::Class(id) => self
                 .class_arguments(*id)
                 .is_some_and(|(_, arguments)| arguments.iter().any(|ty| self.is_generic(ty))),
+            Type::Enum(id) => self
+                .enum_arguments(*id)
+                .is_some_and(|(_, arguments)| arguments.iter().any(|ty| self.is_generic(ty))),
             _ => false,
         }
     }
@@ -620,10 +633,18 @@ impl Types {
         self.classes.push(ClassInfo {
             name,
             enumeration,
-            instance_of: Some((template, arguments)),
+            instance_of: Some((template, arguments.clone())),
             ..ClassInfo::default()
         });
         let id = self.classes.len() - 1;
+        // A variant of a generic enum belongs to the enum filled in with
+        // the same arguments: `Tree.Leaf<Int>` is a `Tree<Int>`.
+        if let Some(enumeration) = enumeration
+            && !self.enums[enumeration].type_parameters.is_empty()
+        {
+            let filled = self.instantiate_enum(enumeration, arguments);
+            self.classes[id].enumeration = Some(filled);
+        }
         if self.templates_ready {
             self.fill_instance(id);
         }
@@ -669,6 +690,123 @@ impl Types {
         }
     }
 
+    /// The template and type arguments of a generic enum, as
+    /// [`Types::class_arguments`] for classes.
+    pub fn enum_arguments(&self, enumeration: EnumId) -> Option<(EnumId, Vec<Type>)> {
+        let info = self.enums.get(enumeration)?;
+        if let Some((template, arguments)) = &info.instance_of {
+            return Some((*template, arguments.clone()));
+        }
+        if info.type_parameters.is_empty() {
+            return None;
+        }
+        Some((
+            enumeration,
+            info.type_parameters
+                .iter()
+                .map(|parameter| Type::Parameter(parameter.clone()))
+                .collect(),
+        ))
+    }
+
+    pub fn enum_template(&self, enumeration: EnumId) -> EnumId {
+        match &self.enums[enumeration].instance_of {
+            Some((template, _)) => *template,
+            None => enumeration,
+        }
+    }
+
+    /// Whether a value of enum `actual` fits enum `expected`: the same enum,
+    /// or the same generic enum with arguments that fit (`Tree<Never>`, made
+    /// by a variant without values, fits `Tree<Int>`).
+    pub fn enum_fits(&self, actual: EnumId, expected: EnumId) -> bool {
+        if actual == expected {
+            return true;
+        }
+        match (self.enum_arguments(actual), self.enum_arguments(expected)) {
+            (Some((template, actuals)), Some((expected_template, expecteds))) => {
+                template == expected_template
+                    && actuals
+                        .iter()
+                        .zip(&expecteds)
+                        .all(|(actual, expected)| self.fits(actual, expected))
+            }
+            _ => false,
+        }
+    }
+
+    /// The generic enum `template` filled in with `arguments`, with its
+    /// variants filled in alike. Its methods are filled in by
+    /// [`Types::fill_enum`] once the template's are known.
+    pub fn instantiate_enum(&mut self, template: EnumId, arguments: Vec<Type>) -> EnumId {
+        let own: Vec<Type> = self.enums[template]
+            .type_parameters
+            .iter()
+            .map(|parameter| Type::Parameter(parameter.clone()))
+            .collect();
+        if arguments == own {
+            return template;
+        }
+        if let Some(existing) = self.enums.iter().position(|info| {
+            info.instance_of
+                .as_ref()
+                .is_some_and(|(other, other_arguments)| {
+                    *other == template && *other_arguments == arguments
+                })
+        }) {
+            return existing;
+        }
+        let shown: Vec<String> = arguments.iter().map(|ty| self.display(ty)).collect();
+        let name = format!("{}<{}>", self.enums[template].name, shown.join(", "));
+        self.enums.push(EnumInfo {
+            name,
+            instance_of: Some((template, arguments.clone())),
+            ..EnumInfo::default()
+        });
+        let id = self.enums.len() - 1;
+        let variants = self.enums[template].variants.clone();
+        let filled = variants
+            .into_iter()
+            .map(|variant| self.instantiate(variant, arguments.clone()))
+            .collect();
+        self.enums[id].variants = filled;
+        if self.enums_ready {
+            self.fill_enum(id);
+        }
+        id
+    }
+
+    /// Puts the type arguments of a filled-in generic enum into its
+    /// template's methods.
+    pub fn fill_enum(&mut self, id: EnumId) {
+        let Some((template, arguments)) = self.enums[id].instance_of.clone() else {
+            return;
+        };
+        let bindings: Vec<(String, Type)> = self.enums[template]
+            .type_parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(arguments)
+            .collect();
+        let info = self.enums[template].clone();
+        let methods = info
+            .methods
+            .iter()
+            .map(|method| self.substitute_signature(method, &bindings))
+            .collect();
+        self.enums[id].methods = methods;
+        self.enums[id].static_methods = info.static_methods.clone();
+    }
+
+    /// Marks every enum's methods as known and fills in the generic enums
+    /// asked for so far.
+    pub fn finish_enums(&mut self) {
+        self.enums_ready = true;
+        for id in 0..self.enums.len() {
+            self.fill_enum(id);
+        }
+    }
+
     /// Every type parameter named in `ty`, once each, in order of appearance.
     pub fn parameters_in(&self, ty: &Type, out: &mut Vec<Rc<TypeParameter>>) {
         match ty {
@@ -695,6 +833,13 @@ impl Types {
             Type::Function(signature) => self.parameters_in_signature(signature, out),
             Type::Class(id) => {
                 if let Some((_, arguments)) = self.class_arguments(*id) {
+                    for argument in &arguments {
+                        self.parameters_in(argument, out);
+                    }
+                }
+            }
+            Type::Enum(id) => {
+                if let Some((_, arguments)) = self.enum_arguments(*id) {
                     for argument in &arguments {
                         self.parameters_in(argument, out);
                     }
@@ -746,6 +891,20 @@ impl Types {
                 if let (Some((template, patterns)), Some((actual_template, actuals))) = (
                     self.class_arguments(*pattern_class),
                     self.class_arguments(*actual_class),
+                ) && template == actual_template
+                {
+                    for (pattern, actual) in patterns.iter().zip(&actuals) {
+                        self.bind(pattern, actual, bindings);
+                    }
+                }
+            }
+            (Type::Enum(pattern_enum), Type::Enum(_) | Type::Class(_)) => {
+                let Some(actual_enum) = self.enum_of(actual) else {
+                    return;
+                };
+                if let (Some((template, patterns)), Some((actual_template, actuals))) = (
+                    self.enum_arguments(*pattern_enum),
+                    self.enum_arguments(actual_enum),
                 ) && template == actual_template
                 {
                     for (pattern, actual) in patterns.iter().zip(&actuals) {
@@ -827,6 +986,16 @@ impl Types {
                 }
                 None => ty.clone(),
             },
+            Type::Enum(id) => match self.enum_arguments(*id) {
+                Some((template, arguments)) => {
+                    let arguments = arguments
+                        .iter()
+                        .map(|argument| self.substitute(argument, bindings))
+                        .collect();
+                    Type::Enum(self.instantiate_enum(template, arguments))
+                }
+                None => ty.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -862,10 +1031,15 @@ impl Types {
             },
             // Two variants of one enum make the enum.
             _ if left != right
-                && self.enum_of(left).is_some()
-                && self.enum_of(left) == self.enum_of(right) =>
+                && let (Some(first), Some(second)) = (self.enum_of(left), self.enum_of(right))
+                && self.enum_template(first) == self.enum_template(second)
+                && (self.enum_fits(first, second) || self.enum_fits(second, first)) =>
             {
-                self.enum_of(left).map(Type::Enum)
+                Some(Type::Enum(if self.enum_fits(first, second) {
+                    second
+                } else {
+                    first
+                }))
             }
             _ if self.fits(left, right) => Some(right.clone()),
             _ if self.fits(right, left) => Some(left.clone()),
@@ -966,7 +1140,19 @@ impl Types {
                     info.name.clone()
                 }
             }
-            Type::Enum(id) => self.enums[*id].name.clone(),
+            Type::Enum(id) => {
+                let info = &self.enums[*id];
+                if info.instance_of.is_none() && !info.type_parameters.is_empty() {
+                    let names: Vec<&str> = info
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.as_str())
+                        .collect();
+                    format!("{}<{}>", info.name, names.join(", "))
+                } else {
+                    info.name.clone()
+                }
+            }
             Type::Shape(shape) => match &shape.name {
                 Some(name) => name.clone(),
                 None => self.display_shape(shape),

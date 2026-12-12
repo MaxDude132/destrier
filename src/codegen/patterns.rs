@@ -173,12 +173,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     unreachable!("a shape value")
                 };
                 // Objects in shape values are of their class's default
-                // instance (see dynamic.rs).
+                // instance (see dynamic.rs); a variant of a generic enum, of
+                // the instance for the enum's type arguments.
                 let instance = self
                     .class_names
                     .get(&class.name)
                     .copied()
-                    .and_then(|class| self.default_instance(class));
+                    .and_then(|class| self.shape_value_instance(class, shape));
                 let Some(instance) = instance else {
                     self.builder.build_unconditional_branch(fail)?;
                     self.start_dead_block();

@@ -298,11 +298,20 @@ impl Checker {
                     )
                 }
                 Item::Enum(enumeration) => {
+                    let type_parameters = enumeration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| {
+                            Rc::new(TypeParameter {
+                                name: parameter.name.name.clone(),
+                                bound: None,
+                            })
+                        })
+                        .collect();
                     self.types.enums.push(EnumInfo {
                         name: enumeration.name.name.clone(),
-                        variants: Vec::new(),
-                        methods: Vec::new(),
-                        static_methods: Vec::new(),
+                        type_parameters,
+                        ..EnumInfo::default()
                     });
                     (
                         &enumeration.name,
@@ -393,6 +402,22 @@ impl Checker {
         for index in 0..declarations.len() {
             self.resolve_type_declaration(index, &declarations);
         }
+        // A generic enum's bounds. Its variants and methods declare the same
+        // parameters again, and report any mistake in them.
+        for item in &program.items {
+            if let Item::Enum(enumeration) = item
+                && !enumeration.type_parameters.is_empty()
+                && let Some(Declaration::Enum(id)) =
+                    self.declarations.get(&enumeration.name.name).copied()
+            {
+                let before = self.type_parameters.len();
+                let errors = self.diagnostics.len();
+                self.push_type_parameters(&enumeration.type_parameters, &declarations);
+                self.diagnostics.truncate(errors);
+                self.types.enums[id].type_parameters = self.type_parameters[before..].to_vec();
+                self.type_parameters.truncate(before);
+            }
+        }
 
         let mut class_index = 0;
         let mut function_index = 0;
@@ -413,6 +438,7 @@ impl Checker {
         self.types.finish_templates();
         self.check_exposures(program);
         self.resolve_enum_methods(program);
+        self.types.finish_enums();
     }
 
     /// The methods of an enum are the functions `Enum.method`; those whose
@@ -1005,17 +1031,20 @@ impl Checker {
         let generic = matches!(name.name.as_str(), "List" | "Generator");
         let generic_class = match self.declarations.get(&name.name) {
             Some(Declaration::Class(id)) if !self.types.classes[*id].type_parameters.is_empty() => {
-                Some(*id)
+                Some(Generic::Class(*id))
+            }
+            Some(Declaration::Enum(id)) if !self.types.enums[*id].type_parameters.is_empty() => {
+                Some(Generic::Enum(*id))
             }
             _ => None,
         };
-        if let Some(class) = generic_class
+        if let Some(generic) = generic_class
             && !self
                 .type_parameters
                 .iter()
                 .any(|parameter| parameter.name == name.name)
         {
-            return self.generic_class_type(class, name, arguments, span, declarations);
+            return self.generic_class_type(generic, name, arguments, span, declarations);
         }
         let expected_arguments = usize::from(generic);
         if arguments.len() != expected_arguments {
@@ -1176,13 +1205,16 @@ impl Checker {
     /// `Box<Int>`: a generic class with its type arguments.
     fn generic_class_type(
         &mut self,
-        class: ClassId,
+        generic: Generic,
         name: &Identifier,
         arguments: &[TypeExpression],
         span: Span,
         declarations: &[&TypeDeclaration],
     ) -> Type {
-        let parameters = self.types.classes[class].type_parameters.clone();
+        let parameters = match generic {
+            Generic::Class(class) => self.types.classes[class].type_parameters.clone(),
+            Generic::Enum(enumeration) => self.types.enums[enumeration].type_parameters.clone(),
+        };
         if arguments.len() != parameters.len() {
             let names: Vec<&str> = parameters.iter().map(|p| p.name.as_str()).collect();
             let count = parameters.len();
@@ -1213,7 +1245,12 @@ impl Checker {
         // Bounds are known once the class is resolved; a use before that
         // (in an earlier class) is checked at its constructor calls.
         self.check_bounds(&parameters, &bindings, span);
-        Type::Class(self.types.instantiate(class, resolved))
+        match generic {
+            Generic::Class(class) => Type::Class(self.types.instantiate(class, resolved)),
+            Generic::Enum(enumeration) => {
+                Type::Enum(self.types.instantiate_enum(enumeration, resolved))
+            }
+        }
     }
 
     /// Reports each type argument that does not fit its parameter's bound.
@@ -2932,6 +2969,14 @@ impl Checker {
             let mut declared = Vec::new();
             self.types.parameters_in_signature(signature, &mut declared);
             self.check_bounds(&declared, &bindings, span);
+            // Type parameters of the code being checked stand for
+            // themselves: a method of `Tree<T>` called inside `Tree` gives
+            // back a `T`.
+            for parameter in &self.type_parameters {
+                if !bindings.iter().any(|(name, _)| *name == parameter.name) {
+                    bindings.push((parameter.name.clone(), Type::Parameter(parameter.clone())));
+                }
+            }
             self.types.substitute_signature(signature, &bindings)
         } else {
             signature.clone()
@@ -3421,7 +3466,8 @@ impl Checker {
             } else if let Type::Enum(id) = success {
                 for (position, variant) in self.types.enums[id].variants.iter().enumerate() {
                     if position >= 128 || covered.variants & (1u128 << position) == 0 {
-                        missing.push(format!("`{}`", self.types.classes[*variant].name));
+                        let template = self.types.template(*variant);
+                        missing.push(format!("`{}`", self.types.classes[template].name));
                     }
                 }
             } else {
@@ -3568,6 +3614,13 @@ impl Checker {
         // `Box { value }` on a `Box<Int>`: read the filled-in class.
         let id = match success {
             Type::Class(actual) if self.types.template(*actual) == id => *actual,
+            // `Tree.Leaf { value }` on a `Tree<Int>`: its `Tree.Leaf<Int>`.
+            Type::Enum(enumeration) => self.types.enums[*enumeration]
+                .variants
+                .iter()
+                .copied()
+                .find(|&variant| self.types.template(variant) == id)
+                .unwrap_or(id),
             _ => id,
         };
         let class_type = Type::Class(id);
@@ -3740,7 +3793,22 @@ impl Checker {
                     type_index += 1;
                 }
                 Item::Enum(enumeration) => {
-                    writeln!(out, "enum {}", enumeration.name.name).unwrap();
+                    let parameters: Vec<&str> = enumeration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.name.as_str())
+                        .collect();
+                    if parameters.is_empty() {
+                        writeln!(out, "enum {}", enumeration.name.name).unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "enum {}<{}>",
+                            enumeration.name.name,
+                            parameters.join(", ")
+                        )
+                        .unwrap();
+                    }
                 }
                 Item::Class(class) => {
                     let info = &self.types.classes[class_index];
@@ -3823,6 +3891,13 @@ impl Checker {
         }
         out
     }
+}
+
+/// A generic class or enum named in a type.
+#[derive(Clone, Copy)]
+enum Generic {
+    Class(ClassId),
+    Enum(EnumId),
 }
 
 enum Member {
