@@ -1,9 +1,9 @@
 error: expected `,` or `)` in the argument list, found `}`
- --> errors/unclosed_call.max:3:1
+ --> errors/unclosed_call.mur:3:1
   |
 3 | }
   | ^ expected `,` or `)` in the argument list
 2 |     print(add(1, 2)
   |          ^ opened here
 
-1 error found in errors/unclosed_call.max
+1 error found in errors/unclosed_call.mur

@@ -3,7 +3,7 @@
 //! When the dependency graph of a block says that some of its work can
 //! overlap, each statement becomes a *node*: a function of its own that reads
 //! the bindings it needs from the block's *frame* and stores the binding it
-//! makes there. The block itself becomes a call to `maxlang_run_block` with a
+//! makes there. The block itself becomes a call to `murmur_run_block` with a
 //! constant table of the nodes and of the graph's edges; the runtime starts
 //! each node once every node it waits for has finished, and returns once all
 //! of them are done. The bindings then move from the frame into the scope of
@@ -617,7 +617,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
 
         let winner = self
-            .call_runtime_value("maxlang_run_block", &[info.into(), frame.into()])?
+            .call_runtime_value("murmur_run_block", &[info.into(), frame.into()])?
             .into_int_value();
 
         // The bindings move into the block's scope.
@@ -863,7 +863,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let first = load(self, first)?;
             let second = load(self, second)?;
             let result = self
-                .call_runtime_value("maxlang_same_file", &[first, second])?
+                .call_runtime_value("murmur_same_file", &[first, second])?
                 .into_int_value();
             same = self.builder.build_or(same, result, "")?;
         }
@@ -882,7 +882,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
         self.call_runtime(
-            "maxlang_release_edges",
+            "murmur_release_edges",
             &[
                 block.into(),
                 i32_type.const_int(index as u64, false).into(),
@@ -963,7 +963,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
         self.call_runtime(
-            "maxlang_release_edges",
+            "murmur_release_edges",
             &[
                 block.into(),
                 i32_type.const_int(index as u64, false).into(),

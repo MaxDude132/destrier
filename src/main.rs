@@ -1,13 +1,13 @@
-//! The `maxlang` command line tool.
+//! The `mur` command line tool.
 
-use maxlang::diagnostic::render_all;
-use maxlang::driver::{self, BuildError};
-use maxlang::source::SourceFile;
-use maxlang::{checker, graph, lexer, parser, tree};
+use murmur::diagnostic::render_all;
+use murmur::driver::{self, BuildError};
+use murmur::source::SourceFile;
+use murmur::{checker, graph, lexer, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Usage: maxlang <command> <file.max>
+Usage: mur <command> <file.mur>
 
 Commands:
   check    Check the file's types and print what was inferred

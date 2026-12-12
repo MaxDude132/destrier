@@ -1,10 +1,10 @@
-# MaxLang
+# Murmur
 
-MaxLang is a compiled language where code reads sequentially but runs in parallel. Every pure computation starts as soon as its inputs exist, and effects on the same target (the console, one file) happen in source order. Types are structural and checked at compile time, nothing can be mutated, absence is written `T?`, and failure is written `T ! E`. There is no null and there are no exceptions.
+Murmur is a compiled language where code reads sequentially but runs in parallel. Every pure computation starts as soon as its inputs exist, and effects on the same target (the console, one file) happen in source order. Types are structural and checked at compile time, nothing can be mutated, absence is written `T?`, and failure is written `T ! E`. There is no null and there are no exceptions.
 
-The language is defined by the MaxLang V1 spec. This repository holds the compiler, written in Rust, which will generate native code through LLVM.
+The language is defined by the Murmur V1 spec. This repository holds the compiler, written in Rust, which will generate native code through LLVM.
 
-```maxlang
+```murmur
 fun parse_age(text: String) -> Int ! String {
     text.to_int() ?? fail "not a number: {text}"
 }
@@ -27,7 +27,7 @@ print("fibonacci sum: {a + b}")
 | 4 | Effect inference and the dependency graph | Done |
 | 5 | Thread pool runtime running the graph in parallel | Done |
 
-The compiler reads a `.max` file, checks it, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`maxlang graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+The compiler reads a `.mur` file, checks it, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`mur graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Getting started
 
@@ -38,23 +38,23 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 ```
 
-Write `hello.max`:
+Write `hello.mur`:
 
-```maxlang
+```murmur
 print("Hello, world")
 ```
 
 and run it:
 
 ```sh
-maxlang run hello.max      # compiles to a temporary program and runs it
-maxlang build hello.max    # or write a native program named `hello`
+mur run hello.mur      # compiles to a temporary program and runs it
+mur build hello.mur    # or write a native program named `hello`
 ./hello
 ```
 
 A file is a script: its top-level statements are the program, and there is no `main`. Functions and classes can be declared anywhere in it. A slightly bigger program, which is the spec's first script with a few extras:
 
-```maxlang
+```murmur
 // Types are shapes: anything with a `name` field fits `Named`.
 type Named = {
     name: String
@@ -113,10 +113,10 @@ Things to know while writing a first script:
 - Nothing is ever changed in place: `name = value` makes a new binding, and a name cannot be bound twice in the same scope. Build new values instead (`older = max.with(age = 31)`), and loop with `for`, `fold` or recursion.
 - There is no `async` or `await`. Each statement starts as soon as the bindings it reads exist; `print`s, and reads and writes of the same file, still happen in the order they are written, so the output is the same as if everything ran in order.
 - A failure passed up at the top level (`parse_age("x")?`) prints `error: not a number: x` and exits with code 1. A panic (`panic("...")`, an index out of bounds, an `Int` overflow) prints `panic: ...` and exits with code 101.
-- `maxlang check file.max` shows the type the compiler inferred for every binding, and `maxlang graph file.max` shows what each statement waits for.
-- `MAXLANG_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MAXLANG_STATS=1` prints how much ran in parallel when the program ends.
+- `mur check file.mur` shows the type the compiler inferred for every binding, and `mur graph file.mur` shows what each statement waits for.
+- `MURMUR_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MURMUR_STATS=1` prints how much ran in parallel when the program ends.
 
-The full language is described in the MaxLang V1 spec; the examples under [tests/cases/run](tests/cases/run) are small programs with their expected output.
+The full language is described in the Murmur V1 spec; the examples under [tests/cases/run](tests/cases/run) are small programs with their expected output.
 
 ## Building
 
@@ -130,31 +130,31 @@ You need:
 cargo build --release
 ```
 
-The binary is `target/release/maxlang`.
+The binary is `target/release/mur`.
 
 ## Using the compiler
 
 ```sh
-maxlang check program.max    # check types and print the inferred types
-maxlang graph program.max    # print each function's effects and dependency graph
-maxlang parse program.max    # print the syntax tree
-maxlang tokens program.max   # print the tokens
-maxlang run program.max      # compile and run
-maxlang build program.max    # compile to a native program named `program`
-maxlang llvm program.max     # print the generated LLVM IR
+mur check program.mur    # check types and print the inferred types
+mur graph program.mur    # print each function's effects and dependency graph
+mur parse program.mur    # print the syntax tree
+mur tokens program.mur   # print the tokens
+mur run program.mur      # compile and run
+mur build program.mur    # compile to a native program named `program`
+mur llvm program.mur     # print the generated LLVM IR
 ```
 
 During development, run it through Cargo:
 
 ```sh
-cargo run -- parse tests/cases/parse/first_script.max
+cargo run -- parse tests/cases/parse/first_script.mur
 ```
 
 Errors point at the exact place in the source and suggest a fix where one is clear:
 
 ```text
 error: parameter `a` needs a type
- --> errors/missing_parameter_type.max:1:9
+ --> errors/missing_parameter_type.mur:1:9
   |
 1 | fun add(a, b: Int) -> Int {
   |         ^ missing type
@@ -165,7 +165,7 @@ Type errors explain what is missing:
 
 ```text
 error: expected `Named`, found `Int`
- --> check/errors/missing_field.max:9:10
+ --> check/errors/missing_field.mur:9:10
   |
 9 | describe(42)
   |          ^^ argument `thing`
@@ -180,28 +180,28 @@ The parser and the type checker both keep going after an error, so one run repor
 cargo test
 ```
 
-This runs the unit tests and the case tests. Each case is a `.max` file under `tests/cases`, with one or more expectation files next to it:
+This runs the unit tests and the case tests. Each case is a `.mur` file under `tests/cases`, with one or more expectation files next to it:
 
 | File | Meaning |
 | --- | --- |
-| `name.tree` | The file parses, and `maxlang parse` prints exactly this tree |
-| `name.types` | The file type checks, and `maxlang check` prints exactly this summary |
-| `name.graph` | `maxlang graph` prints exactly these effects and dependency graphs (cases under `tests/cases/graph`) |
-| `name.errors` | The file fails, and these are exactly the errors printed (cases under `tests/cases/check` run `maxlang check`, the others `maxlang parse`) |
-| `name.output` | `maxlang run` prints exactly this (cases under `tests/cases/run`) |
+| `name.tree` | The file parses, and `mur parse` prints exactly this tree |
+| `name.types` | The file type checks, and `mur check` prints exactly this summary |
+| `name.graph` | `mur graph` prints exactly these effects and dependency graphs (cases under `tests/cases/graph`) |
+| `name.errors` | The file fails, and these are exactly the errors printed (cases under `tests/cases/check` run `mur check`, the others `mur parse`) |
+| `name.output` | `mur run` prints exactly this (cases under `tests/cases/run`) |
 
-Cases under `tests/cases/run` are programs: they are compiled and run with `MAXLANG_CHECK_LEAKS` set, so a value that is never freed fails the case. A `.errors` file next to one is what the program must print on standard error, and it must then exit with a failure.
+Cases under `tests/cases/run` are programs: they are compiled and run with `MURMUR_CHECK_LEAKS` set, so a value that is never freed fails the case. A `.errors` file next to one is what the program must print on standard error, and it must then exit with a failure.
 
-To add a case, write the `.max` file, then record the compiler's current output and review it:
+To add a case, write the `.mur` file, then record the compiler's current output and review it:
 
 ```sh
-MAXLANG_BLESS=1 cargo test --test cases   # writes .tree, .types, .graph, .errors or .output files
+MURMUR_BLESS=1 cargo test --test cases   # writes .tree, .types, .graph, .errors or .output files
 git diff tests/cases                       # check they are right
 ```
 
 To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
-`tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MAXLANG_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MAXLANG_STATS` to check that independent calls, and effects on different targets, really run at the same time.
+`tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MURMUR_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MURMUR_STATS` to check that independent calls, and effects on different targets, really run at the same time.
 
 `tests/graph_properties.rs` checks the dependency graph of every case that type checks against the ordering rule: it gives every target known only at run time random values, picks a branch for every `if`, `match` and presence block, drops the edges the runtime would drop, and checks that any two effects on the same target are still ordered.
 
@@ -211,7 +211,7 @@ Each function is compiled once per combination of concrete classes passed to it,
 
 ### On the thread pool
 
-The runtime starts one thread per core (or `MAXLANG_THREADS`). In a block where a statement doing real work (a call to a function of the program or to a function value, a loop, a file operation) does not depend on every other statement, each statement of the block becomes a task: a function of its own that reads the bindings it needs from the block's frame, on the stack of the function running the block, and stores the binding it makes there. A statement is queued once every statement it waits for in the graph has finished, so a thread never waits in the middle of one; a thread waiting for a whole block to finish runs other queued statements meanwhile, and idle threads steal work from each other. The block ends once all its statements are done, and its bindings then belong to the enclosing scope as usual. Other blocks run in order, as before, and so does the value of a function's last statement, so that tail calls stay tail calls.
+The runtime starts one thread per core (or `MURMUR_THREADS`). In a block where a statement doing real work (a call to a function of the program or to a function value, a loop, a file operation) does not depend on every other statement, each statement of the block becomes a task: a function of its own that reads the bindings it needs from the block's frame, on the stack of the function running the block, and stores the binding it makes there. A statement is queued once every statement it waits for in the graph has finished, so a thread never waits in the middle of one; a thread waiting for a whole block to finish runs other queued statements meanwhile, and idle threads steal work from each other. The block ends once all its statements are done, and its bindings then belong to the enclosing scope as usual. Other blocks run in order, as before, and so does the value of a function's last statement, so that tail calls stay tail calls.
 
 - **Ordering.** Effects on the same target follow the graph's edges. A `maybe` edge for a target that only some branches of an `if`, `match` or presence block act on is released as soon as the statement picks a branch that does not act on it. A `maybe` edge between two files whose paths are only known at run time (bindings or parameters) is released as soon as both paths are known and turn out to differ. Other `maybe` edges (functions passed as arguments, paths built inside an expression) are kept: the later statement waits.
 - **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
@@ -224,7 +224,7 @@ The script itself runs on a thread with a 256 MB stack, as do the pool's threads
 
 ## The dependency graph
 
-`maxlang graph` prints, for every function, the targets its effects act on, then one entry per statement: its line, what it acts on, and which earlier statements it waits for and why. For the spec's example:
+`mur graph` prints, for every function, the targets its effects act on, then one entry per statement: its line, what it acts on, and which earlier statements it waits for and why. For the spec's example:
 
 ```text
 fun save_all
@@ -271,6 +271,6 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup |
-| `src/main.rs` | The `maxlang` command line tool |
+| `src/main.rs` | The `mur` command line tool |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
 | `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

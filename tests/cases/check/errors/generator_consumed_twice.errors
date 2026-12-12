@@ -1,5 +1,5 @@
 error: generator `values` is already consumed
- --> check/errors/generator_consumed_twice.max:7:27
+ --> check/errors/generator_consumed_twice.mur:7:27
   |
 7 |     values.fold(0, add) + values.fold(0, add)
   |                           ^^^^^^ used again here
@@ -7,7 +7,7 @@ error: generator `values` is already consumed
   = help: a generator runs only once: call `.to_list()` once and use the list
 
 error: generator `squares` is already consumed
-  --> check/errors/generator_consumed_twice.max:12:9
+  --> check/errors/generator_consumed_twice.mur:12:9
    |
 12 | again = squares.to_list()
    |         ^^^^^^^ used again here
@@ -16,7 +16,7 @@ error: generator `squares` is already consumed
    = help: a generator runs only once: call `.to_list()` once and use the list
 
 error: generator `range` is used inside a loop
-  --> check/errors/generator_consumed_twice.max:15:11
+  --> check/errors/generator_consumed_twice.mur:15:11
    |
 15 |     print(range.fold(row, add))
    |           ^^^^^ would be consumed on every iteration
@@ -25,7 +25,7 @@ error: generator `range` is used inside a loop
    = help: a generator runs only once: call `.to_list()` once and use the list
 
 error: generator `choice` is already consumed
-  --> check/errors/generator_consumed_twice.max:23:9
+  --> check/errors/generator_consumed_twice.mur:23:9
    |
 23 | after = choice.to_list()
    |         ^^^^^^ used again here
@@ -33,4 +33,4 @@ error: generator `choice` is already consumed
    |     ^^^^^^ consumed here
    = help: a generator runs only once: call `.to_list()` once and use the list
 
-4 errors found in check/errors/generator_consumed_twice.max
+4 errors found in check/errors/generator_consumed_twice.mur

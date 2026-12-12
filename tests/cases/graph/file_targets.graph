@@ -37,7 +37,7 @@ fun log_both
       may leave early
 
 top level
-  effects: console, file "/tmp/maxlang-graph.txt", file "b.txt" (read), file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
+  effects: console, file "/tmp/murmur-graph.txt", file "b.txt" (read), file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
   22: save("out/a.txt", "a")?
       effects: console, file "out/a.txt"
       may leave early
@@ -68,9 +68,9 @@ top level
       effects: file "out/a.txt"
       after: 23 (file "out/a.txt"), 29 (maybe file "out/a.txt")
       may leave early
-  31: write_file("/tmp/maxlang-graph.txt", "g")?
-      effects: file "/tmp/maxlang-graph.txt"
-      after: 22 (maybe file "/tmp/maxlang-graph.txt"), 23 (maybe file "/tmp/maxlang-graph.txt"), 24 (maybe file "/tmp/maxlang-graph.txt"), 25 (maybe file "/tmp/maxlang-graph.txt"), 27 (maybe file "/tmp/maxlang-graph.txt"), 29 (maybe file "/tmp/maxlang-graph.txt"), 30 (maybe file "/tmp/maxlang-graph.txt")
+  31: write_file("/tmp/murmur-graph.txt", "g")?
+      effects: file "/tmp/murmur-graph.txt"
+      after: 22 (maybe file "/tmp/murmur-graph.txt"), 23 (maybe file "/tmp/murmur-graph.txt"), 24 (maybe file "/tmp/murmur-graph.txt"), 25 (maybe file "/tmp/murmur-graph.txt"), 27 (maybe file "/tmp/murmur-graph.txt"), 29 (maybe file "/tmp/murmur-graph.txt"), 30 (maybe file "/tmp/murmur-graph.txt")
       may leave early
   32: log_twice("x.log")?
       effects: file "x.log"

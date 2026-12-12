@@ -43,7 +43,7 @@ fn program_error(error: codegen::CodegenError) -> BuildError {
 fn configure_llvm() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let arguments = [c"maxlang".as_ptr(), c"-tailcallopt".as_ptr()];
+        let arguments = [c"mur".as_ptr(), c"-tailcallopt".as_ptr()];
         unsafe {
             llvm_sys::support::LLVMParseCommandLineOptions(
                 arguments.len() as i32,
@@ -94,7 +94,7 @@ fn optimized_module<'ctx>(
     Ok(module)
 }
 
-/// The LLVM IR of a program, before optimization, for `maxlang llvm`.
+/// The LLVM IR of a program, before optimization, for `mur llvm`.
 pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildError> {
     configure_llvm();
     let context = Context::create();
@@ -155,7 +155,7 @@ impl WorkDirectory {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "maxlang-{}-{}",
+            "murmur-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));

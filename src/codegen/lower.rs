@@ -477,7 +477,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Some(previous) => {
                     let joined = self
                         .call_runtime_value(
-                            "maxlang_string_concat",
+                            "murmur_string_concat",
                             &[previous.into(), piece.into()],
                         )?
                         .into_pointer_value();
@@ -501,7 +501,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let info = self.type_info(element)?;
         let length = self.context.i64_type().const_int(length, false);
         Ok(self
-            .call_runtime_value("maxlang_list_new", &[info.into(), length.into()])?
+            .call_runtime_value("murmur_list_new", &[info.into(), length.into()])?
             .into_pointer_value())
     }
 
@@ -556,10 +556,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder
             .build_conditional_branch(inside, fine, outside)?;
         self.builder.position_at_end(outside);
-        self.call_runtime(
-            "maxlang_index_out_of_bounds",
-            &[index.into(), length.into()],
-        )?;
+        self.call_runtime("murmur_index_out_of_bounds", &[index.into(), length.into()])?;
         self.builder.build_unreachable()?;
         self.builder.position_at_end(fine);
         Ok(())
@@ -647,7 +644,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .i64_type()
                     .const_int((operator == BinaryOperator::RangeInclusive) as u64, false);
                 let generator = self.call_runtime_value(
-                    "maxlang_range",
+                    "murmur_range",
                     &[left_value.value, right_value.value, inclusive.into()],
                 )?;
                 Value {
@@ -698,7 +695,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             CType::String => {
-                self.call_runtime_value("maxlang_string_concat", &[left.value, right.value])?
+                self.call_runtime_value("murmur_string_concat", &[left.value, right.value])?
             }
             _ => unreachable!("checked arithmetic operands"),
         };
@@ -730,7 +727,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .build_conditional_branch(condition, failed, fine)?;
         self.builder.position_at_end(failed);
         let text = self.c_string(message)?;
-        self.call_runtime("maxlang_panic_text", &[text.into()])?;
+        self.call_runtime("murmur_panic_text", &[text.into()])?;
         self.builder.build_unreachable()?;
         self.builder.position_at_end(fine);
         Ok(())
@@ -795,7 +792,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "",
             )?,
             CType::String => self
-                .call_runtime_value("maxlang_string_equal", &[left.value, right.value])?
+                .call_runtime_value("murmur_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
             CType::Class(instance) => {
@@ -853,7 +850,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             )?,
             CType::String => {
                 let order = self
-                    .call_runtime_value("maxlang_string_compare", &[left.value, right.value])?
+                    .call_runtime_value("murmur_string_compare", &[left.value, right.value])?
                     .into_int_value();
                 self.builder.build_int_compare(
                     signed,
@@ -1130,7 +1127,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
         match self.state().returns.clone() {
             Returns::Script => {
-                self.call_runtime("maxlang_script_failed", &[value])?;
+                self.call_runtime("murmur_script_failed", &[value])?;
                 self.builder.build_unreachable()?;
             }
             Returns::Node(_) => {
@@ -1597,9 +1594,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 // A loop that may stop early takes items one at a time, so
                 // nothing is computed for items after the one it stops at.
                 let start = if super::pipeline::body_may_leave(body) {
-                    "maxlang_generator_start_in_order"
+                    "murmur_generator_start_in_order"
                 } else {
-                    "maxlang_generator_start"
+                    "murmur_generator_start"
                 };
                 let iterator = self.call_runtime_value(start, &[source.value])?;
                 self.bind(" iterator", iterator, source.ty.clone(), true);
@@ -1610,7 +1607,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.build_unconditional_branch(header)?;
                 self.builder.position_at_end(header);
                 let more = self
-                    .call_runtime_value("maxlang_iterator_next", &[iterator, slot.into()])?
+                    .call_runtime_value("murmur_iterator_next", &[iterator, slot.into()])?
                     .into_int_value();
                 self.builder
                     .build_conditional_branch(more, body_start, exit)?;
@@ -1752,7 +1749,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         let generator = match &source.ty {
-            CType::List(_) => self.call_runtime_value("maxlang_list_generator", &[source.value])?,
+            CType::List(_) => self.call_runtime_value("murmur_list_generator", &[source.value])?,
             _ => {
                 self.retain(source.value, &source.ty)?;
                 source.value
@@ -1774,7 +1771,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.null().into()
         };
         let mapped = self.call_runtime_value(
-            "maxlang_generator_map",
+            "murmur_generator_map",
             &[
                 generator,
                 closure.into(),
@@ -1784,7 +1781,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
         )?;
         self.release(generator, &CType::Generator(Rc::new(element)))?;
-        self.call_runtime("maxlang_release", &[closure.into()])?;
+        self.call_runtime("murmur_release", &[closure.into()])?;
         Ok(Value {
             value: mapped,
             ty: CType::Generator(Rc::new(result_type)),

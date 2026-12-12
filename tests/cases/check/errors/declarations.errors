@@ -1,19 +1,19 @@
 error: type `Loop` refers to itself
- --> check/errors/declarations.max:1:6
+ --> check/errors/declarations.mur:1:6
   |
 1 | type Loop = {
   |      ^^^^ recursive type
   = help: a `type` declaration cannot contain itself; use a class for recursive data, as in `class Node { next: Node? }`
 
 error: an optional cannot be optional again
- --> check/errors/declarations.max:6:14
+ --> check/errors/declarations.mur:6:14
   |
 6 | type Worse = Twice?
   |              ^^^^^^ `Int?` is already optional
   = help: when "absent" needs a reason, use a failure instead: `T ! E`
 
 error: `User` has two members named `name`
-  --> check/errors/declarations.max:10:5
+  --> check/errors/declarations.mur:10:5
    |
 10 |     name: Int
    |     ^^^^ second member
@@ -21,7 +21,7 @@ error: `User` has two members named `name`
    |     ^^^^ first one here
 
 error: `User` is declared twice
-  --> check/errors/declarations.max:13:5
+  --> check/errors/declarations.mur:13:5
    |
 13 | fun User() -> Int {
    |     ^^^^ second declaration
@@ -30,23 +30,23 @@ error: `User` is declared twice
    = help: every function, class and type needs its own name
 
 error: `print` is built in
-  --> check/errors/declarations.max:17:5
+  --> check/errors/declarations.mur:17:5
    |
 17 | fun print(value: String) {
    |     ^^^^^ already defined by the language
    = help: choose another name
 
 error: `&` combines shapes
-  --> check/errors/declarations.max:20:17
+  --> check/errors/declarations.mur:20:17
    |
 20 | type Combined = Int & { name: String }
    |                 ^^^ `Int` is not a shape
    = help: both sides of `&` must be shapes, `type` names or class names
 
 error: unknown type `fun_name`
-  --> check/errors/declarations.max:22:20
+  --> check/errors/declarations.mur:22:20
    |
 22 | fun take(callback: fun_name) {
    |                    ^^^^^^^^ not declared
 
-7 errors found in check/errors/declarations.max
+7 errors found in check/errors/declarations.mur

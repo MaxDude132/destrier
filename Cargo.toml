@@ -1,17 +1,17 @@
 [package]
-name = "maxlang"
+name = "murmur"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Compiler for MaxLang, a language with implicit dataflow concurrency and structural types"
+description = "Compiler for Murmur, a language with implicit dataflow concurrency and structural types"
 publish = false
 
 [lib]
-name = "maxlang"
+name = "murmur"
 path = "src/lib.rs"
 
 [[bin]]
-name = "maxlang"
+name = "mur"
 path = "src/main.rs"
 
 [dependencies]

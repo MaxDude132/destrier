@@ -53,7 +53,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
 
-/// LLVM's `fastcc`, used for every MaxLang function so that tail calls can be
+/// LLVM's `fastcc`, used for every Murmur function so that tail calls can be
 /// guaranteed.
 const FAST_CALL: u32 = 8;
 
@@ -335,12 +335,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- The program -------------------------------------------------------
 
     fn generate_program(&mut self) -> Result<()> {
-        // The script becomes `maxlang_script`, called by `main`.
+        // The script becomes `murmur_script`, called by `main`.
         let unit = self.unit_type();
         let script_type = unit.fn_type(&[], false);
         let script =
             self.module
-                .add_function("maxlang.script", script_type, Some(Linkage::Internal));
+                .add_function("murmur.script", script_type, Some(Linkage::Internal));
         let statements: Vec<&Statement> = self
             .program
             .items
@@ -369,7 +369,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let entry = self.context.append_basic_block(main, "entry");
         self.builder.position_at_end(entry);
         let code = self.call_runtime_value(
-            "maxlang_main",
+            "murmur_main",
             &[script.as_global_value().as_pointer_value().into()],
         )?;
         self.builder.build_return(Some(&code))?;
@@ -863,7 +863,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn retain(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
-        let retain = self.runtime("maxlang_retain");
+        let retain = self.runtime("murmur_retain");
         for pointer in pointers {
             self.builder.build_call(retain, &[pointer.into()], "")?;
         }
@@ -873,7 +873,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn release(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
-        let release = self.runtime("maxlang_release");
+        let release = self.runtime("murmur_release");
         for pointer in pointers {
             self.builder.build_call(release, &[pointer.into()], "")?;
         }
@@ -899,29 +899,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let bool_type = self.context.bool_type();
         let pointer_return = self.pointer_type();
         let function_type = match name {
-            "maxlang_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
-            "maxlang_retain"
-            | "maxlang_release"
-            | "maxlang_print"
-            | "maxlang_panic"
-            | "maxlang_panic_text"
-            | "maxlang_script_failed" => void.fn_type(&[pointer], false),
-            "maxlang_index_out_of_bounds" => void.fn_type(&[i64_type, i64_type], false),
-            "maxlang_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "maxlang_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
-            "maxlang_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
-            "maxlang_string_compare" => self.context.i64_type().fn_type(&[pointer, pointer], false),
-            "maxlang_string_length" => self.context.i64_type().fn_type(&[pointer], false),
-            "maxlang_int_to_string" | "maxlang_bool_to_string" => {
+            "murmur_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
+            "murmur_retain"
+            | "murmur_release"
+            | "murmur_print"
+            | "murmur_panic"
+            | "murmur_panic_text"
+            | "murmur_script_failed" => void.fn_type(&[pointer], false),
+            "murmur_index_out_of_bounds" => void.fn_type(&[i64_type, i64_type], false),
+            "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
+            "murmur_string_compare" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "murmur_string_length" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_int_to_string" | "murmur_bool_to_string" => {
                 pointer_return.fn_type(&[i64_type], false)
             }
-            "maxlang_float_to_string" => pointer_return.fn_type(&[f64_type], false),
-            "maxlang_string_to_int" | "maxlang_string_to_float" => {
+            "murmur_float_to_string" => pointer_return.fn_type(&[f64_type], false),
+            "murmur_string_to_int" | "murmur_string_to_float" => {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
-            "maxlang_read_line" => pointer_return.fn_type(&[], false),
-            "maxlang_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
-            "maxlang_release_edges" => void.fn_type(
+            "murmur_read_line" => pointer_return.fn_type(&[], false),
+            "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
+            "murmur_release_edges" => void.fn_type(
                 &[
                     pointer,
                     self.context.i32_type().into(),
@@ -930,28 +930,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
-            "maxlang_finish" => self.context.i32_type().fn_type(&[], false),
-            "maxlang_main" => self.context.i32_type().fn_type(&[pointer], false),
-            "maxlang_read_file" | "maxlang_write_file" => {
+            "murmur_finish" => self.context.i32_type().fn_type(&[], false),
+            "murmur_main" => self.context.i32_type().fn_type(&[pointer], false),
+            "murmur_read_file" | "murmur_write_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
-            "maxlang_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "maxlang_list_map" | "maxlang_generator_map" => {
+            "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "murmur_list_map" | "murmur_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_list_filter" | "maxlang_generator_filter" => {
+            "murmur_list_filter" | "murmur_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_list_fold" | "maxlang_generator_fold" => {
+            "murmur_list_fold" | "murmur_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_generator_start"
-            | "maxlang_generator_start_in_order"
-            | "maxlang_list_generator"
-            | "maxlang_generator_to_list" => pointer_return.fn_type(&[pointer], false),
-            "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
-            "maxlang_same_file" => bool_type.fn_type(&[pointer, pointer], false),
-            "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
+            "murmur_generator_start"
+            | "murmur_generator_start_in_order"
+            | "murmur_list_generator"
+            | "murmur_generator_to_list" => pointer_return.fn_type(&[pointer], false),
+            "murmur_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
+            "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
+            "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
             "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
             "llvm.sadd.with.overflow.i64"
             | "llvm.ssub.with.overflow.i64"
@@ -964,10 +964,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "maxlang_panic"
-                | "maxlang_panic_text"
-                | "maxlang_script_failed"
-                | "maxlang_index_out_of_bounds"
+            "murmur_panic"
+                | "murmur_panic_text"
+                | "murmur_script_failed"
+                | "murmur_index_out_of_bounds"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(
@@ -1047,7 +1047,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             None => self.null(),
         };
         Ok(self
-            .call_runtime_value("maxlang_allocate", &[size.into(), drop.into()])?
+            .call_runtime_value("murmur_allocate", &[size.into(), drop.into()])?
             .into_pointer_value())
     }
 
@@ -1612,7 +1612,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let scratch_type = self.context.void_type().fn_type(&[], false);
         let scratch =
             self.module
-                .add_function("maxlang.scratch", scratch_type, Some(Linkage::Private));
+                .add_function("murmur.scratch", scratch_type, Some(Linkage::Private));
         let item = self.callable_item(key.callable);
         let parameters = key.parameters.clone();
         let result = self.with_function(scratch, Returns::Inferring(Vec::new()), |this| {

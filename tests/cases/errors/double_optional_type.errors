@@ -1,8 +1,8 @@
 error: an optional type can't be optional again
- --> errors/double_optional_type.max:1:26
+ --> errors/double_optional_type.mur:1:26
   |
 1 | fun find(id: Int) -> User?? {
   |                          ^^ `T??` is not allowed
   = help: when "absent" needs a reason, return a failure instead: `T ! E`
 
-1 error found in errors/double_optional_type.max
+1 error found in errors/double_optional_type.mur

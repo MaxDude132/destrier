@@ -1,4 +1,4 @@
-//! The MaxLang compiler.
+//! The Murmur compiler.
 //!
 //! [`lexer`] turns text into tokens, [`parser`] turns tokens into the syntax
 //! tree defined in [`syntax`], and [`checker`] checks its types, using the

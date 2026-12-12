@@ -1,8 +1,8 @@
 error: `fun` declarations must be at the top level
- --> errors/nested_function.max:2:5
+ --> errors/nested_function.mur:2:5
   |
 2 |     fun inner() -> Int { 1 }
   |     ^^^ not allowed inside a block
-  = help: nested declarations and closures are not part of MaxLang V1
+  = help: nested declarations and closures are not part of Murmur V1
 
-1 error found in errors/nested_function.max
+1 error found in errors/nested_function.mur

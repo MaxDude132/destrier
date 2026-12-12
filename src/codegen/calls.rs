@@ -591,15 +591,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
-            CType::Int => self.call_runtime_value("maxlang_int_to_string", &[value.value])?,
-            CType::Float => self.call_runtime_value("maxlang_float_to_string", &[value.value])?,
+            CType::Int => self.call_runtime_value("murmur_int_to_string", &[value.value])?,
+            CType::Float => self.call_runtime_value("murmur_float_to_string", &[value.value])?,
             CType::Bool => {
                 let wide = self.builder.build_int_z_extend(
                     value.value.into_int_value(),
                     self.context.i64_type(),
                     "",
                 )?;
-                self.call_runtime_value("maxlang_bool_to_string", &[wide.into()])?
+                self.call_runtime_value("murmur_bool_to_string", &[wide.into()])?
             }
             CType::Class(instance) if self.class_of(instance) == self.file_error => {
                 // `FileError.to_string()`: "path: message".
@@ -609,8 +609,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let message = self.load_field(layout, object, 3)?;
                 let separator = self.string_literal(": ");
                 let start =
-                    self.call_runtime_value("maxlang_string_concat", &[path, separator.into()])?;
-                let text = self.call_runtime_value("maxlang_string_concat", &[start, message])?;
+                    self.call_runtime_value("murmur_string_concat", &[path, separator.into()])?;
+                let text = self.call_runtime_value("murmur_string_concat", &[start, message])?;
                 self.release(start, &CType::String)?;
                 self.release(value.value, &value.ty)?;
                 text
@@ -672,13 +672,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "print" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
-                self.call_runtime("maxlang_print", &[text.value])?;
+                self.call_runtime("murmur_print", &[text.value])?;
                 self.release(text.value, &CType::String)?;
                 unit
             }
             "read_line" => {
                 let line = self
-                    .call_runtime_value("maxlang_read_line", &[])?
+                    .call_runtime_value("murmur_read_line", &[])?
                     .into_pointer_value();
                 let present = self.builder.build_is_not_null(line, "")?;
                 let ty = CType::Optional(Rc::new(CType::String));
@@ -691,7 +691,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let path = values[0].clone();
                 let slot = self.entry_alloca(&CType::String)?;
                 let contents = self
-                    .call_runtime_value("maxlang_read_file", &[path.value, slot.into()])?
+                    .call_runtime_value("murmur_read_file", &[path.value, slot.into()])?
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
@@ -700,7 +700,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let path = values[0].clone();
                 let contents = values[1].clone();
                 let message = self
-                    .call_runtime_value("maxlang_write_file", &[path.value, contents.value])?
+                    .call_runtime_value("murmur_write_file", &[path.value, contents.value])?
                     .into_pointer_value();
                 self.release(contents.value, &CType::String)?;
                 let failed = self.builder.build_is_not_null(message, "")?;
@@ -710,7 +710,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => {
                 let message = values.into_iter().next().expect("one argument");
-                self.call_runtime("maxlang_panic", &[message.value])?;
+                self.call_runtime("murmur_panic", &[message.value])?;
                 self.builder.build_unreachable()?;
                 self.start_dead_block();
                 self.never()
@@ -810,7 +810,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Int,
             },
             (CType::String, "length") => Value {
-                value: self.call_runtime_value("maxlang_string_length", &[receiver.value])?,
+                value: self.call_runtime_value("murmur_string_length", &[receiver.value])?,
                 ty: CType::Int,
             },
             (CType::String, "is_empty") => {
@@ -831,9 +831,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             (CType::String, "to_int" | "to_float") => {
                 let (inner, function) = if name == "to_int" {
-                    (CType::Int, "maxlang_string_to_int")
+                    (CType::Int, "murmur_string_to_int")
                 } else {
-                    (CType::Float, "maxlang_string_to_float")
+                    (CType::Float, "murmur_string_to_float")
                 };
                 let slot = self.entry_alloca(&inner)?;
                 let present = self.call_runtime_value(function, &[receiver.value, slot.into()])?;
@@ -928,7 +928,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 value
             }
             (CType::Generator(element), "to_list") => Value {
-                value: self.call_runtime_value("maxlang_generator_to_list", &[receiver.value])?,
+                value: self.call_runtime_value("murmur_generator_to_list", &[receiver.value])?,
                 ty: CType::List(element.clone()),
             },
             (CType::Class(instance), "with") => {
@@ -999,9 +999,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let adapter = self.adapter(&function_type)?;
             let info = self.type_info(&total_type)?;
             let runtime = if lazy {
-                "maxlang_generator_fold"
+                "murmur_generator_fold"
             } else {
-                "maxlang_list_fold"
+                "murmur_list_fold"
             };
             self.call_runtime(
                 runtime,
@@ -1045,9 +1045,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let result = function_type.return_type.clone();
             let info = self.type_info(&result)?;
             let runtime = if lazy {
-                "maxlang_generator_map"
+                "murmur_generator_map"
             } else {
-                "maxlang_list_map"
+                "murmur_list_map"
             };
             let profile = self.purity_profile(function_expression);
             let value = self.call_runtime_value(
@@ -1070,9 +1070,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         } else {
             let runtime = if lazy {
-                "maxlang_generator_filter"
+                "murmur_generator_filter"
             } else {
-                "maxlang_list_filter"
+                "murmur_list_filter"
             };
             let profile = self.purity_profile(function_expression);
             let value = self.call_runtime_value(

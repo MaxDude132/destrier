@@ -81,7 +81,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "maxlang"
+name = "murmur"
 version = "0.1.0"
 dependencies = [
  "inkwell",

@@ -1,6 +1,6 @@
 //! Turns source text into tokens.
 //!
-//! Newlines matter in MaxLang because they end statements, so the lexer emits
+//! Newlines matter in Murmur because they end statements, so the lexer emits
 //! [`TokenKind::Newline`] tokens. Runs of blank lines and comments collapse into
 //! one newline, and newlines inside `(...)` and `[...]` are dropped because a
 //! statement clearly continues while a bracket is open. Continuation after a
@@ -602,7 +602,7 @@ impl<'a> Lexer<'a> {
                         .with_label("not valid here");
                 diagnostic = match character {
                     ';' => diagnostic
-                        .with_help("MaxLang has no semicolons: end a statement with a new line"),
+                        .with_help("Murmur has no semicolons: end a statement with a new line"),
                     '|' => diagnostic.with_help("for \"or\", write `||`"),
                     '\'' => diagnostic.with_help("strings use double quotes: \"text\""),
                     _ => diagnostic,

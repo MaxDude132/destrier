@@ -1,8 +1,8 @@
 error: parameter `a` needs a type
- --> errors/missing_parameter_type.max:1:9
+ --> errors/missing_parameter_type.mur:1:9
   |
 1 | fun add(a, b: Int) -> Int {
   |         ^ missing type
   = help: parameter types are always required: write `a: Type`
 
-1 error found in errors/missing_parameter_type.max
+1 error found in errors/missing_parameter_type.mur

@@ -1,8 +1,8 @@
 error: expected a function name, found `match`
- --> errors/keyword_as_name.max:1:5
+ --> errors/keyword_as_name.mur:1:5
   |
 1 | fun match() -> Int {
   |     ^^^^^ expected a function name
   = help: `match` is a keyword and can't be used as a name
 
-1 error found in errors/keyword_as_name.max
+1 error found in errors/keyword_as_name.mur

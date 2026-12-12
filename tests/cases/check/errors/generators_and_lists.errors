@@ -1,22 +1,22 @@
 error: a generator cannot be indexed
-  --> check/errors/generators_and_lists.max:15:9
+  --> check/errors/generators_and_lists.mur:15:9
    |
 15 | value = squares[0]
    |         ^^^^^^^ this is `Generator<Int>`
    = help: generators are lazy; make a list first with `.to_list()`
 
 error: expected `List<Int>`, found `Generator<Int>`
-  --> check/errors/generators_and_lists.max:16:14
+  --> check/errors/generators_and_lists.mur:16:14
    |
 16 | head = first(cubes)
    |              ^^^^^ argument `numbers`
    = help: a generator is lazy: turn it into a list with `.to_list()`
 
 error: list items must have one type, but this one is `Int` and the ones before are `User`
-  --> check/errors/generators_and_lists.max:17:23
+  --> check/errors/generators_and_lists.mur:17:23
    |
 17 | mixed = [User("Max"), 3]
    |                       ^ different type
    = help: lists in V1 hold values of one type
 
-3 errors found in check/errors/generators_and_lists.max
+3 errors found in check/errors/generators_and_lists.mur

@@ -6,9 +6,9 @@
 //! statements whose effects act on the same concrete target must still be
 //! ordered: the later one must reach the earlier one through the edges left.
 
-use maxlang::checker::check_program;
-use maxlang::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target, Targets};
-use maxlang::parser::parse_program;
+use murmur::checker::check_program;
+use murmur::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target, Targets};
+use murmur::parser::parse_program;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -223,7 +223,7 @@ fn collect(directory: &Path, cases: &mut Vec<PathBuf>) {
         let path = entry.expect("readable entry").path();
         if path.is_dir() {
             collect(&path, cases);
-        } else if path.extension().is_some_and(|extension| extension == "max") {
+        } else if path.extension().is_some_and(|extension| extension == "mur") {
             cases.push(path);
         }
     }
