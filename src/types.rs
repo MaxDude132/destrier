@@ -189,6 +189,18 @@ pub struct Types {
 impl Types {
     /// The fields and methods of a type, including built-in methods. `None`
     /// for types that have no members, such as optionals.
+    /// `Int ! FloatError`, what `Float.to_int()` gives.
+    pub fn float_to_int_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "FloatError")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::Int), Box::new(Type::Class(id))),
+            None => Type::Int,
+        }
+    }
+
     pub fn members(&self, ty: &Type) -> Option<Members> {
         let methods = match ty {
             Type::Int => vec![
@@ -197,7 +209,8 @@ impl Types {
             ],
             Type::Float => vec![
                 method("to_string", Type::String),
-                method("to_int", Type::Int),
+                // Infinity and NaN have no Int: a `FloatError`.
+                method("to_int", self.float_to_int_type()),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
             Type::String => vec![
