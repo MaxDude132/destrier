@@ -1,6 +1,6 @@
 # Spec questions
 
-Points the V1 spec left open or ambiguous, found while writing the compiler. The answers in the sections marked Answered were decided by Maxime and are reflected in the compiler and the spec. The effects section records how the compiler reads the spec where it was not explicit, and the Open section lists what still needs a decision.
+Points the V1 spec left open or ambiguous, found while writing the compiler. The answers in the sections marked Answered were decided by Maxime and are reflected in the compiler and the spec. The effects section records how the compiler reads the spec where it was not explicit.
 
 ## Answered
 
@@ -119,7 +119,7 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 ## Effects and the dependency graph
 
-Build step 4 (effect inference and the dependency graph) needed these. Items 36 to 42 are how the compiler reads the spec; they change no program's output today, because programs still run on one thread in source order. Item 43 is open.
+Build step 4 (effect inference and the dependency graph) needed these. Items 36 to 42 are how the compiler reads the spec; they change no program's output today, because programs still run on one thread in source order. Item 43 was decided by Maxime on 2026-12-12.
 
 36. **Which code a call reaches.** A function's effects are the targets of everything it can run. Calls to named functions and static methods are exact. A method called on `self` is that class's method. A method called on any other value, including a parameter typed by a shape, can be any class's method of that name that fits the value's type, so the call gets the effects of all of them. This is never wrong, but it can order a call that did not need ordering: `label(quiet)` waits for the console if some other class's `describe` prints. Once the parallel runtime works on the per-class copies of the code (item 28), each copy can know its exact class.
 
@@ -135,6 +135,4 @@ Build step 4 (effect inference and the dependency graph) needed these. Items 36 
 
 42. **Branches.** An `if`, `match` or presence block is one statement for the graph of its block: its effects are those of every branch, since which branch runs is only known at run time. Inside each branch the same rules apply again.
 
-## Open
-
-43. **Early exit and earlier effects.** The spec says that when a function leaves early (`?`, `return`, `fail`, `panic`), effects that have not started are cancelled. With the thread pool, a `print` written before a failing line may not have started yet when the failure happens, so whether it appears would depend on timing, which breaks "deterministic per target". The suggested reading is that an exit cancels only the effects after it in source order, and the function finishes the effects before it, `panic` included. This only matters once the thread pool runs the graph (build step 5).
+43. **Early exit and earlier effects (decided).** When a function leaves early (`?`, `return`, `fail`, `panic`), only the effects written after the exit in source order are cancelled if they have not started. Effects written before it always run, `panic` included, so a `print` before a failing line always appears and output never depends on timing. This matters once the thread pool runs the graph (build step 5).
