@@ -25,7 +25,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 /// What the checker learned about a program: the resolved declarations and
-/// the inferred type of every binding, printed by `maxlang check`.
+/// the inferred type of every binding, printed by `mur check`.
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the

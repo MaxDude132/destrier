@@ -187,7 +187,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
         // The mapped source: computed ahead, on the pool.
         let generator = match &source.ty {
-            CType::List(_) => self.call_runtime_value("maxlang_list_generator", &[source.value])?,
+            CType::List(_) => self.call_runtime_value("murmur_list_generator", &[source.value])?,
             _ => {
                 self.retain(source.value, &source.ty)?;
                 source.value
@@ -209,7 +209,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let info = self.type_info(&packed_type)?;
         let profile = self.new_profile();
         let mapped = self.call_runtime_value(
-            "maxlang_generator_map",
+            "murmur_generator_map",
             &[
                 generator,
                 closure.into(),
@@ -219,13 +219,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
         )?;
         self.release(generator, &CType::Generator(Rc::new(element)))?;
-        self.call_runtime("maxlang_release", &[closure.into()])?;
+        self.call_runtime("murmur_release", &[closure.into()])?;
 
         // The loop itself: the rest of the body, item after item.
         self.push_scope();
         let mapped_type = CType::Generator(Rc::new(packed_type.clone()));
         self.bind(" pipeline", mapped, mapped_type.clone(), true);
-        let iterator = self.call_runtime_value("maxlang_generator_start", &[mapped])?;
+        let iterator = self.call_runtime_value("murmur_generator_start", &[mapped])?;
         self.bind(" iterator", iterator, mapped_type, true);
         let slot = self.entry_alloca(&packed_type)?;
         let header = self.append_block("for.header");
@@ -234,7 +234,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.build_unconditional_branch(header)?;
         self.builder.position_at_end(header);
         let more = self
-            .call_runtime_value("maxlang_iterator_next", &[iterator, slot.into()])?
+            .call_runtime_value("murmur_iterator_next", &[iterator, slot.into()])?
             .into_int_value();
         self.builder
             .build_conditional_branch(more, body_start, exit)?;

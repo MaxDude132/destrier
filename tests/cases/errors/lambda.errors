@@ -1,8 +1,8 @@
-error: lambdas are not part of MaxLang V1
- --> errors/lambda.max:1:23
+error: lambdas are not part of Murmur V1
+ --> errors/lambda.mur:1:23
   |
 1 | doubled = numbers.map(fun(n: Int) -> Int { n * 2 })
   |                       ^^^ `fun` can't be used inside an expression
   = help: declare a named function at the top level and pass it by name, as in `numbers.map(square)`
 
-1 error found in errors/lambda.max
+1 error found in errors/lambda.mur

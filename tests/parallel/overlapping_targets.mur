@@ -6,6 +6,6 @@ fun fibonacci(n: Int) -> Int {
 }
 
 print("console {fibonacci(32)}")
-write_file("maxlang-overlap.txt", "file {fibonacci(32)}")?
-contents = read_file("maxlang-overlap.txt")?
+write_file("murmur-overlap.txt", "file {fibonacci(32)}")?
+contents = read_file("murmur-overlap.txt")?
 print(contents)

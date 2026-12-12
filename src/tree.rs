@@ -1,4 +1,4 @@
-//! Prints a syntax tree as indented text, for `maxlang parse` and for tests.
+//! Prints a syntax tree as indented text, for `mur parse` and for tests.
 //!
 //! Each node is one line; its children are indented two spaces below it.
 //! Types and patterns are printed inline, in source form.

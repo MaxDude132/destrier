@@ -1995,7 +1995,7 @@ fn carries_effects(ty: &Type) -> bool {
     }
 }
 
-/// Values that can have methods written in MaxLang.
+/// Values that can have methods written in Murmur.
 fn is_object(ty: &Type) -> bool {
     match ty {
         Type::Class(_) | Type::Shape(_) | Type::Error => true,
@@ -2173,7 +2173,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
 
 // ----- Printing --------------------------------------------------------------
 
-/// The graph as text, printed by `maxlang graph`.
+/// The graph as text, printed by `mur graph`.
 pub fn print(graph: &ProgramGraph, source: &SourceFile) -> String {
     let mut out = String::new();
     for (index, function) in graph.functions.iter().enumerate() {

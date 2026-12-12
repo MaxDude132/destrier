@@ -1,8 +1,8 @@
 error: unclosed block
- --> errors/unclosed_block.max:1:12
+ --> errors/unclosed_block.mur:1:12
   |
 1 | fun main() {
   |            ^ this `{` is never closed
   = help: add a `}` to close it
 
-1 error found in errors/unclosed_block.max
+1 error found in errors/unclosed_block.mur

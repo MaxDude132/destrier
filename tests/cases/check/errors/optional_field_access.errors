@@ -1,9 +1,9 @@
 error: `.name` on a value that may be absent
-  --> check/errors/optional_field_access.max:10:12
+  --> check/errors/optional_field_access.mur:10:12
    |
 10 | print(user.name)
    |            ^^^^ the value is `User?`
    |       ^^^^ may be `none`
    = help: check presence first: `value? { value.field }`, `value ? value.field : fallback`, or use `value?`
 
-1 error found in check/errors/optional_field_access.max
+1 error found in check/errors/optional_field_access.mur

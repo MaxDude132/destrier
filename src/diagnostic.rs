@@ -3,7 +3,7 @@
 use crate::source::{SourceFile, Span};
 use std::fmt::Write;
 
-/// An error found in a MaxLang program.
+/// An error found in a Murmur program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     /// One-line summary, shown after `error:`.
@@ -48,7 +48,7 @@ impl Diagnostic {
     ///
     /// ```text
     /// error: expected `)` to close the argument list
-    ///  --> example.max:3:12
+    ///  --> example.mur:3:12
     ///   |
     /// 3 |     add(1, 2
     ///   |             ^ expected `)`

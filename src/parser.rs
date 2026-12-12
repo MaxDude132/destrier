@@ -345,7 +345,7 @@ impl Parser {
         let name = self.identifier("a class name")?;
         if self.at(&TokenKind::LeftParenthesis) || self.at(&TokenKind::Colon) {
             return Err(self.expected("`{` to start the class body").with_help(
-                "MaxLang has no inheritance: reuse behavior by storing another object in a field",
+                "Murmur has no inheritance: reuse behavior by storing another object in a field",
             ));
         }
         let open = self
@@ -652,7 +652,7 @@ impl Parser {
                 self.peek().span,
             )
             .with_label("not allowed inside a block")
-            .with_help("nested declarations and closures are not part of MaxLang V1"));
+            .with_help("nested declarations and closures are not part of Murmur V1"));
         }
         let expression = self.expression()?;
         if self.at(&TokenKind::Equal) {
@@ -1029,7 +1029,7 @@ impl Parser {
                     let inner = self.with_no_block(false, |parser| parser.expression())?;
                     if self.at(&TokenKind::Comma) {
                         return Err(Diagnostic::error(
-                            "tuples are not part of MaxLang",
+                            "tuples are not part of Murmur",
                             self.peek().span,
                         )
                         .with_label("unexpected `,`")
@@ -1091,7 +1091,7 @@ impl Parser {
                 ExpressionKind::Fail(Box::new(self.expression()?))
             }
             TokenKind::Fun => {
-                return Err(Diagnostic::error("lambdas are not part of MaxLang V1", token.span)
+                return Err(Diagnostic::error("lambdas are not part of Murmur V1", token.span)
                     .with_label("`fun` can't be used inside an expression")
                     .with_help("declare a named function at the top level and pass it by name, as in `numbers.map(square)`"));
             }

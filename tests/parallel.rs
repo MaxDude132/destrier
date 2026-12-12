@@ -3,10 +3,10 @@
 //! - Every program under `tests/cases/run` is compiled once and run many
 //!   times with 1, 2, 4 and 8 threads. Each run must print exactly the
 //!   expected output and errors, exit the same way, and free every value
-//!   (`MAXLANG_CHECK_LEAKS`). Set `MAXLANG_STRESS_RUNS` to change how many
+//!   (`MURMUR_CHECK_LEAKS`). Set `MURMUR_STRESS_RUNS` to change how many
 //!   times each program runs per thread count (default 25).
 //! - The programs under `tests/parallel` check that work really overlaps,
-//!   using the statistics the runtime prints when `MAXLANG_STATS` is set:
+//!   using the statistics the runtime prints when `MURMUR_STATS` is set:
 //!   "peak busy threads" counts threads running statements at the same time.
 
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ impl Work {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "maxlang-parallel-{name}-{}-{}",
+            "murmur-parallel-{name}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -42,12 +42,12 @@ impl Drop for Work {
 
 /// Compiles a program into `work`, returning the executable.
 fn build(source: &Path, work: &Work) -> PathBuf {
-    let output = Command::new(env!("CARGO_BIN_EXE_maxlang"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mur"))
         .arg("build")
         .arg(source)
         .current_dir(&work.0)
         .output()
-        .expect("the maxlang binary runs");
+        .expect("the mur binary runs");
     assert!(
         output.status.success(),
         "{} does not compile:\n{}",
@@ -67,11 +67,11 @@ fn run(executable: &Path, work: &Work, threads: usize, stats: bool) -> Run {
     let mut command = Command::new(executable);
     command
         .current_dir(&work.0)
-        .env("MAXLANG_CHECK_LEAKS", "1")
-        .env("MAXLANG_THREADS", threads.to_string())
+        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("MURMUR_THREADS", threads.to_string())
         .stdin(Stdio::null());
     if stats {
-        command.env("MAXLANG_STATS", "1");
+        command.env("MURMUR_STATS", "1");
     }
     let output = command.output().expect("the program runs");
     Run {
@@ -95,7 +95,7 @@ fn statistic(stderr: &str, name: &str) -> i64 {
 
 #[test]
 fn programs_give_the_same_output_with_any_number_of_threads() {
-    let runs: usize = std::env::var("MAXLANG_STRESS_RUNS")
+    let runs: usize = std::env::var("MURMUR_STRESS_RUNS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(25);
@@ -103,7 +103,7 @@ fn programs_give_the_same_output_with_any_number_of_threads() {
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&directory)
         .expect("tests/cases/run")
         .map(|entry| entry.expect("entry").path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "max"))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "mur"))
         .collect();
     cases.sort();
     let work = Work::new("stress");
@@ -140,7 +140,7 @@ fn programs_give_the_same_output_with_any_number_of_threads() {
 
 fn overlap_program(name: &str) -> (Work, PathBuf) {
     let work = Work::new(name);
-    let executable = build(&root().join("parallel").join(format!("{name}.max")), &work);
+    let executable = build(&root().join("parallel").join(format!("{name}.mur")), &work);
     (work, executable)
 }
 
@@ -173,7 +173,7 @@ fn independent_slow_calls_overlap() {
 fn the_first_script_computes_both_fibonacci_numbers_at_once() {
     let work = Work::new("first-script");
     let executable = build(
-        &root().join("cases").join("run").join("first_script.max"),
+        &root().join("cases").join("run").join("first_script.mur"),
         &work,
     );
     let mut overlapped = false;

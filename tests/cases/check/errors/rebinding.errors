@@ -1,5 +1,5 @@
 error: `sum` is already bound
- --> check/errors/rebinding.max:3:5
+ --> check/errors/rebinding.mur:3:5
   |
 3 |     sum = sum + 1
   |     ^^^ bound again here
@@ -8,7 +8,7 @@ error: `sum` is already bound
   = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
 
 error: `n` is already bound
- --> check/errors/rebinding.max:4:9
+ --> check/errors/rebinding.mur:4:9
   |
 4 |     for n in 1..3 { n }
   |         ^ bound again here
@@ -16,4 +16,4 @@ error: `n` is already bound
   |           ^ first bound here
   = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
 
-2 errors found in check/errors/rebinding.max
+2 errors found in check/errors/rebinding.mur

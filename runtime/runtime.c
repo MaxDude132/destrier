@@ -1,4 +1,4 @@
-// The MaxLang runtime, linked into every compiled program.
+// The Murmur runtime, linked into every compiled program.
 //
 // Generated code and this file share the memory layouts described below; the
 // code generator (src/codegen) mirrors them, so a change here needs the same
@@ -53,13 +53,13 @@ static void *allocate_bytes(size_t size) {
 }
 
 // Objects allocated and not yet freed, checked at the end of the program
-// when the environment variable MAXLANG_CHECK_LEAKS is set.
+// when the environment variable MURMUR_CHECK_LEAKS is set.
 static _Atomic int64_t live_objects;
-// The most objects alive at once, tracked only with MAXLANG_STATS.
+// The most objects alive at once, tracked only with MURMUR_STATS.
 static bool track_peak;
 static _Atomic int64_t peak_objects;
 
-void *maxlang_allocate(int64_t size, void (*drop)(Object *)) {
+void *murmur_allocate(int64_t size, void (*drop)(Object *)) {
     Object *object = allocate_bytes((size_t)size);
     int64_t live = atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed) + 1;
     if (track_peak) {
@@ -74,7 +74,7 @@ void *maxlang_allocate(int64_t size, void (*drop)(Object *)) {
     return object;
 }
 
-void maxlang_retain(void *value) {
+void murmur_retain(void *value) {
     Object *object = value;
     if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
         return;
@@ -89,7 +89,7 @@ static _Thread_local size_t pending_count;
 static _Thread_local size_t pending_capacity;
 static _Thread_local bool draining;
 
-void maxlang_release(void *value) {
+void murmur_release(void *value) {
     Object *object = value;
     if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
         return;
@@ -123,11 +123,11 @@ void maxlang_release(void *value) {
 static void print_statistics(void);
 
 // Called when the script reaches its end. Returns the exit code.
-int32_t maxlang_finish(void) {
+int32_t murmur_finish(void) {
     fflush(stdout);
     print_statistics();
     int64_t live = atomic_load(&live_objects);
-    if (getenv("MAXLANG_CHECK_LEAKS") != NULL && live != 0) {
+    if (getenv("MURMUR_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
@@ -175,23 +175,23 @@ static _Noreturn void raise_panic(char *message) {
     exit(101);
 }
 
-_Noreturn void maxlang_panic_text(const char *message) {
+_Noreturn void murmur_panic_text(const char *message) {
     raise_panic(copy_text(message));
 }
 
-_Noreturn void maxlang_panic(String *message) {
-    maxlang_panic_text(message->bytes);
+_Noreturn void murmur_panic(String *message) {
+    murmur_panic_text(message->bytes);
 }
 
-_Noreturn void maxlang_index_out_of_bounds(int64_t index, int64_t length) {
+_Noreturn void murmur_index_out_of_bounds(int64_t index, int64_t length) {
     char message[128];
     snprintf(message, sizeof message, "index %" PRId64 " is out of bounds for a list of length %" PRId64,
              index, length);
-    maxlang_panic_text(message);
+    murmur_panic_text(message);
 }
 
 // A failure passed up at the top level of the script: print it and stop.
-_Noreturn void maxlang_script_failed(String *message) {
+_Noreturn void murmur_script_failed(String *message) {
     fflush(stdout);
     fprintf(stderr, "error: %s\n", message->bytes);
     print_statistics();
@@ -200,8 +200,8 @@ _Noreturn void maxlang_script_failed(String *message) {
 
 // ----- Strings ---------------------------------------------------------------
 
-String *maxlang_string_new(const char *bytes, int64_t length) {
-    String *string = maxlang_allocate((int64_t)sizeof(String) + length + 1, NULL);
+String *murmur_string_new(const char *bytes, int64_t length) {
+    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
     string->length = length;
     memcpy(string->bytes, bytes, (size_t)length);
     string->bytes[length] = '\0';
@@ -209,12 +209,12 @@ String *maxlang_string_new(const char *bytes, int64_t length) {
 }
 
 static String *string_from_c(const char *text) {
-    return maxlang_string_new(text, (int64_t)strlen(text));
+    return murmur_string_new(text, (int64_t)strlen(text));
 }
 
-String *maxlang_string_concat(String *left, String *right) {
+String *murmur_string_concat(String *left, String *right) {
     int64_t length = left->length + right->length;
-    String *string = maxlang_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
     string->length = length;
     memcpy(string->bytes, left->bytes, (size_t)left->length);
     memcpy(string->bytes + left->length, right->bytes, (size_t)right->length);
@@ -222,13 +222,13 @@ String *maxlang_string_concat(String *left, String *right) {
     return string;
 }
 
-bool maxlang_string_equal(String *left, String *right) {
+bool murmur_string_equal(String *left, String *right) {
     return left->length == right->length &&
            memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
 }
 
 // Byte order, which for UTF-8 is the order of code points.
-int64_t maxlang_string_compare(String *left, String *right) {
+int64_t murmur_string_compare(String *left, String *right) {
     int64_t shorter = left->length < right->length ? left->length : right->length;
     int result = memcmp(left->bytes, right->bytes, (size_t)shorter);
     if (result != 0) {
@@ -238,7 +238,7 @@ int64_t maxlang_string_compare(String *left, String *right) {
 }
 
 // The number of characters (Unicode code points), not bytes.
-int64_t maxlang_string_length(String *string) {
+int64_t murmur_string_length(String *string) {
     int64_t count = 0;
     for (int64_t index = 0; index < string->length; index++) {
         if (((unsigned char)string->bytes[index] & 0xC0) != 0x80) {
@@ -248,7 +248,7 @@ int64_t maxlang_string_length(String *string) {
     return count;
 }
 
-String *maxlang_int_to_string(int64_t value) {
+String *murmur_int_to_string(int64_t value) {
     char text[32];
     snprintf(text, sizeof text, "%" PRId64, value);
     return string_from_c(text);
@@ -256,7 +256,7 @@ String *maxlang_int_to_string(int64_t value) {
 
 // The shortest text that reads back as the same number, always with a
 // decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
-String *maxlang_float_to_string(double value) {
+String *murmur_float_to_string(double value) {
     char text[64];
     for (int precision = 1; precision <= 17; precision++) {
         snprintf(text, sizeof text, "%.*g", precision, value);
@@ -270,13 +270,13 @@ String *maxlang_float_to_string(double value) {
     return string_from_c(text);
 }
 
-String *maxlang_bool_to_string(int64_t value) {
+String *murmur_bool_to_string(int64_t value) {
     return string_from_c(value ? "true" : "false");
 }
 
 // Whole text only: an optional sign then digits, no spaces. False when the
 // text is not a number or does not fit in an Int.
-bool maxlang_string_to_int(String *string, int64_t *out) {
+bool murmur_string_to_int(String *string, int64_t *out) {
     const char *text = string->bytes;
     int64_t length = string->length;
     int64_t index = 0;
@@ -305,7 +305,7 @@ bool maxlang_string_to_int(String *string, int64_t *out) {
     return true;
 }
 
-bool maxlang_string_to_float(String *string, double *out) {
+bool murmur_string_to_float(String *string, double *out) {
     const char *text = string->bytes;
     if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
         return false;
@@ -325,13 +325,13 @@ bool maxlang_string_to_float(String *string, double *out) {
 
 // ----- Console and files -----------------------------------------------------
 
-void maxlang_print(String *string) {
+void murmur_print(String *string) {
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
 }
 
 // A line without its line break, or NULL at the end of input.
-String *maxlang_read_line(void) {
+String *murmur_read_line(void) {
     fflush(stdout);
     size_t capacity = 128;
     size_t length = 0;
@@ -359,13 +359,13 @@ String *maxlang_read_line(void) {
     if (length > 0 && buffer[length - 1] == '\r') {
         length--;
     }
-    String *line = maxlang_string_new(buffer, (int64_t)length);
+    String *line = murmur_string_new(buffer, (int64_t)length);
     free(buffer);
     return line;
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *maxlang_read_file(String *path, String **error) {
+String *murmur_read_file(String *path, String **error) {
     FILE *file = fopen(path->bytes, "rb");
     if (file == NULL) {
         *error = string_from_c(strerror(errno));
@@ -393,13 +393,13 @@ String *maxlang_read_file(String *path, String **error) {
         *error = string_from_c(strerror(saved));
         return NULL;
     }
-    String *contents = maxlang_string_new(buffer, (int64_t)length);
+    String *contents = murmur_string_new(buffer, (int64_t)length);
     free(buffer);
     return contents;
 }
 
 // NULL on success, or an error message.
-String *maxlang_write_file(String *path, String *contents) {
+String *murmur_write_file(String *path, String *contents) {
     FILE *file = fopen(path->bytes, "wb");
     if (file == NULL) {
         return string_from_c(strerror(errno));
@@ -454,8 +454,8 @@ static void list_drop(Object *object) {
 }
 
 // A list with room for `length` elements, which the caller fills.
-List *maxlang_list_new(const TypeInfo *element, int64_t length) {
-    List *list = maxlang_allocate((int64_t)sizeof(List) + length * element->size, list_drop);
+List *murmur_list_new(const TypeInfo *element, int64_t length) {
+    List *list = murmur_allocate((int64_t)sizeof(List) + length * element->size, list_drop);
     list->length = length;
     list->element = element;
     return list;
@@ -463,7 +463,7 @@ List *maxlang_list_new(const TypeInfo *element, int64_t length) {
 
 static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
                                const TypeInfo *result) {
-    List *mapped = maxlang_list_new(result, list->length);
+    List *mapped = murmur_list_new(result, list->length);
     // Only count elements that exist, in case the function panics midway.
     mapped->length = 0;
     int64_t size = list->element->size;
@@ -481,7 +481,7 @@ static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
 
 static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
     const TypeInfo *element = list->element;
-    List *kept = maxlang_list_new(element, list->length);
+    List *kept = murmur_list_new(element, list->length);
     kept->length = 0;
     int64_t size = element->size;
     for (int64_t index = 0; index < list->length; index++) {
@@ -505,7 +505,7 @@ static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapte
 }
 
 // `total` holds the owned starting value and receives the owned result.
-void maxlang_list_fold(List *list, void *total, Closure *function, Adapter2 adapter,
+void murmur_list_fold(List *list, void *total, Closure *function, Adapter2 adapter,
                        const TypeInfo *total_type) {
     int64_t size = list->element->size;
     for (int64_t index = 0; index < list->length; index++) {
@@ -543,7 +543,7 @@ typedef struct Generator {
     bool pure;
 } Generator;
 
-Iterator *maxlang_generator_start(Generator *generator) {
+Iterator *murmur_generator_start(Generator *generator) {
     return generator->start(generator);
 }
 
@@ -553,7 +553,7 @@ Iterator *maxlang_generator_start(Generator *generator) {
 // forever).
 static _Thread_local bool start_in_order;
 
-Iterator *maxlang_generator_start_in_order(Generator *generator) {
+Iterator *murmur_generator_start_in_order(Generator *generator) {
     bool saved = start_in_order;
     start_in_order = true;
     Iterator *iterator = generator->start(generator);
@@ -561,7 +561,7 @@ Iterator *maxlang_generator_start_in_order(Generator *generator) {
     return iterator;
 }
 
-bool maxlang_iterator_next(Iterator *iterator, void *out) {
+bool murmur_iterator_next(Iterator *iterator, void *out) {
     return iterator->next(iterator, out);
 }
 
@@ -602,7 +602,7 @@ static bool range_next(Iterator *iterator, void *out) {
 
 static Iterator *range_start(Generator *generator) {
     Range *range = (Range *)generator;
-    RangeIterator *iterator = maxlang_allocate(sizeof(RangeIterator), NULL);
+    RangeIterator *iterator = murmur_allocate(sizeof(RangeIterator), NULL);
     iterator->iterator.next = range_next;
     iterator->current = range->start;
     iterator->end = range->end;
@@ -613,8 +613,8 @@ static Iterator *range_start(Generator *generator) {
 
 static const TypeInfo int_type = {sizeof(int64_t), NULL, NULL};
 
-Generator *maxlang_range(int64_t start, int64_t end, int64_t inclusive) {
-    Range *range = maxlang_allocate(sizeof(Range), NULL);
+Generator *murmur_range(int64_t start, int64_t end, int64_t inclusive) {
+    Range *range = murmur_allocate(sizeof(Range), NULL);
     range->generator.start = range_start;
     range->generator.element = &int_type;
     range->generator.pure = true;
@@ -638,11 +638,11 @@ typedef struct ListIterator {
 } ListIterator;
 
 static void list_generator_drop(Object *object) {
-    maxlang_release(((ListGenerator *)object)->list);
+    murmur_release(((ListGenerator *)object)->list);
 }
 
 static void list_iterator_drop(Object *object) {
-    maxlang_release(((ListIterator *)object)->list);
+    murmur_release(((ListIterator *)object)->list);
 }
 
 static bool list_next(Iterator *iterator, void *out) {
@@ -662,20 +662,20 @@ static bool list_next(Iterator *iterator, void *out) {
 
 static Iterator *list_start(Generator *generator) {
     ListGenerator *source = (ListGenerator *)generator;
-    ListIterator *iterator = maxlang_allocate(sizeof(ListIterator), list_iterator_drop);
+    ListIterator *iterator = murmur_allocate(sizeof(ListIterator), list_iterator_drop);
     iterator->iterator.next = list_next;
-    maxlang_retain(source->list);
+    murmur_retain(source->list);
     iterator->list = source->list;
     iterator->index = 0;
     return &iterator->iterator;
 }
 
-Generator *maxlang_list_generator(List *list) {
-    ListGenerator *generator = maxlang_allocate(sizeof(ListGenerator), list_generator_drop);
+Generator *murmur_list_generator(List *list) {
+    ListGenerator *generator = murmur_allocate(sizeof(ListGenerator), list_generator_drop);
     generator->generator.start = list_start;
     generator->generator.element = list->element;
     generator->generator.pure = true;
-    maxlang_retain(list);
+    murmur_retain(list);
     generator->list = list;
     return &generator->generator;
 }
@@ -704,14 +704,14 @@ typedef struct MappedIterator {
 
 static void mapped_drop(Object *object) {
     Mapped *mapped = (Mapped *)object;
-    maxlang_release(mapped->source);
-    maxlang_release(mapped->function);
+    murmur_release(mapped->source);
+    murmur_release(mapped->function);
 }
 
 static void mapped_iterator_drop(Object *object) {
     MappedIterator *mapped = (MappedIterator *)object;
-    maxlang_release(mapped->source);
-    maxlang_release(mapped->function);
+    murmur_release(mapped->source);
+    murmur_release(mapped->function);
 }
 
 static bool map_next(Iterator *iterator, void *out) {
@@ -751,11 +751,11 @@ static bool filter_next(Iterator *iterator, void *out) {
 
 static Iterator *mapped_start_with(Generator *generator, bool (*next)(Iterator *, void *)) {
     Mapped *mapped = (Mapped *)generator;
-    MappedIterator *iterator = maxlang_allocate(sizeof(MappedIterator), mapped_iterator_drop);
+    MappedIterator *iterator = murmur_allocate(sizeof(MappedIterator), mapped_iterator_drop);
     iterator->iterator.next = next;
     iterator->source = mapped->source->start(mapped->source);
     iterator->source_element = mapped->source->element;
-    maxlang_retain(mapped->function);
+    murmur_retain(mapped->function);
     iterator->function = mapped->function;
     iterator->adapter = mapped->adapter;
     return &iterator->iterator;
@@ -778,34 +778,34 @@ static Iterator *filter_start(Generator *generator) {
 static Generator *mapped_new(Generator *source, Closure *function, void *adapter,
                              const TypeInfo *element, Iterator *(*start)(Generator *),
                              BlockProfile *profile) {
-    Mapped *mapped = maxlang_allocate(sizeof(Mapped), mapped_drop);
+    Mapped *mapped = murmur_allocate(sizeof(Mapped), mapped_drop);
     mapped->generator.start = start;
     mapped->generator.element = element;
     mapped->generator.pure = profile != NULL && source->pure;
     mapped->profile = profile;
-    maxlang_retain(source);
+    murmur_retain(source);
     mapped->source = source;
-    maxlang_retain(function);
+    murmur_retain(function);
     mapped->function = function;
     mapped->adapter = adapter;
     return &mapped->generator;
 }
 
 // `profile` is NULL unless the compiler knows the function is pure.
-Generator *maxlang_generator_map(Generator *source, Closure *function, Adapter1 adapter,
+Generator *murmur_generator_map(Generator *source, Closure *function, Adapter1 adapter,
                                  const TypeInfo *result, BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, result, map_start, profile);
 }
 
-Generator *maxlang_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
+Generator *murmur_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
                                     BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, source->element, filter_start, profile);
 }
 
-List *maxlang_generator_to_list(Generator *generator) {
+List *murmur_generator_to_list(Generator *generator) {
     const TypeInfo *element = generator->element;
     int64_t capacity = 8;
-    List *list = maxlang_list_new(element, capacity);
+    List *list = murmur_list_new(element, capacity);
     list->length = 0;
     Iterator *iterator = generator->start(generator);
     for (;;) {
@@ -822,11 +822,11 @@ List *maxlang_generator_to_list(Generator *generator) {
         }
         list->length++;
     }
-    maxlang_release(iterator);
+    murmur_release(iterator);
     return list;
 }
 
-void maxlang_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
+void murmur_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
                             const TypeInfo *total_type) {
     Iterator *iterator = generator->start(generator);
     for (;;) {
@@ -838,14 +838,14 @@ void maxlang_generator_fold(Generator *generator, void *total, Closure *function
         adapter(function, total, item, next);
         memcpy(total, next, (size_t)total_type->size);
     }
-    maxlang_release(iterator);
+    murmur_release(iterator);
 }
 
 // ----- The thread pool -------------------------------------------------------
 //
 // The compiler turns a block whose statements can overlap into a *block*:
 // one function per statement (a *node*) and the edges of the dependency
-// graph between them, as a constant `BlockInfo`. `maxlang_run_block` runs it
+// graph between them, as a constant `BlockInfo`. `murmur_run_block` runs it
 // and returns once every node has finished, so the statements' bindings,
 // which live in the caller's stack frame, outlive every task that reads them.
 //
@@ -939,7 +939,7 @@ static pthread_cond_t sleep_condition = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t epoch;
 static _Atomic int32_t sleepers;
 
-// Statistics printed at the end when MAXLANG_STATS is set, used by tests to
+// Statistics printed at the end when MURMUR_STATS is set, used by tests to
 // check that work really overlapped.
 static _Atomic int64_t parallel_blocks;
 static _Atomic int64_t sequential_blocks;
@@ -951,7 +951,7 @@ static _Thread_local int32_t node_depth;
 static _Atomic int64_t edges_dropped;
 
 static void print_statistics(void) {
-    if (getenv("MAXLANG_STATS") == NULL) {
+    if (getenv("MURMUR_STATS") == NULL) {
         return;
     }
     fprintf(stderr,
@@ -1135,7 +1135,7 @@ static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 
 static void start_pool(void) {
     long count = 0;
-    const char *wanted = getenv("MAXLANG_THREADS");
+    const char *wanted = getenv("MURMUR_THREADS");
     if (wanted != NULL) {
         count = strtol(wanted, NULL, 10);
     }
@@ -1239,7 +1239,7 @@ static void run_ready_helpers(Block *block, int32_t node) {
     }
 }
 
-int32_t maxlang_run_block(const BlockInfo *info, void *frame) {
+int32_t murmur_run_block(const BlockInfo *info, void *frame) {
     pthread_once(&pool_once, start_pool);
     return run_block_with(info, frame, should_run_in_parallel(info));
 }
@@ -1317,7 +1317,7 @@ static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel)
 
 // Called by a node once it has chosen a branch that does not act on the
 // targets of these edges: the nodes waiting for it on them may start now.
-void maxlang_release_edges(Block *block, int32_t node, const Successor *successors, int32_t count) {
+void murmur_release_edges(Block *block, int32_t node, const Successor *successors, int32_t count) {
     (void)node;
     if (!block->parallel) {
         return;
@@ -1386,7 +1386,7 @@ static char *normalized_path(const char *path) {
 
 // Whether two paths name the same file, for a `maybe` edge between two
 // effects on files whose paths are only known at run time.
-bool maxlang_same_file(const String *first, const String *second) {
+bool murmur_same_file(const String *first, const String *second) {
     if (first->length == second->length && memcmp(first->bytes, second->bytes, (size_t)first->length) == 0) {
         return true;
     }
@@ -1517,12 +1517,12 @@ static char **no_panics(int64_t count) {
 }
 
 // `profile` is NULL unless the compiler knows the function is pure.
-List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+List *murmur_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
                        BlockProfile *profile) {
     if (profile == NULL || list->length < 2) {
         return list_map_in_order(list, function, adapter, result);
     }
-    List *mapped = maxlang_list_new(result, list->length);
+    List *mapped = murmur_list_new(result, list->length);
     memset(mapped->data, 0, (size_t)(list->length * result->size));
     Batch batch = {function, (void *)adapter, retained_copies(list), list->element->size,
                    mapped->data, result->size, list->length, 0, no_panics(list->length)};
@@ -1533,7 +1533,7 @@ List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const Ty
     return mapped;
 }
 
-List *maxlang_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+List *murmur_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
     if (profile == NULL || list->length < 2) {
         return list_filter_in_order(list, function, adapter);
     }
@@ -1548,7 +1548,7 @@ List *maxlang_list_filter(List *list, Closure *function, Adapter1 adapter, Block
     free(batch.arguments);
     raise_first_panic(&batch);
     free(batch.panics);
-    List *kept = maxlang_list_new(element, list->length);
+    List *kept = murmur_list_new(element, list->length);
     kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
         if (!keep[index]) {
@@ -1610,8 +1610,8 @@ static void batch_iterator_drop(Object *object) {
     free(batch->items);
     free(batch->results);
     free(batch->panics);
-    maxlang_release(batch->source);
-    maxlang_release(batch->function);
+    murmur_release(batch->source);
+    murmur_release(batch->function);
 }
 
 // Takes the next values from the source and runs the calls on them.
@@ -1699,12 +1699,12 @@ static bool batch_next(Iterator *iterator, void *out) {
 static Iterator *batch_start(Generator *generator, bool filter) {
     pthread_once(&pool_once, start_pool);
     Mapped *mapped = (Mapped *)generator;
-    BatchIterator *batch = maxlang_allocate(sizeof(BatchIterator), batch_iterator_drop);
+    BatchIterator *batch = murmur_allocate(sizeof(BatchIterator), batch_iterator_drop);
     batch->iterator.next = batch_next;
     batch->source = mapped->source->start(mapped->source);
     batch->source_element = mapped->source->element;
     batch->element = generator->element;
-    maxlang_retain(mapped->function);
+    murmur_retain(mapped->function);
     batch->function = mapped->function;
     batch->adapter = mapped->adapter;
     batch->profile = mapped->profile;
@@ -1730,9 +1730,9 @@ static void *script_main(void *argument) {
     return NULL;
 }
 
-int32_t maxlang_main(void (*script)(void)) {
+int32_t murmur_main(void (*script)(void)) {
     script_function = script;
-    track_peak = getenv("MAXLANG_STATS") != NULL;
+    track_peak = getenv("MURMUR_STATS") != NULL;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
@@ -1743,5 +1743,5 @@ int32_t maxlang_main(void (*script)(void)) {
         script();
     }
     pthread_attr_destroy(&attributes);
-    return maxlang_finish();
+    return murmur_finish();
 }
