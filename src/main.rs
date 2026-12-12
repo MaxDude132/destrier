@@ -3,7 +3,7 @@
 use maxlang::diagnostic::render_all;
 use maxlang::driver::{self, BuildError};
 use maxlang::source::SourceFile;
-use maxlang::{checker, lexer, parser, tree};
+use maxlang::{checker, graph, lexer, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -11,6 +11,7 @@ Usage: maxlang <command> <file.max>
 
 Commands:
   check    Check the file's types and print what was inferred
+  graph    Print each function's effects and dependency graph
   parse    Parse the file and print its syntax tree
   tokens   Print the tokens of the file
   build    Compile the file to a native program, named after the file
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
     };
     if !matches!(
         command,
-        "check" | "parse" | "tokens" | "build" | "run" | "llvm"
+        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
@@ -86,6 +87,11 @@ fn main() -> ExitCode {
     match command {
         "check" => {
             print!("{}", checked.summary);
+            ExitCode::SUCCESS
+        }
+        "graph" => {
+            let program_graph = graph::build(&program, &checked);
+            print!("{}", graph::print(&program_graph, &source));
             ExitCode::SUCCESS
         }
         "llvm" => match driver::llvm_ir(&program, &checked) {

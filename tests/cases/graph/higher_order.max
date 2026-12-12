@@ -1,0 +1,46 @@
+// Functions passed as values: their effects are known at each call site.
+class Logger {
+    prefix: String
+
+    fun call(self, message: String) -> Unit {
+        print("{self.prefix}{message}")
+    }
+
+    fun log(self, message: String) -> Unit {
+        print("{self.prefix}{message}")
+    }
+}
+
+fun shout(message: String) -> Unit {
+    print(message)
+}
+
+fun quiet(message: String) -> Unit {
+    ()
+}
+
+fun twice(action: (String) -> Unit, message: String) -> Unit {
+    action(message)
+    action(message)
+}
+
+fun show(number: Int) -> Int {
+    print("{number}")
+    number
+}
+
+fun square(number: Int) -> Int {
+    number * number
+}
+
+twice(quiet, "a")                           // pure: quiet has no effects
+twice(shout, "b")                           // console, through the argument
+logger = Logger("> ")
+twice(logger, "c")                          // Logger.call
+twice(logger.log, "d")                      // a bound method
+log = logger.log                            // nothing runs until it is called
+log("e")
+squares = [1, 2, 3].map(square)             // pure
+shown = [1, 2, 3].map(show)                 // console
+printer = shout
+twice(printer, "f")

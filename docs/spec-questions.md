@@ -1,6 +1,6 @@
 # Spec questions
 
-Points the V1 spec left open or ambiguous, found while writing the compiler. Each answer below was decided by Maxime and is reflected in the compiler and the spec.
+Points the V1 spec left open or ambiguous, found while writing the compiler. The answers in the sections marked Answered were decided by Maxime and are reflected in the compiler and the spec. The effects section records how the compiler reads the spec where it was not explicit.
 
 ## Answered
 
@@ -116,3 +116,23 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 34. **`FileError.to_string()` (decided)** gives `path: message`, where the message is the operating system's text, such as `notes.txt: No such file or directory`.
 
 35. **Values that cannot have one concrete class (decided).** Because each copy of the code works with concrete classes (item 28), code generation reports an error when one value could hold different classes: `if flag { user } else { dog }` where the result is typed by a shape, a function declared to return a shape that is recursive, or `none` stored where only a shape gives the type. Runtime dispatch, planned after V1, would remove these limits.
+
+## Effects and the dependency graph
+
+Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 41 and 43 were decided by Maxime on 2026-12-12; item 42 is how the compiler reads the spec and is being reviewed.
+
+36. **Which code a call reaches (decided).** Effects are inferred per copy of a function, like the copies code generation makes for each set of argument classes, so a method call runs exactly the method of the value's class: `label(quiet)` is pure when `Quiet.describe` is, even if another class's `describe` prints. Inside a function, a method called on a parameter shows as `effects of <thing>.describe`, filled in by each caller. Only when a value's class cannot be followed at all does a call get the effects of every class's method of that name that fits the value's type.
+
+37. **Functions as values (decided).** Calling a parameter that holds a function (or a generator, or an object with `call`) does whatever the argument does, filled in at each call site: `twice(shout, "b")` acts on the console and `twice(quiet, "a")` is pure. Functions stored in object fields and in lists are followed too: `Button("loud", shout).click()` acts on the console and `Button("silent", quiet).click()` is pure, and calling an element of `[quiet, shout]` may act on the console. Only a function whose origin cannot be followed (for example one returned from a function after the analysis gave up following returned values) is assumed to act on any target.
+
+38. **Effects the language calls for you (decided).** `print` and `"{value}"` call `to_string`, `==` and `!=` call `equals`, and an `if` condition or `match` guard calls `to_bool`. These methods may have effects, and their effects count like any call.
+
+39. **Lazy generators (decided).** A `for` expression, and `map` and `filter` on a generator, do nothing when they run: their body's effects happen where the generator is consumed (a `for` statement, `fold`, `to_list`). A function that returns a generator is pure; consuming what it returned has the body's effects. A generator can be consumed only once: any use of a generator binding (consuming it, wrapping it with `map` or `filter`, passing it on) uses it up, so using it again is a type error, and so is using one bound outside a loop inside the loop's body. Using it in two branches of an `if` or `match` is fine, since only one runs. The error suggests calling `.to_list()` once and reusing the list.
+
+40. **File paths (decided).** A path written as a literal is compared after normalizing it as text: `./out/../a.txt` and `a.txt` are the same file, and two different relative paths are different files, since the working directory cannot change during a run. A relative and an absolute path may be the same file, so they are resolved to full paths and compared when the program runs. A path computed at run time is compared at run time too; until then the effect waits for every earlier effect on a file it might share. Symbolic links are not followed, as the spec allows.
+
+41. **Reads (decided).** Reads of the same file may run at the same time. A write waits for every earlier read and write of its file, and a read waits for the last write before it. `maxlang graph` marks reads with `(read)`.
+
+42. **Branches.** An `if`, `match` or presence block is one statement for the graph of its block: its effects are those of every branch, since which branch runs is only known at run time. Inside each branch the same rules apply again.
+
+43. **Early exit and earlier effects (decided).** When a function leaves early (`?`, `return`, `fail`, `panic`), only the effects written after the exit in source order are cancelled if they have not started. Effects written before it always run, `panic` included, so a `print` before a failing line always appears and output never depends on timing. This matters once the thread pool runs the graph (build step 5).

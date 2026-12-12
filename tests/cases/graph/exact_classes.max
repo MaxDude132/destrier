@@ -1,0 +1,29 @@
+// A method called on a value runs the method of that value's class, and
+// each copy of a function knows the classes it was given.
+type Saver = { fun save(self, path: String) -> Unit ! FileError }
+
+class DiskSaver {
+    fun save(self, path: String) -> Unit ! FileError {
+        write_file(path, "data")
+    }
+}
+
+class NullSaver {
+    fun save(self, path: String) -> Unit ! FileError {
+        ()
+    }
+}
+
+fun backup(saver: Saver) -> Unit ! FileError {
+    saver.save("backup.txt")?               // decided by the caller's class
+}
+
+fun backup_twice(saver: Saver) -> Unit ! FileError {
+    backup(saver)?
+    backup(saver)?
+}
+
+backup(DiskSaver())?                        // file "backup.txt"
+backup(NullSaver())?                        // pure
+disk = DiskSaver()
+backup_twice(disk)?                         // through two calls: still exact

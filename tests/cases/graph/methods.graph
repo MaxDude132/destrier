@@ -1,0 +1,56 @@
+fun Noisy.describe
+  effects: console
+  9: print("describing {self.name}")
+     effects: console
+  10: self.name
+
+fun Noisy.to_string
+  effects: console
+  14: print("converting")
+      effects: console
+  15: self.name
+
+fun Quiet.describe
+  effects: none
+  23: self.name
+
+fun Quiet.shown
+  effects: none
+  27: self.describe()
+
+fun Point.equals
+  effects: console
+  35: print("comparing")
+      effects: console
+  36: self.x == other.x
+
+fun Point.to_bool
+  effects: none
+  40: self.x != 0
+
+fun label
+  effects: effects of <thing>.describe
+  45: thing.describe()
+      effects: effects of <thing>.describe
+
+top level
+  effects: console
+  48: quiet = Quiet("q")
+  49: text = quiet.shown()
+      after: 48 (quiet)
+  50: noisy = Noisy("n")
+  51: greeting = "hello {noisy}"
+      effects: console
+      after: 50 (noisy)
+  52: same = Point(1) == Point(1)
+      effects: console
+      after: 51 (console)
+  53: origin = Point(0)
+  54: if origin { …
+      effects: console
+      after: 52 (console), 53 (origin)
+      then:
+        55: print("not the origin")
+            effects: console
+  57: labelled = label(quiet)
+      after: 48 (quiet)

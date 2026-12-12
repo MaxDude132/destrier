@@ -1,0 +1,42 @@
+// Functions stored in fields and lists keep their effects.
+class Button {
+    label: String
+    on_click: (String) -> Unit
+
+    fun click(self) -> Unit {
+        self.on_click(self.label)
+    }
+}
+
+fun shout(message: String) -> Unit {
+    print(message)
+}
+
+fun quiet(message: String) -> Unit {
+    ()
+}
+
+fun press(button: Button) -> Unit {
+    button.click()
+}
+
+fun call_first(actions: List<(String) -> Unit>) -> Unit {
+    actions[0]("first")
+}
+
+loud = Button("loud", shout)
+silent = Button("silent", quiet)
+loud.click()                                // console
+silent.click()                              // pure
+press(silent)                               // pure
+press(loud)                                 // console
+renamed = silent.with(label = "renamed")
+renamed.click()                             // still quiet: pure
+handler = loud.on_click
+handler("direct")                           // console
+quiet_handlers = [quiet, quiet]
+for action in quiet_handlers {              // pure
+    action("x")
+}
+call_first(quiet_handlers)                  // pure
+call_first([quiet, shout])                  // either: console

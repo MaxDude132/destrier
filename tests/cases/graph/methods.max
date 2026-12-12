@@ -1,0 +1,57 @@
+// Method calls, and the methods the language calls for you: to_string,
+// equals and to_bool.
+type Describable = { fun describe(self) -> String }
+
+class Noisy {
+    name: String
+
+    fun describe(self) -> String {
+        print("describing {self.name}")
+        self.name
+    }
+
+    fun to_string(self) -> String {
+        print("converting")
+        self.name
+    }
+}
+
+class Quiet {
+    name: String
+
+    fun describe(self) -> String {
+        self.name
+    }
+
+    fun shown(self) -> String {
+        self.describe()                     // self is a Quiet: pure
+    }
+}
+
+class Point {
+    x: Int
+
+    fun equals(self, other: Point) -> Bool {
+        print("comparing")
+        self.x == other.x
+    }
+
+    fun to_bool(self) -> Bool {
+        self.x != 0
+    }
+}
+
+fun label(thing: Describable) -> String {
+    thing.describe()                        // decided by the class the caller passes
+}
+
+quiet = Quiet("q")
+text = quiet.shown()                        // pure
+noisy = Noisy("n")
+greeting = "hello {noisy}"                  // calls Noisy.to_string: console
+same = Point(1) == Point(1)                 // calls Point.equals: console
+origin = Point(0)
+if origin {                                 // calls Point.to_bool, which is pure
+    print("not the origin")
+}
+labelled = label(quiet)                     // Quiet.describe: pure

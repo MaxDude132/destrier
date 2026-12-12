@@ -1,0 +1,37 @@
+fun DiskSaver.save
+  effects: file <path>
+  7: write_file(path, "data")
+     effects: file <path>
+
+fun NullSaver.save
+  effects: none
+  13: ()
+
+fun backup
+  effects: effects of <saver>.save
+  18: saver.save("backup.txt")?
+      effects: effects of <saver>.save
+      may leave early
+
+fun backup_twice
+  effects: effects of <saver>.save
+  22: backup(saver)?
+      effects: effects of <saver>.save
+      may leave early
+  23: backup(saver)?
+      effects: effects of <saver>.save
+      after: 22 (maybe effects of <saver>.save)
+      may leave early
+
+top level
+  effects: file "backup.txt"
+  26: backup(DiskSaver())?
+      effects: file "backup.txt"
+      may leave early
+  27: backup(NullSaver())?
+      may leave early
+  28: disk = DiskSaver()
+  29: backup_twice(disk)?
+      effects: file "backup.txt"
+      after: 26 (file "backup.txt"), 28 (disk)
+      may leave early

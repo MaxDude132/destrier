@@ -1,0 +1,2279 @@
+//! Effect inference and the dependency graph (build step 4 of the spec).
+//!
+//! Every function gets a summary of the **targets** its effects act on: the
+//! console, a file, or something only known at the call site, such as what an
+//! argument does when called. A function that touches no target is pure.
+//! Like code generation, the analysis makes one copy of a function per set
+//! of argument classes, so a method call reaches exactly one method. Values
+//! are followed into fields and lists, so a function stored in an object
+//! keeps its effects. Summaries are found by iterating until nothing changes,
+//! so recursion is handled.
+//!
+//! Inside each block, every statement is a node. A node waits for:
+//!
+//! - **data**: the statement that made each binding it reads (bindings never
+//!   change, so this is exact), and
+//! - **targets**: the previous statement whose effects act on the same
+//!   target. When a target is not known at compile time (a path computed at
+//!   run time, a function passed as an argument), the node also waits for
+//!   every earlier statement that *might* share it, back to one that surely
+//!   does. At run time such an edge is dropped once both targets are known
+//!   and differ.
+//!
+//! Nothing else orders statements: pure code may run as soon as its inputs
+//! exist. A statement holding a nested block (`if`, `match`, `for`, a
+//! presence block) is one node whose effects include those of the block, and
+//! the block has its own graph, built the same way.
+//!
+//! The analysis is conservative: when it cannot tell which code a call
+//! reaches, it assumes every method that fits, or any target
+//! ([`Target::Any`]), which orders the call after every earlier effect. Code generation does not use the graph yet; the
+//! parallel runtime (build step 5) will.
+
+use crate::checker::Checked;
+use crate::source::{SourceFile, Span};
+use crate::syntax::*;
+use crate::types::{ClassId, Type};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+
+/// What an effect acts on. Two effects on the same target run in source
+/// order; effects on different targets may run at the same time.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Target {
+    /// Standard input and output: `print` and `read_line`.
+    Console,
+    /// One file, named by its path, read or written.
+    File(FilePath, FileUse),
+    /// Whatever calling or consuming a parameter (or a field of it, or a
+    /// method called on it) does. Known only at each call site, where the
+    /// argument replaces it.
+    Argument(Access),
+    /// Could be any target: the analysis cannot tell which code runs.
+    Any,
+}
+
+/// Whether an effect on a file only reads it. Reads of the same file may
+/// run together; a write waits for every earlier read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileUse {
+    Read,
+    Write,
+}
+
+/// A parameter, or part of it, as seen from inside the function.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Access {
+    /// The parameter's index, counting `self` first in methods.
+    pub parameter: usize,
+    /// Fields followed from it; `[]` stands for an element of a list.
+    pub path: Vec<String>,
+    /// A method called on it; `None` when the value itself is called or
+    /// consumed.
+    pub method: Option<String>,
+}
+
+/// How the path of a file target is known.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FilePath {
+    /// A path written in the source, normalized: `"./out/../a.txt"` is `a.txt`.
+    Literal(String),
+    /// The value of the function's parameter at this index.
+    Parameter(usize),
+    /// The value of a binding of the function, computed at run time.
+    Local(String),
+    /// Computed at run time, without a name to compare it by.
+    Computed,
+}
+
+pub type Targets = BTreeSet<Target>;
+
+/// Whether two targets are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Overlap {
+    Different,
+    /// Only known at run time.
+    Maybe,
+    Same,
+}
+
+/// Compares two targets at compile time.
+pub fn overlap(first: &Target, second: &Target) -> Overlap {
+    match (first, second) {
+        (Target::Any | Target::Argument(_), _) | (_, Target::Any | Target::Argument(_)) => {
+            Overlap::Maybe
+        }
+        (Target::Console, Target::Console) => Overlap::Same,
+        (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
+        _ => Overlap::Different,
+    }
+}
+
+/// Whether two effects must keep their source order: they share a target,
+/// unless both only read a file.
+pub fn conflict(first: &Target, second: &Target) -> Overlap {
+    match (first, second) {
+        (Target::File(_, FileUse::Read), Target::File(_, FileUse::Read)) => Overlap::Different,
+        _ => overlap(first, second),
+    }
+}
+
+/// Whether an earlier effect surely orders everything before it for this
+/// target: it surely acts on the same target and is not a mere read, so
+/// every earlier conflicting effect already comes before it.
+fn ends_search(target: &Target, earlier: &Target) -> bool {
+    overlap(target, earlier) == Overlap::Same && !matches!(earlier, Target::File(_, FileUse::Read))
+}
+
+fn path_overlap(first: &FilePath, second: &FilePath) -> Overlap {
+    match (first, second) {
+        (FilePath::Literal(first), FilePath::Literal(second)) => {
+            if first == second {
+                Overlap::Same
+            } else if first.starts_with('/') == second.starts_with('/') {
+                // Both relative to the same working directory, or both
+                // absolute: different normalized text is a different file.
+                Overlap::Different
+            } else {
+                // `a.txt` and `/home/max/a.txt` can be the same file.
+                Overlap::Maybe
+            }
+        }
+        (FilePath::Parameter(first), FilePath::Parameter(second)) if first == second => {
+            Overlap::Same
+        }
+        (FilePath::Local(first), FilePath::Local(second)) if first == second => Overlap::Same,
+        _ => Overlap::Maybe,
+    }
+}
+
+/// Normalizes a path written in the source without touching the file system:
+/// removes `.` and empty parts and resolves `..` against the part before it.
+/// Symbolic links are not followed, so two paths reaching one file through a
+/// link count as different targets, as the spec allows in V1.
+pub fn normalize_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(last) if *last != ".." => {
+                    parts.pop();
+                }
+                _ if absolute => {} // `/..` is `/`
+                _ => parts.push(".."),
+            },
+            _ => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    match (absolute, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".to_string(),
+        (false, false) => joined,
+    }
+}
+
+/// The graphs of a whole program.
+pub struct ProgramGraph {
+    /// Top-level functions and methods in source order, then the top-level
+    /// statements as `top level`.
+    pub functions: Vec<FunctionGraph>,
+}
+
+pub struct FunctionGraph {
+    /// `name`, `Class.name`, or `top level`.
+    pub name: String,
+    /// Parameter names, `self` first in methods, for [`Target::Argument`]
+    /// and [`FilePath::Parameter`].
+    pub parameters: Vec<String>,
+    /// Every target the function's effects can act on.
+    pub effects: Targets,
+    pub body: BlockGraph,
+}
+
+#[derive(Default)]
+pub struct BlockGraph {
+    pub nodes: Vec<Node>,
+}
+
+impl BlockGraph {
+    /// True when no statement has effects, waits for another, or can leave.
+    pub fn is_trivial(&self) -> bool {
+        self.nodes.iter().all(|node| {
+            node.effects.is_empty()
+                && node.deferred.is_empty()
+                && node.after.is_empty()
+                && !node.may_exit
+                && node.children.iter().all(|(_, child)| child.is_trivial())
+        })
+    }
+}
+
+/// One statement of a block.
+pub struct Node {
+    pub span: Span,
+    /// The name bound by `name = value`.
+    pub binds: Option<String>,
+    /// The targets this statement acts on when it runs, including the effects
+    /// of the functions it calls and of its nested blocks.
+    pub effects: Targets,
+    /// For a binding: the targets acted on later, when the bound value is
+    /// called (a function value) or consumed (a generator).
+    pub deferred: Targets,
+    /// The statement can leave the function: `?`, `return`, `fail`, `panic`.
+    pub may_exit: bool,
+    /// The earlier nodes of the same block this one waits for, in order.
+    pub after: Vec<Edge>,
+    /// The graphs of the blocks nested in this statement.
+    pub children: Vec<(Label, BlockGraph)>,
+}
+
+pub struct Edge {
+    /// Index of the earlier node in the block.
+    pub node: usize,
+    pub reasons: Vec<Reason>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reason {
+    /// Reads this binding.
+    Data(String),
+    /// Both act on this target.
+    Target(Target),
+    /// This target might be one the earlier node acts on; known at run time.
+    MaybeTarget(Target),
+}
+
+/// What a nested block is.
+#[derive(Clone, Copy, Debug)]
+pub enum Label {
+    Then,
+    ElseIfThen,
+    Else,
+    WhenPresent,
+    Otherwise,
+    /// A `match` arm, with the span of its pattern.
+    Arm(Span),
+    Body,
+    /// The body of a `for` expression: it runs when the generator is consumed.
+    LazyBody,
+    Block,
+}
+
+/// Infers effects and builds the dependency graph of every function and of
+/// the top-level statements. The program must have type checked.
+pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
+    let mut analyzer = Analyzer::new(program, checked);
+    let mut instances: Vec<Instance> = analyzer
+        .keys()
+        .into_iter()
+        .map(|key| analyzer.generic_instance(key))
+        .collect();
+    // Find the summaries. Effects only grow and there are finitely many
+    // targets and copies, so this settles. What a call returns is not
+    // guaranteed to settle; if it has not after many rounds, returned values
+    // are treated as unknown, which is always safe, and the rest settles.
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let before = analyzer.summaries.clone();
+        for instance in instances.clone() {
+            let (summary, _) = analyzer.analyze(&instance);
+            analyzer.summaries.insert(instance, summary);
+        }
+        analyzer.analyze_script();
+        let wanted: Vec<Instance> = analyzer.wanted.borrow_mut().drain().collect();
+        let mut added = false;
+        for instance in wanted {
+            if !instances.contains(&instance) {
+                instances.push(instance);
+                added = true;
+            }
+        }
+        if !added && analyzer.summaries == before {
+            break;
+        }
+        if rounds == 50 {
+            analyzer.forget_returns = true;
+        }
+        assert!(rounds < 500, "effect inference did not settle");
+    }
+
+    let mut functions = Vec::new();
+    for key in analyzer.keys() {
+        let instance = analyzer.generic_instance(key.clone());
+        let (summary, body) = analyzer.analyze(&instance);
+        let (name, parameters) = analyzer.describe(&key);
+        functions.push(FunctionGraph {
+            name,
+            parameters,
+            effects: summary.effects,
+            body,
+        });
+    }
+    let body = analyzer.analyze_script();
+    let mut effects = Targets::new();
+    for node in &body.nodes {
+        effects.extend(node.effects.iter().cloned());
+    }
+    functions.push(FunctionGraph {
+        name: "top level".to_string(),
+        parameters: Vec::new(),
+        effects,
+        body,
+    });
+    ProgramGraph { functions }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Key {
+    Function(usize),
+    Method(ClassId, String),
+}
+
+/// One copy of a function, for the classes its parameters are known to have,
+/// like the copies code generation makes. The generic copy knows nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Instance {
+    key: Key,
+    /// Per parameter (`self` first in methods).
+    parameters: Vec<Skeleton>,
+}
+
+/// The classes known in a value: its own, and its fields', to a small depth.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Skeleton {
+    class: Option<ClassId>,
+    fields: BTreeMap<String, Skeleton>,
+}
+
+/// How deep classes and values are followed into fields and list elements.
+const DEPTH: usize = 3;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Summary {
+    /// Targets acted on by a call.
+    effects: Targets,
+    /// What is known of the returned value, in terms of the parameters.
+    returns: Abstract,
+}
+
+/// What the analysis knows about a value.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Abstract {
+    /// The value's class, when it is known exactly.
+    class: Option<ClassId>,
+    /// What calling or consuming it does: a function value or a generator.
+    deferred: Targets,
+    /// Known values of its fields.
+    fields: BTreeMap<String, Abstract>,
+    /// What is known of every element, for a list.
+    element: Option<Box<Abstract>>,
+    /// The parameter (and fields) it comes from, for values the caller knows.
+    origin: Option<Access>,
+}
+
+impl Abstract {
+    fn any() -> Abstract {
+        Abstract {
+            deferred: Targets::from([Target::Any]),
+            ..Abstract::default()
+        }
+    }
+
+    fn deferred(targets: Targets) -> Abstract {
+        Abstract {
+            deferred: targets,
+            ..Abstract::default()
+        }
+    }
+
+    /// What is true of both values.
+    fn join(&self, other: &Abstract) -> Abstract {
+        Abstract {
+            class: if self.class == other.class {
+                self.class
+            } else {
+                None
+            },
+            deferred: self.deferred.union(&other.deferred).cloned().collect(),
+            fields: self
+                .fields
+                .iter()
+                .filter_map(|(name, field)| {
+                    other
+                        .fields
+                        .get(name)
+                        .map(|other| (name.clone(), field.join(other)))
+                })
+                .collect(),
+            element: match (&self.element, &other.element) {
+                (Some(first), Some(second)) => Some(Box::new(first.join(second))),
+                _ => None,
+            },
+            origin: if self.origin == other.origin {
+                self.origin.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Forgets what lies deeper than `depth` fields or elements, so that
+    /// summaries stay finite.
+    fn truncate(mut self, depth: usize) -> Abstract {
+        if depth == 0 {
+            self.fields.clear();
+            self.element = None;
+        } else {
+            self.fields = self
+                .fields
+                .into_iter()
+                .map(|(name, field)| (name, field.truncate(depth - 1)))
+                .collect();
+            self.element = self
+                .element
+                .map(|element| Box::new(element.truncate(depth - 1)));
+        }
+        self
+    }
+
+    fn skeleton(&self, depth: usize) -> Skeleton {
+        Skeleton {
+            class: self.class,
+            fields: if depth == 0 || self.class.is_none() {
+                BTreeMap::new()
+            } else {
+                self.fields
+                    .iter()
+                    .filter(|(_, field)| field.class.is_some())
+                    .map(|(name, field)| (name.clone(), field.skeleton(depth - 1)))
+                    .collect()
+            },
+        }
+    }
+
+    /// Applies `map` to every target it holds.
+    fn map_targets(&self, map: &impl Fn(&Targets) -> Targets) -> Abstract {
+        Abstract {
+            class: self.class,
+            deferred: map(&self.deferred),
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.map_targets(map)))
+                .collect(),
+            element: self
+                .element
+                .as_ref()
+                .map(|element| Box::new(element.map_targets(map))),
+            origin: self.origin.clone(),
+        }
+    }
+
+    /// The value of field `name`, without type information: unknown fields
+    /// of a parameter stay tied to it, other unknown ones may be anything.
+    fn field(&self, name: &str) -> Abstract {
+        if let Some(field) = self.fields.get(name) {
+            return field.clone();
+        }
+        match &self.origin {
+            Some(origin) => Abstract {
+                origin: Some(origin.child(name)),
+                ..Abstract::default()
+            },
+            None => Abstract::any(),
+        }
+    }
+
+    fn element(&self) -> Abstract {
+        if let Some(element) = &self.element {
+            return (**element).clone();
+        }
+        match &self.origin {
+            Some(origin) => Abstract {
+                origin: Some(origin.child(ELEMENT)),
+                ..Abstract::default()
+            },
+            None => Abstract::any(),
+        }
+    }
+}
+
+/// The path step for "an element of this list".
+const ELEMENT: &str = "[]";
+
+impl Access {
+    fn child(&self, step: &str) -> Access {
+        let mut path = self.path.clone();
+        path.push(step.to_string());
+        Access {
+            parameter: self.parameter,
+            path,
+            method: None,
+        }
+    }
+
+    fn with_method(&self, method: &str) -> Access {
+        Access {
+            method: Some(method.to_string()),
+            ..self.clone()
+        }
+    }
+}
+
+/// What evaluating an expression does now, and what its value is.
+#[derive(Clone, Debug, Default)]
+struct Value {
+    effects: Targets,
+    value: Abstract,
+}
+
+impl Value {
+    fn of(value: Abstract) -> Value {
+        Value {
+            effects: Targets::new(),
+            value,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Local {
+    parameter: Option<usize>,
+    value: Abstract,
+    /// The string the binding holds, when it is a literal.
+    literal: Option<String>,
+}
+
+#[derive(Default)]
+struct StatementState {
+    may_exit: bool,
+    children: Vec<(Label, BlockGraph)>,
+}
+
+/// The arguments of a call, one slot per parameter of the callee (`self`
+/// first for methods).
+struct CallSite<'s> {
+    slots: Vec<Option<Slot<'s>>>,
+}
+
+struct Slot<'s> {
+    value: Abstract,
+    /// The argument as written, to find a file path in it.
+    expression: Option<&'s Expression>,
+}
+
+impl CallSite<'_> {
+    fn skeletons(&self) -> Vec<Skeleton> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map_or_else(Skeleton::default, |slot| slot.value.skeleton(DEPTH))
+            })
+            .collect()
+    }
+}
+
+struct Analyzer<'a> {
+    checked: &'a Checked,
+    functions: Vec<&'a Function>,
+    function_names: HashMap<&'a str, usize>,
+    classes: Vec<&'a Class>,
+    class_names: HashMap<&'a str, ClassId>,
+    script: Vec<&'a Statement>,
+    summaries: HashMap<Instance, Summary>,
+    /// Copies asked for that have no summary yet.
+    wanted: RefCell<HashSet<Instance>>,
+    /// Set when returned values did not settle: they are then unknown.
+    forget_returns: bool,
+    // State of the body being analyzed.
+    scopes: Vec<HashMap<String, Local>>,
+    returns: Option<Abstract>,
+    statements: Vec<StatementState>,
+}
+
+impl<'a> Analyzer<'a> {
+    fn new(program: &'a Program, checked: &'a Checked) -> Self {
+        let mut analyzer = Analyzer {
+            checked,
+            functions: Vec::new(),
+            function_names: HashMap::new(),
+            classes: Vec::new(),
+            class_names: HashMap::new(),
+            script: Vec::new(),
+            summaries: HashMap::new(),
+            wanted: RefCell::new(HashSet::new()),
+            forget_returns: false,
+            scopes: Vec::new(),
+            returns: None,
+            statements: Vec::new(),
+        };
+        for item in &program.items {
+            match item {
+                Item::Function(function) => {
+                    analyzer
+                        .function_names
+                        .insert(&function.name.name, analyzer.functions.len());
+                    analyzer.functions.push(function);
+                }
+                Item::Class(class) => {
+                    analyzer
+                        .class_names
+                        .insert(&class.name.name, analyzer.classes.len());
+                    analyzer.classes.push(class);
+                }
+                Item::Statement(statement) => analyzer.script.push(statement),
+                Item::TypeDeclaration(_) => {}
+            }
+        }
+        analyzer
+    }
+
+    /// Every function and method, in source order.
+    fn keys(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = (0..self.functions.len()).map(Key::Function).collect();
+        for (id, class) in self.classes.iter().enumerate() {
+            for method in &class.methods {
+                keys.push(Key::Method(id, method.name.name.clone()));
+            }
+        }
+        keys.sort_by_key(|key| self.function(key).span.start);
+        keys
+    }
+
+    fn function(&self, key: &Key) -> &'a Function {
+        match key {
+            Key::Function(index) => self.functions[*index],
+            Key::Method(class, name) => self.method(*class, name).expect("method exists"),
+        }
+    }
+
+    fn method(&self, class: ClassId, name: &str) -> Option<&'a Function> {
+        self.classes
+            .get(class)
+            .and_then(|class| class.methods.iter().find(|method| method.name.name == name))
+    }
+
+    /// The copy that knows nothing of its arguments, except that `self` in a
+    /// method is an object of its class.
+    fn generic_instance(&self, key: Key) -> Instance {
+        let function = self.function(&key);
+        let mut parameters = vec![Skeleton::default(); parameter_names(function).len()];
+        if let Key::Method(class, _) = &key
+            && has_self(function)
+        {
+            parameters[0].class = Some(*class);
+        }
+        Instance { key, parameters }
+    }
+
+    fn describe(&self, key: &Key) -> (String, Vec<String>) {
+        let function = self.function(key);
+        let name = match key {
+            Key::Function(_) => function.name.name.clone(),
+            Key::Method(class, name) => format!("{}.{name}", self.classes[*class].name.name),
+        };
+        (name, parameter_names(function))
+    }
+
+    /// The summary of a copy. A copy not analyzed yet acts on nothing for
+    /// now, and is analyzed in the next round.
+    fn summary(&self, instance: Instance) -> Summary {
+        match self.summaries.get(&instance) {
+            Some(summary) => summary.clone(),
+            None => {
+                self.wanted.borrow_mut().insert(instance);
+                Summary::default()
+            }
+        }
+    }
+
+    fn analyze(&mut self, instance: &Instance) -> (Summary, BlockGraph) {
+        let function = self.function(&instance.key);
+        let mut parameters = HashMap::new();
+        for (index, name) in parameter_names(function).into_iter().enumerate() {
+            let skeleton = instance.parameters.get(index).cloned().unwrap_or_default();
+            let origin = Access {
+                parameter: index,
+                path: Vec::new(),
+                method: None,
+            };
+            parameters.insert(
+                name,
+                Local {
+                    parameter: Some(index),
+                    value: from_skeleton(&skeleton, origin),
+                    literal: None,
+                },
+            );
+        }
+        self.scopes = vec![parameters];
+        self.returns = None;
+        let statements: Vec<&Statement> = function.body.statements.iter().collect();
+        let (graph, value) = self.block_statements(&statements, true);
+        self.scopes.clear();
+        let returned = match self.returns.take() {
+            Some(returned) => returned.join(&value.value),
+            None => value.value,
+        };
+        let summary = Summary {
+            effects: forget_locals(&value.effects),
+            returns: returned.map_targets(&forget_locals).truncate(DEPTH),
+        };
+        (summary, graph)
+    }
+
+    fn analyze_script(&mut self) -> BlockGraph {
+        self.scopes = vec![HashMap::new()];
+        self.returns = None;
+        let statements = self.script.clone();
+        let (graph, _) = self.block_statements(&statements, false);
+        self.scopes.clear();
+        graph
+    }
+
+    // ----- Blocks and statements -------------------------------------------
+
+    /// A nested block with its own scope. Bindings made inside are unknown
+    /// outside it, so file targets named by them become `Computed`.
+    fn block(&mut self, block: &Block, used: bool) -> (BlockGraph, Value) {
+        self.scopes.push(HashMap::new());
+        let statements: Vec<&Statement> = block.statements.iter().collect();
+        let (graph, value) = self.block_statements(&statements, used);
+        let scope = self.scopes.pop().expect("block scope");
+        (graph, forget_scope(value, &scope))
+    }
+
+    fn block_statements(&mut self, statements: &[&Statement], used: bool) -> (BlockGraph, Value) {
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut bound: HashMap<String, usize> = HashMap::new();
+        let mut value = Value::default();
+        let count = statements.len();
+        for (index, statement) in statements.iter().enumerate() {
+            let last = index + 1 == count;
+            self.statements.push(StatementState::default());
+            let (binds, result) = self.statement(statement, last && used);
+            let state = self.statements.pop().expect("statement state");
+            if state.may_exit
+                && let Some(parent) = self.statements.last_mut()
+            {
+                parent.may_exit = true;
+            }
+
+            let mut after: BTreeMap<usize, Vec<Reason>> = BTreeMap::new();
+            let mut reads = BTreeSet::new();
+            statement_names(statement, &mut reads);
+            for name in reads {
+                if let Some(&node) = bound.get(&name) {
+                    after.entry(node).or_default().push(Reason::Data(name));
+                }
+            }
+            for target in &result.effects {
+                for (earlier, node) in nodes.iter().enumerate().rev() {
+                    let found = node
+                        .effects
+                        .iter()
+                        .map(|other| conflict(target, other))
+                        .max()
+                        .unwrap_or(Overlap::Different);
+                    match found {
+                        Overlap::Different => {}
+                        Overlap::Maybe => after
+                            .entry(earlier)
+                            .or_default()
+                            .push(Reason::MaybeTarget(target.clone())),
+                        Overlap::Same => {
+                            after
+                                .entry(earlier)
+                                .or_default()
+                                .push(Reason::Target(target.clone()));
+                            // A read after reads keeps looking for the
+                            // write before them; a write ends the search.
+                            if node.effects.iter().any(|other| ends_search(target, other)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(name) = &binds {
+                bound.insert(name.clone(), index);
+            }
+            value.effects.extend(result.effects.iter().cloned());
+            if last {
+                value.value = if matches!(statement, Statement::Expression(_)) {
+                    result.value.clone()
+                } else {
+                    Abstract::default()
+                };
+            }
+            nodes.push(Node {
+                span: statement_span(statement),
+                deferred: if binds.is_some() {
+                    result.value.deferred
+                } else {
+                    Targets::new()
+                },
+                binds,
+                effects: result.effects,
+                may_exit: state.may_exit,
+                after: after
+                    .into_iter()
+                    .map(|(node, reasons)| Edge { node, reasons })
+                    .collect(),
+                children: state.children,
+            });
+        }
+        (BlockGraph { nodes }, value)
+    }
+
+    fn statement(&mut self, statement: &Statement, used: bool) -> (Option<String>, Value) {
+        match statement {
+            Statement::Binding { name, value, .. } => {
+                let result = self.expression(value, true);
+                let literal = self.literal(value);
+                self.declare(&name.name, result.value.clone()).literal = literal;
+                (Some(name.name.clone()), result)
+            }
+            Statement::Expression(expression) => (None, self.expression(expression, used)),
+        }
+    }
+
+    fn declare(&mut self, name: &str, value: Abstract) -> &mut Local {
+        let scope = self.scopes.last_mut().expect("a scope");
+        scope.insert(
+            name.to_string(),
+            Local {
+                value,
+                ..Local::default()
+            },
+        );
+        scope.get_mut(name).expect("just inserted")
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn mark_exit(&mut self) {
+        if let Some(state) = self.statements.last_mut() {
+            state.may_exit = true;
+        }
+    }
+
+    fn add_child(&mut self, label: Label, graph: BlockGraph) {
+        if let Some(state) = self.statements.last_mut() {
+            state.children.push((label, graph));
+        }
+    }
+
+    // ----- Expressions -----------------------------------------------------
+
+    fn type_of(&self, expression: &Expression) -> Option<&'a Type> {
+        self.checked.expression_types.get(&expression.span)
+    }
+
+    fn expression(&mut self, expression: &Expression, used: bool) -> Value {
+        let mut result = self.expression_value(expression, used);
+        // Only functions, generators and objects can run code later.
+        if let Some(ty) = self.type_of(expression)
+            && !carries_effects(ty)
+            && !is_object(ty)
+        {
+            result.value.deferred.clear();
+        }
+        result
+    }
+
+    fn expression_value(&mut self, expression: &Expression, used: bool) -> Value {
+        let mut value = Value::default();
+        match &expression.kind {
+            ExpressionKind::Integer(_)
+            | ExpressionKind::Float(_)
+            | ExpressionKind::Bool(_)
+            | ExpressionKind::None
+            | ExpressionKind::Unit => {}
+            ExpressionKind::SelfValue => {
+                if let Some(local) = self.lookup("self") {
+                    value.value = local.value.clone();
+                }
+            }
+            ExpressionKind::String(parts) => {
+                for part in parts {
+                    if let StringPart::Interpolation(inner) = part {
+                        let result = self.expression(inner, true);
+                        let implicit = self.implicit_method(inner, &result.value, "to_string", &[]);
+                        value.effects.extend(result.effects);
+                        value.effects.extend(implicit);
+                    }
+                }
+            }
+            ExpressionKind::Name(name) => value.value = self.name_value(name, expression),
+            ExpressionKind::List(items) => {
+                let mut element: Option<Abstract> = None;
+                for item in items {
+                    let result = self.expression(item, true);
+                    value.effects.extend(result.effects);
+                    element = Some(match element {
+                        Some(element) => element.join(&result.value),
+                        None => result.value,
+                    });
+                }
+                value.value.element = element.map(Box::new);
+            }
+            ExpressionKind::Unary { operand, .. } => {
+                value.effects = self.expression(operand, true).effects;
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                let left_value = self.expression(left, true);
+                let right_value = self.expression(right, true);
+                value.effects.extend(left_value.effects);
+                value.effects.extend(right_value.effects);
+                match operator {
+                    BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                        let implicit = self.implicit_method(
+                            left,
+                            &left_value.value,
+                            "equals",
+                            &[(right_value.value, right)],
+                        );
+                        value.effects.extend(implicit);
+                    }
+                    BinaryOperator::Default => {
+                        value.value = left_value.value.join(&right_value.value);
+                    }
+                    _ => {}
+                }
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                value = self.call(callee, arguments, expression);
+            }
+            ExpressionKind::Field { object, field } => {
+                value = self.field(object, field, expression);
+            }
+            ExpressionKind::Index { object, index } => {
+                let list = self.expression(object, true);
+                value.effects = list.effects;
+                value.effects.extend(self.expression(index, true).effects);
+                value.value = self.with_type(list.value.element(), expression);
+            }
+            ExpressionKind::PassUp(inner) => {
+                value = self.expression(inner, true);
+                self.mark_exit();
+            }
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                value.effects = self.expression(subject, true).effects;
+                let (graph, then_value) = self.block(then_block, used);
+                self.add_child(Label::WhenPresent, graph);
+                value.effects.extend(then_value.effects);
+                value.value = then_value.value;
+                if let Some(else_block) = else_block {
+                    let (graph, else_value) = self.block(else_block, used);
+                    self.add_child(Label::Otherwise, graph);
+                    value.effects.extend(else_value.effects);
+                    value.value = value.value.join(&else_value.value);
+                }
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => {
+                value.effects = self.expression(subject, true).effects;
+                let present = self.expression(when_present, used);
+                let absent = self.expression(when_absent, used);
+                value.effects.extend(present.effects);
+                value.effects.extend(absent.effects);
+                value.value = present.value.join(&absent.value);
+            }
+            ExpressionKind::Is {
+                value: subject,
+                pattern,
+            } => {
+                let result = self.expression(subject, true);
+                value.effects = result.effects;
+                // `if result is Failure(message) { ... }` binds `message`.
+                self.declare_pattern(pattern, &result.value);
+            }
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                value = self.if_expression(
+                    condition,
+                    then_block,
+                    else_branch.as_deref(),
+                    used,
+                    Label::Then,
+                );
+            }
+            ExpressionKind::Match { subject, arms } => {
+                let matched = self.expression(subject, true);
+                value.effects = matched.effects;
+                let mut joined: Option<Abstract> = None;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    self.declare_pattern(&arm.pattern, &matched.value);
+                    if let Some(guard) = &arm.guard {
+                        let result = self.expression(guard, true);
+                        let implicit = self.implicit_method(guard, &result.value, "to_bool", &[]);
+                        value.effects.extend(result.effects);
+                        value.effects.extend(implicit);
+                    }
+                    let result = if let ExpressionKind::Block(block) = &arm.body.kind {
+                        let (graph, result) = self.block(block, used);
+                        self.add_child(Label::Arm(arm.pattern.span), graph);
+                        result
+                    } else {
+                        self.expression(&arm.body, used)
+                    };
+                    let scope = self.scopes.pop().expect("arm scope");
+                    let result = forget_scope(result, &scope);
+                    value.effects.extend(result.effects);
+                    joined = Some(match joined {
+                        Some(joined) => joined.join(&result.value),
+                        None => result.value,
+                    });
+                }
+                value.value = joined.unwrap_or_default();
+            }
+            ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iterated = self.expression(iterable, true);
+                value.effects = iterated.effects;
+                self.scopes.push(HashMap::new());
+                let element = match self.type_of(iterable) {
+                    Some(Type::List(_)) => iterated.value.element(),
+                    _ => Abstract::any(),
+                };
+                self.declare(&variable.name, element);
+                let (graph, body_value) = self.block(body, used);
+                let scope = self.scopes.pop().expect("loop scope");
+                let body_value = forget_scope(body_value, &scope);
+                if used {
+                    // A `for` expression is a lazy generator: the loop, and
+                    // the generator it goes through, run when it is consumed.
+                    self.add_child(Label::LazyBody, graph);
+                    value.value.deferred.extend(body_value.effects);
+                    value.value.deferred.extend(iterated.value.deferred);
+                } else {
+                    // A `for` statement consumes its generator at once.
+                    self.add_child(Label::Body, graph);
+                    value.effects.extend(iterated.value.deferred);
+                    value.effects.extend(body_value.effects);
+                }
+            }
+            ExpressionKind::Block(block) => {
+                let (graph, result) = self.block(block, used);
+                self.add_child(Label::Block, graph);
+                value = result;
+            }
+            ExpressionKind::Return(returned) => {
+                if let Some(returned) = returned {
+                    let result = self.expression(returned, true);
+                    value.effects = result.effects;
+                    self.returns = Some(match self.returns.take() {
+                        Some(previous) => previous.join(&result.value),
+                        None => result.value,
+                    });
+                }
+                self.mark_exit();
+            }
+            ExpressionKind::Fail(error) => {
+                value.effects = self.expression(error, true).effects;
+                self.mark_exit();
+            }
+        }
+        value
+    }
+
+    fn if_expression(
+        &mut self,
+        condition: &Expression,
+        then_block: &Block,
+        else_branch: Option<&Expression>,
+        used: bool,
+        then_label: Label,
+    ) -> Value {
+        let mut value = Value::default();
+        // The scope holds names bound by `if value is Failure(message)`.
+        self.scopes.push(HashMap::new());
+        let tested = self.expression(condition, true);
+        value.effects = tested.effects;
+        value
+            .effects
+            .extend(self.implicit_method(condition, &tested.value, "to_bool", &[]));
+        let (graph, then_value) = self.block(then_block, used);
+        let scope = self.scopes.pop().expect("condition scope");
+        let then_value = forget_scope(then_value, &scope);
+        self.add_child(then_label, graph);
+        value.effects.extend(then_value.effects);
+        value.value = then_value.value;
+        let other = match else_branch.map(|branch| &branch.kind) {
+            Some(ExpressionKind::Block(block)) => {
+                let (graph, else_value) = self.block(block, used);
+                self.add_child(Label::Else, graph);
+                Some(else_value)
+            }
+            Some(ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            }) => Some(self.if_expression(
+                condition,
+                then_block,
+                else_branch.as_deref(),
+                used,
+                Label::ElseIfThen,
+            )),
+            Some(_) => Some(self.expression(else_branch.expect("matched above"), used)),
+            None => None,
+        };
+        if let Some(other) = other {
+            value.effects.extend(other.effects);
+            value.value = value.value.join(&other.value);
+        }
+        value
+    }
+
+    fn declare_pattern(&mut self, pattern: &Pattern, matched: &Abstract) {
+        match &pattern.kind {
+            PatternKind::Binding(name) => {
+                self.declare(name, matched.clone());
+            }
+            // The error of a failure: not tracked.
+            PatternKind::Failure(inner) => self.declare_pattern(inner, &Abstract::any()),
+            PatternKind::Destructure { fields, .. } => {
+                for field in fields {
+                    let value = matched.field(&field.name.name);
+                    match &field.pattern {
+                        Some(pattern) => self.declare_pattern(pattern, &value),
+                        None => {
+                            self.declare(&field.name.name, value);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Completes what is known of a value with what its type says: a value
+    /// tied to a parameter that can be called does what the argument does.
+    fn with_type(&self, mut value: Abstract, expression: &Expression) -> Abstract {
+        if let Some(origin) = &value.origin
+            && value.class.is_none()
+            && value.deferred.is_empty()
+            && self.may_be_called(expression)
+        {
+            value.deferred.insert(Target::Argument(origin.clone()));
+        }
+        value
+    }
+
+    fn name_value(&self, name: &str, expression: &Expression) -> Abstract {
+        if let Some(local) = self.lookup(name) {
+            return self.with_type(local.value.clone(), expression);
+        }
+        if let Some(&index) = self.function_names.get(name) {
+            // A named function used as a value: called later with arguments
+            // not known here.
+            let instance = self.generic_instance(Key::Function(index));
+            return Abstract::deferred(generalize(&self.summary(instance).effects));
+        }
+        Abstract::default()
+    }
+
+    /// Whether calling or consuming this value can run code: functions,
+    /// generators, and objects (which may have a `call` method).
+    fn may_be_called(&self, expression: &Expression) -> bool {
+        match self.type_of(expression) {
+            None => true,
+            Some(ty) => carries_effects(ty) || is_object(ty),
+        }
+    }
+
+    fn field(&mut self, object: &Expression, field: &Identifier, expression: &Expression) -> Value {
+        if let Some(class) = self.class_named(object) {
+            // `User.guest`: a static method used as a value.
+            let instance = self.generic_instance(Key::Method(class, field.name.clone()));
+            return Value::of(Abstract::deferred(generalize(
+                &self.summary(instance).effects,
+            )));
+        }
+        let object_value = self.expression(object, true);
+        let object_type = self.type_of(object);
+        let is_method = object_type
+            .and_then(|ty| self.checked.types.members(ty))
+            .is_some_and(|members| {
+                members.field(&field.name).is_none() && members.method(&field.name).is_some()
+            });
+        let value = if is_method {
+            // A bound method: `max.greeting` runs `greeting` when called,
+            // with arguments not known here.
+            let call_site = CallSite {
+                slots: vec![Some(Slot {
+                    value: object_value.value.clone(),
+                    expression: Some(object),
+                })],
+            };
+            let (effects, _) = self.method_effects(
+                &object_value.value,
+                object_type,
+                &field.name,
+                call_site,
+                None,
+            );
+            Abstract::deferred(effects)
+        } else {
+            self.with_type(object_value.value.field(&field.name), expression)
+        };
+        Value {
+            effects: object_value.effects,
+            value,
+        }
+    }
+
+    fn class_named(&self, expression: &Expression) -> Option<ClassId> {
+        match &expression.kind {
+            ExpressionKind::Name(name)
+                if self.lookup(name).is_none()
+                    && !self.function_names.contains_key(name.as_str()) =>
+            {
+                self.class_names.get(name.as_str()).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// A value the analysis does not follow: if it could run code, it may do
+    /// anything.
+    fn unknown(&self, expression: &Expression) -> Abstract {
+        if self
+            .type_of(expression)
+            .is_none_or(|ty| carries_effects(ty) || is_object(ty))
+        {
+            Abstract::any()
+        } else {
+            Abstract::default()
+        }
+    }
+
+    fn call(&mut self, callee: &Expression, arguments: &[Argument], call: &Expression) -> Value {
+        let mut value = Value::default();
+        let argument_values: Vec<Abstract> = arguments
+            .iter()
+            .map(|argument| {
+                let result = self.expression(&argument.value, true);
+                value.effects.extend(result.effects);
+                result.value
+            })
+            .collect();
+        let site = |parameters: &[String], skip: usize| -> CallSite {
+            let mut slots: Vec<Option<Slot>> = (0..skip).map(|_| None).collect();
+            for slot in line_up(&parameters[skip..], arguments) {
+                slots.push(slot.map(|index| Slot {
+                    value: argument_values[index].clone(),
+                    expression: Some(&arguments[index].value),
+                }));
+            }
+            CallSite { slots }
+        };
+
+        if let ExpressionKind::Name(name) = &callee.kind
+            && self.lookup(name).is_none()
+        {
+            match name.as_str() {
+                "print" => {
+                    value.effects.insert(Target::Console);
+                    if let (Some(argument), Some(printed)) =
+                        (arguments.first(), argument_values.first())
+                    {
+                        let implicit =
+                            self.implicit_method(&argument.value, printed, "to_string", &[]);
+                        value.effects.extend(implicit);
+                    }
+                    return value;
+                }
+                "read_line" => {
+                    value.effects.insert(Target::Console);
+                    return value;
+                }
+                "read_file" | "write_file" => {
+                    let parameters = ["path".to_string(), "contents".to_string()];
+                    let path = match line_up(&parameters, arguments)[0] {
+                        Some(index) => self.path_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let file_use = if name == "read_file" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "panic" => {
+                    self.mark_exit();
+                    return value;
+                }
+                _ => {}
+            }
+            if let Some(&index) = self.function_names.get(name.as_str()) {
+                let parameters = parameter_names(self.functions[index]);
+                let call_site = site(&parameters, 0);
+                let (effects, returned) = self.run(Key::Function(index), &call_site, Some(call));
+                value.effects.extend(effects);
+                value.value = returned;
+                return value;
+            }
+            if let Some(&class) = self.class_names.get(name.as_str()) {
+                // Constructors are pure; the object remembers its fields.
+                let fields: Vec<String> = self.classes[class]
+                    .fields
+                    .iter()
+                    .map(|field| field.name.name.clone())
+                    .collect();
+                let mut object = Abstract {
+                    class: Some(class),
+                    ..Abstract::default()
+                };
+                for (field, slot) in fields.iter().zip(line_up(&fields, arguments)) {
+                    if let Some(index) = slot {
+                        object
+                            .fields
+                            .insert(field.clone(), argument_values[index].clone());
+                    }
+                }
+                value.value = object.truncate(DEPTH);
+                return value;
+            }
+        }
+
+        if let ExpressionKind::Field { object, field } = &callee.kind {
+            if let Some(class) = self.class_named(object) {
+                let key = Key::Method(class, field.name.clone());
+                let parameters = parameter_names(self.function(&key));
+                let call_site = site(&parameters, 0);
+                let (effects, returned) = self.run(key, &call_site, Some(call));
+                value.effects.extend(effects);
+                value.value = returned;
+                return value;
+            }
+            let object_value = self.expression(object, true);
+            value.effects.extend(object_value.effects.iter().cloned());
+            let receiver = object_value.value;
+            let object_type = self.type_of(object);
+            let method = field.name.as_str();
+            match (object_type, method) {
+                (Some(Type::List(_) | Type::Generator(_)), "map" | "filter" | "fold") => {
+                    let function = match argument_values.last() {
+                        Some(function) => self.callable(function, CallSite { slots: Vec::new() }),
+                        None => Targets::new(),
+                    };
+                    let lazy = matches!(object_type, Some(Type::Generator(_)));
+                    if lazy && method != "fold" {
+                        value.value.deferred.extend(receiver.deferred);
+                        value.value.deferred.extend(function);
+                    } else {
+                        if lazy {
+                            value.effects.extend(receiver.deferred);
+                        }
+                        value.effects.extend(function);
+                        value.value = self.unknown(call);
+                    }
+                }
+                (Some(Type::Generator(_)), "to_list") => {
+                    value.effects.extend(receiver.deferred);
+                }
+                (Some(Type::List(_)), "get") => {
+                    value.value = self.with_type(receiver.element(), call);
+                }
+                (
+                    Some(
+                        Type::Int
+                        | Type::Float
+                        | Type::Bool
+                        | Type::String
+                        | Type::List(_)
+                        | Type::Generator(_),
+                    ),
+                    _,
+                ) => {}
+                (Some(Type::Class(_)), "with") => {
+                    let mut copy = receiver.clone();
+                    copy.origin = None;
+                    for (argument, argument_value) in arguments.iter().zip(&argument_values) {
+                        if let Some(name) = &argument.name {
+                            copy.fields
+                                .insert(name.name.clone(), argument_value.clone());
+                        }
+                    }
+                    if receiver.class.is_none() {
+                        // Fields not changed stay tied to the original.
+                        copy.fields.clear();
+                    }
+                    value.value = copy.truncate(DEPTH);
+                }
+                _ => {
+                    let is_field = object_type
+                        .and_then(|ty| self.checked.types.members(ty))
+                        .is_some_and(|members| members.field(method).is_some());
+                    if is_field {
+                        // A field holding a function, called.
+                        let held = self.with_type(receiver.field(method), callee);
+                        let call_site = site(&["self".to_string()], 0);
+                        value.effects.extend(self.callable(&held, call_site));
+                        value.value = self.unknown(call);
+                    } else {
+                        let parameters = self.method_parameters(&receiver, object_type, method);
+                        let mut call_site = site(&parameters, 1);
+                        call_site.slots[0] = Some(Slot {
+                            value: receiver.clone(),
+                            expression: Some(object),
+                        });
+                        let (effects, returned) = self.method_effects(
+                            &receiver,
+                            object_type,
+                            method,
+                            call_site,
+                            Some(call),
+                        );
+                        value.effects.extend(effects);
+                        value.value = returned;
+                    }
+                }
+            }
+            return value;
+        }
+
+        // Calling a value: a function value, a bound method, an object with
+        // a `call` method.
+        let callee_value = self.expression(callee, true);
+        value.effects.extend(callee_value.effects.iter().cloned());
+        let parameters = self.method_parameters(&callee_value.value, self.type_of(callee), "call");
+        let mut call_site = site(&parameters, 1.min(parameters.len()));
+        if !call_site.slots.is_empty() {
+            call_site.slots[0] = Some(Slot {
+                value: callee_value.value.clone(),
+                expression: Some(callee),
+            });
+        }
+        value
+            .effects
+            .extend(self.callable(&callee_value.value, call_site));
+        value.value = self.unknown(call);
+        value
+    }
+
+    /// Parameter names of the method a call reaches, `self` first, when its
+    /// class is known; otherwise `self` and the arguments in order.
+    fn method_parameters(
+        &self,
+        receiver: &Abstract,
+        receiver_type: Option<&Type>,
+        method: &str,
+    ) -> Vec<String> {
+        if let Some(class) = receiver.class
+            && let Some(function) = self.method(class, method)
+        {
+            return parameter_names(function);
+        }
+        // Classes that fit share the method's signature, and so its
+        // parameter names; take them from the first one.
+        let fitting = self.fitting_classes(method, receiver_type);
+        if let Some(&class) = fitting.first()
+            && let Some(function) = self.method(class, method)
+        {
+            return parameter_names(function);
+        }
+        vec!["self".to_string()]
+    }
+
+    /// Runs a copy of a function: its effects and returned value, in the
+    /// caller's terms.
+    fn run(
+        &self,
+        key: Key,
+        call_site: &CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let mut parameters = call_site.skeletons();
+        parameters.resize(
+            parameter_names(self.function(&key)).len(),
+            Skeleton::default(),
+        );
+        let instance = Instance { key, parameters };
+        let summary = self.summary(instance);
+        let effects = self.substitute(&summary.effects, call_site);
+        let returned = match result {
+            Some(result) if self.forget_returns => self.unknown(result),
+            _ => self.substitute_value(&summary.returns, call_site),
+        };
+        (effects, returned)
+    }
+
+    /// The effects of calling `method` on a receiver: exact when its class
+    /// is known, left to the caller when it comes from a parameter, and
+    /// otherwise every class's method of that name that fits its type.
+    fn method_effects(
+        &self,
+        receiver: &Abstract,
+        receiver_type: Option<&Type>,
+        method: &str,
+        call_site: CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let unknown_result = || result.map_or_else(Abstract::any, |result| self.unknown(result));
+        if let Some(class) = receiver.class {
+            if self.method(class, method).is_none() {
+                // A built-in class such as `FileError`.
+                return (Targets::new(), unknown_result());
+            }
+            return self.run(Key::Method(class, method.to_string()), &call_site, result);
+        }
+        if let Some(origin) = &receiver.origin {
+            return (
+                Targets::from([Target::Argument(origin.with_method(method))]),
+                unknown_result(),
+            );
+        }
+        let mut effects = Targets::new();
+        let mut returned: Option<Abstract> = None;
+        for class in self.fitting_classes(method, receiver_type) {
+            let mut call_site = CallSite {
+                slots: call_site
+                    .slots
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|slot| Slot {
+                            value: slot.value.clone(),
+                            expression: slot.expression,
+                        })
+                    })
+                    .collect(),
+            };
+            if let Some(Some(receiver_slot)) = call_site.slots.first_mut() {
+                receiver_slot.value.class = Some(class);
+            }
+            let (class_effects, class_returned) =
+                self.run(Key::Method(class, method.to_string()), &call_site, result);
+            effects.extend(class_effects);
+            returned = Some(match returned {
+                Some(previous) => previous.join(&class_returned),
+                None => class_returned,
+            });
+        }
+        (effects, returned.unwrap_or_else(unknown_result))
+    }
+
+    /// Program classes with an instance method `method` that fit the type.
+    fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
+        (0..self.classes.len())
+            .filter(|&class| {
+                self.method(class, method).is_some_and(has_self)
+                    && receiver_type
+                        .is_none_or(|ty| self.checked.types.fits(&Type::Class(class), ty))
+            })
+            .collect()
+    }
+
+    /// What calling or consuming a value does. `call_site` holds the value
+    /// itself in its first slot when the call's arguments are known.
+    fn callable(&self, value: &Abstract, mut call_site: CallSite) -> Targets {
+        if call_site.slots.is_empty() {
+            call_site.slots.push(Some(Slot {
+                value: value.clone(),
+                expression: None,
+            }));
+        }
+        let mut targets = value.deferred.clone();
+        if value.class.is_some() {
+            let (effects, _) = self.method_effects(value, None, "call", call_site, None);
+            targets.extend(effects);
+        } else if value.deferred.is_empty() && value.origin.is_some() {
+            let origin = value.origin.clone().expect("checked");
+            targets.insert(Target::Argument(origin));
+        }
+        targets
+    }
+
+    /// Methods the language calls without them being written: `to_string`
+    /// in `print` and interpolation, `equals` for `==`, `to_bool` in
+    /// conditions. Only objects have user-written ones.
+    fn implicit_method(
+        &self,
+        receiver: &Expression,
+        receiver_value: &Abstract,
+        method: &str,
+        arguments: &[(Abstract, &Expression)],
+    ) -> Targets {
+        let ty = self.type_of(receiver);
+        if ty.is_some_and(|ty| !is_object(ty)) {
+            return Targets::new();
+        }
+        let mut slots = vec![Some(Slot {
+            value: receiver_value.clone(),
+            expression: Some(receiver),
+        })];
+        for (value, expression) in arguments {
+            slots.push(Some(Slot {
+                value: value.clone(),
+                expression: Some(*expression),
+            }));
+        }
+        self.method_effects(receiver_value, ty, method, CallSite { slots }, None)
+            .0
+    }
+
+    /// Replaces the callee's parameters in its targets by the arguments.
+    fn substitute(&self, targets: &Targets, call_site: &CallSite) -> Targets {
+        let mut result = Targets::new();
+        for target in targets {
+            match target {
+                Target::Argument(access) => result.extend(self.resolve(access, call_site)),
+                Target::File(FilePath::Parameter(index), file_use) => {
+                    let path = match call_site.slots.get(*index) {
+                        Some(Some(Slot {
+                            expression: Some(expression),
+                            ..
+                        })) => self.path_of(expression),
+                        _ => FilePath::Computed,
+                    };
+                    result.insert(Target::File(path, *file_use));
+                }
+                other => {
+                    result.insert(other.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// What `parameter.path` (or a method called on it) does, given the
+    /// arguments of a call.
+    fn resolve(&self, access: &Access, call_site: &CallSite) -> Targets {
+        let Some(Some(slot)) = call_site.slots.get(access.parameter) else {
+            return Targets::from([Target::Any]);
+        };
+        let mut value = slot.value.clone();
+        for step in &access.path {
+            value = if step == ELEMENT {
+                value.element()
+            } else {
+                value.field(step)
+            };
+        }
+        match &access.method {
+            None => {
+                let call_site = CallSite {
+                    slots: vec![Some(Slot {
+                        value: value.clone(),
+                        expression: None,
+                    })],
+                };
+                self.callable(&value, call_site)
+            }
+            Some(method) => {
+                let call_site = CallSite {
+                    slots: vec![Some(Slot {
+                        value: value.clone(),
+                        expression: None,
+                    })],
+                };
+                self.method_effects(&value, None, method, call_site, None).0
+            }
+        }
+    }
+
+    /// A value returned by a callee, in the caller's terms.
+    fn substitute_value(&self, value: &Abstract, call_site: &CallSite) -> Abstract {
+        if let Some(origin) = &value.origin
+            && origin.method.is_none()
+            && let Some(Some(slot)) = call_site.slots.get(origin.parameter)
+        {
+            // The callee returns (part of) an argument.
+            let mut found = slot.value.clone();
+            for step in &origin.path {
+                found = if step == ELEMENT {
+                    found.element()
+                } else {
+                    found.field(step)
+                };
+            }
+            return found;
+        }
+        Abstract {
+            class: value.class,
+            deferred: self.substitute(&value.deferred, call_site),
+            fields: value
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), self.substitute_value(field, call_site)))
+                .collect(),
+            element: value
+                .element
+                .as_ref()
+                .map(|element| Box::new(self.substitute_value(element, call_site))),
+            origin: None,
+        }
+    }
+
+    /// How a path argument is known at compile time.
+    fn path_of(&self, expression: &Expression) -> FilePath {
+        if let Some(text) = string_literal(expression) {
+            return FilePath::Literal(normalize_path(&text));
+        }
+        if let ExpressionKind::Name(name) = &expression.kind
+            && let Some(local) = self.lookup(name)
+        {
+            if let Some(index) = local.parameter {
+                return FilePath::Parameter(index);
+            }
+            if let Some(text) = &local.literal {
+                return FilePath::Literal(normalize_path(text));
+            }
+            return FilePath::Local(name.clone());
+        }
+        FilePath::Computed
+    }
+
+    /// The text a binding holds when it is a string literal, or a name for one.
+    fn literal(&self, expression: &Expression) -> Option<String> {
+        if let Some(text) = string_literal(expression) {
+            return Some(text);
+        }
+        if let ExpressionKind::Name(name) = &expression.kind {
+            return self.lookup(name).and_then(|local| local.literal.clone());
+        }
+        None
+    }
+}
+
+/// What a parameter holds in a copy that knows its classes.
+fn from_skeleton(skeleton: &Skeleton, origin: Access) -> Abstract {
+    Abstract {
+        class: skeleton.class,
+        deferred: Targets::new(),
+        fields: skeleton
+            .fields
+            .iter()
+            .map(|(name, field)| (name.clone(), from_skeleton(field, origin.child(name))))
+            .collect(),
+        element: None,
+        origin: Some(origin),
+    }
+}
+
+/// For each parameter, the index of its argument: positional ones first,
+/// then named ones.
+fn line_up(parameters: &[String], arguments: &[Argument]) -> Vec<Option<usize>> {
+    let mut slots = vec![None; parameters.len()];
+    for (position, argument) in arguments.iter().enumerate() {
+        let slot = match &argument.name {
+            None => Some(position),
+            Some(name) => parameters
+                .iter()
+                .position(|parameter| *parameter == name.name),
+        };
+        if let Some(slot) = slot
+            && slot < slots.len()
+        {
+            slots[slot] = Some(position);
+        }
+    }
+    slots
+}
+
+fn has_self(function: &Function) -> bool {
+    function
+        .parameters
+        .iter()
+        .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+}
+
+/// Parameter names, with `self` first for methods that take it.
+fn parameter_names(function: &Function) -> Vec<String> {
+    function
+        .parameters
+        .iter()
+        .map(|parameter| match parameter {
+            Parameter::Named { name, .. } => name.name.clone(),
+            Parameter::SelfParameter(_) => "self".to_string(),
+        })
+        .collect()
+}
+
+fn string_literal(expression: &Expression) -> Option<String> {
+    let ExpressionKind::String(parts) = &expression.kind else {
+        return None;
+    };
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            StringPart::Text(part) => text.push_str(part),
+            StringPart::Interpolation(_) => return None,
+        }
+    }
+    Some(text)
+}
+
+/// Types whose values can run code later: functions and generators.
+fn carries_effects(ty: &Type) -> bool {
+    match ty {
+        Type::Generator(_) | Type::Function(_) | Type::Error => true,
+        Type::Shape(shape) => shape.methods.iter().any(|method| method.name == "call"),
+        Type::Optional(inner) | Type::Fallible(inner, _) => carries_effects(inner),
+        _ => false,
+    }
+}
+
+/// Values that can have methods written in MaxLang.
+fn is_object(ty: &Type) -> bool {
+    match ty {
+        Type::Class(_) | Type::Shape(_) | Type::Error => true,
+        Type::Optional(inner) | Type::Fallible(inner, _) => is_object(inner),
+        _ => false,
+    }
+}
+
+/// Targets of a function used as a value, where its arguments are not known.
+fn generalize(targets: &Targets) -> Targets {
+    targets
+        .iter()
+        .map(|target| match target {
+            Target::Argument(_) => Target::Any,
+            Target::File(FilePath::Parameter(_) | FilePath::Local(_), file_use) => {
+                Target::File(FilePath::Computed, *file_use)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Targets seen from outside the function: its bindings mean nothing there.
+fn forget_locals(targets: &Targets) -> Targets {
+    targets
+        .iter()
+        .map(|target| match target {
+            Target::File(FilePath::Local(_), file_use) => {
+                Target::File(FilePath::Computed, *file_use)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// A value seen from outside a block: the bindings made inside it are gone.
+fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
+    let forget = |targets: &Targets| -> Targets {
+        targets
+            .iter()
+            .map(|target| match target {
+                Target::File(FilePath::Local(name), file_use) if scope.contains_key(name) => {
+                    Target::File(FilePath::Computed, *file_use)
+                }
+                other => other.clone(),
+            })
+            .collect()
+    };
+    Value {
+        effects: forget(&value.effects),
+        value: value.value.map_targets(&forget),
+    }
+}
+
+fn statement_span(statement: &Statement) -> Span {
+    match statement {
+        Statement::Binding { span, .. } => *span,
+        Statement::Expression(expression) => expression.span,
+    }
+}
+
+// ----- Names read by a statement -------------------------------------------
+
+fn statement_names(statement: &Statement, names: &mut BTreeSet<String>) {
+    match statement {
+        Statement::Binding { value, .. } => expression_names(value, names),
+        Statement::Expression(expression) => expression_names(expression, names),
+    }
+}
+
+fn block_names(block: &Block, names: &mut BTreeSet<String>) {
+    for statement in &block.statements {
+        statement_names(statement, names);
+    }
+}
+
+/// Every name an expression reads, including inside nested blocks. Names
+/// cannot be rebound while in scope, so a name read inside a nested block
+/// that matches a binding of the enclosing block is that binding.
+fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
+    match &expression.kind {
+        ExpressionKind::Name(name) => {
+            names.insert(name.clone());
+        }
+        ExpressionKind::String(parts) => {
+            for part in parts {
+                if let StringPart::Interpolation(inner) = part {
+                    expression_names(inner, names);
+                }
+            }
+        }
+        ExpressionKind::List(items) => {
+            for item in items {
+                expression_names(item, names);
+            }
+        }
+        ExpressionKind::Unary { operand, .. } => expression_names(operand, names),
+        ExpressionKind::Binary { left, right, .. } => {
+            expression_names(left, names);
+            expression_names(right, names);
+        }
+        ExpressionKind::Call { callee, arguments } => {
+            expression_names(callee, names);
+            for argument in arguments {
+                expression_names(&argument.value, names);
+            }
+        }
+        ExpressionKind::Field { object, .. } => expression_names(object, names),
+        ExpressionKind::Index { object, index } => {
+            expression_names(object, names);
+            expression_names(index, names);
+        }
+        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => {
+            expression_names(inner, names)
+        }
+        ExpressionKind::Presence {
+            subject,
+            then_block,
+            else_block,
+        } => {
+            expression_names(subject, names);
+            block_names(then_block, names);
+            if let Some(block) = else_block {
+                block_names(block, names);
+            }
+        }
+        ExpressionKind::Choose {
+            subject,
+            when_present,
+            when_absent,
+        } => {
+            expression_names(subject, names);
+            expression_names(when_present, names);
+            expression_names(when_absent, names);
+        }
+        ExpressionKind::Is { value, .. } => expression_names(value, names),
+        ExpressionKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            expression_names(condition, names);
+            block_names(then_block, names);
+            if let Some(branch) = else_branch {
+                expression_names(branch, names);
+            }
+        }
+        ExpressionKind::Match { subject, arms } => {
+            expression_names(subject, names);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    expression_names(guard, names);
+                }
+                expression_names(&arm.body, names);
+            }
+        }
+        ExpressionKind::For { iterable, body, .. } => {
+            expression_names(iterable, names);
+            block_names(body, names);
+        }
+        ExpressionKind::Block(block) => block_names(block, names),
+        ExpressionKind::Return(value) => {
+            if let Some(value) = value {
+                expression_names(value, names);
+            }
+        }
+        ExpressionKind::Integer(_)
+        | ExpressionKind::Float(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None
+        | ExpressionKind::Unit
+        | ExpressionKind::SelfValue => {}
+    }
+}
+
+// ----- Printing --------------------------------------------------------------
+
+/// The graph as text, printed by `maxlang graph`.
+pub fn print(graph: &ProgramGraph, source: &SourceFile) -> String {
+    let mut out = String::new();
+    for (index, function) in graph.functions.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let printer = Printer {
+            source,
+            parameters: &function.parameters,
+        };
+        if function.name == "top level" {
+            out.push_str("top level\n");
+        } else {
+            let _ = writeln!(out, "fun {}", function.name);
+        }
+        let _ = writeln!(out, "  effects: {}", printer.targets(&function.effects));
+        printer.block(&function.body, 2, &mut out);
+    }
+    out
+}
+
+struct Printer<'p> {
+    source: &'p SourceFile,
+    parameters: &'p [String],
+}
+
+impl Printer<'_> {
+    fn block(&self, block: &BlockGraph, indent: usize, out: &mut String) {
+        let pad = " ".repeat(indent);
+        for node in &block.nodes {
+            let line = self.line(node.span);
+            let number = line.to_string();
+            let _ = writeln!(out, "{pad}{number}: {}", self.text(node.span));
+            let detail = " ".repeat(indent + number.len() + 2);
+            if !node.effects.is_empty() {
+                let _ = writeln!(out, "{detail}effects: {}", self.targets(&node.effects));
+            }
+            if !node.deferred.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{detail}when called or consumed: {}",
+                    self.targets(&node.deferred)
+                );
+            }
+            if !node.after.is_empty() {
+                let edges: Vec<String> = node
+                    .after
+                    .iter()
+                    .map(|edge| {
+                        let reasons: Vec<String> = edge
+                            .reasons
+                            .iter()
+                            .map(|reason| self.reason(reason))
+                            .collect();
+                        format!(
+                            "{} ({})",
+                            self.line(block.nodes[edge.node].span),
+                            reasons.join(", ")
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(out, "{detail}after: {}", edges.join(", "));
+            }
+            if node.may_exit {
+                let _ = writeln!(out, "{detail}may leave early");
+            }
+            // A nested block of pure statements that wait for nothing adds
+            // nothing to read.
+            for (label, child) in node
+                .children
+                .iter()
+                .filter(|(_, child)| !child.is_trivial())
+            {
+                let _ = writeln!(out, "{detail}{}:", self.label(*label));
+                self.block(child, detail.len() + 2, out);
+            }
+        }
+    }
+
+    fn line(&self, span: Span) -> usize {
+        self.source.line_column(span.start).0
+    }
+
+    /// The statement's first line, with ` …` when it goes on.
+    fn text(&self, span: Span) -> String {
+        let text = self.source.slice(span);
+        match text.split_once('\n') {
+            Some((first, _)) => format!("{} …", without_comment(first).trim_end()),
+            None => text.to_string(),
+        }
+    }
+
+    fn label(&self, label: Label) -> String {
+        match label {
+            Label::Then => "then".to_string(),
+            Label::ElseIfThen => "else if".to_string(),
+            Label::Else => "else".to_string(),
+            Label::WhenPresent => "when present".to_string(),
+            Label::Otherwise => "otherwise".to_string(),
+            Label::Arm(span) => format!("arm {}", self.source.slice(span)),
+            Label::Body => "body".to_string(),
+            Label::LazyBody => "body, run when consumed".to_string(),
+            Label::Block => "block".to_string(),
+        }
+    }
+
+    fn reason(&self, reason: &Reason) -> String {
+        match reason {
+            Reason::Data(name) => name.clone(),
+            Reason::Target(target) => self.target(target),
+            Reason::MaybeTarget(target) => format!("maybe {}", self.target(target)),
+        }
+    }
+
+    fn targets(&self, targets: &Targets) -> String {
+        if targets.is_empty() {
+            return "none".to_string();
+        }
+        targets
+            .iter()
+            .map(|target| self.target(target))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn target(&self, target: &Target) -> String {
+        match target {
+            Target::Console => "console".to_string(),
+            Target::File(path, file_use) => {
+                let file = match path {
+                    FilePath::Literal(path) => format!("file {path:?}"),
+                    FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
+                    FilePath::Local(name) => format!("file <{name}>"),
+                    FilePath::Computed => "file <computed>".to_string(),
+                };
+                match file_use {
+                    FileUse::Read => format!("{file} (read)"),
+                    FileUse::Write => file,
+                }
+            }
+            Target::Argument(access) => {
+                let mut name = self.parameter(access.parameter).to_string();
+                for step in &access.path {
+                    if step == ELEMENT {
+                        name.push_str(ELEMENT);
+                    } else {
+                        name.push('.');
+                        name.push_str(step);
+                    }
+                }
+                match &access.method {
+                    Some(method) => format!("effects of <{name}>.{method}"),
+                    None => format!("effects of <{name}>"),
+                }
+            }
+            Target::Any => "any target".to_string(),
+        }
+    }
+
+    fn parameter(&self, index: usize) -> &str {
+        self.parameters.get(index).map_or("?", String::as_str)
+    }
+}
+
+/// A line without its `//` comment, if any.
+fn without_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut previous_slash = false;
+    for (index, character) in line.char_indices() {
+        if in_string {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '/' if previous_slash => return &line[..index - 1],
+            _ => {}
+        }
+        previous_slash = character == '/';
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_comments() {
+        assert_eq!(without_comment("for x in y {  // loop"), "for x in y {  ");
+        assert_eq!(
+            without_comment("print(\"a // b\") {"),
+            "print(\"a // b\") {"
+        );
+        assert_eq!(without_comment("x = 1 / 2"), "x = 1 / 2");
+    }
+
+    #[test]
+    fn normalizes_paths() {
+        assert_eq!(normalize_path("a.txt"), "a.txt");
+        assert_eq!(normalize_path("./a.txt"), "a.txt");
+        assert_eq!(normalize_path("out/../a.txt"), "a.txt");
+        assert_eq!(normalize_path("out//logs/./x.log"), "out/logs/x.log");
+        assert_eq!(normalize_path("../a.txt"), "../a.txt");
+        assert_eq!(normalize_path("/tmp/../a"), "/a");
+        assert_eq!(normalize_path("/.."), "/");
+        assert_eq!(normalize_path("."), ".");
+        assert_eq!(normalize_path("a/.."), ".");
+    }
+
+    #[test]
+    fn compares_targets() {
+        let file = |path: &str| Target::File(FilePath::Literal(path.to_string()), FileUse::Write);
+        assert_eq!(overlap(&Target::Console, &Target::Console), Overlap::Same);
+        assert_eq!(overlap(&Target::Console, &file("a")), Overlap::Different);
+        assert_eq!(overlap(&file("a"), &file("a")), Overlap::Same);
+        assert_eq!(overlap(&file("a"), &file("b")), Overlap::Different);
+        assert_eq!(overlap(&file("a"), &file("/home/a")), Overlap::Maybe);
+        assert_eq!(overlap(&file("/a"), &file("/b")), Overlap::Different);
+        let parameter = Target::File(FilePath::Parameter(0), FileUse::Write);
+        assert_eq!(overlap(&parameter, &parameter), Overlap::Same);
+        assert_eq!(overlap(&parameter, &file("a")), Overlap::Maybe);
+        assert_eq!(
+            overlap(
+                &parameter,
+                &Target::File(FilePath::Parameter(1), FileUse::Write)
+            ),
+            Overlap::Maybe
+        );
+        assert_eq!(overlap(&Target::Any, &Target::Console), Overlap::Maybe);
+        let argument = Target::Argument(Access {
+            parameter: 0,
+            path: Vec::new(),
+            method: None,
+        });
+        assert_eq!(overlap(&argument, &file("a")), Overlap::Maybe);
+        let computed = Target::File(FilePath::Computed, FileUse::Write);
+        assert_eq!(overlap(&computed, &computed), Overlap::Maybe);
+        let read = |path: &str| Target::File(FilePath::Literal(path.to_string()), FileUse::Read);
+        assert_eq!(conflict(&read("a"), &read("a")), Overlap::Different);
+        assert_eq!(conflict(&read("a"), &file("a")), Overlap::Same);
+        assert_eq!(conflict(&file("a"), &read("a")), Overlap::Same);
+        assert!(ends_search(&read("a"), &file("a")));
+        assert!(!ends_search(&file("a"), &read("a")));
+    }
+}

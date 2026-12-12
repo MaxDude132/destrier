@@ -1,0 +1,23 @@
+// A generator runs once: using it again, or in a loop, is an error.
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun sum_twice(values: Generator<Int>) -> Int {
+    values.fold(0, add) + values.fold(0, add)
+}
+
+squares = for n in 1..=3 { n * n }
+listed = squares.to_list()
+again = squares.to_list()
+range = 1..=5
+for row in [1, 2] {
+    print(range.fold(row, add))
+}
+choice = 1..=4
+picked = if listed.length() > 2 {           // one branch runs: fine
+    choice.fold(0, add)
+} else {
+    choice.to_list().length()
+}
+after = choice.to_list()

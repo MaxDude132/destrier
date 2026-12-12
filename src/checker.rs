@@ -36,6 +36,9 @@ pub struct Checked {
     /// The resolved type of every binding annotation (`name: Type = value`),
     /// keyed by the annotation's span.
     pub annotations: HashMap<Span, Type>,
+    /// The type of every expression, keyed by its span. The effect analysis
+    /// uses it to find which methods a call can reach.
+    pub expression_types: HashMap<Span, Type>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -52,6 +55,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         types: std::mem::take(&mut checker.types),
         functions: std::mem::take(&mut checker.functions),
         annotations: std::mem::take(&mut checker.annotations),
+        expression_types: std::mem::take(&mut checker.expression_types),
     };
     (checked, checker.diagnostics)
 }
@@ -94,6 +98,8 @@ struct Local {
     used: bool,
     /// For a narrowed copy (`user` inside `user? { }`), the binding it narrows.
     origin: Option<usize>,
+    /// How many loop bodies enclosed the binding.
+    loop_depth: usize,
 }
 
 /// The function whose body is being checked.
@@ -210,6 +216,12 @@ struct Checker {
     /// exits: after that statement, the name keeps its narrowed type.
     exit_narrowing: Option<(Span, String, Type)>,
     annotations: HashMap<Span, Type>,
+    expression_types: HashMap<Span, Type>,
+    /// Generators already consumed on the path being checked: the root local
+    /// and where it was first used. A generator runs once.
+    consumed: HashMap<usize, Span>,
+    /// How many loop bodies enclose the code being checked.
+    loop_depth: usize,
     /// For each `for` expression being checked whose value is used: the
     /// `return`, `fail` and `?` found in its body. They are errors if the
     /// `for` turns out to be a lazy generator.
@@ -849,6 +861,7 @@ impl Checker {
             bindings: Vec::new(),
         });
         self.locals.clear();
+        self.consumed.clear();
         self.scopes = vec![Vec::new()];
         let count = statements.len();
         for (index, statement) in statements.into_iter().enumerate() {
@@ -881,6 +894,7 @@ impl Checker {
             bindings: Vec::new(),
         });
         self.locals.clear();
+        self.consumed.clear();
         self.scopes = vec![Vec::new()];
         for parameter in &function.parameters {
             if let Parameter::Named { name, .. } = parameter
@@ -998,6 +1012,7 @@ impl Checker {
             span,
             used: false,
             origin,
+            loop_depth: self.loop_depth,
         });
         let index = self.locals.len() - 1;
         self.scopes
@@ -1037,6 +1052,51 @@ impl Checker {
         self.locals[index].used = true;
         if let Some(origin) = self.locals[index].origin {
             self.locals[origin].used = true;
+        }
+    }
+
+    /// Records a use of a generator. A generator runs when it is consumed,
+    /// and only once: using it again, or inside a loop that would use it on
+    /// every iteration, is an error.
+    fn consume(&mut self, name: &str, index: usize, span: Span) {
+        if !is_generator(&self.locals[index].ty) {
+            return;
+        }
+        let root = self.locals[index].origin.unwrap_or(index);
+        let help = "a generator runs only once: call `.to_list()` once and use the list";
+        if self.loop_depth > self.locals[root].loop_depth {
+            self.error(
+                Diagnostic::error(format!("generator `{name}` is used inside a loop"), span)
+                    .with_label("would be consumed on every iteration")
+                    .with_related(self.locals[root].span, "bound outside the loop")
+                    .with_help(help),
+            );
+            return;
+        }
+        if let Some(&first) = self.consumed.get(&root) {
+            self.error(
+                Diagnostic::error(format!("generator `{name}` is already consumed"), span)
+                    .with_label("used again here")
+                    .with_related(first, "consumed here")
+                    .with_help(help),
+            );
+            return;
+        }
+        self.consumed.insert(root, span);
+    }
+
+    /// Starts the next of several branches, only one of which runs: the
+    /// generators it consumes are those consumed before the branches.
+    fn next_branch(&mut self, before: &HashMap<usize, Span>, done: &mut HashMap<usize, Span>) {
+        for (root, span) in std::mem::replace(&mut self.consumed, before.clone()) {
+            done.entry(root).or_insert(span);
+        }
+    }
+
+    /// After the last branch: a generator consumed in any branch is consumed.
+    fn end_branches(&mut self, done: HashMap<usize, Span>) {
+        for (root, span) in done {
+            self.consumed.entry(root).or_insert(span);
         }
     }
 
@@ -1182,6 +1242,12 @@ impl Checker {
     /// value is thrown away, such as a statement in the middle of a block;
     /// branches then do not need to agree on a type.
     fn expression(&mut self, expression: &Expression, used: bool) -> Type {
+        let ty = self.expression_type(expression, used);
+        self.expression_types.insert(expression.span, ty.clone());
+        ty
+    }
+
+    fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(_) => Type::Int,
@@ -1340,15 +1406,22 @@ impl Checker {
                 let subject_type = self.expression(subject, true);
                 let success = self.presence_subject(&subject_type, subject.span, "`value? { }`");
                 let success_type = success.clone();
+                let before = self.consumed.clone();
+                let mut done = HashMap::new();
                 self.push_scope();
                 if let ExpressionKind::Name(name) = &subject.kind {
                     self.narrow(name, success);
                 }
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
+                self.next_branch(&before, &mut done);
+                let else_type = else_block
+                    .as_ref()
+                    .map(|else_block| self.block(else_block, used));
+                self.end_branches(done);
                 match else_block {
                     Some(else_block) => {
-                        let else_type = self.block(else_block, used);
+                        let else_type = else_type.expect("checked with the else block");
                         // `name? { } else { exit }` narrows `name` afterwards.
                         if else_type == Type::Never
                             && let ExpressionKind::Name(name) = &subject.kind
@@ -1372,9 +1445,13 @@ impl Checker {
                 if let ExpressionKind::Name(name) = &subject.kind {
                     self.narrow(name, success);
                 }
+                let before = self.consumed.clone();
+                let mut done = HashMap::new();
                 let present = self.expression(when_present, used);
                 self.pop_scope();
+                self.next_branch(&before, &mut done);
                 let absent = self.expression(when_absent, used);
+                self.end_branches(done);
                 self.join_branches(&present, &absent, when_absent.span, used)
             }
             ExpressionKind::Is { value, pattern } => {
@@ -1426,8 +1503,15 @@ impl Checker {
                     let condition_type = self.expression(condition, true);
                     self.require_condition(&condition_type, condition.span);
                 }
+                let before = self.consumed.clone();
+                let mut done = HashMap::new();
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
+                self.next_branch(&before, &mut done);
+                let else_type = else_branch
+                    .as_ref()
+                    .map(|else_branch| self.expression(else_branch, used));
+                self.end_branches(done);
                 if else_branch.is_none()
                     && then_type == Type::Never
                     && let Some((name, ty)) = narrowed_after_exit
@@ -1436,7 +1520,7 @@ impl Checker {
                 }
                 match else_branch {
                     Some(else_branch) => {
-                        let else_type = self.expression(else_branch, used);
+                        let else_type = else_type.expect("checked with the else branch");
                         self.join_branches(&then_type, &else_type, else_branch.span, used)
                     }
                     None => Type::optional(then_type),
@@ -1466,11 +1550,15 @@ impl Checker {
                     }
                 };
                 self.push_scope();
+                // The variable is new on every iteration, so it is inside
+                // the loop.
+                self.loop_depth += 1;
                 self.bind(&variable.name, element, variable.span);
                 if used {
                     self.lazy_exits.push(Vec::new());
                 }
                 let body_type = self.block(body, used);
+                self.loop_depth -= 1;
                 self.pop_scope();
                 if used {
                     let exits = self.lazy_exits.pop().unwrap_or_default();
@@ -1572,6 +1660,7 @@ impl Checker {
     fn name(&mut self, name: &str, span: Span) -> Type {
         if let Some(index) = self.lookup(name) {
             self.mark_used(index);
+            self.consume(name, index, span);
             return self.locals[index].ty.clone();
         }
         match self.declarations.get(name).copied() {
@@ -2714,7 +2803,10 @@ impl Checker {
         let mut covered = Cover::default();
         let mut result: Option<Type> = None;
         let mut reported_unreachable = false;
+        let before = self.consumed.clone();
+        let mut consumed_in_arms = HashMap::new();
         for arm in arms {
+            self.next_branch(&before, &mut consumed_in_arms);
             let done = covered.success
                 && (covered.none || !optional)
                 && (covered.failure || error.is_none());
@@ -2751,11 +2843,16 @@ impl Checker {
             }
             let body_type = self.expression(&arm.body, used);
             self.pop_scope();
+            for (root, span) in std::mem::take(&mut self.consumed) {
+                consumed_in_arms.entry(root).or_insert(span);
+            }
             result = Some(match result {
                 None => body_type,
                 Some(previous) => self.join_branches(&previous, &body_type, arm.body.span, used),
             });
         }
+        self.consumed = before;
+        self.end_branches(consumed_in_arms);
 
         let mut missing = Vec::new();
         if optional && !covered.none {
@@ -3092,6 +3189,15 @@ impl Checker {
 enum Member {
     Field(Type),
     Method(Signature),
+}
+
+/// A generator, possibly absent or failed.
+fn is_generator(ty: &Type) -> bool {
+    match ty {
+        Type::Generator(_) => true,
+        Type::Optional(inner) | Type::Fallible(inner, _) => is_generator(inner),
+        _ => false,
+    }
 }
 
 fn statement_span(statement: &Statement) -> Span {
