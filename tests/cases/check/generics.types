@@ -1,0 +1,40 @@
+type Named = { name: String }
+class User
+  name: String
+class Box<T>
+  value: T
+  fun get(self) -> T
+  fun replace(self, value: T) -> Box<T>
+class Pair<A, B>
+  left: A
+  right: B
+  fun swap(self) -> Pair<B, A>
+class Node<T>
+  value: T
+  next: Node<T>?
+class Shelf<T: Named>
+  items: List<T>
+class Labeled<T: Named>
+  label: String
+  value: T
+fun first<T>(items: List<T>) -> T?
+fun second<A, B>(left: A, right: B) -> B
+fun greet<T: Named>(thing: T) -> String
+fun wrap<T>(value: T) -> Box<T>
+fun push<T>(list: Node<T>, value: T) -> Node<T>
+script
+  number: Int?
+  word: String?
+  mixed: String
+  greeting: String
+  box: Box<Int>
+  annotated: Box<String>
+  value: Int
+  replaced: Box<String>
+  wrapped: Box<Float>
+  swapped: Pair<String, Int>
+  chain: Node<Int>
+  shelf: Shelf<User>
+  tagged: Labeled<User>
+  tag_name: String
+  nested: Box<Box<Bool>>

@@ -121,7 +121,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// and shape values.
     fn object_type(&self, ty: &CType) -> Option<Type> {
         match ty {
-            CType::Class(instance) => Some(Type::Class(self.class_of(*instance))),
+            CType::Class(instance) => Some(self.instance_type(*instance)),
             CType::Dynamic(id) => Some(Type::Shape(self.dynamics[*id].shape.clone())),
             _ => None,
         }

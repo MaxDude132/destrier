@@ -1,0 +1,27 @@
+type Counter = { fun get(self) -> Int }
+
+class Box<T> {
+    value: T
+
+    fun get(self) -> T {
+        print("reading")
+        self.value
+    }
+}
+
+class Holder {
+    counter: Counter
+}
+
+fun read(holder: Holder) -> Int {
+    holder.counter.get()
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+box = Box(3)
+print(box.get())
+print(read(Holder(Box(4))))
+write_file("out.txt", "{first([1]) ?? 0}")?

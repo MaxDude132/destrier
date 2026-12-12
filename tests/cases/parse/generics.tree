@@ -1,0 +1,32 @@
+Type Named = { name: String }
+Class Pair<A, B>
+  Field left: A
+  Field right: B
+  Function swap(self) -> Pair<B, A>
+    Call
+      Name Pair
+      Argument
+        Field .right
+          Self
+      Argument
+        Field .left
+          Self
+Function first<T>(items: List<T>) -> T?
+  Call
+    Field .get
+      Name items
+    Argument
+      Integer 0
+Function greet<T: Named>(thing: T) -> String
+  String
+    Text "hello "
+    Interpolation
+      Field .name
+        Name thing
+Binding boxed: Pair<Int, String>
+  Call
+    Name Pair
+    Argument
+      Integer 1
+    Argument
+      String "one"

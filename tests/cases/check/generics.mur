@@ -1,0 +1,79 @@
+type Named = { name: String }
+
+class User {
+    name: String
+}
+
+class Box<T> {
+    value: T
+
+    fun get(self) -> T {
+        self.value
+    }
+
+    fun replace(self, value: T) -> Box<T> {
+        self.with(value = value)
+    }
+}
+
+class Pair<A, B> {
+    left: A
+    right: B
+
+    fun swap(self) -> Pair<B, A> {
+        Pair(self.right, self.left)
+    }
+}
+
+class Node<T> {
+    value: T
+    next: Node<T>?
+}
+
+class Shelf<T: Named> {
+    items: List<T>
+}
+
+class Labeled<T: Named> {
+    label: String
+    expose value: T
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+fun second<A, B>(left: A, right: B) -> B {
+    right
+}
+
+fun greet<T: Named>(thing: T) -> String {
+    "hello {thing.name}"
+}
+
+fun wrap<T>(value: T) -> Box<T> {
+    Box(value)
+}
+
+fun push<T>(list: Node<T>, value: T) -> Node<T> {
+    Node(value, list)
+}
+
+number = first([1, 2, 3])
+word = first(["a", "b"])
+mixed = second(1, "x")
+greeting = greet(User("Max"))
+box = Box(1)
+annotated: Box<String> = Box("hi")
+value = box.get()
+replaced = annotated.replace("yo")
+wrapped = wrap(2.5)
+swapped = Pair(1, "one").swap()
+chain = push(Node(1, none), 2)
+shelf = Shelf([User("Ana")])
+tagged = Labeled("boss", User("Max"))
+tag_name = tagged.name
+nested = Box(Box(true))
+match box {
+    Box { value: inner } => print(inner)
+}

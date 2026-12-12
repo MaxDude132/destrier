@@ -10,7 +10,7 @@ error: `count` cannot be exposed
    |
 19 |     expose count: Int
    |                   ^^^ `Int` is not a class or a shape
-   = help: only fields whose type is a class or a shape can be exposed
+   = help: only fields whose type is a class, a shape, or a type parameter with a bound can be exposed
 
 error: `city` is exposed by both `address` and `office`
   --> check/errors/expose.mur:25:20

@@ -31,15 +31,24 @@ pub struct Identifier {
     pub span: Span,
 }
 
-/// `fun name(parameters) -> ReturnType { body }`
+/// `fun name<T>(parameters) -> ReturnType { body }`
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: Identifier,
+    /// `<T, U: Named>`; empty when the function is not generic.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub parameters: Vec<Parameter>,
     /// `None` means the function returns Unit.
     pub return_type: Option<TypeExpression>,
     pub body: Block,
     pub span: Span,
+}
+
+/// `T` or `T: Named` in `<...>` after a function, class or enum name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeParameterDeclaration {
+    pub name: Identifier,
+    pub bound: Option<TypeExpression>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +66,8 @@ pub enum Parameter {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Class {
     pub name: Identifier,
+    /// `<T>`; empty when the class is not generic.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub fields: Vec<Field>,
     pub methods: Vec<Function>,
     pub span: Span,
@@ -70,6 +81,8 @@ pub struct Class {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Enum {
     pub name: Identifier,
+    /// `<T>`, shared by every variant and method.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     /// The variants' own names (`Circle`), in order. Their classes are the
     /// items right after this one, named `Name.Circle`.
     pub variants: Vec<Identifier>,

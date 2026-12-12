@@ -646,6 +646,11 @@ struct Analyzer<'a> {
     summaries: HashMap<Instance, Summary>,
     /// Copies asked for that have no summary yet.
     wanted: RefCell<HashSet<Instance>>,
+    /// The copies whose summaries are being put into a caller's terms. A
+    /// recursive method on a recursive class (`next.count()`) would
+    /// otherwise unfold forever: its inner calls' effects are those of the
+    /// copy already being applied.
+    applying: RefCell<Vec<Instance>>,
     /// Set when returned values did not settle: they are then unknown.
     forget_returns: bool,
     // State of the body being analyzed.
@@ -665,6 +670,7 @@ impl<'a> Analyzer<'a> {
             script: Vec::new(),
             summaries: HashMap::new(),
             wanted: RefCell::new(HashSet::new()),
+            applying: RefCell::new(Vec::new()),
             forget_returns: false,
             scopes: Vec::new(),
             returns: None,
@@ -712,7 +718,7 @@ impl<'a> Analyzer<'a> {
 
     fn method(&self, class: ClassId, name: &str) -> Option<&'a Function> {
         self.classes
-            .get(class)
+            .get(self.checked.types.template(class))
             .and_then(|class| class.methods.iter().find(|method| method.name.name == name))
     }
 
@@ -1690,12 +1696,18 @@ impl<'a> Analyzer<'a> {
             Skeleton::default(),
         );
         let instance = Instance { key, parameters };
-        let summary = self.summary(instance);
+        if self.applying.borrow().contains(&instance) {
+            let returned = result.map_or_else(Abstract::any, |result| self.unknown(result));
+            return (Targets::new(), returned);
+        }
+        let summary = self.summary(instance.clone());
+        self.applying.borrow_mut().push(instance);
         let effects = self.substitute(&summary.effects, call_site);
         let returned = match result {
             Some(result) if self.forget_returns => self.unknown(result),
             _ => self.substitute_value(&summary.returns, call_site),
         };
+        self.applying.borrow_mut().pop();
         (effects, returned)
     }
 
@@ -1750,6 +1762,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         if let Some(class) = receiver.class {
+            let class = self.checked.types.template(class);
             if self.method(class, method).is_none() {
                 // A built-in class such as `FileError`.
                 return (Targets::new(), unknown_result());
@@ -1817,12 +1830,26 @@ impl<'a> Analyzer<'a> {
         (effects, returned.unwrap_or_else(unknown_result))
     }
 
+    /// Whether values of a program class may fit `ty`: for a generic class,
+    /// whether it or any of its filled-in classes (`Box<Int>`) does.
+    fn class_may_fit(&self, class: ClassId, ty: &Type) -> bool {
+        let types = &self.checked.types;
+        types.fits(&Type::Class(class), ty)
+            || (0..types.classes.len()).any(|other| {
+                types.classes[other]
+                    .instance_of
+                    .as_ref()
+                    .is_some_and(|(template, _)| *template == class)
+                    && types.fits(&Type::Class(other), ty)
+            })
+    }
+
     /// Program classes with an instance method `method` that fit the type,
     /// or that a fitting class reaches through its exposed fields.
     fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
         let mut found = Vec::new();
         for class in 0..self.classes.len() {
-            if receiver_type.is_some_and(|ty| !self.checked.types.fits(&Type::Class(class), ty)) {
+            if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {
                 continue;
             }
             if self.method(class, method).is_some_and(has_self) {
@@ -1848,7 +1875,9 @@ impl<'a> Analyzer<'a> {
             return Vec::new();
         };
         match &self.checked.types.classes[class].fields[index].1 {
-            Type::Class(next) if self.method(*next, method).is_some() => vec![*next],
+            Type::Class(next) if self.method(*next, method).is_some() => {
+                vec![self.checked.types.template(*next)]
+            }
             Type::Class(next) => self.providers(*next, method),
             shape => self.fitting_classes(method, Some(shape)),
         }
@@ -1869,7 +1898,7 @@ impl<'a> Analyzer<'a> {
             if inner.class.is_none()
                 && let Type::Class(next) = self.checked.types.classes[class].fields[index].1
             {
-                inner.class = Some(next);
+                inner.class = Some(self.checked.types.template(next));
             }
             value = inner;
             hops += 1;

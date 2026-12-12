@@ -1,0 +1,46 @@
+type Named = { name: String }
+
+class Dog {
+    age: Int
+}
+
+class Box<T> {
+    value: T
+}
+
+class Shelf<T: Named> {
+    items: List<T>
+}
+
+fun show<T>(value: T) -> String {
+    "{value}"
+}
+
+fun name_of<T: Named>(thing: T) -> String {
+    thing.name
+}
+
+fun pick<T, T>(first: T) -> T {
+    first
+}
+
+fun shadow<Int>(value: Int) -> Int {
+    value
+}
+
+fun broken<T>(value: T) -> Int {
+    value
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+missing: Box = Box(1)
+too_many: Box<Int, String> = Box(1)
+wrong: Box<Int> = Box("text")
+flat: Int<String> = 3
+print(name_of(Dog(3)))
+shelf = Shelf([Dog(1)])
+other: Shelf<Dog> = Shelf([])
+number: Int = first(["a"]) ?? 0

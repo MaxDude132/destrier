@@ -202,3 +202,16 @@ Build step 5 (the thread pool) needed these.
     - A `match` on a `Shape` is complete when every variant is covered; the error names the missing ones.
     - `Shape.Triangle` with no such variant or function is an error at the name.
     - In a copy of a function compiled for one variant, the arms for other variants are left out (this also fixes the same case for values of several classes).
+
+55. **Generic functions and classes (decided).** Decided by Maxime on 2026-12-12: type parameters are declared explicitly, `fun first<T>(items: List<T>) -> T?` and `class Box<T> { value: T }`, with bounds written as shapes, `<T: Named>`. A single letter such as `T` is allowed as a type parameter name, an exception to the no-abbreviations rule; full names work too.
+
+    How the compiler reads the rest:
+    - Calls never write type arguments: `first([1, 2])` and `Box(1)` work them out from the arguments (or fields). A parameter met twice takes the common type of both values. One left unknown, such as the `T` of an empty list, becomes `Never`, as for `[]`.
+    - Types do write them: `Box<Int>`, `Pair<String, Int>`. `Box` alone as a type is an error naming the parameters. Inside its own class, `Box<T>` is the class itself.
+    - Inside a generic function or class, an unbounded `T` has no members: it cannot be printed, compared with `==` or have fields read, and only a `T` fits a `T`. A bound gives it the bound's members: with `<T: Named>`, `thing.name` works. A type argument that does not fit the bound is an error at the call, constructor or type that gives it.
+    - A type parameter may not reuse the name of a type (`fun f<Int>` is an error), nor be declared twice in one list.
+    - A field typed by a bounded type parameter may be exposed (`expose value: T` with `T: Named`): inside the class it offers the bound's members, and a `Labeled<User>` offers all of `User`'s.
+    - Patterns name the class without type arguments: `Box { value }` matches a `Box<Int>`.
+    - Code generation makes one copy of a generic function per set of concrete types it is called with, and one copy of a generic class per set of type arguments, as for the rest of V1 (monomorphization). `Box<Int>` and `Box<String>` are different classes at run time; both fit a shape their members fit.
+    - Not yet: generic enums (`enum Tree<T>` is an error for now and comes next), type arguments written at a call (`first<Int>([])`), and a bound saying "can be compared with `==`" that basic types also fit. A bound for printing already works: `<T: { fun to_string(self) -> String }>` accepts `Int` and `String` as well as classes with `to_string`.
+    - Found while building this: a recursive method on a recursive class (`next.total()` inside `Node`) made the effect analysis loop forever. It now stops when a call reaches a copy it is already applying.

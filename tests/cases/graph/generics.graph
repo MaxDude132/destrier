@@ -1,0 +1,27 @@
+fun Box.get
+  effects: console
+  7: print("reading")
+     effects: console
+  8: self.value
+
+fun read
+  effects: effects of <holder.counter>.get
+  17: holder.counter.get()
+      effects: effects of <holder.counter>.get
+
+fun first
+  effects: none
+  21: items.get(0)
+
+top level
+  effects: console, file "out.txt"
+  24: box = Box(3)
+  25: print(box.get())
+      effects: console
+      after: 24 (box)
+  26: print(read(Holder(Box(4))))
+      effects: console
+      after: 25 (console)
+  27: write_file("out.txt", "{first([1]) ?? 0}")?
+      effects: file "out.txt"
+      may leave early

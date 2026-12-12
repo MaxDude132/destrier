@@ -1,0 +1,107 @@
+type Named = { name: String }
+type Counter = { fun get(self) -> Int }
+
+class User {
+    name: String
+}
+
+class Box<T> {
+    value: T
+
+    fun get(self) -> T {
+        self.value
+    }
+
+    fun replace(self, value: T) -> Box<T> {
+        self.with(value = value)
+    }
+}
+
+class Pair<A, B> {
+    left: A
+    right: B
+
+    fun swap(self) -> Pair<B, A> {
+        Pair(self.right, self.left)
+    }
+}
+
+class Node<T> {
+    value: T
+    next: Node<T>?
+
+    fun count(self) -> Int {
+        match self.next {
+            none => 1
+            next => 1 + next.count()
+        }
+    }
+}
+
+class Shelf<T: Named> {
+    items: List<T>
+
+    fun last_name(self) -> String {
+        self.items.map(name_of).get(self.items.length() - 1) ?? "nobody"
+    }
+}
+
+class Labeled<T: Named> {
+    label: String
+    expose value: T
+}
+
+class Fixed {
+    fun get(self) -> Int {
+        7
+    }
+}
+
+fun name_of<T: Named>(item: T) -> String {
+    item.name
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+fun wrap<T>(value: T) -> Box<T> {
+    Box(value)
+}
+
+fun push<T>(list: Node<T>, value: T) -> Node<T> {
+    Node(value, list)
+}
+
+fun add(sum: Int, counter: Counter) -> Int {
+    sum + counter.get()
+}
+
+fun read(box: Box<Int>) -> Int {
+    box.value
+}
+
+print(first([1, 2, 3]) ?? 0)
+print(first(["a", "b"]) ?? "none")
+print(name_of(User("Max")))
+number = Box(1)
+word: Box<String> = Box("hi")
+print(number.get() + 1)
+print(word.replace("yo").value)
+print(wrap(3.5).value)
+swapped = Pair(1, "one").swap()
+print(swapped.left)
+print(swapped.right + 1)
+match number {
+    Box { value } => print(value)
+}
+chain = push(push(Node(1, none), 2), 3)
+print(chain.count())
+print(chain.value)
+print(Shelf([User("Ana"), User("Bo")]).last_name())
+print(Box(Node("a", none)).value.value)
+tagged = Labeled("boss", User("Max"))
+print("{tagged.label}: {tagged.name}")
+print([Box(1), Box(2)].map(read).get(1) ?? 0)
+print([Box(3), Fixed()].fold(0, add))
+print(Box(5).with(value = 6).value)

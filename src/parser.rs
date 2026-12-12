@@ -282,6 +282,7 @@ impl Parser {
     fn function(&mut self) -> Result<Function> {
         let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
         let name = self.identifier("a function name")?;
+        let type_parameters = self.type_parameters()?;
         let parameters = self.parameters()?;
         let return_type = self.return_type()?;
         if !self.at(&TokenKind::LeftBrace) {
@@ -292,6 +293,7 @@ impl Parser {
         let body = self.block()?;
         Ok(Function {
             name,
+            type_parameters,
             parameters,
             return_type,
             body,
@@ -357,6 +359,7 @@ impl Parser {
     fn class(&mut self) -> Result<Class> {
         let start = self.expect(&TokenKind::Class, "`class`")?.span.start;
         let name = self.identifier("a class name")?;
+        let type_parameters = self.type_parameters()?;
         if self.at(&TokenKind::LeftParenthesis) || self.at(&TokenKind::Colon) {
             return Err(self.expected("`{` to start the class body").with_help(
                 "Murmur has no inheritance: reuse behavior by storing another object in a field",
@@ -365,6 +368,7 @@ impl Parser {
         let (fields, methods) = self.class_body("the class", false)?;
         Ok(Class {
             name,
+            type_parameters,
             fields,
             methods,
             span: self.span_from(start),
@@ -412,6 +416,33 @@ impl Parser {
         Ok((fields, methods))
     }
 
+    /// `<T, U: Named>` after a function, class or enum name, if present.
+    fn type_parameters(&mut self) -> Result<Vec<TypeParameterDeclaration>> {
+        let mut parameters = Vec::new();
+        if !self.at(&TokenKind::Less) {
+            return Ok(parameters);
+        }
+        let open = self.advance().span;
+        loop {
+            let name = self.identifier("a type parameter name")?;
+            let bound = if self.eat(&TokenKind::Colon) {
+                Some(self.type_expression()?)
+            } else {
+                None
+            };
+            parameters.push(TypeParameterDeclaration { name, bound });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_closing(
+            &TokenKind::Greater,
+            open,
+            "`>` to close the type parameters",
+        )?;
+        Ok(parameters)
+    }
+
     /// `Name` or `Enum.Variant`, as one identifier.
     fn dotted_name(&mut self, what: &str) -> Result<Identifier> {
         let mut name = self.identifier(what)?;
@@ -436,6 +467,12 @@ impl Parser {
     fn enumeration(&mut self) -> Result<Vec<Item>> {
         let start = self.advance().span.start;
         let name = self.identifier("an enum name")?;
+        let type_parameters = self.type_parameters()?;
+        if let Some(first) = type_parameters.first() {
+            return Err(Diagnostic::error("generic enums are not supported yet", first.name.span)
+                .with_label("type parameters on an enum")
+                .with_help("use a generic class, or one enum per element type, until generic enums arrive"));
+        }
         let open = self
             .expect(&TokenKind::LeftBrace, "`{` to start the enum body")?
             .span;
@@ -447,10 +484,13 @@ impl Parser {
             let member =
                 match self.peek_kind() {
                     TokenKind::Fun => self.function().map(|method| methods.push(method)),
-                    TokenKind::Identifier(_) => self.variant(&name).map(|(variant, class)| {
-                        variants.push(variant);
-                        classes.push(class);
-                    }),
+                    TokenKind::Identifier(_) => {
+                        self.variant(&name, &type_parameters)
+                            .map(|(variant, class)| {
+                                variants.push(variant);
+                                classes.push(class);
+                            })
+                    }
                     _ => Err(self
                         .expected("a variant (`Name` or `Name { fields }`) or a method (`fun`)")),
                 };
@@ -469,6 +509,7 @@ impl Parser {
         self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the enum")?;
         let mut items = vec![Item::Enum(Enum {
             name: name.clone(),
+            type_parameters: type_parameters.clone(),
             variants,
             methods: methods.iter().map(|method| method.name.clone()).collect(),
             span: self.span_from(start),
@@ -476,8 +517,28 @@ impl Parser {
         items.extend(classes.into_iter().map(Item::Class));
         // A method of the enum is a function of the enum's values: `self`
         // becomes a parameter typed by the enum.
+        // The enum's type parameters come first, then the method's own.
+        let enum_type = TypeExpression {
+            kind: TypeKind::Named {
+                name: name.clone(),
+                arguments: type_parameters
+                    .iter()
+                    .map(|parameter| TypeExpression {
+                        kind: TypeKind::Named {
+                            name: parameter.name.clone(),
+                            arguments: Vec::new(),
+                        },
+                        span: parameter.name.span,
+                    })
+                    .collect(),
+            },
+            span: name.span,
+        };
         items.extend(methods.into_iter().map(|mut method| {
             method.name.name = format!("{}.{}", name.name, method.name.name);
+            let mut all = type_parameters.clone();
+            all.append(&mut method.type_parameters);
+            method.type_parameters = all;
             for parameter in &mut method.parameters {
                 if let Parameter::SelfParameter(span) = *parameter {
                     *parameter = Parameter::Named {
@@ -486,11 +547,8 @@ impl Parser {
                             span,
                         },
                         type_expression: TypeExpression {
-                            kind: TypeKind::Named {
-                                name: name.clone(),
-                                arguments: Vec::new(),
-                            },
                             span,
+                            ..enum_type.clone()
                         },
                     };
                 }
@@ -500,7 +558,11 @@ impl Parser {
         Ok(items)
     }
 
-    fn variant(&mut self, enumeration: &Identifier) -> Result<(Identifier, Class)> {
+    fn variant(
+        &mut self,
+        enumeration: &Identifier,
+        type_parameters: &[TypeParameterDeclaration],
+    ) -> Result<(Identifier, Class)> {
         let variant = self.identifier("a variant name")?;
         if self.at(&TokenKind::LeftParenthesis) {
             return Err(self.expected("`{` or the next variant").with_help(format!(
@@ -518,6 +580,7 @@ impl Parser {
                 name: format!("{}.{}", enumeration.name, variant.name),
                 span: variant.span,
             },
+            type_parameters: type_parameters.to_vec(),
             fields,
             methods,
             span: self.span_from(variant.span.start),

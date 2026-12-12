@@ -1,0 +1,8 @@
+error: generic enums are not supported yet
+ --> errors/generic_enum.mur:1:11
+  |
+1 | enum Tree<T> {
+  |           ^ type parameters on an enum
+  = help: use a generic class, or one enum per element type, until generic enums arrive
+
+1 error found in errors/generic_enum.mur
