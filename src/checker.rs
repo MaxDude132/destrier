@@ -29,7 +29,7 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError`.
+    /// built-in `FileError`, `IndexError` and `DivisionByZero`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -39,6 +39,9 @@ pub struct Checked {
     /// The type of every expression, keyed by its span. The effect analysis
     /// uses it to find which methods a call can reach.
     pub expression_types: HashMap<Span, Type>,
+    /// Every function declared inside a function body, by the span of its
+    /// name.
+    pub local_functions: HashMap<Span, LocalFunction>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -56,6 +59,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         functions: std::mem::take(&mut checker.functions),
         annotations: std::mem::take(&mut checker.annotations),
         expression_types: std::mem::take(&mut checker.expression_types),
+        local_functions: std::mem::take(&mut checker.local_functions),
     };
     (checked, checker.diagnostics)
 }
@@ -81,7 +85,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 8] = [
+const BUILT_IN_TYPES: [&str; 10] = [
     "Int",
     "Float",
     "Bool",
@@ -90,6 +94,8 @@ const BUILT_IN_TYPES: [&str; 8] = [
     "List",
     "Generator",
     "FileError",
+    "IndexError",
+    "DivisionByZero",
 ];
 
 struct Local {
@@ -101,6 +107,36 @@ struct Local {
     origin: Option<usize>,
     /// How many loop bodies enclosed the binding.
     loop_depth: usize,
+    /// For a local function, its declaration's name span: the key of its
+    /// entry in `local_functions`.
+    function: Option<Span>,
+}
+
+/// A local function being checked: which outer bindings its body reads.
+struct CaptureFrame {
+    /// Locals with a smaller index belong to the code around it.
+    boundary: usize,
+    /// The function's own key, so that calling itself captures nothing.
+    own: Span,
+    captures: Vec<(String, Type)>,
+}
+
+impl CaptureFrame {
+    fn add(&mut self, name: &str, ty: &Type) {
+        if !self.captures.iter().any(|(known, _)| known == name) {
+            self.captures.push((name.to_string(), ty.clone()));
+        }
+    }
+}
+
+/// A function declared inside another one's body.
+#[derive(Clone, Debug)]
+pub struct LocalFunction {
+    /// The bindings around it that its body reads, in order of first use,
+    /// with their types there. `self` is one when the body uses it.
+    pub captures: Vec<(String, Type)>,
+    /// Its own signature, without the captured values.
+    pub signature: Signature,
 }
 
 /// The function whose body is being checked.
@@ -112,6 +148,8 @@ struct Context {
     self_class: Option<ClassId>,
     /// The bindings made with `=`, in order, for the summary.
     bindings: Vec<(String, Type)>,
+    /// How many `atomic` blocks the checker is inside.
+    atomic_depth: usize,
 }
 
 /// Which cases of a matched value a pattern, or a set of arms, covers.
@@ -215,6 +253,9 @@ struct Checker {
     /// Class name spans, for messages.
     class_spans: Vec<Span>,
     locals: Vec<Local>,
+    /// The local functions whose bodies are being checked, outermost first.
+    capture_frames: Vec<CaptureFrame>,
+    local_functions: HashMap<Span, LocalFunction>,
     scopes: Vec<Vec<usize>>,
     context: Option<Context>,
     /// Bindings of each function, in program order, for the summary.
@@ -381,6 +422,51 @@ impl Checker {
             "FileError".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
+        self.types.classes.push(ClassInfo {
+            name: "IndexError".to_string(),
+            fields: vec![
+                ("index".to_string(), Type::Int),
+                ("length".to_string(), Type::Int),
+            ],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "IndexError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+        self.types.classes.push(ClassInfo {
+            name: "DivisionByZero".to_string(),
+            fields: vec![("dividend".to_string(), Type::Int)],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "DivisionByZero".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+    }
+
+    fn division_by_zero(&self) -> Type {
+        match self.declarations.get("DivisionByZero") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        }
+    }
+
+    fn index_error(&self) -> Type {
+        match self.declarations.get("IndexError") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        }
     }
 
     fn file_error(&self) -> Type {
@@ -726,11 +812,13 @@ impl Checker {
                 );
                 continue;
             }
-            if has_self {
-                methods.push(signature);
-            } else {
-                static_methods.push(signature);
+            // A function that never uses `self` is called on the class
+            // (`Counter.zero()`), and on a value too, so that it still counts
+            // as a method for shapes (`fun corners() -> Int { 4 }`).
+            if !has_self {
+                static_methods.push(signature.clone());
             }
+            methods.push(signature);
         }
         let info = &mut self.types.classes[id];
         info.fields = fields;
@@ -896,19 +984,7 @@ impl Checker {
                         ShapeMember::Method(method) => {
                             let (parameters, has_self) =
                                 self.parameters(&method.parameters, declarations, true);
-                            if !has_self {
-                                self.error(
-                                    Diagnostic::error(
-                                        format!("method `{}` in a shape needs `self`", method.name.name),
-                                        method.name.span,
-                                    )
-                                    .with_label("no `self` parameter")
-                                    .with_help(format!(
-                                        "a shape describes values, so its methods are called on a value: write `fun {}(self, ...)`",
-                                        method.name.name
-                                    )),
-                                );
-                            }
+                            debug_assert!(has_self, "the parser gives shape methods `self`");
                             let return_type = match &method.return_type {
                                 Some(ty) => self.resolve_type(ty, declarations),
                                 None => Type::Unit,
@@ -1116,7 +1192,7 @@ impl Checker {
                     .with_label("not a type")
                     .with_help(
                         "to accept a function, use a shape with a `call` method, \
-                             such as `{ fun call(self, value: Int) -> Int }`",
+                             such as `{ fun call(value: Int) -> Int }`",
                     ),
                 );
                 Type::Error
@@ -1332,6 +1408,7 @@ impl Checker {
             is_script: true,
             self_class: None,
             bindings: Vec::new(),
+            atomic_depth: 0,
         });
         self.locals.clear();
         self.consumed.clear();
@@ -1365,6 +1442,7 @@ impl Checker {
             is_script: false,
             self_class: if has_self { class } else { None },
             bindings: Vec::new(),
+            atomic_depth: 0,
         });
         self.locals.clear();
         self.consumed.clear();
@@ -1401,6 +1479,16 @@ impl Checker {
         let body_type = self.block_contents(&function.body, true);
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
+        self.check_returned(function, signature, &body_type);
+        self.report_unhandled_bindings();
+        let context = self.context.take().expect("function context");
+        self.function_bindings
+            .insert((class, function.name.name.clone()), context.bindings);
+    }
+
+    /// Checks what a body gives back against the declared return type.
+    fn check_returned(&mut self, function: &Function, signature: &Signature, body_type: &Type) {
+        let body_type = body_type.clone();
         let return_type = signature.return_type.clone();
         let end_span = function
             .body
@@ -1450,16 +1538,17 @@ impl Checker {
             }
             self.error(diagnostic);
         }
-        self.report_unhandled_bindings();
-        let context = self.context.take().expect("function context");
-        self.function_bindings
-            .insert((class, function.name.name.clone()), context.bindings);
     }
 
     fn report_unhandled_bindings(&mut self) {
+        self.report_unhandled_bindings_from(0);
+    }
+
+    fn report_unhandled_bindings_from(&mut self, start: usize) {
         let unhandled: Vec<(String, Span, Type)> = self
             .locals
             .iter()
+            .skip(start)
             .filter(|local| {
                 local.origin.is_none() && !local.used && matches!(local.ty, Type::Fallible(..))
             })
@@ -1503,6 +1592,7 @@ impl Checker {
             used: false,
             origin,
             loop_depth: self.loop_depth,
+            function: None,
         });
         let index = self.locals.len() - 1;
         self.scopes
@@ -1636,6 +1726,10 @@ impl Checker {
 
     fn statement(&mut self, statement: &Statement, used: bool) -> Type {
         match statement {
+            Statement::Function(function) => {
+                self.local_function(function);
+                Type::Unit
+            }
             Statement::Binding {
                 name,
                 type_expression,
@@ -1740,7 +1834,7 @@ impl Checker {
     fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
         let span = expression.span;
         match &expression.kind {
-            ExpressionKind::Integer(_) => Type::Int,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_) => Type::Int,
             ExpressionKind::Float(_) => Type::Float,
             ExpressionKind::Bool(_) => Type::Bool,
             ExpressionKind::None => Type::None,
@@ -1756,7 +1850,12 @@ impl Checker {
             }
             ExpressionKind::Name(name) => self.name(name, span),
             ExpressionKind::SelfValue => match self.context().self_class {
-                Some(class) => Type::Class(class),
+                Some(class) => {
+                    for frame in &mut self.capture_frames {
+                        frame.add("self", &Type::Class(class));
+                    }
+                    Type::Class(class)
+                }
                 // A method written in an enum body: `self` is its parameter.
                 None if self.lookup("self").is_some() => self.name("self", span),
                 None => {
@@ -1832,7 +1931,8 @@ impl Checker {
                     );
                 }
                 match object_type {
-                    Type::List(element) => *element,
+                    // Getting an item gives the item or a failure.
+                    Type::List(element) => Type::Fallible(element, Box::new(self.index_error())),
                     Type::Error | Type::Never => Type::Error,
                     Type::Generator(_) => {
                         self.error(
@@ -2044,8 +2144,24 @@ impl Checker {
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::Atomic(block) => {
+                self.context.as_mut().expect("context").atomic_depth += 1;
+                let ty = self.block(block, used);
+                self.context.as_mut().expect("context").atomic_depth -= 1;
+                ty
+            }
+            ExpressionKind::Partial { .. } => Type::Error,
             ExpressionKind::Return(value) => {
                 self.note_lazy_exit(span, "`return`");
+                if self.context().atomic_depth > 0 {
+                    self.error(
+                        Diagnostic::error("`return` inside an atomic block", span)
+                            .with_label("the block would stop halfway")
+                            .with_help(
+                                "let the block finish and return after it, or use `fail` to cancel everything it did",
+                            ),
+                    );
+                }
                 let return_type = self.context().return_type.clone();
                 if self.context().is_script {
                     self.error(
@@ -2117,6 +2233,7 @@ impl Checker {
 
     fn name(&mut self, name: &str, span: Span) -> Type {
         if let Some(index) = self.lookup(name) {
+            self.note_capture(index, span);
             self.mark_used(index);
             self.consume(name, index, span);
             return self.locals[index].ty.clone();
@@ -2175,13 +2292,158 @@ impl Checker {
                     diagnostic = diagnostic.with_help("bindings must be made before they are used");
                 } else {
                     diagnostic = diagnostic.with_help(
-                        "functions only see their parameters, their own bindings, and top-level declarations",
+                        "functions only see their parameters, bindings and local functions declared above the use, and top-level declarations",
                     );
                 }
                 self.error(diagnostic);
                 Type::Error
             }
         }
+    }
+
+    /// A local read inside a local function's body: when it belongs to the
+    /// code around the function, the function captures it. Reading another
+    /// local function captures what that one captures.
+    fn note_capture(&mut self, index: usize, span: Span) {
+        if self.capture_frames.is_empty() {
+            return;
+        }
+        let name = self.locals[index].name.clone();
+        let ty = self.locals[index].ty.clone();
+        let function = self.locals[index].function;
+        let inner = match function {
+            Some(key) => match self.local_functions.get(&key) {
+                Some(info) => Some(info.captures.clone()),
+                None => {
+                    // Still being checked: only the function itself may
+                    // call it.
+                    let own = self.capture_frames.last().map(|frame| frame.own);
+                    if own != Some(key) {
+                        self.error(
+                            Diagnostic::error(
+                                format!("`{name}` cannot be used inside a function declared in it"),
+                                span,
+                            )
+                            .with_label("its body is not finished here")
+                            .with_help(format!(
+                                "a function declared inside `{name}` cannot call it; move this function out of `{name}`, next to it"
+                            )),
+                        );
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        for frame in &mut self.capture_frames {
+            if index >= frame.boundary || function == Some(frame.own) {
+                continue;
+            }
+            match &inner {
+                Some(captures) => {
+                    for (name, ty) in captures {
+                        frame.add(name, ty);
+                    }
+                }
+                None if function.is_none() => frame.add(&name, &ty),
+                None => {}
+            }
+        }
+    }
+
+    /// `fun name(...) { ... }` inside a body: checked where it stands, with
+    /// the bindings around it in view.
+    fn local_function(&mut self, function: &Function) {
+        let key = function.name.span;
+        let (signature, _) = self.signature(function, &[], None);
+        let before = self.locals.len();
+        self.bind(
+            &function.name.name,
+            Type::Function(Rc::new(signature.clone())),
+            function.name.span,
+        );
+        if self.locals.len() > before {
+            let index = self.locals.len() - 1;
+            self.locals[index].function = Some(key);
+            self.locals[index].used = true;
+        }
+        let boundary = self.locals.len();
+        self.capture_frames.push(CaptureFrame {
+            boundary,
+            own: key,
+            captures: Vec::new(),
+        });
+        let enclosing = self.context.take().expect("a body is being checked");
+        self.context = Some(Context {
+            return_type: signature.return_type.clone(),
+            is_script: false,
+            self_class: enclosing.self_class,
+            bindings: Vec::new(),
+            atomic_depth: 0,
+        });
+        let consumed = std::mem::take(&mut self.consumed);
+        let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let pushed = function.type_parameters.len();
+        for parameter in &function.type_parameters {
+            let bound = parameter.bound.as_ref().map(|bound| {
+                let errors = self.diagnostics.len();
+                let ty = self.resolve_type(bound, &[]);
+                self.diagnostics.truncate(errors);
+                ty
+            });
+            self.type_parameters.push(Rc::new(TypeParameter {
+                name: parameter.name.name.clone(),
+                bound,
+            }));
+        }
+        self.push_scope();
+        for parameter in &function.parameters {
+            if let Parameter::Named { name, .. } = parameter
+                && let Some((_, ty)) = signature
+                    .parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name)
+            {
+                self.bind(&name.name, ty.clone(), name.span);
+                if let Some(index) = self.lookup(&name.name)
+                    && index >= boundary
+                {
+                    self.locals[index].used = true;
+                }
+            }
+        }
+        let body_type = self.block_contents(&function.body, true);
+        self.check_returned(function, &signature, &body_type);
+        self.report_unhandled_bindings_from(boundary);
+        self.pop_scope();
+        self.locals.truncate(boundary);
+        self.type_parameters
+            .truncate(self.type_parameters.len() - pushed);
+        self.loop_depth = loop_depth;
+        self.consumed = consumed;
+        self.context = Some(enclosing);
+        let frame = self.capture_frames.pop().expect("pushed above");
+        // What this function captures, the functions around it capture too.
+        for outer in &mut self.capture_frames {
+            for (name, ty) in &frame.captures {
+                let outside = name == "self"
+                    || self
+                        .locals
+                        .iter()
+                        .take(outer.boundary)
+                        .any(|local| &local.name == name);
+                if outside {
+                    outer.add(name, ty);
+                }
+            }
+        }
+        self.local_functions.insert(
+            key,
+            LocalFunction {
+                captures: frame.captures,
+                signature,
+            },
+        );
     }
 
     fn binary(
@@ -2221,6 +2483,17 @@ impl Checker {
                 if same
                     && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
                 {
+                    // Dividing an `Int` gives a failure when the divisor is
+                    // zero, unless it is a literal other than zero.
+                    if left_type == Type::Int
+                        && matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder)
+                        && !right.is_nonzero_integer_literal()
+                    {
+                        return Type::Fallible(
+                            Box::new(Type::Int),
+                            Box::new(self.division_by_zero()),
+                        );
+                    }
                     return left_type;
                 }
                 let mut diagnostic = Diagnostic::error(
@@ -2258,7 +2531,7 @@ impl Checker {
                         left_type,
                         Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
                     );
-                // Other values opt in with `fun equals(self, other: T) -> Bool`.
+                // Other values opt in with `fun equals(other: T) -> Bool`.
                 let equals = self
                     .types
                     .members(&left_type)
@@ -2287,13 +2560,13 @@ impl Checker {
                         );
                     } else if let Some(equals) = &equals {
                         diagnostic = diagnostic.with_help(format!(
-                            "`==` calls `equals`, but `{}` is not `fun equals(self, other: {}) -> Bool`",
-                            self.types.display_signature(equals, true),
+                            "`==` calls `equals`, but `{}` is not `fun equals(other: {}) -> Bool`",
+                            self.types.display_signature(equals),
                             self.display(&right_type)
                         ));
                     } else if matches!(left_type, Type::Class(_)) {
                         diagnostic = diagnostic.with_help(format!(
-                            "to compare `{}` values, give the class a `fun equals(self, other: {}) -> Bool` method",
+                            "to compare `{}` values, give the class a `fun equals(other: {}) -> Bool` method",
                             self.display(&left_type),
                             self.display(&right_type)
                         ));
@@ -2551,7 +2824,7 @@ impl Checker {
                 diagnostic.with_help("to test presence, use `value? { ... }` or `value ? a : b`");
         } else {
             diagnostic = diagnostic.with_help(
-                "truthiness is never inferred: compare explicitly, or give the type a `fun to_bool(self) -> Bool` method",
+                "truthiness is never inferred: compare explicitly, or give the type a `fun to_bool() -> Bool` method",
             );
         }
         self.error(diagnostic);
@@ -2573,7 +2846,7 @@ impl Checker {
             }
             Type::Fallible(..) => diagnostic
                 .with_help("it may be a failure: handle it with `?`, `??` or `match` first"),
-            _ => diagnostic.with_help("give the type a `fun to_string(self) -> String` method"),
+            _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
     }
@@ -3832,20 +4105,10 @@ impl Checker {
                         let signature = info
                             .methods
                             .iter()
-                            .map(|signature| (signature, true))
-                            .chain(
-                                info.static_methods
-                                    .iter()
-                                    .map(|signature| (signature, false)),
-                            )
-                            .find(|(signature, _)| signature.name == method.name.name);
-                        if let Some((signature, has_self)) = signature {
-                            writeln!(
-                                out,
-                                "  {}",
-                                self.types.display_signature(signature, has_self)
-                            )
-                            .unwrap();
+                            .chain(&info.static_methods)
+                            .find(|signature| signature.name == method.name.name);
+                        if let Some(signature) = signature {
+                            writeln!(out, "  {}", self.types.display_signature(signature)).unwrap();
                             if let Some(list) = self
                                 .function_bindings
                                 .get(&(Some(class_index), method.name.name.clone()))
@@ -3858,7 +4121,7 @@ impl Checker {
                 }
                 Item::Function(function) => {
                     let signature = &self.functions[function_index];
-                    let shown = self.types.display_signature(signature, false);
+                    let shown = self.types.display_signature(signature);
                     let shown = match self.type_parameter_list(&function.type_parameters, signature)
                     {
                         Some(list) => shown.replacen(
@@ -3918,6 +4181,7 @@ fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
     }
 }
 

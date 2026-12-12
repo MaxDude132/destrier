@@ -9,7 +9,10 @@ Class Shape.Save
 Class Shape.Empty
 Class Shape.Other
 Function Shape.area(self: Shape) -> Float
-  Float 0.0
+  Match
+    Self
+    Arm _
+      Float 0.0
 Binding circle
   Call
     Name Shape.Circle

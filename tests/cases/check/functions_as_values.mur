@@ -1,7 +1,7 @@
 type Transform = (Int) -> Int
 
 class Doubler {
-    fun call(self, value: Int) -> Int {
+    fun call(value: Int) -> Int {
         value * 2
     }
 }

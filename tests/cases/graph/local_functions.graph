@@ -1,0 +1,40 @@
+fun log_all
+  effects: console
+  5: for item in items { …
+     effects: console
+     body:
+       6: log(item)
+          effects: console
+
+fun log_all.log
+  effects: console
+  3: print("{prefix}{item}")
+     effects: console
+
+fun save_all
+  effects: file <path>
+  14: lines.map(save)
+      effects: file <path>
+
+fun save_all.save
+  effects: file <path>
+  12: write_file(path, line)
+      effects: file <path>
+
+fun pure
+  effects: none
+  21: numbers.map(times)
+
+fun pure.times
+  effects: none
+  19: number * factor
+
+top level
+  effects: console, file "out.txt"
+  24: log_all("- ", ["a"])
+      effects: console
+  25: results = save_all("out.txt", ["x"])
+      effects: file "out.txt"
+  26: print(pure(2, [1]).get(0) ?? 0)
+      effects: console
+      after: 24 (console)

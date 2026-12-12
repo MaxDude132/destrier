@@ -1,0 +1,8 @@
+fun log_all(prefix: String, items: List<String>) {
+    for item in items {
+        print("{prefix}{item}")
+    }
+}
+print("start")
+log_all("- ", ["a", "b"])
+print("end")

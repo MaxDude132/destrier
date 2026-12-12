@@ -1,0 +1,8 @@
+error: `return` inside an atomic block
+ --> check/errors/atomic_return.mur:6:17
+  |
+6 |                 return number
+  |                 ^^^^^^^^^^^^^ the block would stop halfway
+  = help: let the block finish and return after it, or use `fail` to cancel everything it did
+
+1 error found in check/errors/atomic_return.mur

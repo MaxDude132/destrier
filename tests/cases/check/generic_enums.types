@@ -1,4 +1,4 @@
-type Showable = { fun to_string(self) -> String }
+type Showable = { fun to_string() -> String }
 enum Maybe<T>
 class Maybe.Just<T>
   value: T

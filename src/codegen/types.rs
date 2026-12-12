@@ -62,6 +62,7 @@ impl CType {
     pub fn is_counted(&self) -> bool {
         match self {
             CType::String
+            | CType::Int
             | CType::List(_)
             | CType::Generator(_)
             | CType::Class(_)

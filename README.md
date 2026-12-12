@@ -64,7 +64,7 @@ class User {
     name: String
     age: Int
 
-    fun greeting(self) -> String {
+    fun greeting() -> String {
         "Hello, {self.name}"
     }
 }

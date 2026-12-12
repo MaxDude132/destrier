@@ -1,7 +1,7 @@
 class User {
     name: String
 
-    fun greeting(self) -> String {
+    fun greeting() -> String {
         "Hello, {self.name}"
     }
 }

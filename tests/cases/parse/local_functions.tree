@@ -1,0 +1,10 @@
+Function scale(numbers: List<Int>, factor: Int) -> List<Int>
+  Function times_factor(number: Int) -> Int
+    Binary *
+      Name number
+      Name factor
+  Call
+    Field .map
+      Name numbers
+    Argument
+      Name times_factor

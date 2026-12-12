@@ -1,9 +1,9 @@
-type Counter = { fun get(self) -> Int }
+type Counter = { fun get() -> Int }
 
 class Box<T> {
     value: T
 
-    fun get(self) -> T {
+    fun get() -> T {
         print("reading")
         self.value
     }

@@ -254,6 +254,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let expression = match statement {
             Statement::Binding { value, .. } => value,
             Statement::Expression(expression) => expression,
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         };
         let mut found = false;
         visit(expression, &mut |expression| match &expression.kind {
@@ -438,6 +441,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                             this.builder.build_store(slot, value.value)?;
                         }
                         Some(value.ty)
+                    }
+                    Statement::Function(_) => {
+                        unreachable!("local functions are lifted out before this phase")
                     }
                     Statement::Expression(expression) => {
                         let value = this.lower_expression(expression, is_result && used)?;
@@ -1164,6 +1170,7 @@ fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
     }
 }
 
@@ -1172,6 +1179,7 @@ pub(super) fn collect_statement_names(statement: &Statement, names: &mut Vec<Str
     let expression = match statement {
         Statement::Binding { value, .. } => value,
         Statement::Expression(expression) => expression,
+        Statement::Function(_) => unreachable!("local functions are lifted out before this phase"),
     };
     visit(expression, &mut |expression| match &expression.kind {
         ExpressionKind::Name(name) => {
@@ -1208,6 +1216,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             match statement {
                 Statement::Binding { value, .. } => visit_dyn(value, f),
                 Statement::Expression(expression) => visit_dyn(expression, f),
+                Statement::Function(_) => {}
             }
         }
     };
@@ -1220,6 +1229,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             }
         }
         ExpressionKind::List(items) => items.iter().for_each(|item| visit(item, f)),
+        ExpressionKind::Partial { captured, .. } => captured.iter().for_each(|item| visit(item, f)),
         ExpressionKind::Unary { operand, .. } => visit(operand, f),
         ExpressionKind::Binary { left, right, .. } => {
             visit(left, f);
@@ -1282,13 +1292,14 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             visit(iterable, f);
             block(body, f);
         }
-        ExpressionKind::Block(inner) => block(inner, f),
+        ExpressionKind::Block(inner) | ExpressionKind::Atomic(inner) => block(inner, f),
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 visit(value, f);
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None

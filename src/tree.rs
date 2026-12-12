@@ -136,6 +136,7 @@ impl Printer {
                 self.nested(|printer| printer.expression(value));
             }
             Statement::Expression(expression) => self.expression(expression),
+            Statement::Function(function) => self.function(function),
         }
     }
 
@@ -147,6 +148,7 @@ impl Printer {
     fn expression(&mut self, expression: &Expression) {
         match &expression.kind {
             ExpressionKind::Integer(value) => self.line(format!("Integer {value}")),
+            ExpressionKind::BigInteger(digits) => self.line(format!("Integer {digits}")),
             ExpressionKind::Float(value) => self.line(format!("Float {value:?}")),
             ExpressionKind::Bool(value) => self.line(format!("Bool {value}")),
             ExpressionKind::None => self.line("None"),
@@ -291,6 +293,15 @@ impl Printer {
                 });
             }
             ExpressionKind::Block(block) => self.block("Block", block),
+            ExpressionKind::Atomic(block) => self.block("Atomic", block),
+            ExpressionKind::Partial { function, captured } => {
+                self.line(format!("Partial {function}"));
+                self.nested(|printer| {
+                    for value in captured {
+                        printer.expression(value);
+                    }
+                });
+            }
             ExpressionKind::Return(value) => match value {
                 Some(value) => self.labelled("Return", value),
                 None => self.line("Return"),

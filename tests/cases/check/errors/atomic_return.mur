@@ -1,0 +1,11 @@
+fun first_positive(numbers: List<Int>) -> Int {
+    atomic {
+        print("looking")
+        for number in numbers {
+            if number > 0 {
+                return number
+            }
+        }
+    }
+    0
+}

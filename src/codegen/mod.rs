@@ -29,6 +29,7 @@
 
 mod calls;
 mod dynamic;
+mod integers;
 mod lower;
 mod parallel;
 mod patterns;
@@ -48,7 +49,9 @@ use inkwell::module::{Linkage, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType as LlvmFunctionType, StructType,
 };
-use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue};
+use inkwell::values::{
+    BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
@@ -195,6 +198,13 @@ impl Returns {
     }
 }
 
+/// A part of a value that holds a count: an object pointer, or an `Int`
+/// word that may point to a big number.
+enum Counted<'ctx> {
+    Pointer(PointerValue<'ctx>),
+    Int(IntValue<'ctx>),
+}
+
 struct FunctionState<'ctx> {
     function: FunctionValue<'ctx>,
     scopes: Vec<Vec<Local<'ctx>>>,
@@ -206,6 +216,9 @@ struct FunctionState<'ctx> {
     declared: Vec<(String, Type)>,
     /// Set in the function of a node of a parallel block.
     node: Option<parallel::NodeState<'ctx>>,
+    /// How many `atomic` blocks are open at this point of the function: an
+    /// early exit cancels each of them.
+    atomic_depth: usize,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -221,6 +234,8 @@ pub struct Generator<'ctx, 'program> {
     class_items: Vec<Option<&'program Class>>,
     class_names: HashMap<String, ClassId>,
     file_error: ClassId,
+    index_error: ClassId,
+    division_by_zero: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -297,6 +312,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let file_error = class_items.len();
         class_names.insert("FileError".to_string(), file_error);
         class_items.push(None);
+        let index_error = class_items.len();
+        class_names.insert("IndexError".to_string(), index_error);
+        class_items.push(None);
+        let division_by_zero = class_items.len();
+        class_names.insert("DivisionByZero".to_string(), division_by_zero);
+        class_items.push(None);
 
         let module = context.create_module("program");
         let graph = crate::graph::build(program, checked);
@@ -318,6 +339,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             class_items,
             class_names,
             file_error,
+            index_error,
+            division_by_zero,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
@@ -409,6 +432,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             tail: false,
             declared: Vec::new(),
             node: None,
+            atomic_depth: 0,
         });
     }
 
@@ -853,15 +877,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         &self,
         value: BasicValueEnum<'ctx>,
         ty: &CType,
-        out: &mut Vec<PointerValue<'ctx>>,
+        out: &mut Vec<Counted<'ctx>>,
     ) -> Result<()> {
         match ty {
             CType::String
             | CType::List(_)
             | CType::Generator(_)
             | CType::Class(_)
-            | CType::Function(_) => out.push(value.into_pointer_value()),
-            CType::Dynamic(_) => out.push(self.extract(value, 0)?.into_pointer_value()),
+            | CType::Function(_) => out.push(Counted::Pointer(value.into_pointer_value())),
+            CType::Int => out.push(Counted::Int(value.into_int_value())),
+            CType::Dynamic(_) => out.push(Counted::Pointer(
+                self.extract(value, 0)?.into_pointer_value(),
+            )),
             CType::Optional(inner) if inner.is_counted() => {
                 let payload = self.extract(value, 1)?;
                 self.counted_pointers(payload, inner, out)?;
@@ -885,8 +912,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
         let retain = self.runtime("murmur_retain");
-        for pointer in pointers {
-            self.builder.build_call(retain, &[pointer.into()], "")?;
+        for counted in pointers {
+            match counted {
+                Counted::Pointer(pointer) => {
+                    self.builder.build_call(retain, &[pointer.into()], "")?;
+                }
+                Counted::Int(word) => self.count_int(word, false)?,
+            }
         }
         Ok(())
     }
@@ -895,8 +927,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
         let release = self.runtime("murmur_release");
-        for pointer in pointers {
-            self.builder.build_call(release, &[pointer.into()], "")?;
+        for counted in pointers {
+            match counted {
+                Counted::Pointer(pointer) => {
+                    self.builder.build_call(release, &[pointer.into()], "")?;
+                }
+                Counted::Int(word) => self.count_int(word, true)?,
+            }
         }
         Ok(())
     }
@@ -927,7 +964,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "murmur_panic"
             | "murmur_panic_text"
             | "murmur_script_failed" => void.fn_type(&[pointer], false),
-            "murmur_index_out_of_bounds" => void.fn_type(&[i64_type, i64_type], false),
+            "murmur_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
             "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
@@ -941,6 +978,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "murmur_read_line" => pointer_return.fn_type(&[], false),
+            "murmur_int_from_i64" | "murmur_int_negate" => {
+                self.context.i64_type().fn_type(&[i64_type], false)
+            }
+            "murmur_int_from_text" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_int_add"
+            | "murmur_int_subtract"
+            | "murmur_int_multiply"
+            | "murmur_int_divide"
+            | "murmur_int_remainder"
+            | "murmur_int_compare" => self
+                .context
+                .i64_type()
+                .fn_type(&[i64_type, i64_type], false),
+            "murmur_int_equal" => bool_type.fn_type(&[i64_type, i64_type], false),
+            "murmur_int_to_float" => self.context.f64_type().fn_type(&[i64_type], false),
+            "murmur_float_to_int" => self.context.i64_type().fn_type(&[f64_type], false),
+            "llvm.sadd.with.overflow.i64"
+            | "llvm.ssub.with.overflow.i64"
+            | "llvm.smul.with.overflow.i64" => self
+                .context
+                .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
+                .fn_type(&[i64_type, i64_type], false),
+            "murmur_atomic_begin" | "murmur_atomic_commit" | "murmur_atomic_abort" => {
+                void.fn_type(&[], false)
+            }
             "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
             "murmur_release_edges" => void.fn_type(
                 &[
@@ -973,22 +1035,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
-            "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
-            "llvm.sadd.with.overflow.i64"
-            | "llvm.ssub.with.overflow.i64"
-            | "llvm.smul.with.overflow.i64" => self
-                .context
-                .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
-                .fn_type(&[i64_type, i64_type], false),
             other => panic!("unknown runtime function `{other}`"),
         };
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "murmur_panic"
-                | "murmur_panic_text"
-                | "murmur_script_failed"
-                | "murmur_index_out_of_bounds"
+            "murmur_panic" | "murmur_panic_text" | "murmur_script_failed"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(
@@ -2077,7 +2129,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Vec<CType>,
         span: Span,
     ) -> Result<Value<'ctx>> {
-        let mut all = vec![object.ty.clone()];
+        if let Callable::Method {
+            has_self: false, ..
+        } = callable
+        {
+            // A class function that does not use `self`.
+            self.discard(object)?;
+            return self.static_closure(callable, parameters, span);
+        }
+        self.partial_closure(vec![object], callable, parameters, span)
+    }
+
+    /// A function value that calls `callable` with the captured values
+    /// first: a bound method (the object captured) or a local function (the
+    /// bindings it reads). The captured values are owned and move into it.
+    fn partial_closure(
+        &mut self,
+        captured: Vec<Value<'ctx>>,
+        callable: Callable,
+        parameters: Vec<CType>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let captured_types: Vec<CType> = captured.iter().map(|value| value.ty.clone()).collect();
+        let mut all = captured_types.clone();
         all.extend(parameters.iter().cloned());
         let instance = self.function_instance(callable, all.clone(), span)?;
         let key = FunctionKey {
@@ -2088,7 +2162,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             parameters: parameters.clone(),
             return_type: instance.return_type.clone(),
         });
-        let layout = self.closure_struct(std::slice::from_ref(&object.ty));
+        let layout = self.closure_struct(&captured_types);
         let code = match self.bound_methods.get(&key) {
             Some(code) => *code,
             None => {
@@ -2102,10 +2176,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let entry = self.context.append_basic_block(code, "entry");
                 self.builder.position_at_end(entry);
                 let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
-                let receiver = self.load_field(layout, closure, 3)?;
-                self.retain(receiver, &object.ty)?;
-                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
-                    vec![receiver.into()];
+                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                for (index, ty) in captured_types.iter().enumerate() {
+                    let value = self.load_field(layout, closure, index as u32 + 3)?;
+                    self.retain(value, ty)?;
+                    arguments.push(value.into());
+                }
                 arguments.extend((0..parameters.len()).map(|index| {
                     inkwell::values::BasicMetadataValueEnum::from(
                         code.get_nth_param(index as u32 + 1).expect("argument"),
@@ -2123,7 +2199,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 code
             }
         };
-        let drop = self.closure_drop(std::slice::from_ref(&object.ty), layout)?;
+        let drop = self.closure_drop(&captured_types, layout)?;
         let closure = self.allocate(layout, drop)?;
         self.store_field(
             layout,
@@ -2131,7 +2207,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             2,
             code.as_global_value().as_pointer_value().into(),
         )?;
-        self.store_field(layout, closure, 3, object.value)?;
+        for (index, value) in captured.iter().enumerate() {
+            self.store_field(layout, closure, index as u32 + 3, value.value)?;
+        }
         Ok(Value {
             value: closure.into(),
             ty: CType::Function(function_type),

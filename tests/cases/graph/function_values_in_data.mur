@@ -3,7 +3,7 @@ class Button {
     label: String
     on_click: (String) -> Unit
 
-    fun click(self) -> Unit {
+    fun click() -> Unit {
         self.on_click(self.label)
     }
 }
@@ -20,8 +20,8 @@ fun press(button: Button) -> Unit {
     button.click()
 }
 
-fun call_first(actions: List<(String) -> Unit>) -> Unit {
-    actions[0]("first")
+fun call_first(actions: List<(String) -> Unit>) -> Unit ! IndexError {
+    actions[0]?("first")
 }
 
 loud = Button("loud", shout)
@@ -38,5 +38,5 @@ quiet_handlers = [quiet, quiet]
 for action in quiet_handlers {              // pure
     action("x")
 }
-call_first(quiet_handlers)                  // pure
-call_first([quiet, shout])                  // either: console
+call_first(quiet_handlers)?                 // pure
+call_first([quiet, shout])?                 // either: console

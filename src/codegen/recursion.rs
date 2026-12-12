@@ -151,6 +151,9 @@ impl Recursion {
         let expression = match statement {
             Statement::Binding { value, .. } => value,
             Statement::Expression(expression) => expression,
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         };
         let mut found = false;
         visit(expression, &mut |expression| match &expression.kind {
@@ -180,6 +183,9 @@ impl Recursion {
                 },
                 _ => found |= self.values_reach,
             },
+            ExpressionKind::Partial { function, .. } if self.reaching.contains(function) => {
+                found = true;
+            }
             // A bound method used as a value.
             ExpressionKind::Field { field, .. } if self.reaching_methods.contains(&field.name) => {
                 found = true;
@@ -201,6 +207,7 @@ fn callees_of(
     let expression = match statement {
         Statement::Binding { value, .. } => value,
         Statement::Expression(expression) => expression,
+        Statement::Function(_) => unreachable!("local functions are lifted out before this phase"),
     };
     // Names in call position are calls, not functions used as values.
     let mut called_names = HashSet::new();
@@ -212,6 +219,10 @@ fn callees_of(
         }
     });
     visit(expression, &mut |expression| match &expression.kind {
+        ExpressionKind::Partial { function, .. } if function_names.contains(function) => {
+            callees.insert(function.clone());
+            used_as_values.insert(function.clone());
+        }
         ExpressionKind::Name(name) if function_names.contains(name) => {
             callees.insert(name.clone());
             if !called_names.contains(&expression.span) {

@@ -1,0 +1,6 @@
+fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+    fun times_factor(number: Int) -> Int {
+        number * factor
+    }
+    numbers.map(times_factor)
+}

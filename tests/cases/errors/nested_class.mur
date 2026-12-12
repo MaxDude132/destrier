@@ -1,0 +1,6 @@
+fun outer() -> Int {
+    class Inner {
+        value: Int
+    }
+    1
+}

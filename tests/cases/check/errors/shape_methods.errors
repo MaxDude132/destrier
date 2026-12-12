@@ -10,7 +10,7 @@ error: expected `Speaker`, found `Robot`
    |
 19 | listen(Robot())
    |        ^^^^^^^ argument `speaker`
-   = help: method `speak` of `Robot` is `fun speak(self) -> Int`, but `fun speak(self) -> String` is needed
+   = help: method `speak` of `Robot` is `fun speak() -> Int`, but `fun speak() -> String` is needed
 
 error: expected `Speaker`, found `Mime`
   --> check/errors/shape_methods.mur:20:8

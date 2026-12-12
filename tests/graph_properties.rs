@@ -240,14 +240,15 @@ fn same_target_effects_stay_ordered_at_run_time() {
     let mut analyzed = 0;
     for case in cases {
         let text = std::fs::read_to_string(&case).expect("readable case");
-        let (program, diagnostics) = parse_program(&text);
+        let (mut program, diagnostics) = parse_program(&text);
         if !diagnostics.is_empty() {
             continue;
         }
-        let (checked, diagnostics) = check_program(&program);
+        let (mut checked, diagnostics) = check_program(&program);
         if !diagnostics.is_empty() {
             continue;
         }
+        murmur::lift::lift(&mut program, &mut checked);
         analyzed += 1;
         let program_graph = graph::build(&program, &checked);
         let mut files = BTreeSet::new();

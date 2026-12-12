@@ -4,7 +4,7 @@ enum Shape {
     Square { side: Float }
     Empty
 
-    fun area(self) -> Float {
+    fun area() -> Float {
         match self {
             Shape.Circle { radius } => radius * radius
             Shape.Square { side } => side * side
@@ -14,11 +14,11 @@ enum Shape {
 
 enum Light {
     Red {
-        fun name(self) -> String { "red" }
+        fun name() -> String { "red" }
     }
     Green
 
-    fun name(self) -> String { "a light" }
+    fun name() -> String { match self { _ => "a light" } }
 }
 
 class User {

@@ -182,6 +182,9 @@ pub enum Statement {
         span: Span,
     },
     Expression(Expression),
+    /// `fun name(...) { ... }` inside a function body: a local function.
+    /// It can read the bindings in scope where it is declared (a closure).
+    Function(Box<Function>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +196,8 @@ pub struct Expression {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Integer(i64),
+    /// An integer literal too big for 64 bits, as its decimal digits.
+    BigInteger(String),
     Float(f64),
     Bool(bool),
     None,
@@ -263,8 +268,126 @@ pub enum ExpressionKind {
         body: Block,
     },
     Block(Block),
+    /// `atomic { ... }`: the effects inside happen all together or not at
+    /// all.
+    Atomic(Block),
+    /// A local function used as a value, after it was lifted to the top
+    /// level: the lifted function with the values it captured filled in
+    /// first. Never written by hand; made by the lifting pass.
+    Partial {
+        function: String,
+        captured: Vec<Expression>,
+    },
     Return(Option<Box<Expression>>),
     Fail(Box<Expression>),
+}
+
+impl Block {
+    /// Whether `self` appears anywhere inside, local functions included: a
+    /// class function whose body uses `self` is a method.
+    pub fn mentions_self(&self) -> bool {
+        self.statements.iter().any(|statement| match statement {
+            Statement::Binding { value, .. } => value.mentions_self(),
+            Statement::Expression(expression) => expression.mentions_self(),
+            Statement::Function(function) => function.body.mentions_self(),
+        })
+    }
+}
+
+impl Expression {
+    /// Whether `self` appears anywhere inside.
+    pub fn mentions_self(&self) -> bool {
+        let any = |expressions: &[Expression]| expressions.iter().any(Expression::mentions_self);
+        match &self.kind {
+            ExpressionKind::SelfValue => true,
+            ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
+            | ExpressionKind::Float(_)
+            | ExpressionKind::Bool(_)
+            | ExpressionKind::None
+            | ExpressionKind::Unit
+            | ExpressionKind::Name(_) => false,
+            ExpressionKind::String(parts) => parts.iter().any(|part| match part {
+                StringPart::Text(_) => false,
+                StringPart::Interpolation(expression) => expression.mentions_self(),
+            }),
+            ExpressionKind::List(items) => any(items),
+            ExpressionKind::Unary { operand, .. } => operand.mentions_self(),
+            ExpressionKind::Binary { left, right, .. } => {
+                left.mentions_self() || right.mentions_self()
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                callee.mentions_self()
+                    || arguments
+                        .iter()
+                        .any(|argument| argument.value.mentions_self())
+            }
+            ExpressionKind::Field { object, .. } => object.mentions_self(),
+            ExpressionKind::Index { object, index } => {
+                object.mentions_self() || index.mentions_self()
+            }
+            ExpressionKind::PassUp(inner) => inner.mentions_self(),
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                subject.mentions_self()
+                    || then_block.mentions_self()
+                    || else_block.as_ref().is_some_and(Block::mentions_self)
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => {
+                subject.mentions_self()
+                    || when_present.mentions_self()
+                    || when_absent.mentions_self()
+            }
+            ExpressionKind::Is { value, .. } => value.mentions_self(),
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                condition.mentions_self()
+                    || then_block.mentions_self()
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|branch| branch.mentions_self())
+            }
+            ExpressionKind::Match { subject, arms } => {
+                subject.mentions_self()
+                    || arms.iter().any(|arm| {
+                        arm.guard.as_ref().is_some_and(Expression::mentions_self)
+                            || arm.body.mentions_self()
+                    })
+            }
+            ExpressionKind::For { iterable, body, .. } => {
+                iterable.mentions_self() || body.mentions_self()
+            }
+            ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block.mentions_self(),
+            ExpressionKind::Partial { captured, .. } => any(captured),
+            ExpressionKind::Return(value) => {
+                value.as_ref().is_some_and(|value| value.mentions_self())
+            }
+            ExpressionKind::Fail(value) => value.mentions_self(),
+        }
+    }
+
+    /// Whether this is an integer literal other than zero (`2`, `-3`): a
+    /// division by it can never fail.
+    pub fn is_nonzero_integer_literal(&self) -> bool {
+        match &self.kind {
+            ExpressionKind::Integer(value) => *value != 0,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Negate,
+                operand,
+            } => operand.is_nonzero_integer_literal(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

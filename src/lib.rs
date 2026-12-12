@@ -5,7 +5,8 @@
 //! type representation in [`types`]. [`codegen`] turns the checked program
 //! into LLVM IR, and [`driver`] compiles that and links it with the runtime
 //! into a native program. [`graph`] infers each function's effects and builds
-//! the dependency graph the parallel runtime will run (see the README).
+//! the dependency graph the parallel runtime will run (see the README). Before
+//! both, [`lift`] moves local functions to the top level.
 
 pub mod checker;
 pub mod codegen;
@@ -14,6 +15,7 @@ pub mod driver;
 pub mod enums;
 pub mod graph;
 pub mod lexer;
+pub mod lift;
 pub mod parser;
 pub mod source;
 pub mod syntax;

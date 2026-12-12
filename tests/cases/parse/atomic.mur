@@ -1,0 +1,7 @@
+total = atomic {
+    write_file("a.txt", "x")?
+    print("done")
+    1
+}
+atomic = 3
+print(atomic + total)

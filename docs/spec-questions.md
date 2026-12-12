@@ -107,9 +107,9 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 30. **How values print (decided).** `print` adds a line break. `Int` prints in decimal, `Bool` as `true` or `false`. A `Float` prints as the shortest text that reads back as the same number, always with a decimal point or an exponent so it still looks like a `Float`: `3.0`, `0.1`, `0.30000000000000004`, `1.5e+21`.
 
-31. **How the program stops (decided).** A failure passed up at the top level prints `error: ` and the error's `to_string()` on standard error, and exits with code 1. A panic (index out of bounds, division by zero, `panic(message)`) prints `panic: ` and the message on standard error and exits with code 101, like Rust.
+31. **How the program stops (decided).** A failure passed up at the top level prints `error: ` and the error's `to_string()` on standard error, and exits with code 1. A panic (`panic(message)`, stack overflow) prints `panic: ` and the message on standard error and exits with code 101, like Rust.
 
-32. **Arithmetic limits (decided).** `Int` overflow is a bug: `+`, `-`, `*`, negation and `-9223372036854775808 / -1` panic with `integer overflow` instead of wrapping around. Dividing an `Int` by zero panics. `MIN % -1` is 0. `Float` division by zero follows IEEE (infinity or NaN). `Float.to_int()` truncates toward zero and saturates at the `Int` limits, with NaN giving 0. `%` keeps the sign of the left side, as in C and Rust (`-7 % 3` is `-1`).
+32. **Arithmetic limits (decided).** `Int` has no limits: it grows as big as it needs to, so `9223372036854775807 + 1` is `9223372036854775808` (decided by Maxime on 2026-12-12, item 59; it used to panic). Dividing an `Int` by zero is a `DivisionByZero` failure (item 59). `MIN % -1` is 0. `Float` division by zero follows IEEE (infinity or NaN). `Float.to_int()` truncates toward zero and is exact for every finite `Float`; infinity and NaN give 0. `%` keeps the sign of the left side, as in C and Rust (`-7 % 3` is `-1`).
 
 33. **Text details (decided).** `String.length()` counts characters (Unicode code points), not bytes. `<` on strings compares code point by code point. `to_int()` accepts an optional sign and digits only, with no spaces; `to_float()` accepts what C's `strtod` reads, without leading spaces. `read_line()` removes the line break (`\n` or `\r\n`) and is `none` at the end of input.
 
@@ -222,3 +222,64 @@ Build step 5 (the thread pool) needed these.
     - `match` on a `Tree<Int>` names the variants without type arguments, and must cover them all, as for other enums.
     - At run time a value of type `Tree<Int>` remembers its type arguments, so the enum's methods and patterns know what `T` is. `Tree<Int>` and `Tree<String>` values do not share compiled code.
     - Inside a generic function or class, a method of `Tree<T>` called on a `Tree<T>` gives back a `T` (the code's own type parameters stand for themselves).
+
+57. **Local functions and closures (decided).** Decided by Maxime on 2026-12-12, after seeing arrow lambdas (`(n) => n * 2`), anonymous `fun(n: Int) { ... }`, Kotlin-style `{ n -> ... }`, a trailing block `map { number in ... }`, an `it` placeholder and `_` gaps: none of the anonymous forms for now. Instead a `fun` may be declared inside a function body. It is used by name, called or passed as a value, and it reads the bindings around it (a closure):
+
+    ```
+    fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+        fun times_factor(number: Int) -> Int { number * factor }
+        numbers.map(times_factor)
+    }
+    ```
+
+    How the compiler reads the rest:
+    - A local function sees the parameters and bindings declared above it in the enclosing blocks, the local functions declared above it, itself (it may be recursive), and `self` in a method. It cannot be used above its declaration.
+    - Its name and its parameters follow the no-rebinding rule: a parameter may not reuse a name in scope around it.
+    - Values never change, so a closure captures values, not variables; it may outlive the function that made it (`fun make_greeter(...) -> (String) -> String` returning a local function works).
+    - A function declared inside a local function cannot call that local function (it is not finished there); two local functions side by side can call the earlier one.
+    - Local functions may be generic and may use the type parameters of the function around them.
+    - Only functions can be declared inside a body; classes, types and enums stay at the top level.
+    - The compiler moves each local function to the top level, with what it captures as extra leading parameters (`scale.times_factor(factor, number)`). A direct call passes them straight in; using the name as a value makes a closure holding them. Effects are inferred as for any function, so a local function that writes a file the caller named orders by that file.
+    - Found while building this: a `for` loop ending a function that returns `Unit` was treated as a lazy generator by the effect analysis, so its effects could be reordered with the caller's. It is now a statement that runs at once, as code generation already did.
+
+58. **Atomic effect groups (decided).** Decided by Maxime on 2026-12-12: all or nothing (rejected: checking everything first and then acting, and undo steps written by the user). `atomic { ... }` runs its block so that the effects inside happen together or not at all:
+
+    ```
+    fun save_pair(first: String, second: String) -> Unit ! FileError {
+        atomic {
+            write_file("one.txt", first)?
+            write_file("two.txt", second)?
+            print("saved both")
+        }
+    }
+    ```
+
+    How the compiler reads the rest:
+    - File writes inside the block go to a temporary file next to the target (`one.txt.murmur-<process>-<number>`), and text printed inside is held. When the block finishes normally, each written file is moved into place (a rename, which is atomic per file) and then the held text is printed, in order. A read inside the block of a file it wrote sees the staged contents.
+    - The block is cancelled, and nothing inside it happens, when a `?` or `fail` inside it leaves the function, when the block's own value is a failure (`outcome = atomic { ...; write_file(a, b) }` with a failing last write), or when the program panics or stops on a failure. Temporary files are removed then, and at exit.
+    - `return` inside an atomic block is a checker error (the block would stop halfway); return after the block, or use `fail` to cancel it.
+    - `atomic` is a word only when a `{` follows it, so `atomic` stays usable as a name.
+    - Atomic blocks nest: an inner block that succeeds joins the outer one (its effects happen when the outer block ends); an inner block that is cancelled drops only its own effects.
+    - What runs inside a block runs on one thread, in order; the block as a whole still runs in parallel with lines on other targets, ordered as usual with lines on the same targets (the graph shows it as one line with an `atomic:` body).
+    - The block covers what it does while it runs, including inside the functions it calls. A function value made inside and called later is not covered.
+    - Not covered: reading from the console, and anything outside the program. If moving one of several files into place fails at the end (for example the disk filled up), the program panics, since the files already moved cannot be put back; within one file system this does not happen in practice.
+
+59. **Panics reviewed (in progress).** Maxime asked on 2026-12-12 whether panics are a good idea. Panics stay uncatchable and mean "this is a bug". Before the review a program could panic on `Int` overflow, `Int` division or remainder by zero, `list[i]` out of range, `panic(message)`, running out of memory, and an atomic block that cannot move a file into place.
+    - **Getting an item from a list (decided).** Decided by Maxime: getting an item from a container gives the item or a failure. `list[i]` is a `T ! IndexError`; the built-in class `IndexError { index: Int, length: Int }` prints as `index 5 is out of bounds for a list of length 2`. Write `items[0]?`, `items[0] ?? fallback` or `match` on it. A negative index fails the same way. `list.get(i)` still gives `T?`, for when the reason does not matter.
+    - **Stack overflow (bug fix).** Recursion deeper than the stack used to kill the program with a signal and lose output still buffered. It is now a panic like the others: `panic: stack overflow`, exit code 101, earlier prints kept.
+    - **`Int` overflow (decided).** First decided as wrap-around, then changed by Maxime the same day: an `Int` can never wrap around; it expands its size automatically. Rejected: a panic with `checked_add`-style methods, and making every operator fallible.
+      - Representation: one 64-bit word. With the lowest bit set it holds a small integer in its upper 63 bits; otherwise it points to a counted big integer in the runtime (32-bit limbs, sign and magnitude). A big integer is always outside the small range, so each number has one form and small words compare directly.
+      - Generated code does small `+`, `-`, `*`, comparisons and `==` itself with one tag test and an overflow check, and calls the runtime for big operands or results; `/` and `%` always call the runtime. Truncating division and a remainder with the sign of the left side, as before.
+      - Literals of any length work (`123456789012345678901234567890`). Patterns still take literals that fit in 64 bits.
+      - `list[i]` with an index too big for a word is an `IndexError`; lengths are small. Ranges step through big numbers too.
+      - Cost: tight integer code runs about 1.4 times slower than plain 64-bit math (`fibonacci(32)` plus a 20-million-item fold: 0.12 s before, 0.17 s after).
+    - **Division by zero (decided).** Decided by Maxime (over a panic with a `checked_divide` method, or giving 0): `Int` `/` and `%` give `Int ! DivisionByZero`, so `(total / count)?` or `total / count ?? 0`. The built-in class `DivisionByZero { dividend: Int }` prints as `division by zero`. A divisor written as a literal other than zero (`n / 2`, `n % -3`) cannot fail, so the result stays a plain `Int` (the compiler's reading, to keep halving and parity checks short). `Float` division still follows IEEE (infinity or NaN).
+    - What still panics: `panic(message)`, running out of memory, recursion deeper than the stack, and an atomic block that cannot move a file into place.
+
+60. **Implicit `self` (decided).** Asked for by Maxime on 2026-12-12; each choice below is his.
+    - `self` is never written as a parameter: `fun greeting() -> String { "Hi {self.name}" }`. Writing `fun greeting(self)` is a parser error whose help says to drop it (a clean break; every test and example was updated).
+    - Inside a method, fields and other methods are always reached through `self` (`self.name`, `self.greeting()`); a bare name is always a binding or a parameter.
+    - Whether a class function is a method is inferred from its body: if `self` appears anywhere in it (local functions included), it is a method. If not, it can be called on the class (`Counter.zero()`). Rejected: a `static` keyword and a separate block.
+    - The compiler's reading: a function that does not use `self` can also be called on a value (`counter.zero()`, the value is evaluated and dropped) and counts as a method for shapes, so `class Square { fun corners() -> Int { 4 } }` still fits `{ fun corners() -> Int }`. Without this, a method returning a constant would stop fitting its shape.
+    - Shape members never write `self` either: `type Named = { name: String, fun greeting() -> String }`. Signatures in messages and in `mur check` are shown without `self`.
+    - Enums follow the same rule for their own functions: one that uses `self` is an enum method (`shape.area()`); one that does not is called on the enum (`Shape.unit()`). Unlike class functions, an enum function without `self` cannot be called on a value yet.

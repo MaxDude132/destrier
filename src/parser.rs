@@ -301,6 +301,19 @@ impl Parser {
         })
     }
 
+    /// A `fun` in a class or an enum. `self` is never written as a
+    /// parameter: a function whose body uses `self` is a method and gets it
+    /// implicitly; one that does not is called on the class (`Counter.zero()`).
+    fn method(&mut self) -> Result<Function> {
+        let mut function = self.function()?;
+        if function.body.mentions_self() {
+            function
+                .parameters
+                .insert(0, Parameter::SelfParameter(function.name.span));
+        }
+        Ok(function)
+    }
+
     fn parameters(&mut self) -> Result<Vec<Parameter>> {
         let open = self
             .expect(
@@ -311,7 +324,12 @@ impl Parser {
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParenthesis) {
             if self.at(&TokenKind::SelfValue) {
-                parameters.push(Parameter::SelfParameter(self.advance().span));
+                let span = self.peek().span;
+                return Err(Diagnostic::error("`self` is not written as a parameter", span)
+                    .with_label("remove this")
+                    .with_help(
+                        "methods get `self` implicitly: write `fun name()` and use `self.field` in the body",
+                    ));
             } else {
                 let name = self.identifier("a parameter name")?;
                 if !self.eat(&TokenKind::Colon) {
@@ -386,7 +404,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let member = match self.peek_kind() {
-                TokenKind::Fun => self.function().map(|method| methods.push(method)),
+                TokenKind::Fun => self.method().map(|method| methods.push(method)),
                 TokenKind::Identifier(word)
                     if word == "expose" && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
                 {
@@ -479,7 +497,7 @@ impl Parser {
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let member =
                 match self.peek_kind() {
-                    TokenKind::Fun => self.function().map(|method| methods.push(method)),
+                    TokenKind::Fun => self.method().map(|method| methods.push(method)),
                     TokenKind::Identifier(_) => {
                         self.variant(&name, &type_parameters)
                             .map(|(variant, class)| {
@@ -798,7 +816,9 @@ impl Parser {
     fn method_signature(&mut self) -> Result<MethodSignature> {
         let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
         let name = self.identifier("a method name")?;
-        let parameters = self.parameters()?;
+        // Every method of a shape is called on an object.
+        let mut parameters = self.parameters()?;
+        parameters.insert(0, Parameter::SelfParameter(name.span));
         let return_type = self.return_type()?;
         if self.at(&TokenKind::LeftBrace) {
             return Err(self
@@ -853,6 +873,9 @@ impl Parser {
                 _ => {}
             }
         }
+        if self.at(&TokenKind::Fun) && matches!(self.nth_kind(1), TokenKind::Identifier(_)) {
+            return Ok(Statement::Function(Box::new(self.function()?)));
+        }
         if matches!(
             self.peek_kind(),
             TokenKind::Fun | TokenKind::Class | TokenKind::Type
@@ -863,7 +886,7 @@ impl Parser {
                 self.peek().span,
             )
             .with_label("not allowed inside a block")
-            .with_help("nested declarations and closures are not part of Murmur V1"));
+            .with_help("only functions can be declared inside a block; declare classes and types at the top level"));
         }
         let expression = self.expression()?;
         if self.at(&TokenKind::Equal) {
@@ -1204,6 +1227,10 @@ impl Parser {
                 self.advance();
                 ExpressionKind::Integer(value)
             }
+            TokenKind::BigInteger(digits) => {
+                self.advance();
+                ExpressionKind::BigInteger(digits)
+            }
             TokenKind::Float(value) => {
                 self.advance();
                 ExpressionKind::Float(value)
@@ -1223,6 +1250,14 @@ impl Parser {
             TokenKind::SelfValue => {
                 self.advance();
                 ExpressionKind::SelfValue
+            }
+            TokenKind::Identifier(name)
+                if name == "atomic"
+                    && *self.nth_kind(1) == TokenKind::LeftBrace
+                    && !self.no_block =>
+            {
+                self.advance();
+                ExpressionKind::Atomic(self.block()?)
             }
             TokenKind::Identifier(name) => {
                 self.advance();

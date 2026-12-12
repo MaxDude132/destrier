@@ -314,6 +314,8 @@ pub enum Label {
     /// The body of a `for` expression: it runs when the generator is consumed.
     LazyBody,
     Block,
+    /// The body of an `atomic` block.
+    Atomic,
 }
 
 /// Infers effects and builds the dependency graph of every function and of
@@ -778,7 +780,21 @@ impl<'a> Analyzer<'a> {
         self.scopes = vec![parameters];
         self.returns = None;
         let statements: Vec<&Statement> = function.body.statements.iter().collect();
-        let (mut graph, value) = self.block_statements(&statements, true);
+        // A function returning `Unit` discards its last statement's value,
+        // so a `for` there is a statement that runs at once, not a lazy
+        // generator.
+        let returns_value = !matches!(
+            &function.return_type,
+            None | Some(TypeExpression {
+                kind: TypeKind::Unit,
+                ..
+            })
+        ) && !matches!(
+            &function.return_type,
+            Some(TypeExpression { kind: TypeKind::Named { name, arguments }, .. })
+                if name.name == "Unit" && arguments.is_empty()
+        );
+        let (mut graph, value) = self.block_statements(&statements, returns_value);
         graph.span = function.body.span;
         self.scopes.clear();
         let returned = match self.returns.take() {
@@ -825,6 +841,7 @@ impl<'a> Analyzer<'a> {
                 top: Some(match statement {
                     Statement::Binding { value, .. } => value.span,
                     Statement::Expression(expression) => expression.span,
+                    Statement::Function(function) => function.span,
                 }),
                 ..StatementState::default()
             });
@@ -939,6 +956,9 @@ impl<'a> Analyzer<'a> {
                 (Some(name.name.clone()), result)
             }
             Statement::Expression(expression) => (None, self.expression(expression, used)),
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         }
     }
 
@@ -1002,10 +1022,30 @@ impl<'a> Analyzer<'a> {
         let mut value = Value::default();
         match &expression.kind {
             ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
+            ExpressionKind::Partial { function, captured } => {
+                // A local function used as a value: calling it later runs
+                // the lifted function with these captured values first.
+                let mut slots = Vec::new();
+                for item in captured {
+                    let result = self.expression(item, true);
+                    value.effects.extend(result.effects);
+                    slots.push(Some(Slot {
+                        value: result.value,
+                        expression: Some(item),
+                    }));
+                }
+                if let Some(&index) = self.function_names.get(function.as_str()) {
+                    let total = parameter_names(self.functions[index]).len();
+                    slots.resize_with(total, || None);
+                    let (effects, _) = self.run(Key::Function(index), &CallSite { slots }, None);
+                    value.value = Abstract::deferred(effects);
+                }
+            }
             ExpressionKind::SelfValue => {
                 if let Some(local) = self.lookup("self") {
                     value.value = local.value.clone();
@@ -1218,6 +1258,11 @@ impl<'a> Analyzer<'a> {
             ExpressionKind::Block(block) => {
                 let (graph, result) = self.block(block, used);
                 self.add_child(Label::Block, graph);
+                value = result;
+            }
+            ExpressionKind::Atomic(block) => {
+                let (graph, result) = self.block(block, used);
+                self.add_child(Label::Atomic, graph);
                 value = result;
             }
             ExpressionKind::Return(returned) => {
@@ -1669,7 +1714,7 @@ impl<'a> Analyzer<'a> {
         if let Some(class) = receiver.class
             && let Some(function) = self.method(class, method)
         {
-            return parameter_names(function);
+            return with_receiver(function);
         }
         // Classes that fit share the method's signature, and so its
         // parameter names; take them from the first one.
@@ -1677,7 +1722,7 @@ impl<'a> Analyzer<'a> {
         if let Some(&class) = fitting.first()
             && let Some(function) = self.method(class, method)
         {
-            return parameter_names(function);
+            return with_receiver(function);
         }
         vec!["self".to_string()]
     }
@@ -1767,7 +1812,7 @@ impl<'a> Analyzer<'a> {
                 // A built-in class such as `FileError`.
                 return (Targets::new(), unknown_result());
             }
-            return self.run(Key::Method(class, method.to_string()), &call_site, result);
+            return self.run_method(class, method, &call_site, result);
         }
         if let Some(origin) = &receiver.origin {
             return (
@@ -1794,7 +1839,7 @@ impl<'a> Analyzer<'a> {
                 receiver_slot.value.class = Some(class);
             }
             let (class_effects, class_returned) =
-                self.run(Key::Method(class, method.to_string()), &call_site, result);
+                self.run_method(class, method, &call_site, result);
             effects.extend(class_effects);
             returned = Some(match returned {
                 Some(previous) => previous.join(&class_returned),
@@ -1830,6 +1875,35 @@ impl<'a> Analyzer<'a> {
         (effects, returned.unwrap_or_else(unknown_result))
     }
 
+    /// Runs a method called on a value; the call site's first slot is the
+    /// value. A class function that does not use `self` is not given it.
+    fn run_method(
+        &self,
+        class: ClassId,
+        method: &str,
+        call_site: &CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let key = Key::Method(class, method.to_string());
+        if self.method(class, method).is_some_and(has_self) {
+            return self.run(key, call_site, result);
+        }
+        let without_receiver = CallSite {
+            slots: call_site
+                .slots
+                .iter()
+                .skip(1)
+                .map(|slot| {
+                    slot.as_ref().map(|slot| Slot {
+                        value: slot.value.clone(),
+                        expression: slot.expression,
+                    })
+                })
+                .collect(),
+        };
+        self.run(key, &without_receiver, result)
+    }
+
     /// Whether values of a program class may fit `ty`: for a generic class,
     /// whether it or any of its filled-in classes (`Box<Int>`) does.
     fn class_may_fit(&self, class: ClassId, ty: &Type) -> bool {
@@ -1852,7 +1926,7 @@ impl<'a> Analyzer<'a> {
             if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {
                 continue;
             }
-            if self.method(class, method).is_some_and(has_self) {
+            if self.method(class, method).is_some() {
                 if !found.contains(&class) {
                     found.push(class);
                 }
@@ -2113,6 +2187,17 @@ fn line_up(parameters: &[String], arguments: &[Argument]) -> Vec<Option<usize>> 
     slots
 }
 
+/// Parameter names of a method called on a value, the value first: a class
+/// function that does not use `self` still has the value in the call (it is
+/// dropped when the function runs, see `run_method`).
+fn with_receiver(function: &Function) -> Vec<String> {
+    let mut names = parameter_names(function);
+    if !has_self(function) {
+        names.insert(0, "self".to_string());
+    }
+    names
+}
+
 fn has_self(function: &Function) -> bool {
     function
         .parameters
@@ -2215,6 +2300,7 @@ fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
     }
 }
 
@@ -2224,6 +2310,7 @@ fn statement_names(statement: &Statement, names: &mut BTreeSet<String>) {
     match statement {
         Statement::Binding { value, .. } => expression_names(value, names),
         Statement::Expression(expression) => expression_names(expression, names),
+        Statement::Function(function) => block_names(&function.body, names),
     }
 }
 
@@ -2240,6 +2327,11 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
     match &expression.kind {
         ExpressionKind::Name(name) => {
             names.insert(name.clone());
+        }
+        ExpressionKind::Partial { captured, .. } => {
+            for value in captured {
+                expression_names(value, names);
+            }
         }
         ExpressionKind::String(parts) => {
             for part in parts {
@@ -2317,13 +2409,14 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(iterable, names);
             block_names(body, names);
         }
-        ExpressionKind::Block(block) => block_names(block, names),
+        ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block_names(block, names),
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 expression_names(value, names);
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None
@@ -2438,6 +2531,7 @@ impl Printer<'_> {
             Label::Body => "body".to_string(),
             Label::LazyBody => "body, run when consumed".to_string(),
             Label::Block => "block".to_string(),
+            Label::Atomic => "atomic".to_string(),
         }
     }
 

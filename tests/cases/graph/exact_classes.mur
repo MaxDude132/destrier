@@ -1,15 +1,15 @@
 // A method called on a value runs the method of that value's class, and
 // each copy of a function knows the classes it was given.
-type Saver = { fun save(self, path: String) -> Unit ! FileError }
+type Saver = { fun save(path: String) -> Unit ! FileError }
 
 class DiskSaver {
-    fun save(self, path: String) -> Unit ! FileError {
+    fun save(path: String) -> Unit ! FileError {
         write_file(path, "data")
     }
 }
 
 class NullSaver {
-    fun save(self, path: String) -> Unit ! FileError {
+    fun save(path: String) -> Unit ! FileError {
         ()
     }
 }

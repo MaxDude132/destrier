@@ -3,7 +3,7 @@ enum Tree<T> {
     Branch { left: Tree<T>, right: Tree<T> }
     Empty
 
-    fun count(self) -> Int {
+    fun count() -> Int {
         match self {
             Tree.Leaf { value } => 1
             Tree.Branch { left, right } => left.count() + right.count()
@@ -11,7 +11,7 @@ enum Tree<T> {
         }
     }
 
-    fun first(self) -> T? {
+    fun first() -> T? {
         match self {
             Tree.Leaf { value } => value
             Tree.Branch { left, right } => left.first() ?? right.first()
@@ -37,13 +37,13 @@ print(words.first() ?? "none")
 nothing: Tree<Int> = Tree.Empty
 print(nothing.count())
 
-type Showable = { fun to_string(self) -> String }
+type Showable = { fun to_string() -> String }
 
 enum Maybe<T> {
     Just { value: T }
     Nothing
 
-    fun or(self, fallback: T) -> T {
+    fun or(fallback: T) -> T {
         match self {
             Maybe.Just { value } => value
             Maybe.Nothing => fallback
@@ -59,7 +59,7 @@ enum Result<V: Showable, E> {
     Ok { value: V }
     Err { error: E }
 
-    fun describe(self) -> String {
+    fun describe() -> String {
         match self {
             Result.Ok { value } => "ok {value}"
             Result.Err { error } => "failed"

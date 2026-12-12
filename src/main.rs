@@ -3,7 +3,7 @@
 use murmur::diagnostic::render_all;
 use murmur::driver::{self, BuildError};
 use murmur::source::SourceFile;
-use murmur::{checker, graph, lexer, parser, tree};
+use murmur::{checker, graph, lexer, lift, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (program, diagnostics) = parser::parse_program(&source.text);
+    let (mut program, diagnostics) = parser::parse_program(&source.text);
     if !diagnostics.is_empty() {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;
@@ -72,11 +72,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (checked, diagnostics) = checker::check_program(&program);
+    let (mut checked, diagnostics) = checker::check_program(&program);
     if !diagnostics.is_empty() {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;
     }
+    lift::lift(&mut program, &mut checked);
     let report = |error: BuildError| {
         match error {
             BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], &source)),

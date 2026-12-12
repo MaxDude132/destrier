@@ -154,6 +154,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
     ) -> Result<Value<'ctx>> {
         match statement {
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
             Statement::Binding { name, .. } => {
                 let lowered = self.lower_binding_value(statement)?;
                 let never = lowered.ty == CType::Never;
@@ -198,6 +201,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Ok(lowered)
             }
             Statement::Expression(expression) => self.lower(expression),
+            Statement::Function(_) => {
+                unreachable!("local functions are lifted out before this phase")
+            }
         }
     }
 
@@ -312,11 +318,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(value) => Ok(Value {
-                value: self
-                    .context
-                    .i64_type()
-                    .const_int(*value as u64, true)
-                    .into(),
+                value: self.int_literal(*value)?.into(),
+                ty: CType::Int,
+            }),
+            ExpressionKind::BigInteger(digits) => Ok(Value {
+                value: self.int_literal_text(digits)?.into(),
                 ty: CType::Int,
             }),
             ExpressionKind::Float(value) => Ok(Value {
@@ -343,13 +349,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let value = self.lower(operand)?;
                 let result: BasicValueEnum = match (operator, &value.ty) {
                     (UnaryOperator::Negate, CType::Int) => {
-                        let zero = self.context.i64_type().const_zero();
-                        self.checked_arithmetic(
-                            "llvm.ssub.with.overflow.i64",
-                            zero,
-                            value.value.into_int_value(),
-                        )?
-                        .into()
+                        let word = value.value.into_int_value();
+                        let negated = self.int_negate(word)?;
+                        self.count_int(word, true)?;
+                        negated.into()
                     }
                     (UnaryOperator::Negate, CType::Float) => self
                         .builder
@@ -383,15 +386,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     unreachable!("checked index on a list")
                 };
                 let index_value = index.value.into_int_value();
-                self.check_bounds(list.value.into_pointer_value(), index_value)?;
-                let item =
-                    self.load_element(list.value.into_pointer_value(), &element, index_value)?;
-                self.retain(item, &element)?;
+                // `get_item` takes the index word.
+                let result = self.get_item(
+                    list.value.into_pointer_value(),
+                    &element,
+                    index_value,
+                    expression.span,
+                )?;
                 self.done_with(&list, owned)?;
-                Ok(Value {
-                    value: item,
-                    ty: (*element).clone(),
-                })
+                Ok(result)
             }
             ExpressionKind::PassUp(inner) => self.lower_pass_up(inner, span),
             ExpressionKind::Presence {
@@ -464,6 +467,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Block(block) => {
                 self.state().tail = tail;
                 self.lower_block(block, used)
+            }
+            ExpressionKind::Atomic(block) => self.lower_atomic(block, used),
+            ExpressionKind::Partial { function, captured } => {
+                self.lower_partial(function, captured, None, span)
             }
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
@@ -575,25 +582,64 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .build_load(self.llvm_type(element), pointer, "")?)
     }
 
-    pub(super) fn check_bounds(
+    /// `list[index]`: the item (retained) or an `IndexError` failure. Takes
+    /// the index word.
+    fn get_item(
         &mut self,
         list: PointerValue<'ctx>,
+        element: &CType,
         index: IntValue<'ctx>,
-    ) -> Result<()> {
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.index_error)
+            .expect("IndexError has concrete fields");
+        let ty = CType::fallible(element.clone(), CType::Class(instance));
         let length = self.list_length(list)?;
+        let (position, small) = self.index_of_int(index)?;
         // Unsigned comparison also catches negative indexes.
-        let inside = self
+        let below = self
             .builder
-            .build_int_compare(IntPredicate::ULT, index, length, "")?;
-        let fine = self.append_block("index.fine");
-        let outside = self.append_block("index.outside");
-        self.builder
-            .build_conditional_branch(inside, fine, outside)?;
-        self.builder.position_at_end(outside);
-        self.call_runtime("murmur_index_out_of_bounds", &[index.into(), length.into()])?;
-        self.builder.build_unreachable()?;
-        self.builder.position_at_end(fine);
-        Ok(())
+            .build_int_compare(IntPredicate::ULT, position, length, "")?;
+        let inside = self.builder.build_and(small, below, "")?;
+        let good = self.append_block("index.inside");
+        let bad = self.append_block("index.outside");
+        self.builder.build_conditional_branch(inside, good, bad)?;
+        self.builder.position_at_end(good);
+        let item = self.load_element(list, element, position)?;
+        self.retain(item, element)?;
+        let good_value = self.success(item, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let length_word = self.int_from_count(length)?;
+        let error = self.build_object(
+            instance,
+            vec![
+                Value {
+                    value: index.into(),
+                    ty: CType::Int,
+                },
+                Value {
+                    value: length_word.into(),
+                    ty: CType::Int,
+                },
+            ],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("index.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
     }
 
     fn lower_list(&mut self, items: &[Expression], span: Span) -> Result<Value<'ctx>> {
@@ -648,6 +694,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             });
         }
         let result = match operator {
+            BinaryOperator::Divide | BinaryOperator::Remainder
+                if left_value.ty == CType::Int && !right.is_nonzero_integer_literal() =>
+            {
+                self.checked_divide(operator, &left_value, &right_value, span)?
+            }
             BinaryOperator::Add
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
@@ -703,16 +754,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Int => {
                 let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
                 match operator {
-                    BinaryOperator::Add => self
-                        .checked_arithmetic("llvm.sadd.with.overflow.i64", a, b)?
-                        .into(),
-                    BinaryOperator::Subtract => self
-                        .checked_arithmetic("llvm.ssub.with.overflow.i64", a, b)?
-                        .into(),
-                    BinaryOperator::Multiply => self
-                        .checked_arithmetic("llvm.smul.with.overflow.i64", a, b)?
-                        .into(),
-                    _ => self.divide(operator, a, b)?.into(),
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
+                        self.int_arithmetic(operator, a, b)?.into()
+                    }
+                    // A literal divisor other than zero.
+                    _ => self.int_divide(operator, a, b)?.into(),
                 }
             }
             CType::Float => {
@@ -739,67 +785,53 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// `+`, `-` or `*` on `Int` values, panicking on overflow.
-    fn checked_arithmetic(
-        &mut self,
-        intrinsic: &str,
-        a: IntValue<'ctx>,
-        b: IntValue<'ctx>,
-    ) -> Result<IntValue<'ctx>> {
-        let result = self.call_runtime_value(intrinsic, &[a.into(), b.into()])?;
-        let value = self.extract(result, 0)?.into_int_value();
-        let overflowed = self.extract(result, 1)?.into_int_value();
-        self.panic_if(overflowed, "integer overflow")?;
-        Ok(value)
-    }
-
-    /// Stops the program with a panic when `condition` holds.
-    fn panic_if(&mut self, condition: IntValue<'ctx>, message: &str) -> Result<()> {
-        let fine = self.append_block("check.fine");
-        let failed = self.append_block("check.panic");
-        self.builder
-            .build_conditional_branch(condition, failed, fine)?;
-        self.builder.position_at_end(failed);
-        let text = self.c_string(message)?;
-        self.call_runtime("murmur_panic_text", &[text.into()])?;
-        self.builder.build_unreachable()?;
-        self.builder.position_at_end(fine);
-        Ok(())
-    }
-
-    /// Integer `/` and `%`: dividing by zero panics, and so does `MIN / -1`,
-    /// whose result does not fit. `MIN % -1` is 0.
-    fn divide(
+    /// `Int` `/` or `%` by a divisor that may be zero: the result, or a
+    /// `DivisionByZero` failure.
+    fn checked_divide(
         &mut self,
         operator: BinaryOperator,
-        a: IntValue<'ctx>,
-        b: IntValue<'ctx>,
-    ) -> Result<IntValue<'ctx>> {
-        let i64_type = self.context.i64_type();
-        let zero =
-            self.builder
-                .build_int_compare(IntPredicate::EQ, b, i64_type.const_zero(), "")?;
-        self.panic_if(zero, "division by zero")?;
-        let minus_one =
-            self.builder
-                .build_int_compare(IntPredicate::EQ, b, i64_type.const_all_ones(), "")?;
-        if operator == BinaryOperator::Divide {
-            let minimum = self.builder.build_int_compare(
-                IntPredicate::EQ,
-                a,
-                i64_type.const_int(i64::MIN as u64, true),
-                "",
-            )?;
-            let overflow = self.builder.build_and(minus_one, minimum, "")?;
-            self.panic_if(overflow, "integer overflow")?;
-            return Ok(self.builder.build_int_signed_div(a, b, "")?);
-        }
-        // With b == -1 the remainder is 0; use b = 1 so MIN % -1 is defined.
-        let safe = self
-            .builder
-            .build_select(minus_one, i64_type.const_int(1, false), b, "")?
-            .into_int_value();
-        Ok(self.builder.build_int_signed_rem(a, safe, "")?)
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.division_by_zero)
+            .expect("DivisionByZero has concrete fields");
+        let ty = CType::fallible(CType::Int, CType::Class(instance));
+        let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
+        let zero = self.int_is_zero(b)?;
+        let good = self.append_block("divide.nonzero");
+        let bad = self.append_block("divide.zero");
+        self.builder.build_conditional_branch(zero, bad, good)?;
+        self.builder.position_at_end(good);
+        let quotient = self.int_divide(operator, a, b)?;
+        let good_value = self.success(quotient.into(), &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        // The error keeps the dividend, which is borrowed here.
+        self.count_int(a, false)?;
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: a.into(),
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("divide.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
     }
 
     /// `==`: built in for basic types, the `equals` method otherwise. Takes
@@ -813,7 +845,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<IntValue<'ctx>> {
         let result = match &left.ty {
-            CType::Int | CType::Bool => self.builder.build_int_compare(
+            CType::Int => {
+                self.int_equal(left.value.into_int_value(), right.value.into_int_value())?
+            }
+            CType::Bool => self.builder.build_int_compare(
                 IntPredicate::EQ,
                 left.value.into_int_value(),
                 right.value.into_int_value(),
@@ -884,11 +919,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => (IntPredicate::SGE, FloatPredicate::OGE),
         };
         let value = match &left.ty {
-            CType::Int => self.builder.build_int_compare(
+            CType::Int => self.int_compare(
                 signed,
                 left.value.into_int_value(),
                 right.value.into_int_value(),
-                "",
             )?,
             CType::Float => self.builder.build_float_compare(
                 float,
@@ -1173,6 +1207,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// script, the message of the failure it passes up. In the function of a
     /// node, the value goes to the block's frame and the node returns 1.
     pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        // Leaving cancels the atomic blocks still open. The script's exit
+        // ends the program, which throws their staged effects away anyway.
+        if !matches!(self.state().returns, Returns::Script) {
+            for _ in 0..self.state().atomic_depth {
+                self.call_runtime("murmur_atomic_abort", &[])?;
+            }
+        }
         match self.state().returns.clone() {
             Returns::Script => {
                 self.call_runtime("murmur_script_failed", &[value])?;
@@ -1190,6 +1231,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         Ok(())
+    }
+
+    /// `atomic { ... }`: the runtime stages file writes and holds printed
+    /// text from the start of the block, and puts them in place only when
+    /// the block finishes with a value that is not a failure. An early exit
+    /// cancels the block (see `leave_with_exit_value`).
+    fn lower_atomic(&mut self, block: &Block, used: bool) -> Result<Value<'ctx>> {
+        self.call_runtime("murmur_atomic_begin", &[])?;
+        self.state().atomic_depth += 1;
+        // The block must finish before its effects are put in place, so its
+        // last call cannot be a tail call.
+        self.state().tail = false;
+        let value = self.lower_block(block, used);
+        self.state().atomic_depth -= 1;
+        let value = value?;
+        if let CType::Fallible(..) = &value.ty {
+            let present = self.is_present(value.value, &value.ty)?;
+            let commit = self.append_block("atomic.commit");
+            let abort = self.append_block("atomic.abort");
+            let done = self.append_block("atomic.done");
+            self.builder
+                .build_conditional_branch(present, commit, abort)?;
+            self.builder.position_at_end(commit);
+            self.call_runtime("murmur_atomic_commit", &[])?;
+            self.builder.build_unconditional_branch(done)?;
+            self.builder.position_at_end(abort);
+            self.call_runtime("murmur_atomic_abort", &[])?;
+            self.builder.build_unconditional_branch(done)?;
+            self.builder.position_at_end(done);
+        } else {
+            self.call_runtime("murmur_atomic_commit", &[])?;
+        }
+        Ok(value)
     }
 
     /// Leaves the function returning `none`.
@@ -1857,6 +1931,7 @@ fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
         match statement {
             Statement::Binding { value, .. } => collect_names(value, names),
             Statement::Expression(expression) => collect_names(expression, names),
+            Statement::Function(_) => {}
         }
     }
 }
@@ -1873,6 +1948,9 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             }
         }
         ExpressionKind::List(items) => items.iter().for_each(|item| collect_names(item, names)),
+        ExpressionKind::Partial { captured, .. } => {
+            captured.iter().for_each(|item| collect_names(item, names))
+        }
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);
@@ -1935,13 +2013,16 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             collect_names(iterable, names);
             collect_names_in_block(body, names);
         }
-        ExpressionKind::Block(block) => collect_names_in_block(block, names),
+        ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
+            collect_names_in_block(block, names)
+        }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 collect_names(value, names);
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None

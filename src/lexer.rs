@@ -19,6 +19,8 @@ use std::fmt;
 pub enum TokenKind {
     Identifier(String),
     Integer(i64),
+    /// An integer literal too big for 64 bits, as its decimal digits.
+    BigInteger(String),
     Float(f64),
     String(Vec<StringPiece>),
 
@@ -105,6 +107,7 @@ impl TokenKind {
         match self {
             TokenKind::Identifier(name) => format!("name `{name}`"),
             TokenKind::Integer(value) => format!("number `{value}`"),
+            TokenKind::BigInteger(digits) => format!("number `{digits}`"),
             TokenKind::Float(value) => format!("number `{value}`"),
             TokenKind::String(_) => "a string".to_string(),
             TokenKind::Newline => "a new line".to_string(),
@@ -166,6 +169,7 @@ impl TokenKind {
             TokenKind::EndOfFile => "end of file",
             TokenKind::Identifier(_)
             | TokenKind::Integer(_)
+            | TokenKind::BigInteger(_)
             | TokenKind::Float(_)
             | TokenKind::String(_) => "",
         }
@@ -198,6 +202,7 @@ impl fmt::Display for Token {
         match &self.kind {
             TokenKind::Identifier(name) => write!(formatter, "Identifier {name}"),
             TokenKind::Integer(value) => write!(formatter, "Integer {value}"),
+            TokenKind::BigInteger(digits) => write!(formatter, "Integer {digits}"),
             TokenKind::Float(value) => write!(formatter, "Float {value:?}"),
             TokenKind::String(pieces) => {
                 write!(formatter, "String")?;
@@ -411,7 +416,6 @@ impl<'a> Lexer<'a> {
             }
         }
         let digits = &self.text[start..self.position];
-        let span = Span::new(start, self.position);
         if let Some(next) = self.peek()
             && (next.is_ascii_alphabetic() || next == '_')
         {
@@ -435,16 +439,10 @@ impl<'a> Lexer<'a> {
         let kind = if is_float {
             TokenKind::Float(digits.parse().expect("digits form a valid float"))
         } else {
+            // An `Int` has no largest value.
             match digits.parse::<i64>() {
                 Ok(value) => TokenKind::Integer(value),
-                Err(_) => {
-                    self.error(
-                        Diagnostic::error("integer literal is too large", span)
-                            .with_label("this does not fit in an Int")
-                            .with_help(format!("the largest Int is {}", i64::MAX)),
-                    );
-                    TokenKind::Integer(0)
-                }
+                Err(_) => TokenKind::BigInteger(digits.trim_start_matches('0').to_string()),
             }
         };
         self.push(kind, start);

@@ -1,6 +1,0 @@
-// Int overflow is a bug: it stops the program with a panic.
-largest = 9223372036854775807
-print(largest - 1 + 1)
-print(-largest - 1)
-print((-largest - 1) % -1)
-print(largest + 1)

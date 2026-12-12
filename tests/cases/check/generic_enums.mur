@@ -1,10 +1,10 @@
-type Showable = { fun to_string(self) -> String }
+type Showable = { fun to_string() -> String }
 
 enum Maybe<T> {
     Just { value: T }
     Nothing
 
-    fun or(self, fallback: T) -> T {
+    fun or(fallback: T) -> T {
         match self {
             Maybe.Just { value } => value
             Maybe.Nothing => fallback
@@ -20,7 +20,7 @@ enum Result<V: Showable, E> {
     Ok { value: V }
     Err { error: E }
 
-    fun describe(self) -> String {
+    fun describe() -> String {
         match self {
             Result.Ok { value } => "ok {value}"
             Result.Err { error } => "failed"

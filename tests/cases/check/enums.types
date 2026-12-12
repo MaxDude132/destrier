@@ -3,7 +3,7 @@ class Shape.Circle
   radius: Float
 class Shape.Square
   side: Float
-  fun corners(self) -> Int
+  fun corners() -> Int
 class Shape.Empty
 fun Shape.area(self: Shape) -> Float
 fun Shape.unit() -> Shape

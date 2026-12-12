@@ -1,0 +1,7 @@
+// Recursion too deep for the stack is a panic; what was printed before stays.
+fun repeat(count: Int) -> String {
+    if count == 0 { "" } else { repeat(count - 1) + "x" }
+}
+
+print("before")
+print(repeat(1000000000).length())

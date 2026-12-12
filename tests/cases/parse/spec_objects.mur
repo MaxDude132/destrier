@@ -8,11 +8,11 @@ class User {
     age: Int
     home: Address           // composition
 
-    fun greeting(self) -> String {
+    fun greeting() -> String {
         "Hello, " + self.name
     }
 
-    fun is_adult(self) -> Bool {
+    fun is_adult() -> Bool {
         self.age >= 18
     }
 

@@ -430,6 +430,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let signature = self.callable_signature(callable);
         let mut parameter_types = Vec::new();
         let mut converted: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        // A class function that does not use `self`, called on a value: the
+        // value is not passed.
+        let receiver = match (callable, receiver) {
+            (
+                Callable::Method {
+                    has_self: false, ..
+                },
+                Some(receiver),
+            ) => {
+                self.discard(receiver)?;
+                None
+            }
+            (_, receiver) => receiver,
+        };
         if let Some(receiver) = &receiver {
             parameter_types.push(receiver.ty.clone());
             converted.push(receiver.value);
@@ -658,6 +672,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Option<&[CType]>,
     ) -> Result<Value<'ctx>> {
         let span = expression.span;
+        if let ExpressionKind::Partial { function, captured } = &expression.kind {
+            return self.lower_partial(function, captured, parameters, span);
+        }
         let named = match &expression.kind {
             ExpressionKind::Name(name) if self.lookup(name).is_none() => self
                 .function_names
@@ -699,6 +716,51 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.as_function(value, parameters, span)
     }
 
+    /// A lifted local function used as a value: a closure holding what it
+    /// captured.
+    pub(super) fn lower_partial(
+        &mut self,
+        function: &str,
+        captured: &[Expression],
+        parameters: Option<&[CType]>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let Some(&index) = self.function_names.get(function) else {
+            return Err(CodegenError::new(
+                format!("internal error: no lifted function `{function}`"),
+                span,
+            ));
+        };
+        let callable = Callable::Function(index);
+        let mut values = Vec::new();
+        for expression in captured {
+            values.push(self.lower(expression)?);
+        }
+        let parameters = match parameters {
+            Some(parameters) => parameters.to_vec(),
+            None => {
+                let signature = self.callable_signature(callable);
+                let mut declared = Vec::new();
+                for (name, ty) in signature.parameters.iter().skip(captured.len()) {
+                    match self.concretize(ty) {
+                        Some(ty) => declared.push(ty),
+                        None => {
+                            return Err(CodegenError::new(
+                                format!(
+                                    "code generation cannot pick a concrete type for parameter `{name}` of `{function}` used as a value"
+                                ),
+                                span,
+                            )
+                            .with_help("pass it where a function type with concrete parameters is expected"));
+                        }
+                    }
+                }
+                declared
+            }
+        };
+        self.partial_closure(values, callable, parameters, span)
+    }
+
     /// Turns an object with a `call` method into a function value.
     fn as_function(
         &mut self,
@@ -728,7 +790,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
-            CType::Int => self.call_runtime_value("murmur_int_to_string", &[value.value])?,
+            CType::Int => {
+                let text = self.call_runtime_value("murmur_int_to_string", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Float => self.call_runtime_value("murmur_float_to_string", &[value.value])?,
             CType::Bool => {
                 let wide = self.builder.build_int_z_extend(
@@ -749,6 +815,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.call_runtime_value("murmur_string_concat", &[path, separator.into()])?;
                 let text = self.call_runtime_value("murmur_string_concat", &[start, message])?;
                 self.release(start, &CType::String)?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
+            CType::Class(instance) if self.class_of(instance) == self.division_by_zero => {
+                self.release(value.value, &value.ty)?;
+                self.string_literal("division by zero").into()
+            }
+            CType::Class(instance) if self.class_of(instance) == self.index_error => {
+                // `IndexError.to_string()`.
+                let layout = self.instances[instance].llvm;
+                let object = value.value.into_pointer_value();
+                let index = self.load_field(layout, object, 2)?;
+                let length = self.load_field(layout, object, 3)?;
+                let text = self.call_runtime_value("murmur_index_error_text", &[index, length])?;
                 self.release(value.value, &value.ty)?;
                 text
             }
@@ -938,30 +1018,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(Some(self.text_of(value, span)?));
             }
             (CType::Class(instance), "to_string")
-                if self.class_of(*instance) == self.file_error =>
+                if self.class_of(*instance) == self.file_error
+                    || self.class_of(*instance) == self.index_error
+                    || self.class_of(*instance) == self.division_by_zero =>
             {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));
             }
             (CType::Int, "to_float") => Value {
-                value: self
-                    .builder
-                    .build_signed_int_to_float(
-                        receiver.value.into_int_value(),
-                        self.context.f64_type(),
-                        "",
-                    )?
-                    .into(),
+                value: self.call_runtime_value("murmur_int_to_float", &[receiver.value])?,
                 ty: CType::Float,
             },
             (CType::Float, "to_int") => Value {
-                value: self.call_runtime_value("llvm.fptosi.sat.i64.f64", &[receiver.value])?,
+                value: self.call_runtime_value("murmur_float_to_int", &[receiver.value])?,
                 ty: CType::Int,
             },
-            (CType::String, "length") => Value {
-                value: self.call_runtime_value("murmur_string_length", &[receiver.value])?,
-                ty: CType::Int,
-            },
+            (CType::String, "length") => {
+                let count = self
+                    .call_runtime_value("murmur_string_length", &[receiver.value])?
+                    .into_int_value();
+                Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                }
+            }
             (CType::String, "is_empty") => {
                 let length =
                     self.load_field(self.string_struct(), receiver.value.into_pointer_value(), 2)?;
@@ -998,12 +1078,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty,
                 }
             }
-            (CType::List(_), "length") => Value {
-                value: self
-                    .list_length(receiver.value.into_pointer_value())?
-                    .into(),
-                ty: CType::Int,
-            },
+            (CType::List(_), "length") => {
+                let count = self.list_length(receiver.value.into_pointer_value())?;
+                Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                }
+            }
             (CType::List(_), "is_empty") => {
                 let length = self.list_length(receiver.value.into_pointer_value())?;
                 Value {
@@ -1027,15 +1108,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 else {
                     return Ok(Some(self.never()));
                 };
-                let index = values[0].value.into_int_value();
+                let word = values[0].value.into_int_value();
+                self.count_int(word, true)?;
+                let (index, small) = self.index_of_int(word)?;
                 let list = receiver.value.into_pointer_value();
                 let length = self.list_length(list)?;
-                let inside = self.builder.build_int_compare(
+                let below = self.builder.build_int_compare(
                     inkwell::IntPredicate::ULT,
                     index,
                     length,
                     "",
                 )?;
+                let inside = self.builder.build_and(small, below, "")?;
                 let ty = CType::optional(element.clone());
                 let present_block = self.append_block("get.present");
                 let absent_block = self.append_block("get.absent");

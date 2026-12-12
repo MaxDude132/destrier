@@ -519,8 +519,8 @@ impl Types {
                 Some(offered_method) if !self.signature_fits(offered_method, required_method) => {
                     return Some(format!(
                         "method `{name}` of `{actual_name}` is `{}`, but `{}` is needed",
-                        self.display_signature(offered_method, true),
-                        self.display_signature(required_method, true)
+                        self.display_signature(offered_method),
+                        self.display_signature(required_method)
                     ));
                 }
                 Some(_) => {}
@@ -1121,12 +1121,15 @@ impl Types {
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),
             Type::Optional(inner) => match **inner {
-                Type::Fallible(..) => format!("({})?", self.display(inner)),
+                Type::Fallible(..) | Type::Function(_) => format!("({})?", self.display(inner)),
                 _ => format!("{}?", self.display(inner)),
             },
-            Type::Fallible(success, error) => {
-                format!("{} ! {}", self.display(success), self.display(error))
-            }
+            Type::Fallible(success, error) => match **success {
+                Type::Function(_) => {
+                    format!("({}) ! {}", self.display(success), self.display(error))
+                }
+                _ => format!("{} ! {}", self.display(success), self.display(error)),
+            },
             Type::Class(id) => {
                 let info = &self.classes[*id];
                 if info.instance_of.is_none() && !info.type_parameters.is_empty() {
@@ -1201,7 +1204,7 @@ impl Types {
             shape
                 .methods
                 .iter()
-                .map(|signature| self.display_signature(signature, true)),
+                .map(|signature| self.display_signature(signature)),
         );
         if members.is_empty() {
             "{}".to_string()
@@ -1211,12 +1214,10 @@ impl Types {
     }
 
     /// `fun name(self, a: Int) -> Int`, with or without `self`.
-    pub fn display_signature(&self, signature: &Signature, with_self: bool) -> String {
+    pub fn display_signature(&self, signature: &Signature) -> String {
         let mut out = format!("fun {}(", signature.name);
+        // `self` is never written as a parameter, so it is not shown either.
         let mut parameters: Vec<String> = Vec::new();
-        if with_self {
-            parameters.push("self".to_string());
-        }
         parameters.extend(
             signature
                 .parameters

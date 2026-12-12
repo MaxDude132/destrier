@@ -1,7 +1,7 @@
 class Point
   x: Int
   y: Int
-  fun equals(self, other: Point) -> Bool
+  fun equals(other: Point) -> Bool
 script
   origin: Point
   same: Bool

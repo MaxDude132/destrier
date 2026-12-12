@@ -17,14 +17,14 @@ error: `==` cannot compare `User` with `User`
    |
 12 | same = User(name = "a", age = 1) == User(name = "a", age = 1)
    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
-   = help: to compare `User` values, give the class a `fun equals(self, other: User) -> Bool` method
+   = help: to compare `User` values, give the class a `fun equals(other: User) -> Bool` method
 
 error: an `if` condition must be a `Bool`, but this is `Int`
   --> check/errors/types_and_operators.mur:13:14
    |
 13 | counted = if 3 { "yes" } else { "no" }
    |              ^ not a condition
-   = help: truthiness is never inferred: compare explicitly, or give the type a `fun to_bool(self) -> Bool` method
+   = help: truthiness is never inferred: compare explicitly, or give the type a `fun to_bool() -> Bool` method
 
 error: `User` is missing argument `age`
   --> check/errors/types_and_operators.mur:14:8

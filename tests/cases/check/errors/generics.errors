@@ -3,7 +3,7 @@ error: `T` cannot be interpolated as text
    |
 16 |     "{value}"
    |       ^^^^^ no `to_string` method
-   = help: give the type a `fun to_string(self) -> String` method
+   = help: give the type a `fun to_string() -> String` method
 
 error: type parameter `T` is declared twice
   --> check/errors/generics.mur:23:13

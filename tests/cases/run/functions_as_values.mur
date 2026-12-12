@@ -2,7 +2,7 @@
 type Transform = (Int) -> Int
 
 class Doubler {
-    fun call(self, value: Int) -> Int {
+    fun call(value: Int) -> Int {
         value * 2
     }
 }
@@ -10,11 +10,11 @@ class Doubler {
 class User {
     name: String
 
-    fun greeting(self) -> String {
+    fun greeting() -> String {
         "Hello, {self.name}"
     }
 
-    fun greet(self, other: String) -> String {
+    fun greet(other: String) -> String {
         "{self.name} greets {other}"
     }
 

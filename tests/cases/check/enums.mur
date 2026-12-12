@@ -3,11 +3,11 @@ enum Shape {
     Circle { radius: Float }
     Square {
         side: Float
-        fun corners(self) -> Int { 4 }
+        fun corners() -> Int { 4 }
     }
     Empty
 
-    fun area(self) -> Float {
+    fun area() -> Float {
         match self {
             Shape.Circle { radius } => 3.0 * radius * radius
             Shape.Square { side } => side * side

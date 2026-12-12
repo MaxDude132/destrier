@@ -107,15 +107,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         fail: BasicBlock<'ctx>,
         bindings: &mut Vec<(String, Value<'ctx>)>,
     ) -> Result<()> {
-        let i64_type = self.context.i64_type();
         match &pattern.kind {
             PatternKind::Integer(expected) => {
-                let test = self.builder.build_int_compare(
-                    IntPredicate::EQ,
-                    value.value.into_int_value(),
-                    i64_type.const_int(*expected as u64, true),
-                    "",
-                )?;
+                let literal = self.int_literal(*expected)?;
+                let test = self.int_equal(value.value.into_int_value(), literal)?;
+                self.count_int(literal, true)?;
                 self.require(test, fail)
             }
             PatternKind::Float(expected) => {
@@ -149,22 +145,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 inclusive,
             } => {
                 let number = value.value.into_int_value();
-                let low = self.builder.build_int_compare(
-                    IntPredicate::SGE,
-                    number,
-                    i64_type.const_int(*start as u64, true),
-                    "",
-                )?;
-                let high = self.builder.build_int_compare(
+                let start_word = self.int_literal(*start)?;
+                let end_word = self.int_literal(*end)?;
+                let low = self.int_compare(IntPredicate::SGE, number, start_word)?;
+                let high = self.int_compare(
                     if *inclusive {
                         IntPredicate::SLE
                     } else {
                         IntPredicate::SLT
                     },
                     number,
-                    i64_type.const_int(*end as u64, true),
-                    "",
+                    end_word,
                 )?;
+                self.count_int(start_word, true)?;
+                self.count_int(end_word, true)?;
                 let both = self.builder.build_and(low, high, "")?;
                 self.require(both, fail)
             }

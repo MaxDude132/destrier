@@ -1,5 +1,5 @@
 type Named = { name: String }
-type Counter = { fun get(self) -> Int }
+type Counter = { fun get() -> Int }
 
 class User {
     name: String
@@ -8,11 +8,11 @@ class User {
 class Box<T> {
     value: T
 
-    fun get(self) -> T {
+    fun get() -> T {
         self.value
     }
 
-    fun replace(self, value: T) -> Box<T> {
+    fun replace(value: T) -> Box<T> {
         self.with(value = value)
     }
 }
@@ -21,7 +21,7 @@ class Pair<A, B> {
     left: A
     right: B
 
-    fun swap(self) -> Pair<B, A> {
+    fun swap() -> Pair<B, A> {
         Pair(self.right, self.left)
     }
 }
@@ -30,7 +30,7 @@ class Node<T> {
     value: T
     next: Node<T>?
 
-    fun count(self) -> Int {
+    fun count() -> Int {
         match self.next {
             none => 1
             next => 1 + next.count()
@@ -41,7 +41,7 @@ class Node<T> {
 class Shelf<T: Named> {
     items: List<T>
 
-    fun last_name(self) -> String {
+    fun last_name() -> String {
         self.items.map(name_of).get(self.items.length() - 1) ?? "nobody"
     }
 }
@@ -52,7 +52,7 @@ class Labeled<T: Named> {
 }
 
 class Fixed {
-    fun get(self) -> Int {
+    fun get() -> Int {
         7
     }
 }

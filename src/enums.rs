@@ -83,6 +83,7 @@ impl Resolver {
         match statement {
             Statement::Binding { value, .. } => self.expression(value),
             Statement::Expression(expression) => self.expression(expression),
+            Statement::Function(function) => self.block(&mut function.body),
         }
     }
 
@@ -112,12 +113,14 @@ impl Resolver {
         }
         match &mut expression.kind {
             ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::Name(_)
-            | ExpressionKind::SelfValue => {}
+            | ExpressionKind::SelfValue
+            | ExpressionKind::Partial { .. } => {}
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {
@@ -192,7 +195,7 @@ impl Resolver {
                 self.expression(iterable);
                 self.block(body);
             }
-            ExpressionKind::Block(block) => self.block(block),
+            ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

@@ -1,8 +1,8 @@
 class Counter
   count: Int
-  fun increment(self) -> Counter
+  fun increment() -> Counter
   fun zero() -> Counter
-  fun to_bool(self) -> Bool
+  fun to_bool() -> Bool
 fun grade(n: Int) -> String
 fun early(n: Int) -> Int
 script

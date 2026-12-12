@@ -8,7 +8,7 @@ class User {
     name: String
     age: Int
 
-    fun describe(self, prefix: String) -> String {
+    fun describe(prefix: String) -> String {
         "{prefix} user {self.name}, {self.age}"
     }
 }
@@ -17,7 +17,7 @@ class Dog {
     name: String
     species: String
 
-    fun describe(self, prefix: String) -> String {
+    fun describe(prefix: String) -> String {
         "{prefix} dog {self.name} ({self.species})"
     }
 }

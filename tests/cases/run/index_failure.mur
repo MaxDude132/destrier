@@ -1,0 +1,21 @@
+// Getting an item from a list gives the item or an `IndexError`.
+fun second(items: List<String>) -> String ! IndexError {
+    items[1]?
+}
+
+names = ["Ada", "Max"]
+print(names[0]?)
+print(second(names)?)
+print(names[5] ?? "nobody")
+print(names[-1] ?? "nobody")
+print(match names[2] {
+    Failure(error) => "failed: {error.index} of {error.length}"
+    name => name
+})
+print(match second(["solo"]) {
+    Failure(error) => error.to_string()
+    name => name
+})
+print(names.get(7) ?? "get gives none")
+print(names[9]?)
+print("never")

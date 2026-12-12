@@ -3,7 +3,7 @@ enum Job {
     Print { text: String }
     Save { path: String, text: String }
 
-    fun run(self) -> Unit ! FileError {
+    fun run() -> Unit ! FileError {
         match self {
             Job.Print { text } => print(text)
             Job.Save { path, text } => write_file(path, text)?

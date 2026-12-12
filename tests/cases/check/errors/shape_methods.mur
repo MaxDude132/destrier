@@ -1,9 +1,9 @@
 type Speaker = {
-    fun speak(self) -> String
+    fun speak() -> String
 }
 
 class Robot {
-    fun speak(self) -> Int {
+    fun speak() -> Int {
         42
     }
 }

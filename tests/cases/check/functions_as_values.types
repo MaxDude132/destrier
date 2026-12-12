@@ -1,6 +1,6 @@
 type Transform = (Int) -> Int
 class Doubler
-  fun call(self, value: Int) -> Int
+  fun call(value: Int) -> Int
 fun square(number: Int) -> Int
 fun add(total: Int, item: Int) -> Int
 fun is_even(number: Int) -> Bool

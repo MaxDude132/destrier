@@ -1,8 +1,8 @@
 // Effects of methods reached through exposed fields.
 class Logger {
     path: String
-    fun log(self, text: String) -> Unit ! FileError { write_file(self.path, text) }
-    fun shout(self, text: String) -> Unit { print(text) }
+    fun log(text: String) -> Unit ! FileError { write_file(self.path, text) }
+    fun shout(text: String) -> Unit { print(text) }
 }
 
 class Service {
@@ -10,7 +10,7 @@ class Service {
     name: String
 }
 
-type Shouter = { fun shout(self, text: String) -> Unit, name: String }
+type Shouter = { fun shout(text: String) -> Unit, name: String }
 
 fun announce(thing: Shouter) -> Unit { thing.shout(thing.name) }
 
