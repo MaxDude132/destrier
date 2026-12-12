@@ -1,0 +1,17 @@
+// A block called very often with little work in it: after a few runs it
+// stops using the pool, so it costs about as much as running in order.
+fun small(n: Int) -> Int {
+    n * 2 + 1
+}
+
+fun process(n: Int) -> Int {
+    a = small(n)
+    b = small(n + 1)
+    a + b
+}
+
+fun add(total: Int, n: Int) -> Int {
+    total + process(n)
+}
+
+print("{(0..200000).fold(0, add)}")

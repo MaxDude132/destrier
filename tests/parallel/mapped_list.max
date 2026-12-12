@@ -1,0 +1,11 @@
+// Mapping a pure function over a list computes several items at once.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+values = [27, 28, 27, 28, 27, 28, 27, 28].map(fibonacci)
+print(values.fold(0, add))

@@ -152,6 +152,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.done_with(&receiver, owned)?;
                     Ok(result)
                 }
+                CType::Dynamic(shape) => {
+                    if let Some(parameters) = self.dynamic_method(shape, &field.name) {
+                        let signature = self.dynamics[shape]
+                            .shape
+                            .methods
+                            .iter()
+                            .find(|method| method.name == field.name)
+                            .cloned()
+                            .expect("the method exists");
+                        let names: Vec<String> = signature
+                            .parameters
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        let hints: Vec<Option<CType>> =
+                            parameters.iter().cloned().map(Some).collect();
+                        let receiver = self.own(receiver, owned)?;
+                        let Some(values) =
+                            self.evaluate_arguments(&names, &hints, arguments, span)?
+                        else {
+                            self.release(receiver.value, &receiver.ty)?;
+                            return Ok(self.never());
+                        };
+                        return self.call_dynamic_method(
+                            receiver,
+                            shape,
+                            &field.name,
+                            values,
+                            span,
+                        );
+                    }
+                    // A field holding a function value.
+                    let Some(function) = self.dynamic_field(&receiver, shape, &field.name)? else {
+                        return Err(CodegenError::new(
+                            format!("internal error: no member `{}`", field.name),
+                            field.span,
+                        ));
+                    };
+                    let result = self.call_value(function.clone(), None, arguments, span)?;
+                    self.release(function.value, &function.ty)?;
+                    self.done_with(&receiver, owned)?;
+                    Ok(result)
+                }
                 other => Err(CodegenError::new(
                     format!(
                         "code generation does not support `.{}` on `{}` yet",
@@ -353,7 +396,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.build_object(instance, values, span)
     }
 
-    fn build_object(
+    pub(super) fn build_object(
         &mut self,
         instance: usize,
         values: Vec<Value<'ctx>>,
@@ -422,6 +465,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.bound_method(receiver, callable, parameters, span)
             }
             CType::Function(_) if field.name == "call" => self.own(value, owned),
+            CType::Dynamic(shape) => match self.dynamic_field(&value, shape, &field.name)? {
+                Some(result) => {
+                    self.done_with(&value, owned)?;
+                    Ok(result)
+                }
+                None => Err(CodegenError::new(
+                    format!(
+                        "code generation does not support the method `.{}` of a shape value as a function value yet",
+                        field.name
+                    ),
+                    field.span,
+                )),
+            },
             CType::Never => Ok(value),
             other => Err(CodegenError::new(
                 format!(
@@ -568,6 +624,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 return self.call_method_values(callable, value, Vec::new(), span);
+            }
+            CType::Dynamic(shape) if self.dynamic_method(shape, "to_string").is_some() => {
+                return self.call_dynamic_method(value, shape, "to_string", Vec::new(), span);
             }
             other => {
                 return Err(CodegenError::new(
@@ -990,9 +1049,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             } else {
                 "maxlang_list_map"
             };
+            let profile = self.purity_profile(function_expression);
             let value = self.call_runtime_value(
                 runtime,
-                &[sequence, function.value, adapter.into(), info.into()],
+                &[
+                    sequence,
+                    function.value,
+                    adapter.into(),
+                    info.into(),
+                    profile,
+                ],
             )?;
             Value {
                 value,
@@ -1008,8 +1074,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             } else {
                 "maxlang_list_filter"
             };
-            let value =
-                self.call_runtime_value(runtime, &[sequence, function.value, adapter.into()])?;
+            let profile = self.purity_profile(function_expression);
+            let value = self.call_runtime_value(
+                runtime,
+                &[sequence, function.value, adapter.into(), profile],
+            )?;
             Value {
                 value,
                 ty: if lazy {

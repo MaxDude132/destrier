@@ -14,7 +14,14 @@
 // return owned values. The functions in this file borrow their arguments
 // (they retain what they keep) and return owned values.
 
+// pthreads, sigsetjmp and sysconf's processor count.
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+
 #include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <unistd.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -22,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // ----- Objects and reference counting --------------------------------------
 
@@ -47,10 +55,20 @@ static void *allocate_bytes(size_t size) {
 // Objects allocated and not yet freed, checked at the end of the program
 // when the environment variable MAXLANG_CHECK_LEAKS is set.
 static _Atomic int64_t live_objects;
+// The most objects alive at once, tracked only with MAXLANG_STATS.
+static bool track_peak;
+static _Atomic int64_t peak_objects;
 
 void *maxlang_allocate(int64_t size, void (*drop)(Object *)) {
     Object *object = allocate_bytes((size_t)size);
-    atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed);
+    int64_t live = atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed) + 1;
+    if (track_peak) {
+        int64_t peak = atomic_load_explicit(&peak_objects, memory_order_relaxed);
+        while (live > peak && !atomic_compare_exchange_weak_explicit(&peak_objects, &peak, live,
+                                                                      memory_order_relaxed,
+                                                                      memory_order_relaxed)) {
+        }
+    }
     atomic_init(&object->count, 1);
     object->drop = drop;
     return object;
@@ -102,9 +120,12 @@ void maxlang_release(void *value) {
     draining = false;
 }
 
+static void print_statistics(void);
+
 // Called when the script reaches its end. Returns the exit code.
 int32_t maxlang_finish(void) {
     fflush(stdout);
+    print_statistics();
     int64_t live = atomic_load(&live_objects);
     if (getenv("MAXLANG_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
@@ -121,10 +142,41 @@ typedef struct String {
     char bytes[];  // UTF-8, followed by a NUL that is not part of the text
 } String;
 
-_Noreturn void maxlang_panic_text(const char *message) {
+// A panic inside a task does not stop the program at once: the statements
+// written before the one that panicked still run (spec item 43). The task
+// runner catches it at its `Boundary`, and the block that holds the task
+// raises it again once those statements are done, up to the script, which
+// prints it and stops. A panic outside any task stops at once.
+typedef struct Boundary {
+    sigjmp_buf jump;
+    struct Boundary *outer;
+} Boundary;
+
+static _Thread_local Boundary *boundary;
+// The message of the panic being carried to the innermost boundary.
+static _Thread_local char *panic_message;
+
+static char *copy_text(const char *text) {
+    size_t length = strlen(text) + 1;
+    char *copy = allocate_bytes(length);
+    memcpy(copy, text, length);
+    return copy;
+}
+
+// Raises a panic whose message the caller gives up.
+static _Noreturn void raise_panic(char *message) {
+    if (boundary != NULL) {
+        panic_message = message;
+        siglongjmp(boundary->jump, 1);
+    }
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
+    print_statistics();
     exit(101);
+}
+
+_Noreturn void maxlang_panic_text(const char *message) {
+    raise_panic(copy_text(message));
 }
 
 _Noreturn void maxlang_panic(String *message) {
@@ -142,6 +194,7 @@ _Noreturn void maxlang_index_out_of_bounds(int64_t index, int64_t length) {
 _Noreturn void maxlang_script_failed(String *message) {
     fflush(stdout);
     fprintf(stderr, "error: %s\n", message->bytes);
+    print_statistics();
     exit(1);
 }
 
@@ -408,7 +461,8 @@ List *maxlang_list_new(const TypeInfo *element, int64_t length) {
     return list;
 }
 
-List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result) {
+static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
+                               const TypeInfo *result) {
     List *mapped = maxlang_list_new(result, list->length);
     // Only count elements that exist, in case the function panics midway.
     mapped->length = 0;
@@ -425,7 +479,7 @@ List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const Ty
     return mapped;
 }
 
-List *maxlang_list_filter(List *list, Closure *function, Adapter1 adapter) {
+static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
     const TypeInfo *element = list->element;
     List *kept = maxlang_list_new(element, list->length);
     kept->length = 0;
@@ -478,14 +532,33 @@ typedef struct Iterator {
     bool (*next)(struct Iterator *iterator, void *out);
 } Iterator;
 
+typedef struct BlockProfile BlockProfile;
+
 typedef struct Generator {
     Object header;
     Iterator *(*start)(struct Generator *generator);
     const TypeInfo *element;
+    // Producing the values runs no effects, so they may be computed ahead,
+    // in parallel batches.
+    bool pure;
 } Generator;
 
 Iterator *maxlang_generator_start(Generator *generator) {
     return generator->start(generator);
+}
+
+// Set while starting a generator for a loop that may stop early: mapped
+// values are then computed one at a time, when the loop asks for them,
+// never ahead (an item after the one where the loop stops could recurse
+// forever).
+static _Thread_local bool start_in_order;
+
+Iterator *maxlang_generator_start_in_order(Generator *generator) {
+    bool saved = start_in_order;
+    start_in_order = true;
+    Iterator *iterator = generator->start(generator);
+    start_in_order = saved;
+    return iterator;
 }
 
 bool maxlang_iterator_next(Iterator *iterator, void *out) {
@@ -544,6 +617,7 @@ Generator *maxlang_range(int64_t start, int64_t end, int64_t inclusive) {
     Range *range = maxlang_allocate(sizeof(Range), NULL);
     range->generator.start = range_start;
     range->generator.element = &int_type;
+    range->generator.pure = true;
     range->start = start;
     range->end = end;
     range->inclusive = inclusive != 0;
@@ -600,6 +674,7 @@ Generator *maxlang_list_generator(List *list) {
     ListGenerator *generator = maxlang_allocate(sizeof(ListGenerator), list_generator_drop);
     generator->generator.start = list_start;
     generator->generator.element = list->element;
+    generator->generator.pure = true;
     maxlang_retain(list);
     generator->list = list;
     return &generator->generator;
@@ -613,7 +688,11 @@ typedef struct Mapped {
     Generator *source;
     Closure *function;
     void *adapter;
+    // Set when the function is pure: how long calls take, for the pool.
+    BlockProfile *profile;
 } Mapped;
+
+static Iterator *batch_start(Generator *generator, bool filter);
 
 typedef struct MappedIterator {
     Iterator iterator;
@@ -683,18 +762,27 @@ static Iterator *mapped_start_with(Generator *generator, bool (*next)(Iterator *
 }
 
 static Iterator *map_start(Generator *generator) {
+    if (generator->pure && !start_in_order) {
+        return batch_start(generator, false);
+    }
     return mapped_start_with(generator, map_next);
 }
 
 static Iterator *filter_start(Generator *generator) {
+    if (generator->pure && !start_in_order) {
+        return batch_start(generator, true);
+    }
     return mapped_start_with(generator, filter_next);
 }
 
 static Generator *mapped_new(Generator *source, Closure *function, void *adapter,
-                             const TypeInfo *element, Iterator *(*start)(Generator *)) {
+                             const TypeInfo *element, Iterator *(*start)(Generator *),
+                             BlockProfile *profile) {
     Mapped *mapped = maxlang_allocate(sizeof(Mapped), mapped_drop);
     mapped->generator.start = start;
     mapped->generator.element = element;
+    mapped->generator.pure = profile != NULL && source->pure;
+    mapped->profile = profile;
     maxlang_retain(source);
     mapped->source = source;
     maxlang_retain(function);
@@ -703,13 +791,15 @@ static Generator *mapped_new(Generator *source, Closure *function, void *adapter
     return &mapped->generator;
 }
 
+// `profile` is NULL unless the compiler knows the function is pure.
 Generator *maxlang_generator_map(Generator *source, Closure *function, Adapter1 adapter,
-                                 const TypeInfo *result) {
-    return mapped_new(source, function, (void *)adapter, result, map_start);
+                                 const TypeInfo *result, BlockProfile *profile) {
+    return mapped_new(source, function, (void *)adapter, result, map_start, profile);
 }
 
-Generator *maxlang_generator_filter(Generator *source, Closure *function, Adapter1 adapter) {
-    return mapped_new(source, function, (void *)adapter, source->element, filter_start);
+Generator *maxlang_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
+                                    BlockProfile *profile) {
+    return mapped_new(source, function, (void *)adapter, source->element, filter_start, profile);
 }
 
 List *maxlang_generator_to_list(Generator *generator) {
@@ -749,4 +839,909 @@ void maxlang_generator_fold(Generator *generator, void *total, Closure *function
         memcpy(total, next, (size_t)total_type->size);
     }
     maxlang_release(iterator);
+}
+
+// ----- The thread pool -------------------------------------------------------
+//
+// The compiler turns a block whose statements can overlap into a *block*:
+// one function per statement (a *node*) and the edges of the dependency
+// graph between them, as a constant `BlockInfo`. `maxlang_run_block` runs it
+// and returns once every node has finished, so the statements' bindings,
+// which live in the caller's stack frame, outlive every task that reads them.
+//
+// A node is queued only once every node it waits for has finished, so a
+// worker never waits in the middle of a node. A thread that waits for a
+// block to finish runs other queued nodes meanwhile. Each thread has its own
+// queue: it takes its newest node first, and an idle thread steals the
+// oldest node of another queue. Threads with nothing to do sleep until a
+// node is queued or a block finishes.
+//
+// A node returns 0 when it finishes, or 1 when it leaves the function early
+// (`?`, `return`, `fail`), having stored what the function returns in the
+// frame. The earliest exit in source order wins: nodes written after it that
+// have not started are skipped, nodes before it still run (spec item 43). A
+// panic counts as an exit, and is raised again once the block is done.
+//
+// When the pool is busy (more queued nodes than threads), a block runs its
+// nodes one after the other on the calling thread instead, in source order,
+// which respects every edge. This keeps deep recursion from flooding the
+// queues with tiny tasks.
+
+typedef struct Block Block;
+typedef int32_t (*NodeFunction)(void *frame, Block *block, int32_t node);
+
+typedef struct Successor {
+    int32_t node;  // the node that waits
+    int32_t edge;  // the edge's index in the block
+} Successor;
+
+typedef struct NodeInfo {
+    NodeFunction run;
+    int32_t predecessors;  // how many edges the node waits for
+    int32_t successor_count;
+    const Successor *successors;
+} NodeInfo;
+
+// How long a block took in the past: blocks whose runs are too short to
+// gain from the pool run in order (see `should_run_in_parallel`).
+struct BlockProfile {
+    _Atomic int64_t runs;
+    _Atomic int64_t average;  // nanoseconds, a moving average
+};
+
+typedef struct BlockInfo {
+    int32_t node_count;
+    int32_t edge_count;
+    const NodeInfo *nodes;
+    BlockProfile *profile;
+    // Nodes from this index on are helpers the compiler adds (comparing
+    // paths, freeing a value after its last use), not statements. Run in
+    // order, a helper runs as soon as what it waits for is done.
+    int32_t statement_count;
+} BlockInfo;
+
+enum { NODE_DONE = 0, NODE_EXITED = 1, NODE_PANICKED = 2, NODE_SKIPPED = 3 };
+
+struct Block {
+    const BlockInfo *info;
+    void *frame;
+    bool parallel;
+    _Atomic int32_t remaining;   // nodes not finished yet
+    _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
+    _Atomic int32_t *waiting;    // per node: edges not released yet
+    _Atomic bool *released;      // per edge
+    int8_t *status;              // per node, read once the block is done
+    char **panic_messages;       // per node
+};
+
+typedef struct Task {
+    Block *block;
+    int32_t node;
+} Task;
+
+// A thread's queue: a ring buffer behind a lock. Nodes are coarse (whole
+// statements), so a lock per queue costs little.
+typedef struct Queue {
+    pthread_mutex_t lock;
+    Task *tasks;
+    size_t head;
+    size_t count;
+    size_t capacity;
+} Queue;
+
+static int thread_count = 1;
+static Queue *queues;
+static _Thread_local int thread_index;  // 0 is the main thread
+static _Atomic int64_t queued;
+
+static pthread_mutex_t sleep_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sleep_condition = PTHREAD_COND_INITIALIZER;
+static _Atomic uint64_t epoch;
+static _Atomic int32_t sleepers;
+
+// Statistics printed at the end when MAXLANG_STATS is set, used by tests to
+// check that work really overlapped.
+static _Atomic int64_t parallel_blocks;
+static _Atomic int64_t sequential_blocks;
+static _Atomic int64_t nodes_run;
+// Threads running a node (not counting time asleep waiting for a block).
+static _Atomic int32_t busy_threads;
+static _Atomic int32_t peak_busy;
+static _Thread_local int32_t node_depth;
+static _Atomic int64_t edges_dropped;
+
+static void print_statistics(void) {
+    if (getenv("MAXLANG_STATS") == NULL) {
+        return;
+    }
+    fprintf(stderr,
+            "stats: threads %d, parallel blocks %" PRId64 ", sequential blocks %" PRId64
+            ", nodes %" PRId64 ", peak busy threads %d, edges dropped early %" PRId64
+            ", peak objects %" PRId64 "\n",
+            thread_count, atomic_load(&parallel_blocks), atomic_load(&sequential_blocks),
+            atomic_load(&nodes_run), (int)atomic_load(&peak_busy), atomic_load(&edges_dropped),
+            atomic_load(&peak_objects));
+}
+
+// Wakes every sleeping thread: a node was queued or a block finished.
+static void wake_all(void) {
+    atomic_fetch_add(&epoch, 1);
+    if (atomic_load(&sleepers) > 0) {
+        pthread_mutex_lock(&sleep_lock);
+        pthread_cond_broadcast(&sleep_condition);
+        pthread_mutex_unlock(&sleep_lock);
+    }
+}
+
+// Sleeps until `wake_all` runs after `seen` was read from `epoch`. The
+// sleeper is counted before the epoch is checked and the waker bumps the
+// epoch before reading the count, so no wake-up is lost.
+static void become_busy(void) {
+    int32_t busy = atomic_fetch_add(&busy_threads, 1) + 1;
+    int32_t peak = atomic_load(&peak_busy);
+    while (busy > peak && !atomic_compare_exchange_weak(&peak_busy, &peak, busy)) {
+    }
+}
+
+static void sleep_until_woken(uint64_t seen) {
+    if (node_depth > 0) {
+        atomic_fetch_sub(&busy_threads, 1);
+    }
+    pthread_mutex_lock(&sleep_lock);
+    atomic_fetch_add(&sleepers, 1);
+    while (atomic_load(&epoch) == seen) {
+        pthread_cond_wait(&sleep_condition, &sleep_lock);
+    }
+    atomic_fetch_sub(&sleepers, 1);
+    pthread_mutex_unlock(&sleep_lock);
+    if (node_depth > 0) {
+        become_busy();
+    }
+}
+
+static void push_task(Block *block, int32_t node) {
+    Queue *queue = &queues[thread_index];
+    pthread_mutex_lock(&queue->lock);
+    if (queue->count == queue->capacity) {
+        size_t capacity = queue->capacity == 0 ? 64 : queue->capacity * 2;
+        Task *tasks = allocate_bytes(capacity * sizeof(Task));
+        for (size_t index = 0; index < queue->count; index++) {
+            tasks[index] = queue->tasks[(queue->head + index) % queue->capacity];
+        }
+        free(queue->tasks);
+        queue->tasks = tasks;
+        queue->head = 0;
+        queue->capacity = capacity;
+    }
+    queue->tasks[(queue->head + queue->count) % queue->capacity] = (Task){block, node};
+    queue->count++;
+    pthread_mutex_unlock(&queue->lock);
+    atomic_fetch_add(&queued, 1);
+    wake_all();
+}
+
+// The newest task of this thread's queue, or else the oldest of another's.
+static bool find_task(Task *out) {
+    for (int offset = 0; offset < thread_count; offset++) {
+        int index = (thread_index + offset) % thread_count;
+        Queue *queue = &queues[index];
+        pthread_mutex_lock(&queue->lock);
+        bool found = queue->count > 0;
+        if (found) {
+            if (offset == 0) {
+                *out = queue->tasks[(queue->head + queue->count - 1) % queue->capacity];
+            } else {
+                *out = queue->tasks[queue->head];
+                queue->head = (queue->head + 1) % queue->capacity;
+            }
+            queue->count--;
+        }
+        pthread_mutex_unlock(&queue->lock);
+        if (found) {
+            atomic_fetch_sub(&queued, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns false when the edge was already released.
+static bool release_edge(Block *block, Successor successor) {
+    if (atomic_exchange(&block->released[successor.edge], true)) {
+        return false;
+    }
+    if (atomic_fetch_sub(&block->waiting[successor.node], 1) == 1) {
+        push_task(block, successor.node);
+    }
+    return true;
+}
+
+static void run_node(Block *block, int32_t node) {
+    int8_t status;
+    if (atomic_load(&block->exit_index) < node) {
+        // Written after an exit that already happened: cancelled.
+        status = NODE_SKIPPED;
+    } else {
+        if (node_depth++ == 0) {
+            become_busy();
+        }
+        atomic_fetch_add(&nodes_run, 1);
+        Boundary here;
+        here.outer = boundary;
+        if (sigsetjmp(here.jump, 0) == 0) {
+            boundary = &here;
+            int32_t result = block->info->nodes[node].run(block->frame, block, node);
+            status = result == 0 ? NODE_DONE : NODE_EXITED;
+        } else {
+            status = NODE_PANICKED;
+            block->panic_messages[node] = panic_message;
+            panic_message = NULL;
+        }
+        boundary = here.outer;
+        if (--node_depth == 0) {
+            atomic_fetch_sub(&busy_threads, 1);
+        }
+        if (status != NODE_DONE) {
+            int32_t earliest = atomic_load(&block->exit_index);
+            while (node < earliest &&
+                   !atomic_compare_exchange_weak(&block->exit_index, &earliest, node)) {
+            }
+        }
+    }
+    block->status[node] = status;
+    if (!block->parallel) {
+        return;
+    }
+    const NodeInfo *info = &block->info->nodes[node];
+    for (int32_t index = 0; index < info->successor_count; index++) {
+        release_edge(block, info->successors[index]);
+    }
+    if (atomic_fetch_sub(&block->remaining, 1) == 1) {
+        wake_all();
+    }
+}
+
+// Runs queued nodes until `remaining` reaches zero.
+static void help_until_done(_Atomic int32_t *remaining) {
+    for (;;) {
+        if (atomic_load(remaining) == 0) {
+            return;
+        }
+        Task task;
+        if (find_task(&task)) {
+            run_node(task.block, task.node);
+            continue;
+        }
+        uint64_t seen = atomic_load(&epoch);
+        if (atomic_load(remaining) == 0) {
+            return;
+        }
+        if (find_task(&task)) {
+            run_node(task.block, task.node);
+            continue;
+        }
+        sleep_until_woken(seen);
+    }
+}
+
+static void *worker_main(void *argument) {
+    thread_index = (int)(intptr_t)argument;
+    _Atomic int32_t never = 1;
+    help_until_done(&never);
+    return NULL;
+}
+
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+
+static void start_pool(void) {
+    long count = 0;
+    const char *wanted = getenv("MAXLANG_THREADS");
+    if (wanted != NULL) {
+        count = strtol(wanted, NULL, 10);
+    }
+    if (count <= 0) {
+        count = sysconf(_SC_NPROCESSORS_ONLN);
+    }
+    if (count <= 0) {
+        count = 1;
+    }
+    if (count > 256) {
+        count = 256;
+    }
+    queues = calloc((size_t)count, sizeof(Queue));
+    if (queues == NULL) {
+        out_of_memory();
+    }
+    for (long index = 0; index < count; index++) {
+        pthread_mutex_init(&queues[index].lock, NULL);
+    }
+    thread_count = (int)count;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    // Deep recursion runs on workers too.
+    pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+    for (long index = 1; index < count; index++) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, worker_main, (void *)(intptr_t)index) != 0) {
+            // Fewer threads than asked for: the pool works with what it has.
+            thread_count = (int)index;
+            break;
+        }
+    }
+    pthread_attr_destroy(&attributes);
+}
+
+static int64_t now(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
+// Below this many nanoseconds per run, handing nodes to other threads costs
+// more than it gains.
+#define WORTH_SPLITTING 20000
+
+// A block runs on the pool when the pool has room and the block's past runs
+// were long enough. Its first runs always use the pool, and every 64th run
+// tries it again while threads are idle, so a block whose work grew (or
+// whose first calls were the short ones of a recursion) gets another chance.
+static bool should_run_in_parallel(const BlockInfo *info) {
+    if (thread_count <= 1 || atomic_load(&queued) >= thread_count) {
+        return false;
+    }
+    int64_t runs = atomic_load_explicit(&info->profile->runs, memory_order_relaxed);
+    if (runs < 4) {
+        return true;
+    }
+    if (atomic_load_explicit(&info->profile->average, memory_order_relaxed) >= WORTH_SPLITTING) {
+        return true;
+    }
+    return runs % 1024 == 0 && atomic_load(&sleepers) > 0;
+}
+
+// Whether to time this run: always on the pool, and one run in 16 otherwise,
+// since reading the clock costs as much as a short block.
+static bool should_time(const BlockInfo *info, bool parallel) {
+    return parallel ||
+           atomic_load_explicit(&info->profile->runs, memory_order_relaxed) % 16 == 0;
+}
+
+static void record_run(const BlockInfo *info, int64_t elapsed) {
+    BlockProfile *profile = info->profile;
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    // Races between threads only blur the average, which is a hint.
+    average = runs == 0 ? elapsed : average + (elapsed - average) / 8;
+    atomic_store_explicit(&profile->average, average, memory_order_relaxed);
+}
+
+// Runs a block and returns the index of the node through which the function
+// leaves, or -1 when every node finished. A panic in a node is raised again
+// here, once the nodes before it are done.
+static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel);
+
+// In a block run in order: counts down the helpers waiting for `node` and
+// runs those that wait for nothing else any more.
+static void run_ready_helpers(Block *block, int32_t node) {
+    const BlockInfo *info = block->info;
+    const NodeInfo *node_info = &info->nodes[node];
+    for (int32_t index = 0; index < node_info->successor_count; index++) {
+        Successor successor = node_info->successors[index];
+        if (successor.node < info->statement_count) {
+            continue;
+        }
+        if (atomic_fetch_sub_explicit(&block->waiting[successor.node], 1, memory_order_relaxed) == 1) {
+            run_node(block, successor.node);
+            atomic_store_explicit(&block->waiting[successor.node], -1, memory_order_relaxed);
+            run_ready_helpers(block, successor.node);
+        }
+    }
+}
+
+int32_t maxlang_run_block(const BlockInfo *info, void *frame) {
+    pthread_once(&pool_once, start_pool);
+    return run_block_with(info, frame, should_run_in_parallel(info));
+}
+
+static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel) {
+    int32_t count = info->node_count;
+    Block block;
+    block.info = info;
+    block.frame = frame;
+    block.parallel = parallel;
+    bool timed = info->profile != NULL && should_time(info, block.parallel);
+    int64_t started = timed ? now() : 0;
+    atomic_init(&block.exit_index, INT32_MAX);
+    atomic_init(&block.remaining, count);
+    size_t node_bytes = (size_t)count * (sizeof(_Atomic int32_t) + sizeof(int8_t) + sizeof(char *));
+    char *memory = allocate_bytes(node_bytes + (size_t)info->edge_count * sizeof(_Atomic bool) + 1);
+    block.panic_messages = (char **)memory;
+    block.waiting = (_Atomic int32_t *)(memory + (size_t)count * sizeof(char *));
+    block.status = (int8_t *)(memory + (size_t)count * (sizeof(char *) + sizeof(_Atomic int32_t)));
+    block.released = (_Atomic bool *)(memory + node_bytes);
+    for (int32_t node = 0; node < count; node++) {
+        block.panic_messages[node] = NULL;
+        atomic_init(&block.waiting[node], info->nodes[node].predecessors);
+    }
+    for (int32_t edge = 0; edge < info->edge_count; edge++) {
+        atomic_init(&block.released[edge], false);
+    }
+
+    if (block.parallel) {
+        atomic_fetch_add(&parallel_blocks, 1);
+        // Pushed last to first, so this thread takes them in source order
+        // and other threads steal from the end.
+        for (int32_t node = count - 1; node >= 0; node--) {
+            if (info->nodes[node].predecessors == 0) {
+                push_task(&block, node);
+            }
+        }
+        help_until_done(&block.remaining);
+    } else {
+        atomic_fetch_add(&sequential_blocks, 1);
+        for (int32_t node = 0; node < info->statement_count; node++) {
+            run_node(&block, node);
+            run_ready_helpers(&block, node);
+        }
+        for (int32_t node = info->statement_count; node < count; node++) {
+            if (atomic_load_explicit(&block.waiting[node], memory_order_relaxed) != -1) {
+                // A helper waiting for no statement.
+                run_node(&block, node);
+            }
+        }
+    }
+
+    if (timed) {
+        record_run(info, now() - started);
+    }
+    if (info->profile != NULL) {
+        atomic_fetch_add_explicit(&info->profile->runs, 1, memory_order_relaxed);
+    }
+
+    int32_t winner = atomic_load(&block.exit_index);
+    char *raised = NULL;
+    for (int32_t node = 0; node < count; node++) {
+        if (node == winner && block.status[node] == NODE_PANICKED) {
+            raised = block.panic_messages[node];
+        } else {
+            free(block.panic_messages[node]);
+        }
+    }
+    free(memory);
+    if (raised != NULL) {
+        raise_panic(raised);
+    }
+    return winner == INT32_MAX ? -1 : winner;
+}
+
+// Called by a node once it has chosen a branch that does not act on the
+// targets of these edges: the nodes waiting for it on them may start now.
+void maxlang_release_edges(Block *block, int32_t node, const Successor *successors, int32_t count) {
+    (void)node;
+    if (!block->parallel) {
+        return;
+    }
+    for (int32_t index = 0; index < count; index++) {
+        if (release_edge(block, successors[index])) {
+            atomic_fetch_add(&edges_dropped, 1);
+        }
+    }
+}
+
+// Lexically normalizes a path the way the compiler normalizes literal paths
+// (`normalize_path` in graph.rs): drops `.` and empty parts, resolves `..`
+// against the part before it, and makes a relative path absolute against
+// the working directory. Symbolic links are not followed.
+static char *normalized_path(const char *path) {
+    char *joined;
+    if (path[0] == '/') {
+        joined = strdup(path);
+    } else {
+        char *directory = getcwd(NULL, 0);
+        if (directory == NULL) {
+            directory = strdup(".");
+        }
+        size_t length = strlen(directory) + strlen(path) + 2;
+        joined = allocate_bytes(length);
+        snprintf(joined, length, "%s/%s", directory, path);
+        free(directory);
+    }
+    size_t length = strlen(joined);
+    char *result = allocate_bytes(length + 2);
+    size_t used = 0;  // `result` holds "/a/b" without a trailing slash
+    char *part = joined;
+    while (*part != '\0') {
+        while (*part == '/') {
+            part++;
+        }
+        char *end = part;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        size_t size = (size_t)(end - part);
+        if (size == 0 || (size == 1 && part[0] == '.')) {
+            // nothing
+        } else if (size == 2 && part[0] == '.' && part[1] == '.') {
+            while (used > 0 && result[used - 1] != '/') {
+                used--;
+            }
+            if (used > 0) {
+                used--;  // the slash before the removed part
+            }
+        } else {
+            result[used++] = '/';
+            memcpy(result + used, part, size);
+            used += size;
+        }
+        part = end;
+    }
+    if (used == 0) {
+        result[used++] = '/';
+    }
+    result[used] = '\0';
+    free(joined);
+    return result;
+}
+
+// Whether two paths name the same file, for a `maybe` edge between two
+// effects on files whose paths are only known at run time.
+bool maxlang_same_file(const String *first, const String *second) {
+    if (first->length == second->length && memcmp(first->bytes, second->bytes, (size_t)first->length) == 0) {
+        return true;
+    }
+    char *a = normalized_path(first->bytes);
+    char *b = normalized_path(second->bytes);
+    bool same = strcmp(a, b) == 0;
+    free(a);
+    free(b);
+    return same;
+}
+
+// ----- Collections on the pool -----------------------------------------------
+//
+// `map` and `filter` with a function the compiler knows to be pure (given a
+// profile) call it on many elements at once. Each element's call catches its
+// own panic, which is raised when the element is reached in order, so a
+// program sees the same panic as when the calls run one by one. Generators
+// whose values are pure all the way to their source compute them ahead in
+// batches; the batches grow up to 1024 values.
+
+typedef struct Batch {
+    Closure *function;
+    void *adapter;
+    char *arguments;  // moved into the calls
+    int64_t argument_size;
+    char *results;
+    int64_t result_size;
+    int64_t count;
+    int64_t chunk;
+    char **panics;  // per element: the message of its panic, or NULL
+} Batch;
+
+static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
+    (void)block;
+    Batch *batch = frame;
+    int64_t first = (int64_t)node * batch->chunk;
+    int64_t last = first + batch->chunk < batch->count ? first + batch->chunk : batch->count;
+    for (volatile int64_t index = first; index < last; index++) {
+        Boundary here;
+        here.outer = boundary;
+        if (sigsetjmp(here.jump, 0) == 0) {
+            boundary = &here;
+            ((Adapter1)batch->adapter)(batch->function,
+                                       batch->arguments + index * batch->argument_size,
+                                       batch->results + index * batch->result_size);
+        } else {
+            batch->panics[index] = panic_message;
+            panic_message = NULL;
+        }
+        boundary = here.outer;
+    }
+    return 0;
+}
+
+// Runs the calls of a batch, on the pool when the calls are long enough.
+// The profile holds the average time of one call.
+static void run_batch(Batch *batch, BlockProfile *profile) {
+    pthread_once(&pool_once, start_pool);
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    bool parallel = thread_count > 1 && batch->count >= 2 &&
+                    atomic_load(&queued) < thread_count &&
+                    (runs < 4 || average * batch->count >= WORTH_SPLITTING);
+    int64_t started = now();
+    if (parallel) {
+        int64_t chunks = (int64_t)thread_count * 4;
+        if (chunks > batch->count) {
+            chunks = batch->count;
+        }
+        batch->chunk = (batch->count + chunks - 1) / chunks;
+        chunks = (batch->count + batch->chunk - 1) / batch->chunk;
+        NodeInfo *nodes = allocate_bytes((size_t)chunks * sizeof(NodeInfo));
+        for (int64_t index = 0; index < chunks; index++) {
+            nodes[index] = (NodeInfo){batch_chunk, 0, 0, NULL};
+        }
+        BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
+        run_block_with(&info, batch, true);
+        free(nodes);
+    } else {
+        batch->chunk = batch->count;
+        batch_chunk(batch, NULL, 0);
+    }
+    if (batch->count > 0) {
+        int64_t each = (now() - started) / batch->count;
+        average = runs == 0 ? each : average + (each - average) / 8;
+        atomic_store_explicit(&profile->average, average, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&profile->runs, 1, memory_order_relaxed);
+}
+
+// Raises the first panic of a batch, after freeing the other messages.
+static void raise_first_panic(Batch *batch) {
+    char *first = NULL;
+    for (int64_t index = 0; index < batch->count; index++) {
+        if (batch->panics[index] == NULL) {
+            continue;
+        }
+        if (first == NULL) {
+            first = batch->panics[index];
+        } else {
+            free(batch->panics[index]);
+        }
+    }
+    if (first != NULL) {
+        raise_panic(first);
+    }
+}
+
+// Copies of a list's elements, each retained, to move into calls.
+static char *retained_copies(List *list) {
+    int64_t size = list->element->size;
+    char *copies = allocate_bytes((size_t)(list->length * size) + 1);
+    memcpy(copies, list->data, (size_t)(list->length * size));
+    if (list->element->retain != NULL) {
+        for (int64_t index = 0; index < list->length; index++) {
+            list->element->retain(copies + index * size);
+        }
+    }
+    return copies;
+}
+
+static char **no_panics(int64_t count) {
+    char **panics = calloc((size_t)count + 1, sizeof(char *));
+    if (panics == NULL) {
+        out_of_memory();
+    }
+    return panics;
+}
+
+// `profile` is NULL unless the compiler knows the function is pure.
+List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                       BlockProfile *profile) {
+    if (profile == NULL || list->length < 2) {
+        return list_map_in_order(list, function, adapter, result);
+    }
+    List *mapped = maxlang_list_new(result, list->length);
+    memset(mapped->data, 0, (size_t)(list->length * result->size));
+    Batch batch = {function, (void *)adapter, retained_copies(list), list->element->size,
+                   mapped->data, result->size, list->length, 0, no_panics(list->length)};
+    run_batch(&batch, profile);
+    free(batch.arguments);
+    raise_first_panic(&batch);
+    free(batch.panics);
+    return mapped;
+}
+
+List *maxlang_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+    if (profile == NULL || list->length < 2) {
+        return list_filter_in_order(list, function, adapter);
+    }
+    const TypeInfo *element = list->element;
+    bool *keep = calloc((size_t)list->length, sizeof(bool));
+    if (keep == NULL) {
+        out_of_memory();
+    }
+    Batch batch = {function, (void *)adapter, retained_copies(list), element->size,
+                   (char *)keep, sizeof(bool), list->length, 0, no_panics(list->length)};
+    run_batch(&batch, profile);
+    free(batch.arguments);
+    raise_first_panic(&batch);
+    free(batch.panics);
+    List *kept = maxlang_list_new(element, list->length);
+    kept->length = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        if (!keep[index]) {
+            continue;
+        }
+        char *slot = list->data + index * element->size;
+        memcpy(kept->data + kept->length * element->size, slot, (size_t)element->size);
+        if (element->retain != NULL) {
+            element->retain(slot);
+        }
+        kept->length++;
+    }
+    free(keep);
+    return kept;
+}
+
+typedef struct BatchIterator {
+    Iterator iterator;
+    Iterator *source;
+    const TypeInfo *source_element;
+    const TypeInfo *element;
+    Closure *function;
+    void *adapter;
+    BlockProfile *profile;
+    bool filter;
+    bool exhausted;
+    int64_t window;
+    int64_t count;     // values in the current batch
+    int64_t position;  // the next one to hand out
+    char *items;       // filter: the source's values (owned until handed out)
+    char *results;     // map: the results; filter: one bool per value
+    char **panics;
+} BatchIterator;
+
+// Releases the values of the batch not handed out yet.
+static void batch_release_rest(BatchIterator *batch) {
+    for (int64_t index = batch->position; index < batch->count; index++) {
+        if (batch->panics[index] != NULL) {
+            free(batch->panics[index]);
+            batch->panics[index] = NULL;
+            if (!batch->filter) {
+                continue;
+            }
+        }
+        if (batch->filter) {
+            if (batch->source_element->release != NULL) {
+                batch->source_element->release(batch->items + index * batch->source_element->size);
+            }
+        } else if (batch->element->release != NULL) {
+            batch->element->release(batch->results + index * batch->element->size);
+        }
+    }
+    batch->position = batch->count;
+}
+
+static void batch_iterator_drop(Object *object) {
+    BatchIterator *batch = (BatchIterator *)object;
+    batch_release_rest(batch);
+    free(batch->items);
+    free(batch->results);
+    free(batch->panics);
+    maxlang_release(batch->source);
+    maxlang_release(batch->function);
+}
+
+// Takes the next values from the source and runs the calls on them.
+static bool batch_refill(BatchIterator *batch) {
+    if (batch->exhausted) {
+        return false;
+    }
+    int64_t size = batch->source_element->size;
+    int64_t window = batch->window;
+    batch->items = realloc(batch->items, (size_t)(window * size) + 1);
+    if (batch->items == NULL) {
+        out_of_memory();
+    }
+    int64_t count = 0;
+    while (count < window && batch->source->next(batch->source, batch->items + count * size)) {
+        count++;
+    }
+    if (count < window) {
+        batch->exhausted = true;
+    }
+    if (batch->window < 1024) {
+        batch->window *= 2;
+    }
+    if (count == 0) {
+        return false;
+    }
+    int64_t result_size = batch->filter ? (int64_t)sizeof(bool) : batch->element->size;
+    free(batch->results);
+    batch->results = calloc((size_t)(count * result_size) + 1, 1);
+    free(batch->panics);
+    batch->panics = no_panics(count);
+    if (batch->results == NULL) {
+        out_of_memory();
+    }
+    char *arguments = batch->items;
+    if (batch->filter) {
+        // The predicate takes copies; the values stay here until handed out.
+        arguments = allocate_bytes((size_t)(count * size) + 1);
+        memcpy(arguments, batch->items, (size_t)(count * size));
+        if (batch->source_element->retain != NULL) {
+            for (int64_t index = 0; index < count; index++) {
+                batch->source_element->retain(arguments + index * size);
+            }
+        }
+    }
+    Batch job = {batch->function, batch->adapter, arguments, size, batch->results,
+                 result_size, count, 0, batch->panics};
+    run_batch(&job, batch->profile);
+    if (batch->filter) {
+        free(arguments);
+    }
+    batch->count = count;
+    batch->position = 0;
+    return true;
+}
+
+static bool batch_next(Iterator *iterator, void *out) {
+    BatchIterator *batch = (BatchIterator *)iterator;
+    for (;;) {
+        if (batch->position == batch->count && !batch_refill(batch)) {
+            return false;
+        }
+        int64_t index = batch->position++;
+        if (batch->panics[index] != NULL) {
+            char *message = batch->panics[index];
+            batch->panics[index] = NULL;
+            raise_panic(message);
+        }
+        if (!batch->filter) {
+            memcpy(out, batch->results + index * batch->element->size,
+                   (size_t)batch->element->size);
+            return true;
+        }
+        char *item = batch->items + index * batch->source_element->size;
+        if (((bool *)batch->results)[index]) {
+            memcpy(out, item, (size_t)batch->source_element->size);
+            return true;
+        }
+        if (batch->source_element->release != NULL) {
+            batch->source_element->release(item);
+        }
+    }
+}
+
+static Iterator *batch_start(Generator *generator, bool filter) {
+    pthread_once(&pool_once, start_pool);
+    Mapped *mapped = (Mapped *)generator;
+    BatchIterator *batch = maxlang_allocate(sizeof(BatchIterator), batch_iterator_drop);
+    batch->iterator.next = batch_next;
+    batch->source = mapped->source->start(mapped->source);
+    batch->source_element = mapped->source->element;
+    batch->element = generator->element;
+    maxlang_retain(mapped->function);
+    batch->function = mapped->function;
+    batch->adapter = mapped->adapter;
+    batch->profile = mapped->profile;
+    batch->filter = filter;
+    batch->exhausted = false;
+    batch->window = thread_count * 2 > 2 ? thread_count * 2 : 2;
+    batch->count = 0;
+    batch->position = 0;
+    batch->items = NULL;
+    batch->results = NULL;
+    batch->panics = NULL;
+    return &batch->iterator;
+}
+
+// The script runs on a thread of its own with a large stack: while it waits
+// for a block it may run other nodes on top of its own calls, and deep
+// recursion should not depend on the size of the process's main stack.
+static void (*script_function)(void);
+
+static void *script_main(void *argument) {
+    (void)argument;
+    script_function();
+    return NULL;
+}
+
+int32_t maxlang_main(void (*script)(void)) {
+    script_function = script;
+    track_peak = getenv("MAXLANG_STATS") != NULL;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, script_main, NULL) == 0) {
+        pthread_join(thread, NULL);
+    } else {
+        script();
+    }
+    pthread_attr_destroy(&attributes);
+    return maxlang_finish();
 }

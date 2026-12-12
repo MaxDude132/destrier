@@ -1,8 +1,9 @@
-//! Code generation: from a checked program to LLVM IR, run sequentially.
+//! Code generation: from a checked program to LLVM IR.
 //!
-//! This is build step 3 of the spec. The program runs on a single thread, in
-//! source order, which satisfies the per-target effect ordering rules
-//! trivially. The dependency graph and the thread pool come in later steps.
+//! Statements compile in source order (build step 3), except in blocks where
+//! the dependency graph (`crate::graph`) says that real work can overlap:
+//! there each statement becomes a task for the runtime's thread pool, started
+//! once the statements it waits for are done (build step 5, `parallel.rs`).
 //!
 //! How values are represented (the runtime in `runtime/runtime.c` shares the
 //! heap layouts):
@@ -27,8 +28,12 @@
 //! types ([`types::CType`]), so field access and method calls are direct.
 
 mod calls;
+mod dynamic;
 mod lower;
+mod parallel;
 mod patterns;
+mod pipeline;
+mod recursion;
 pub mod types;
 
 use crate::checker::Checked;
@@ -174,6 +179,20 @@ enum Returns {
     /// The body of a lazy `for` expression, which cannot leave the
     /// enclosing function.
     LazyBody,
+    /// One statement of a block run on the thread pool, compiled into a
+    /// function of its own: leaving the enclosing function (described by the
+    /// inner value) stores what it returns in the block's frame and returns 1.
+    Node(Box<Returns>),
+}
+
+impl Returns {
+    /// How the function the code belongs to ends, through any nodes.
+    fn base(&self) -> &Returns {
+        match self {
+            Returns::Node(inner) => inner.base(),
+            other => other,
+        }
+    }
 }
 
 struct FunctionState<'ctx> {
@@ -185,6 +204,8 @@ struct FunctionState<'ctx> {
     tail: bool,
     /// The declared parameter types, for named arguments to function values.
     declared: Vec<(String, Type)>,
+    /// Set in the function of a node of a parallel block.
+    node: Option<parallel::NodeState<'ctx>>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -218,8 +239,24 @@ pub struct Generator<'ctx, 'program> {
     strings: HashMap<String, PointerValue<'ctx>>,
 
     states: Vec<FunctionState<'ctx>>,
+    /// The dependency graph of every block, by the block's span (the default
+    /// span for the top-level statements).
+    plans: HashMap<Span, Rc<parallel::BlockPlan>>,
+    /// Functions and methods (`Class.name`) whose effects are none: calling
+    /// them on many values at once cannot change what the program does.
+    pure_functions: std::collections::HashSet<String>,
     counter: usize,
+    /// Which code may call a recursive function.
+    recursion: recursion::Recursion,
     exit_narrowing: Option<lower::ExitNarrowing>,
+    /// Shapes whose values can be of several classes (runtime dispatch).
+    dynamics: Vec<dynamic::DynamicShape<'ctx>>,
+    dynamic_keys: HashMap<String, usize>,
+    /// The table of each (class instance, shape) pair made so far.
+    vtables: HashMap<(InstanceId, usize), GlobalValue<'ctx>>,
+    /// Functions turning the table of one shape into the table of another,
+    /// filled in once every class that can reach them is known.
+    dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -247,6 +284,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         class_items.push(None);
 
         let module = context.create_module("program");
+        let graph = crate::graph::build(program, checked);
+        let plans = parallel::plans(&graph);
+        let pure_functions = graph
+            .functions
+            .iter()
+            .filter(|function| function.effects.is_empty() && function.name != "top level")
+            .map(|function| function.name.clone())
+            .collect();
         Generator {
             context,
             module,
@@ -270,8 +315,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
             states: Vec::new(),
+            plans,
+            pure_functions,
             counter: 0,
+            recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
+            dynamics: Vec::new(),
+            dynamic_keys: HashMap::new(),
+            vtables: HashMap::new(),
+            dynamic_conversions: HashMap::new(),
         }
     }
 
@@ -300,20 +352,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .collect();
         self.begin_function(script, Returns::Script);
         self.push_scope();
-        for statement in statements {
-            let value = self.lower_statement(statement, false)?;
-            self.discard(value)?;
-            self.apply_exit_narrowing(statement)?;
-        }
+        let value = self.lower_statements(&statements, Span::default(), false)?;
+        self.discard(value)?;
         self.pop_scope()?;
         let unit_value = self.unit_value();
         self.builder.build_return(Some(&unit_value))?;
         self.end_function();
 
         // Every function the script reaches, and every function they reach.
-        while let Some(key) = self.pending.pop() {
-            self.lower_function_body(&key)?;
-        }
+        self.finish_functions()?;
 
         let i32_type = self.context.i32_type();
         let main = self
@@ -321,8 +368,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .add_function("main", i32_type.fn_type(&[], false), None);
         let entry = self.context.append_basic_block(main, "entry");
         self.builder.position_at_end(entry);
-        self.builder.build_call(script, &[], "")?;
-        let code = self.call_runtime_value("maxlang_finish", &[])?;
+        let code = self.call_runtime_value(
+            "maxlang_main",
+            &[script.as_global_value().as_pointer_value().into()],
+        )?;
         self.builder.build_return(Some(&code))?;
         Ok(())
     }
@@ -338,6 +387,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             returns,
             tail: false,
             declared: Vec::new(),
+            node: None,
         });
     }
 
@@ -470,6 +520,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | CType::Generator(_)
             | CType::Class(_)
             | CType::Function(_) => self.pointer_type().into(),
+            CType::Dynamic(_) => self
+                .context
+                .struct_type(
+                    &[self.pointer_type().into(), self.pointer_type().into()],
+                    false,
+                )
+                .into(),
             CType::Optional(inner) => self
                 .context
                 .struct_type(
@@ -662,6 +719,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let converted = self.convert(value, success, span)?;
                 self.success(converted, target)
             }
+            (CType::Dynamic(target), CType::Class(_) | CType::Dynamic(_)) => {
+                self.make_dynamic(value, *target, span)
+            }
             (CType::Unit, _) => {
                 // A value thrown away where Unit is expected.
                 self.release(value.value, &value.ty)?;
@@ -696,6 +756,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Class(id) => self.checked.types.classes[self.instances[*id].class]
                 .name
                 .clone(),
+            CType::Dynamic(id) => self
+                .checked
+                .types
+                .display(&Type::Shape(self.dynamics[*id].shape.clone())),
             CType::List(element) => format!("List<{}>", self.describe(element)),
             CType::Generator(element) => format!("Generator<{}>", self.describe(element)),
             CType::Optional(inner) => format!("{}?", self.describe(inner)),
@@ -719,7 +783,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The common type of two branches.
-    fn join(&self, first: &CType, second: &CType, span: Span) -> Result<CType> {
+    fn join(&mut self, first: &CType, second: &CType, span: Span) -> Result<CType> {
         Ok(match (first, second) {
             (CType::Never, other) | (other, CType::Never) => other.clone(),
             _ if first == second => first.clone(),
@@ -740,6 +804,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             (CType::Optional(inner), other) | (other, CType::Optional(inner)) => {
                 CType::optional(self.join(inner, other, span)?)
+            }
+            (CType::Class(_) | CType::Dynamic(_), CType::Class(_) | CType::Dynamic(_))
+                if self.join_objects(first, second).is_some() =>
+            {
+                self.join_objects(first, second).expect("joined")
             }
             _ => {
                 return Err(CodegenError::new(
@@ -771,6 +840,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | CType::Generator(_)
             | CType::Class(_)
             | CType::Function(_) => out.push(value.into_pointer_value()),
+            CType::Dynamic(_) => out.push(self.extract(value, 0)?.into_pointer_value()),
             CType::Optional(inner) if inner.is_counted() => {
                 let payload = self.extract(value, 1)?;
                 self.counted_pointers(payload, inner, out)?;
@@ -850,29 +920,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "maxlang_read_line" => pointer_return.fn_type(&[], false),
+            "maxlang_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
+            "maxlang_release_edges" => void.fn_type(
+                &[
+                    pointer,
+                    self.context.i32_type().into(),
+                    pointer,
+                    self.context.i32_type().into(),
+                ],
+                false,
+            ),
             "maxlang_finish" => self.context.i32_type().fn_type(&[], false),
+            "maxlang_main" => self.context.i32_type().fn_type(&[pointer], false),
             "maxlang_read_file" | "maxlang_write_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
             "maxlang_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "maxlang_list_map" => {
+            "maxlang_list_map" | "maxlang_generator_map" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            }
+            "maxlang_list_filter" | "maxlang_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_list_filter" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "maxlang_list_fold" | "maxlang_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_generator_start" | "maxlang_list_generator" | "maxlang_generator_to_list" => {
-                pointer_return.fn_type(&[pointer], false)
-            }
+            "maxlang_generator_start"
+            | "maxlang_generator_start_in_order"
+            | "maxlang_list_generator"
+            | "maxlang_generator_to_list" => pointer_return.fn_type(&[pointer], false),
             "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
+            "maxlang_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
-            "maxlang_generator_map" => {
-                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
-            }
-            "maxlang_generator_filter" => {
-                pointer_return.fn_type(&[pointer, pointer, pointer], false)
-            }
             "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
             "llvm.sadd.with.overflow.i64"
             | "llvm.ssub.with.overflow.i64"
@@ -1165,12 +1244,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             Type::Class(id) => CType::Class(self.default_instance(*id)?),
             Type::Shape(shape) => {
-                // A function type is a shape with only `call`.
+                // A function type is a shape with only `call`; any other
+                // shape is a value of any class that fits it.
                 if !shape.fields.is_empty()
                     || shape.methods.len() != 1
                     || shape.methods[0].name != "call"
                 {
-                    return None;
+                    return self.dynamic_for(shape).map(CType::Dynamic);
                 }
                 CType::Function(Rc::new(self.concretize_signature(&shape.methods[0])?))
             }
@@ -1473,10 +1553,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(instance.clone());
         }
         let signature = self.callable_signature(callable);
-        let return_type = match self.concretize(&signature.return_type) {
-            Some(ty) => ty,
-            None => self.infer_return_type(&key, &signature, span)?,
+        // A function declared to return a shape returns the class its body
+        // gives when there is one; a shape value only when it gives several
+        // classes, or when it is recursive.
+        let return_type = if mentions_object_shape(&signature.return_type) {
+            match self.infer_return_type(&key, &signature, span) {
+                Ok(ty) => ty,
+                Err(error) => match self.concretize(&signature.return_type) {
+                    Some(ty) if !self.function_instances.contains_key(&key) => ty,
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            match self.concretize(&signature.return_type) {
+                Some(ty) => ty,
+                None => self.infer_return_type(&key, &signature, span)?,
+            }
         };
+        if let Some(instance) = self.function_instances.get(&key) {
+            return Ok(instance.clone());
+        }
         let name = self.callable_name(callable);
         let function_type = self.function_llvm_type(&key.parameters, &return_type, false);
         let function = self
@@ -1772,6 +1868,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.position_at_end(block);
         }
         Ok(Some(function))
+    }
+}
+
+/// Whether a declared type holds a shape that is not a function type.
+fn mentions_object_shape(ty: &Type) -> bool {
+    match ty {
+        Type::Shape(shape) => {
+            !shape.fields.is_empty() || shape.methods.len() != 1 || shape.methods[0].name != "call"
+        }
+        Type::List(inner) | Type::Generator(inner) | Type::Optional(inner) => {
+            mentions_object_shape(inner)
+        }
+        Type::Fallible(success, error) => {
+            mentions_object_shape(success) || mentions_object_shape(error)
+        }
+        _ => false,
     }
 }
 

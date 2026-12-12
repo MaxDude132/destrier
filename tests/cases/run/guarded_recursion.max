@@ -1,0 +1,30 @@
+// Work written after a line that may leave the function never runs ahead of
+// it when it could recurse: a base case written as an early exit must stop
+// the recursion, with any number of threads.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun factorial(n: Int) -> Int {
+    if n == 0 { return 1 }
+    n * factorial(n - 1)
+}
+
+fun count(n: Int) -> Int {
+    if n == 0 { return 0 }
+    rest = count(n - 1)
+    slow = fibonacci(15)
+    rest + 1 + slow - slow
+}
+
+// A loop that may stop early takes its items one at a time: factorial(-1)
+// would never finish, and a one-thread run never computes it.
+fun first_big(numbers: List<Int>) -> Int {
+    for value in (for n in numbers { factorial(n) }) {
+        if value > 100 { return value }
+    }
+    0
+}
+
+print(count(200))
+print(first_big([3, 5, -1]))

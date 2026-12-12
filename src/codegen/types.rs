@@ -27,6 +27,11 @@ pub enum CType {
     /// `T ! E`. The success type may be optional.
     Fallible(Rc<CType>, Rc<CType>),
     Class(InstanceId),
+    /// A value of one of several classes, known only at run time, typed by
+    /// a shape: an index into the generator's table of shapes. At run time
+    /// `{ object, table }`, where the table holds the class's instance and
+    /// a function for each field and method of the shape.
+    Dynamic(usize),
     /// A function value: a closure called through its code pointer.
     Function(Rc<FunctionType>),
     /// The literal `none` before it meets an optional type.
@@ -60,6 +65,7 @@ impl CType {
             | CType::List(_)
             | CType::Generator(_)
             | CType::Class(_)
+            | CType::Dynamic(_)
             | CType::Function(_) => true,
             CType::Optional(inner) => inner.is_counted(),
             CType::Fallible(success, error) => success.is_counted() || error.is_counted(),
@@ -114,6 +120,7 @@ impl fmt::Display for CType {
             CType::Optional(inner) => write!(formatter, "{inner}?"),
             CType::Fallible(success, error) => write!(formatter, "{success} ! {error}"),
             CType::Class(id) => write!(formatter, "class#{id}"),
+            CType::Dynamic(id) => write!(formatter, "shape#{id}"),
             CType::Function(function) => {
                 let parameters: Vec<String> = function
                     .parameters

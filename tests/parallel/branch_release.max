@@ -1,0 +1,18 @@
+// The first statement only prints in one branch. When the other branch is
+// chosen, the print after it may start at once instead of waiting.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun report(flag: Bool) -> Int {
+    if flag {
+        print("flag is set")
+    } else {
+        quiet = fibonacci(30)
+    }
+    print("report")
+    total = fibonacci(25)
+    total
+}
+
+print("{report(false)}")
