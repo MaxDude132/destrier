@@ -25,3 +25,6 @@ true
 Hello, Max! Next year you'll be 31. Braces: { }
 tab:	end, quote: ", backslash: \
 3 items, 3 things, 1.5 halves
+-1
+NaN has no Int value, value nan
+no Int

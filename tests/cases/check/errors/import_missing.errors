@@ -1,0 +1,15 @@
+error: cannot find the module `modules.library.nowhere`
+ --> check/errors/import_missing.mur:1:6
+  |
+1 | from modules.library.nowhere import anything
+  |      ^^^^^^^^^^^^^^^^^^^^^^^ no such file
+  = help: looked for `check/errors/modules/library/nowhere.mur`
+
+error: this import goes above the entry script's folder
+ --> check/errors/import_missing.mur:2:1
+  |
+2 | from ...too.far import anything_else
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ too many dots
+  = help: modules are found from the folder of the script being run; each dot after the first goes up one folder
+
+2 errors found in check/errors/import_missing.mur

@@ -2,8 +2,8 @@
 
 use murmur::diagnostic::render_all;
 use murmur::driver::{self, BuildError};
-use murmur::source::SourceFile;
-use murmur::{checker, graph, lexer, lift, parser, tree};
+use murmur::source::{SourceFile, SourceMap};
+use murmur::{checker, graph, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -47,30 +47,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let source = SourceFile::new(path, text);
+    if command == "tokens" || command == "parse" {
+        return single_file(command, &SourceMap::single(SourceFile::new(path, text)));
+    }
 
-    if command == "tokens" {
-        let (tokens, diagnostics) = lexer::lex(&source.text);
-        for token in &tokens {
-            let (line, column) = source.line_column(token.span.start);
-            println!("{line}:{column} {token}");
-        }
-        if !diagnostics.is_empty() {
-            eprint!("{}", render_all(&diagnostics, &source));
+    // The other commands work on the whole program: the entry script and
+    // the files it imports.
+    let (mut program, source) = match modules::load(path, text) {
+        Ok(loaded) => (loaded.program, loaded.sources),
+        Err((diagnostics, sources)) => {
+            eprint!("{}", render_all(&diagnostics, &sources));
             return ExitCode::FAILURE;
         }
-        return ExitCode::SUCCESS;
-    }
-
-    let (mut program, diagnostics) = parser::parse_program(&source.text);
-    if !diagnostics.is_empty() {
-        eprint!("{}", render_all(&diagnostics, &source));
-        return ExitCode::FAILURE;
-    }
-    if command == "parse" {
-        print!("{}", tree::print_program(&program));
-        return ExitCode::SUCCESS;
-    }
+    };
 
     let (mut checked, diagnostics) = checker::check_program(&program);
     if !diagnostics.is_empty() {
@@ -135,4 +124,28 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `tokens` and `parse` look at the one file given, without its imports.
+fn single_file(command: &str, source: &SourceMap) -> ExitCode {
+    let file = source.entry();
+    if command == "tokens" {
+        let (tokens, diagnostics) = lexer::lex(&file.text);
+        for token in &tokens {
+            let (line, column) = file.line_column(token.span.start);
+            println!("{line}:{column} {token}");
+        }
+        if !diagnostics.is_empty() {
+            eprint!("{}", render_all(&diagnostics, source));
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    let (program, diagnostics) = parser::parse_program(&file.text);
+    if !diagnostics.is_empty() {
+        eprint!("{}", render_all(&diagnostics, source));
+        return ExitCode::FAILURE;
+    }
+    print!("{}", tree::print_program(&program));
+    ExitCode::SUCCESS
 }

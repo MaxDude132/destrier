@@ -834,6 +834,58 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// `Float.to_int()`: the value rounded toward zero, or a `FloatError`
+    /// failure for infinity and NaN.
+    pub(super) fn float_to_int(
+        &mut self,
+        number: BasicValueEnum<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.float_error)
+            .expect("FloatError has concrete fields");
+        let ty = CType::fallible(CType::Int, CType::Class(instance));
+        let number = number.into_float_value();
+        // `x - x` is 0 exactly when `x` is finite (NaN for infinity and NaN).
+        let difference = self.builder.build_float_sub(number, number, "")?;
+        let finite = self.builder.build_float_compare(
+            inkwell::FloatPredicate::OEQ,
+            difference,
+            self.context.f64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("to_int.finite");
+        let bad = self.append_block("to_int.not_finite");
+        self.builder.build_conditional_branch(finite, good, bad)?;
+        self.builder.position_at_end(good);
+        let integer = self.call_runtime_value("murmur_float_to_int", &[number.into()])?;
+        let good_value = self.success(integer, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: number.into(),
+                ty: CType::Float,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("to_int.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
     /// `==`: built in for basic types, the `equals` method otherwise. Takes
     /// the operands as given by `lower_operand` and releases them.
     fn equal(

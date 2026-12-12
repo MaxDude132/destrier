@@ -32,13 +32,45 @@ const MAXIMUM_ERRORS: usize = 50;
 
 /// Lexes and parses a whole program.
 pub fn parse_program(text: &str) -> (Program, Vec<Diagnostic>) {
-    let (tokens, mut diagnostics) = lexer::lex(text);
+    parse_program_at(text, 0)
+}
+
+/// Like [`parse_program`], with every span moved `base` bytes forward: the
+/// module loader gives each file its own range of positions.
+pub fn parse_program_at(text: &str, base: usize) -> (Program, Vec<Diagnostic>) {
+    let (mut tokens, mut diagnostics) = lexer::lex(text);
+    if base != 0 {
+        for token in &mut tokens {
+            token.span = Span::new(token.span.start + base, token.span.end + base);
+            if let TokenKind::String(pieces) = &mut token.kind {
+                shift_pieces(pieces, base);
+            }
+        }
+        for diagnostic in &mut diagnostics {
+            diagnostic.shift(base);
+        }
+    }
     let mut parser = Parser::new(tokens);
     let program = parser.program();
     diagnostics.append(&mut parser.diagnostics);
     diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
     diagnostics.truncate(MAXIMUM_ERRORS);
     (program, diagnostics)
+}
+
+/// Moves the spans inside string interpolations `base` bytes forward.
+fn shift_pieces(pieces: &mut [StringPiece], base: usize) {
+    for piece in pieces {
+        if let StringPiece::Interpolation { tokens, span } = piece {
+            *span = Span::new(span.start + base, span.end + base);
+            for token in tokens {
+                token.span = Span::new(token.span.start + base, token.span.end + base);
+                if let TokenKind::String(inner) = &mut token.kind {
+                    shift_pieces(inner, base);
+                }
+            }
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -233,8 +265,33 @@ impl Parser {
 
     fn program(&mut self) -> Program {
         let mut items = Vec::new();
+        let mut private = Vec::new();
         self.skip_newlines();
         while !self.at_end() && self.diagnostics.len() < MAXIMUM_ERRORS {
+            // `private` before a declaration: other files cannot import it.
+            // Not a reserved word.
+            let is_private = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "private")
+                && (matches!(
+                    self.nth_kind(1),
+                    TokenKind::Fun | TokenKind::Class | TokenKind::Type
+                ) || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "enum")
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(_))));
+            if is_private {
+                self.advance();
+                let first = items.len();
+                self.declaration_into(&mut items);
+                if let Some(item) = items.get(first) {
+                    let name = match item {
+                        Item::Function(function) => Some(&function.name),
+                        Item::Class(class) => Some(&class.name),
+                        Item::Enum(enumeration) => Some(&enumeration.name),
+                        Item::TypeDeclaration(declaration) => Some(&declaration.name),
+                        Item::Statement(_) | Item::Import(_) => None,
+                    };
+                    private.extend(name.cloned());
+                }
+                continue;
+            }
             if self.at(&TokenKind::RightBrace) {
                 let token = self.advance();
                 self.diagnostics.push(
@@ -243,31 +300,36 @@ impl Parser {
                 );
                 continue;
             }
-            if self.at_enum() {
-                match self.enumeration() {
-                    Ok(declared) => {
-                        items.extend(declared);
-                        if let Err(diagnostic) = self.end_of_statement("declaration") {
-                            self.recover(diagnostic);
-                        }
-                    }
-                    Err(diagnostic) => self.recover(diagnostic),
-                }
-                continue;
-            }
-            match self.item() {
-                Ok(item) => {
-                    items.push(item);
+            self.declaration_into(&mut items);
+        }
+        let mut program = Program { items, private };
+        crate::enums::resolve(&mut program);
+        program
+    }
+
+    /// Parses one top-level item (an enum gives several) into `items`.
+    fn declaration_into(&mut self, items: &mut Vec<Item>) {
+        if self.at_enum() {
+            match self.enumeration() {
+                Ok(declared) => {
+                    items.extend(declared);
                     if let Err(diagnostic) = self.end_of_statement("declaration") {
                         self.recover(diagnostic);
                     }
                 }
                 Err(diagnostic) => self.recover(diagnostic),
             }
+            return;
         }
-        let mut program = Program { items };
-        crate::enums::resolve(&mut program);
-        program
+        match self.item() {
+            Ok(item) => {
+                items.push(item);
+                if let Err(diagnostic) = self.end_of_statement("declaration") {
+                    self.recover(diagnostic);
+                }
+            }
+            Err(diagnostic) => self.recover(diagnostic),
+        }
     }
 
     fn item(&mut self) -> Result<Item> {
@@ -275,8 +337,56 @@ impl Parser {
             TokenKind::Fun => Ok(Item::Function(self.function()?)),
             TokenKind::Class => Ok(Item::Class(self.class()?)),
             TokenKind::Type => Ok(Item::TypeDeclaration(self.type_declaration()?)),
+            TokenKind::Identifier(word)
+                if word == "from"
+                    && matches!(
+                        self.nth_kind(1),
+                        TokenKind::Identifier(_) | TokenKind::Dot | TokenKind::DotDot
+                    ) =>
+            {
+                Ok(Item::Import(self.import()?))
+            }
             _ => Ok(Item::Statement(self.statement()?)),
         }
+    }
+
+    /// `from a.b import x, y`, or `from .a import x` relative to this file.
+    /// Neither `from` nor `import` is a reserved
+    /// word: `from` starts an import only at the top level, followed by a
+    /// name. A newline may follow each comma.
+    fn import(&mut self) -> Result<Import> {
+        let start = self.advance().span.start;
+        let mut level = 0;
+        loop {
+            if self.eat(&TokenKind::Dot) {
+                level += 1;
+            } else if self.eat(&TokenKind::DotDot) {
+                level += 2;
+            } else {
+                break;
+            }
+        }
+        let mut path = vec![self.identifier("a module name")?];
+        while self.eat(&TokenKind::Dot) {
+            path.push(self.identifier("a module name")?);
+        }
+        if !matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "import") {
+            return Err(self
+                .expected("`import` after the module path")
+                .with_help("name what to import: `from shapes import Circle, area`"));
+        }
+        self.advance();
+        let mut names = vec![self.identifier("a name to import")?];
+        while self.eat(&TokenKind::Comma) {
+            self.skip_newlines();
+            names.push(self.identifier("a name to import")?);
+        }
+        Ok(Import {
+            level,
+            path,
+            names,
+            span: self.span_from(start),
+        })
     }
 
     fn function(&mut self) -> Result<Function> {

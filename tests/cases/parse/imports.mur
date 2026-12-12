@@ -1,0 +1,9 @@
+from geometry.shapes import Circle, area
+from .numbers import double
+from ..parent.module import first,
+    second
+private fun helper() -> Int { 1 }
+private class Hidden { value: Int }
+private enum Choice { Yes, No }
+private type Named = { name: String }
+fun visible() -> Int { helper() }

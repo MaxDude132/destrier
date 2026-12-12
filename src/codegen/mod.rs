@@ -236,6 +236,7 @@ pub struct Generator<'ctx, 'program> {
     file_error: ClassId,
     index_error: ClassId,
     division_by_zero: ClassId,
+    float_error: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -318,6 +319,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let division_by_zero = class_items.len();
         class_names.insert("DivisionByZero".to_string(), division_by_zero);
         class_items.push(None);
+        let float_error = class_items.len();
+        class_names.insert("FloatError".to_string(), float_error);
+        class_items.push(None);
 
         let module = context.create_module("program");
         let graph = crate::graph::build(program, checked);
@@ -341,6 +345,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             file_error,
             index_error,
             division_by_zero,
+            float_error,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
@@ -965,6 +970,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "murmur_panic_text"
             | "murmur_script_failed" => void.fn_type(&[pointer], false),
             "murmur_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
+            "murmur_float_error_text" => pointer_return.fn_type(&[f64_type], false),
             "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),

@@ -32,7 +32,7 @@
 //! thread pool (`codegen/parallel.rs`).
 
 use crate::checker::Checked;
-use crate::source::{SourceFile, Span};
+use crate::source::{SourceMap, Span};
 use crate::syntax::*;
 use crate::types::{ClassId, Type};
 use std::cell::RefCell;
@@ -693,7 +693,7 @@ impl<'a> Analyzer<'a> {
                     analyzer.classes.push(class);
                 }
                 Item::Statement(statement) => analyzer.script.push(statement),
-                Item::TypeDeclaration(_) | Item::Enum(_) => {}
+                Item::TypeDeclaration(_) | Item::Enum(_) | Item::Import(_) => {}
             }
         }
         analyzer
@@ -2428,7 +2428,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
 // ----- Printing --------------------------------------------------------------
 
 /// The graph as text, printed by `mur graph`.
-pub fn print(graph: &ProgramGraph, source: &SourceFile) -> String {
+pub fn print(graph: &ProgramGraph, source: &SourceMap) -> String {
     let mut out = String::new();
     for (index, function) in graph.functions.iter().enumerate() {
         if index > 0 {
@@ -2450,7 +2450,7 @@ pub fn print(graph: &ProgramGraph, source: &SourceFile) -> String {
 }
 
 struct Printer<'p> {
-    source: &'p SourceFile,
+    source: &'p SourceMap,
     parameters: &'p [String],
 }
 
@@ -2508,12 +2508,12 @@ impl Printer<'_> {
     }
 
     fn line(&self, span: Span) -> usize {
-        self.source.line_column(span.start).0
+        self.source.file(span.start).line_column(span.start).0
     }
 
     /// The statement's first line, with ` …` when it goes on.
     fn text(&self, span: Span) -> String {
-        let text = self.source.slice(span);
+        let text = self.source.file(span.start).slice(span);
         match text.split_once('\n') {
             Some((first, _)) => format!("{} …", without_comment(first).trim_end()),
             None => text.to_string(),
@@ -2527,7 +2527,7 @@ impl Printer<'_> {
             Label::Else => "else".to_string(),
             Label::WhenPresent => "when present".to_string(),
             Label::Otherwise => "otherwise".to_string(),
-            Label::Arm(span) => format!("arm {}", self.source.slice(span)),
+            Label::Arm(span) => format!("arm {}", self.source.file(span.start).slice(span)),
             Label::Body => "body".to_string(),
             Label::LazyBody => "body, run when consumed".to_string(),
             Label::Block => "block".to_string(),

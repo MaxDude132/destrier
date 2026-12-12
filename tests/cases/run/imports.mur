@@ -1,0 +1,27 @@
+// A program made of several files: `from path import names`.
+from modules.geometry.shapes import Circle, Shape, Square, area, describe
+from modules.geometry.shapes import count_shapes
+from modules.geometry.numbers import unit_side
+from modules.greeting import Box, first, greet
+
+circle = Circle(radius = 2.0)
+print(area(circle))
+rectangle = Shape.Rectangle(width = 2.0, height = 3.0)
+print(describe(rectangle))
+print(describe(Shape.Round(circle = circle)))
+print(describe(Shape.Empty))
+print(Square.unit().side)
+print(unit_side())
+print(count_shapes([rectangle, Shape.Empty]))
+
+box = Box(value = "boxed")
+print(box.get())
+print(first([3, 4], 0))
+print(greet("Murmur"))
+
+fun local_names() -> String {
+    // Locals may reuse an imported name.
+    greet = "hi"
+    greet
+}
+print(local_names())

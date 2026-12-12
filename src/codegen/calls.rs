@@ -822,6 +822,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 self.string_literal("division by zero").into()
             }
+            CType::Class(instance) if self.class_of(instance) == self.float_error => {
+                // `FloatError.to_string()`.
+                let layout = self.instances[instance].llvm;
+                let object = value.value.into_pointer_value();
+                let number = self.load_field(layout, object, 2)?;
+                let text = self.call_runtime_value("murmur_float_error_text", &[number])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Class(instance) if self.class_of(instance) == self.index_error => {
                 // `IndexError.to_string()`.
                 let layout = self.instances[instance].llvm;
@@ -1020,7 +1029,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Class(instance), "to_string")
                 if self.class_of(*instance) == self.file_error
                     || self.class_of(*instance) == self.index_error
-                    || self.class_of(*instance) == self.division_by_zero =>
+                    || self.class_of(*instance) == self.division_by_zero
+                    || self.class_of(*instance) == self.float_error =>
             {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));
@@ -1029,10 +1039,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 value: self.call_runtime_value("murmur_int_to_float", &[receiver.value])?,
                 ty: CType::Float,
             },
-            (CType::Float, "to_int") => Value {
-                value: self.call_runtime_value("murmur_float_to_int", &[receiver.value])?,
-                ty: CType::Int,
-            },
+            (CType::Float, "to_int") => self.float_to_int(receiver.value, span)?,
             (CType::String, "length") => {
                 let count = self
                     .call_runtime_value("murmur_string_length", &[receiver.value])?

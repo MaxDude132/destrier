@@ -27,7 +27,7 @@ print("fibonacci sum: {a + b}")
 | 4 | Effect inference and the dependency graph | Done |
 | 5 | Thread pool runtime running the graph in parallel | Done |
 
-The compiler reads a `.mur` file, checks it, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`mur graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+The compiler reads a `.mur` file and the files it imports, checks them, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`mur graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Getting started
 
@@ -117,6 +117,35 @@ Things to know while writing a first script:
 - `MURMUR_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MURMUR_STATS=1` prints how much ran in parallel when the program ends.
 
 The full language is described in the Murmur V1 spec; the examples under [tests/cases/run](tests/cases/run) are small programs with their expected output.
+
+## Programs of several files
+
+A file imports declarations from another file by name:
+
+```murmur
+// main.mur
+from geometry.shapes import Circle, area
+
+print(area(Circle(radius = 2.0)))
+```
+
+```murmur
+// geometry/shapes.mur
+from .numbers import double    // a dot: next to this file
+
+class Circle { radius: Float }
+
+fun area(circle: Circle) -> Float { double(half_area(circle.radius)) }
+
+private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
+```
+
+- `from a.b import x, y` reads `a/b.mur`, found from the folder of the script given to `mur`, and brings in `x` and `y`. Only named imports exist: there is no `import a.b` and no `b.x`.
+- `from .numbers import double` looks next to the importing file instead, and each further dot goes up one folder (`from ..common import ...`), as in Python. Going above the entry script's folder is an error.
+- Functions, classes, enums and types can all be imported, unless they are declared `private`.
+- Imported files only declare things; only the entry script has statements that run. Files may import each other in a cycle.
+- An imported name must not clash with a declaration or another import in the same file. Local bindings may reuse it.
+- Messages name imported declarations by their full name, such as `geometry.shapes.Circle`.
 
 ## Building
 
@@ -269,8 +298,9 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/codegen/dynamic.rs` | Values of several classes: the tables of fields and methods, and conversions between shapes |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
+| `src/modules.rs` | Reads the files a program imports and merges them into one program under full names |
 | `src/diagnostic.rs` | Error messages and their rendering |
-| `src/source.rs` | Source files, spans, and line and column lookup |
+| `src/source.rs` | Source files, spans, and line and column lookup; each file of a program has its own range of positions |
 | `src/main.rs` | The `mur` command line tool |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
 | `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

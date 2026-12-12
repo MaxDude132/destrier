@@ -24,7 +24,7 @@ print(huge == factorial(40))
 print(huge > factorial(39))
 print(-huge < 0)
 print(huge.to_float())
-print(1000000000000000000000000.0.to_int())
+print(1000000000000000000000000.0.to_int() ?? 0)
 print("-98765432109876543210".to_int() ?? 0)
 print([1, 2][huge] ?? -1)
 print(match huge - huge + 5 {

@@ -33,6 +33,9 @@ impl Span {
 pub struct SourceFile {
     pub name: String,
     pub text: String,
+    /// Where the file's positions start. Each file of a program gets its own
+    /// range of positions, so a span names its file: see [`SourceMap`].
+    pub base: usize,
     line_starts: Vec<usize>,
 }
 
@@ -48,12 +51,25 @@ impl SourceFile {
         SourceFile {
             name: name.into(),
             text,
+            base: 0,
             line_starts,
         }
     }
 
+    /// The file with its positions starting at `base`.
+    pub fn at(mut self, base: usize) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// The first position after the file, where the next file can start.
+    pub fn end(&self) -> usize {
+        self.base + self.text.len()
+    }
+
     /// Zero-based line index containing byte `position`.
     pub fn line_index(&self, position: usize) -> usize {
+        let position = position.saturating_sub(self.base);
         match self.line_starts.binary_search(&position) {
             Ok(line) => line,
             Err(next) => next - 1,
@@ -64,7 +80,7 @@ impl SourceFile {
     pub fn line_column(&self, position: usize) -> (usize, usize) {
         let line = self.line_index(position);
         let start = self.line_starts[line];
-        let position = position.min(self.text.len());
+        let position = position.saturating_sub(self.base).min(self.text.len());
         let column = self.text[start..position].chars().count() + 1;
         (line + 1, column)
     }
@@ -85,6 +101,37 @@ impl SourceFile {
     }
 
     pub fn slice(&self, span: Span) -> &str {
-        &self.text[span.range()]
+        &self.text[span.start - self.base..span.end - self.base]
+    }
+}
+
+/// Every file of a program. Each covers its own range of positions, so the
+/// file of a span is found from its start.
+pub struct SourceMap {
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn single(file: SourceFile) -> Self {
+        SourceMap { files: vec![file] }
+    }
+
+    /// The entry script: the first file.
+    pub fn entry(&self) -> &SourceFile {
+        &self.files[0]
+    }
+
+    /// The file that holds `position`.
+    pub fn file(&self, position: usize) -> &SourceFile {
+        self.files
+            .iter()
+            .rev()
+            .find(|file| file.base <= position)
+            .unwrap_or(&self.files[0])
+    }
+
+    /// The position just after the last file.
+    pub fn end(&self) -> usize {
+        self.files.last().map_or(0, SourceFile::end)
     }
 }

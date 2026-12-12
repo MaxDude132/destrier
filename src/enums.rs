@@ -49,7 +49,7 @@ pub fn resolve(program: &mut Program) {
                 }
             }
             Item::Statement(statement) => resolver.statement(statement),
-            Item::Enum(_) | Item::TypeDeclaration(_) => {}
+            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) => {}
         }
     }
 }

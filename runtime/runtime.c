@@ -768,6 +768,14 @@ int64_t murmur_float_to_int(double value) {
     return result;
 }
 
+// The text of a `FloatError`: the value is infinity or NaN.
+String *murmur_float_error_text(double value) {
+    const char *message = value != value  ? "NaN has no Int value"
+                          : value > 0     ? "infinity has no Int value"
+                                          : "negative infinity has no Int value";
+    return murmur_string_new(message, (int64_t)strlen(message));
+}
+
 // The text of an `IndexError`; both are Int words.
 String *murmur_index_error_text(int64_t index, int64_t length) {
     String *index_text = murmur_int_to_string(index);

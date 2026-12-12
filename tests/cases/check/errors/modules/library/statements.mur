@@ -1,0 +1,2 @@
+fun fine() -> Int { 1 }
+print("imported files only declare things")

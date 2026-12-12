@@ -29,7 +29,7 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError`, `IndexError` and `DivisionByZero`.
+    /// built-in `FileError`, `IndexError`, `DivisionByZero` and `FloatError`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -85,7 +85,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 10] = [
+const BUILT_IN_TYPES: [&str; 11] = [
     "Int",
     "Float",
     "Bool",
@@ -96,6 +96,7 @@ const BUILT_IN_TYPES: [&str; 10] = [
     "FileError",
     "IndexError",
     "DivisionByZero",
+    "FloatError",
 ];
 
 struct Local {
@@ -359,7 +360,7 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) => continue,
+                Item::Statement(_) | Item::Import(_) => continue,
             };
             if BUILT_IN_TYPES.contains(&name.name.as_str())
                 || BUILT_IN_FUNCTIONS.contains(&name.name.as_str())
@@ -451,6 +452,20 @@ impl Checker {
         });
         self.declarations.insert(
             "DivisionByZero".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+        self.types.classes.push(ClassInfo {
+            name: "FloatError".to_string(),
+            fields: vec![("value".to_string(), Type::Float)],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "FloatError".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
     }
@@ -4140,7 +4155,7 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) => {}
+                Item::Statement(_) | Item::Import(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

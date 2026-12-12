@@ -1,0 +1,2 @@
+from modules.library.wrong import broken
+print(broken())
