@@ -45,9 +45,9 @@ top level
       effects: console
       after: 21 (console), 23 (mapped)
   25: plain = sum(1..=10)
-  26: for value in squares { …
+  26: for value in evens(2) { …
       effects: console
-      after: 19 (squares), 24 (console)
+      after: 24 (console)
       body:
         27: print("{value}")
             effects: console

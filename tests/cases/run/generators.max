@@ -18,8 +18,8 @@ fun noisy(number: Int) -> Int {
 
 range = 1..=10
 squares = for n in range { n * n }
-evens = squares.filter(is_even)
-print(evens.to_list().length())
+evens = squares.filter(is_even).to_list()
+print(evens.length())
 print(evens.fold(0, add))
 print((0..5).map(square).to_list().fold(0, add))
 print((1..=3).fold(0, add))
@@ -29,12 +29,11 @@ print(shifted.to_list().fold(0, add))
 lazy = for n in [1, 2] { noisy(n) }
 print("nothing computed yet")
 print(lazy.fold(0, add))
-print(lazy.fold(0, add))
 words = for word in ["a", "b", "c"] { "<{word}>" }
 for word in words {
     print(word)
 }
-for value in squares.map(square) {
+for value in (1..=10).map(square).map(square) {
     if value > 1000 {
         print(value)
     }

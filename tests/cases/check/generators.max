@@ -21,6 +21,6 @@ listed = evens.to_list()                    // runs the loop
 sum = total(listed)
 mapped = (0..5).map(square).to_list()
 folded = (1..=3).fold(0, add)
-for value in squares {                      // a for statement consumes its generator
+for value in 1..=3 {                        // a for statement consumes its generator
     print(value)
 }

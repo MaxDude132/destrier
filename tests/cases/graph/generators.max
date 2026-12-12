@@ -23,7 +23,7 @@ made = evens(3)                             // pure
 mapped = made.map(square_of)                // still lazy
 total = sum(mapped)                         // consumes it: console
 plain = sum(1..=10)                         // a range does nothing: pure
-for value in squares {                      // a for statement consumes at once
+for value in evens(2) {                     // a for statement consumes at once
     print("{value}")
 }
 
