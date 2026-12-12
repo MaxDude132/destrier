@@ -80,7 +80,7 @@ impl Simulation<'_> {
                     .map(|_| {
                         let target = self.random.pick(&self.universe).clone();
                         let read =
-                            matches!(target, Concrete::File(_)) && self.random.next() % 2 == 0;
+                            matches!(target, Concrete::File(_)) && self.random.next() & 1 == 0;
                         (target, read)
                     })
                     .collect()
