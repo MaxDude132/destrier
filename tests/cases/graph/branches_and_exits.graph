@@ -2,6 +2,7 @@ fun check
   effects: console
   4: if age < 0 { …
      effects: console
+     only in some branches: console
      may leave early
      then:
        5: print("negative")
@@ -10,13 +11,14 @@ fun check
           may leave early
   8: print("ok")
      effects: console
-     after: 4 (console)
+     after: 4 (maybe console)
   9: age
 
 fun countdown
   effects: console
   13: if n > 0 { …
       effects: console
+      only in some branches: console
       then:
         14: print("{n}")
             effects: console
@@ -28,6 +30,7 @@ fun is_even
   effects: console
   20: if n == 0 { true } else { is_odd(n - 1) }
       effects: console
+      only in some branches: console
       else:
         20: is_odd(n - 1)
             effects: console
@@ -53,7 +56,8 @@ fun first_word
       after: 33 (line)
   35: match trimmed.length() { …
       effects: console
-      after: 33 (console), 34 (trimmed)
+      only in some branches: console
+      after: 33 (maybe console), 34 (trimmed)
       arm 0:
         37: print("empty line")
             effects: console

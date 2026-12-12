@@ -119,7 +119,7 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 ## Effects and the dependency graph
 
-Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 41 and 43 were decided by Maxime on 2026-12-12; item 42 is how the compiler reads the spec and is being reviewed.
+Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 43 were all decided by Maxime on 2026-12-12.
 
 36. **Which code a call reaches (decided).** Effects are inferred per copy of a function, like the copies code generation makes for each set of argument classes, so a method call runs exactly the method of the value's class: `label(quiet)` is pure when `Quiet.describe` is, even if another class's `describe` prints. Inside a function, a method called on a parameter shows as `effects of <thing>.describe`, filled in by each caller. Only when a value's class cannot be followed at all does a call get the effects of every class's method of that name that fits the value's type.
 
@@ -133,6 +133,6 @@ Build step 4 (effect inference and the dependency graph) needed these. None of t
 
 41. **Reads (decided).** Reads of the same file may run at the same time. A write waits for every earlier read and write of its file, and a read waits for the last write before it. `maxlang graph` marks reads with `(read)`.
 
-42. **Branches.** An `if`, `match` or presence block is one statement for the graph of its block: its effects are those of every branch, since which branch runs is only known at run time. Inside each branch the same rules apply again.
+42. **Branches (decided).** An `if`, `match` or presence block is one statement for the graph of its block, and inside each branch the same rules apply again. A target that only some branches act on gives a maybe edge: a later statement waits for it only when the branch that ran used that target, and such a target never ends the search for earlier statements. A target every branch acts on is a plain wait. `maxlang graph` lists these targets as "only in some branches". Calls count as acting on all of the callee's targets.
 
 43. **Early exit and earlier effects (decided).** When a function leaves early (`?`, `return`, `fail`, `panic`), only the effects written after the exit in source order are cancelled if they have not started. Effects written before it always run, `panic` included, so a `print` before a failing line always appears and output never depends on timing. This matters once the thread pool runs the graph (build step 5).

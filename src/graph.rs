@@ -223,6 +223,10 @@ pub struct Node {
     /// For a binding: the targets acted on later, when the bound value is
     /// called (a function value) or consumed (a generator).
     pub deferred: Targets,
+    /// The part of `effects` only some branches of the statement act on.
+    /// A wait for one of these is a maybe edge: the runtime drops it when
+    /// the branch that ran left the target alone.
+    pub conditional: Targets,
     /// The statement can leave the function: `?`, `return`, `fail`, `panic`.
     pub may_exit: bool,
     /// The earlier nodes of the same block this one waits for, in order.
@@ -529,6 +533,9 @@ impl Access {
 #[derive(Clone, Debug, Default)]
 struct Value {
     effects: Targets,
+    /// The part of `effects` that only some paths act on: a branch of an
+    /// `if`, `?`-block, ternary or `match` that might not be taken.
+    conditional: Targets,
     value: Abstract,
 }
 
@@ -536,8 +543,58 @@ impl Value {
     fn of(value: Abstract) -> Value {
         Value {
             effects: Targets::new(),
+            conditional: Targets::new(),
             value,
         }
+    }
+
+    /// The targets acted on whichever path runs.
+    fn certain(&self) -> Targets {
+        self.effects
+            .difference(&self.conditional)
+            .cloned()
+            .collect()
+    }
+
+    /// Adds what runs after this: a target either part acts on for sure is
+    /// certain.
+    fn add(&mut self, other: &Value) {
+        let mut certain = self.certain();
+        certain.extend(other.certain());
+        self.effects.extend(other.effects.iter().cloned());
+        self.conditional = self.effects.difference(&certain).cloned().collect();
+    }
+
+    /// Adds targets that are acted on for sure.
+    fn add_certain(&mut self, targets: impl IntoIterator<Item = Target>) {
+        for target in targets {
+            self.conditional.remove(&target);
+            self.effects.insert(target);
+        }
+    }
+
+    /// Adds branches of which exactly one runs (`exhaustive`) or at most one.
+    /// A target is certain only when every branch acts on it for sure.
+    fn add_branches(&mut self, branches: &[&Value], exhaustive: bool) {
+        let mut certain: Option<Targets> = None;
+        let mut effects = Targets::new();
+        for branch in branches {
+            effects.extend(branch.effects.iter().cloned());
+            let mine = branch.certain();
+            certain = Some(match certain {
+                Some(certain) => certain.intersection(&mine).cloned().collect(),
+                None => mine,
+            });
+        }
+        let certain = match certain {
+            Some(certain) if exhaustive => certain,
+            _ => Targets::new(),
+        };
+        self.add(&Value {
+            conditional: effects.difference(&certain).cloned().collect(),
+            effects,
+            value: Abstract::default(),
+        });
     }
 }
 
@@ -774,19 +831,37 @@ impl<'a> Analyzer<'a> {
                 }
             }
             for target in &result.effects {
+                let conditional = result.conditional.contains(target);
                 for (earlier, node) in nodes.iter().enumerate().rev() {
                     let found = node
                         .effects
                         .iter()
-                        .map(|other| conflict(target, other))
+                        .map(|other| match conflict(target, other) {
+                            // Whether either side acts on it is known once
+                            // the branch is chosen.
+                            Overlap::Same if conditional || node.conditional.contains(other) => {
+                                Overlap::Maybe
+                            }
+                            overlap => overlap,
+                        })
                         .max()
                         .unwrap_or(Overlap::Different);
+                    // An earlier write the node does for sure ends the
+                    // search, even when this node's own use is conditional.
+                    let barrier = node.effects.iter().any(|other| {
+                        ends_search(target, other) && !node.conditional.contains(other)
+                    });
                     match found {
                         Overlap::Different => {}
-                        Overlap::Maybe => after
-                            .entry(earlier)
-                            .or_default()
-                            .push(Reason::MaybeTarget(target.clone())),
+                        Overlap::Maybe => {
+                            after
+                                .entry(earlier)
+                                .or_default()
+                                .push(Reason::MaybeTarget(target.clone()));
+                            if barrier {
+                                break;
+                            }
+                        }
                         Overlap::Same => {
                             after
                                 .entry(earlier)
@@ -794,7 +869,7 @@ impl<'a> Analyzer<'a> {
                                 .push(Reason::Target(target.clone()));
                             // A read after reads keeps looking for the
                             // write before them; a write ends the search.
-                            if node.effects.iter().any(|other| ends_search(target, other)) {
+                            if barrier {
                                 break;
                             }
                         }
@@ -805,7 +880,7 @@ impl<'a> Analyzer<'a> {
             if let Some(name) = &binds {
                 bound.insert(name.clone(), index);
             }
-            value.effects.extend(result.effects.iter().cloned());
+            value.add(&result);
             if last {
                 value.value = if matches!(statement, Statement::Expression(_)) {
                     result.value.clone()
@@ -822,6 +897,7 @@ impl<'a> Analyzer<'a> {
                 },
                 binds,
                 effects: result.effects,
+                conditional: result.conditional,
                 may_exit: state.may_exit,
                 after: after
                     .into_iter()
@@ -909,8 +985,8 @@ impl<'a> Analyzer<'a> {
                     if let StringPart::Interpolation(inner) = part {
                         let result = self.expression(inner, true);
                         let implicit = self.implicit_method(inner, &result.value, "to_string", &[]);
-                        value.effects.extend(result.effects);
-                        value.effects.extend(implicit);
+                        value.add(&result);
+                        value.add_certain(implicit);
                     }
                 }
             }
@@ -919,7 +995,7 @@ impl<'a> Analyzer<'a> {
                 let mut element: Option<Abstract> = None;
                 for item in items {
                     let result = self.expression(item, true);
-                    value.effects.extend(result.effects);
+                    value.add(&result);
                     element = Some(match element {
                         Some(element) => element.join(&result.value),
                         None => result.value,
@@ -928,7 +1004,7 @@ impl<'a> Analyzer<'a> {
                 value.value.element = element.map(Box::new);
             }
             ExpressionKind::Unary { operand, .. } => {
-                value.effects = self.expression(operand, true).effects;
+                value.add(&self.expression(operand, true));
             }
             ExpressionKind::Binary {
                 operator,
@@ -937,8 +1013,8 @@ impl<'a> Analyzer<'a> {
             } => {
                 let left_value = self.expression(left, true);
                 let right_value = self.expression(right, true);
-                value.effects.extend(left_value.effects);
-                value.effects.extend(right_value.effects);
+                value.add(&left_value);
+                value.add(&right_value);
                 match operator {
                     BinaryOperator::Equal | BinaryOperator::NotEqual => {
                         let implicit = self.implicit_method(
@@ -947,7 +1023,7 @@ impl<'a> Analyzer<'a> {
                             "equals",
                             &[(right_value.value, right)],
                         );
-                        value.effects.extend(implicit);
+                        value.add_certain(implicit);
                     }
                     BinaryOperator::Default => {
                         value.value = left_value.value.join(&right_value.value);
@@ -963,8 +1039,8 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Index { object, index } => {
                 let list = self.expression(object, true);
-                value.effects = list.effects;
-                value.effects.extend(self.expression(index, true).effects);
+                value.add(&list);
+                value.add(&self.expression(index, true));
                 value.value = self.with_type(list.value.element(), expression);
             }
             ExpressionKind::PassUp(inner) => {
@@ -976,16 +1052,17 @@ impl<'a> Analyzer<'a> {
                 then_block,
                 else_block,
             } => {
-                value.effects = self.expression(subject, true).effects;
+                value.add(&self.expression(subject, true));
                 let (graph, then_value) = self.block(then_block, used);
                 self.add_child(Label::WhenPresent, graph);
-                value.effects.extend(then_value.effects);
-                value.value = then_value.value;
                 if let Some(else_block) = else_block {
                     let (graph, else_value) = self.block(else_block, used);
                     self.add_child(Label::Otherwise, graph);
-                    value.effects.extend(else_value.effects);
-                    value.value = value.value.join(&else_value.value);
+                    value.add_branches(&[&then_value, &else_value], true);
+                    value.value = then_value.value.join(&else_value.value);
+                } else {
+                    value.add_branches(&[&then_value], false);
+                    value.value = then_value.value;
                 }
             }
             ExpressionKind::Choose {
@@ -993,11 +1070,10 @@ impl<'a> Analyzer<'a> {
                 when_present,
                 when_absent,
             } => {
-                value.effects = self.expression(subject, true).effects;
+                value.add(&self.expression(subject, true));
                 let present = self.expression(when_present, used);
                 let absent = self.expression(when_absent, used);
-                value.effects.extend(present.effects);
-                value.effects.extend(absent.effects);
+                value.add_branches(&[&present, &absent], true);
                 value.value = present.value.join(&absent.value);
             }
             ExpressionKind::Is {
@@ -1005,7 +1081,7 @@ impl<'a> Analyzer<'a> {
                 pattern,
             } => {
                 let result = self.expression(subject, true);
-                value.effects = result.effects;
+                value.add(&result);
                 // `if result is Failure(message) { ... }` binds `message`.
                 self.declare_pattern(pattern, &result.value);
             }
@@ -1024,16 +1100,17 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Match { subject, arms } => {
                 let matched = self.expression(subject, true);
-                value.effects = matched.effects;
+                value.add(&matched);
                 let mut joined: Option<Abstract> = None;
+                let mut arm_values: Vec<Value> = Vec::new();
                 for arm in arms {
                     self.scopes.push(HashMap::new());
                     self.declare_pattern(&arm.pattern, &matched.value);
                     if let Some(guard) = &arm.guard {
                         let result = self.expression(guard, true);
                         let implicit = self.implicit_method(guard, &result.value, "to_bool", &[]);
-                        value.effects.extend(result.effects);
-                        value.effects.extend(implicit);
+                        value.add(&result);
+                        value.add_certain(implicit);
                     }
                     let result = if let ExpressionKind::Block(block) = &arm.body.kind {
                         let (graph, result) = self.block(block, used);
@@ -1044,12 +1121,15 @@ impl<'a> Analyzer<'a> {
                     };
                     let scope = self.scopes.pop().expect("arm scope");
                     let result = forget_scope(result, &scope);
-                    value.effects.extend(result.effects);
                     joined = Some(match joined {
                         Some(joined) => joined.join(&result.value),
-                        None => result.value,
+                        None => result.value.clone(),
                     });
+                    arm_values.push(result);
                 }
+                // The checker makes matches exhaustive: one arm runs.
+                let arms: Vec<&Value> = arm_values.iter().collect();
+                value.add_branches(&arms, true);
                 value.value = joined.unwrap_or_default();
             }
             ExpressionKind::For {
@@ -1058,7 +1138,7 @@ impl<'a> Analyzer<'a> {
                 body,
             } => {
                 let iterated = self.expression(iterable, true);
-                value.effects = iterated.effects;
+                value.add(&iterated);
                 self.scopes.push(HashMap::new());
                 let element = match self.type_of(iterable) {
                     Some(Type::List(_)) => iterated.value.element(),
@@ -1077,8 +1157,8 @@ impl<'a> Analyzer<'a> {
                 } else {
                     // A `for` statement consumes its generator at once.
                     self.add_child(Label::Body, graph);
-                    value.effects.extend(iterated.value.deferred);
-                    value.effects.extend(body_value.effects);
+                    value.add_certain(iterated.value.deferred);
+                    value.add(&body_value);
                 }
             }
             ExpressionKind::Block(block) => {
@@ -1089,7 +1169,7 @@ impl<'a> Analyzer<'a> {
             ExpressionKind::Return(returned) => {
                 if let Some(returned) = returned {
                     let result = self.expression(returned, true);
-                    value.effects = result.effects;
+                    value.add(&result);
                     self.returns = Some(match self.returns.take() {
                         Some(previous) => previous.join(&result.value),
                         None => result.value,
@@ -1098,7 +1178,7 @@ impl<'a> Analyzer<'a> {
                 self.mark_exit();
             }
             ExpressionKind::Fail(error) => {
-                value.effects = self.expression(error, true).effects;
+                value.add(&self.expression(error, true));
                 self.mark_exit();
             }
         }
@@ -1117,16 +1197,12 @@ impl<'a> Analyzer<'a> {
         // The scope holds names bound by `if value is Failure(message)`.
         self.scopes.push(HashMap::new());
         let tested = self.expression(condition, true);
-        value.effects = tested.effects;
-        value
-            .effects
-            .extend(self.implicit_method(condition, &tested.value, "to_bool", &[]));
+        value.add(&tested);
+        value.add_certain(self.implicit_method(condition, &tested.value, "to_bool", &[]));
         let (graph, then_value) = self.block(then_block, used);
         let scope = self.scopes.pop().expect("condition scope");
         let then_value = forget_scope(then_value, &scope);
         self.add_child(then_label, graph);
-        value.effects.extend(then_value.effects);
-        value.value = then_value.value;
         let other = match else_branch.map(|branch| &branch.kind) {
             Some(ExpressionKind::Block(block)) => {
                 let (graph, else_value) = self.block(block, used);
@@ -1147,9 +1223,15 @@ impl<'a> Analyzer<'a> {
             Some(_) => Some(self.expression(else_branch.expect("matched above"), used)),
             None => None,
         };
-        if let Some(other) = other {
-            value.effects.extend(other.effects);
-            value.value = value.value.join(&other.value);
+        match other {
+            Some(other) => {
+                value.add_branches(&[&then_value, &other], true);
+                value.value = then_value.value.join(&other.value);
+            }
+            None => {
+                value.add_branches(&[&then_value], false);
+                value.value = then_value.value;
+            }
         }
         value
     }
@@ -1248,6 +1330,7 @@ impl<'a> Analyzer<'a> {
         };
         Value {
             effects: object_value.effects,
+            conditional: object_value.conditional,
             value,
         }
     }
@@ -1283,7 +1366,7 @@ impl<'a> Analyzer<'a> {
             .iter()
             .map(|argument| {
                 let result = self.expression(&argument.value, true);
-                value.effects.extend(result.effects);
+                value.add(&result);
                 result.value
             })
             .collect();
@@ -1303,18 +1386,18 @@ impl<'a> Analyzer<'a> {
         {
             match name.as_str() {
                 "print" => {
-                    value.effects.insert(Target::Console);
+                    value.add_certain([Target::Console]);
                     if let (Some(argument), Some(printed)) =
                         (arguments.first(), argument_values.first())
                     {
                         let implicit =
                             self.implicit_method(&argument.value, printed, "to_string", &[]);
-                        value.effects.extend(implicit);
+                        value.add_certain(implicit);
                     }
                     return value;
                 }
                 "read_line" => {
-                    value.effects.insert(Target::Console);
+                    value.add_certain([Target::Console]);
                     return value;
                 }
                 "read_file" | "write_file" => {
@@ -1328,7 +1411,7 @@ impl<'a> Analyzer<'a> {
                     } else {
                         FileUse::Write
                     };
-                    value.effects.insert(Target::File(path, file_use));
+                    value.add_certain([Target::File(path, file_use)]);
                     return value;
                 }
                 "panic" => {
@@ -1341,7 +1424,7 @@ impl<'a> Analyzer<'a> {
                 let parameters = parameter_names(self.functions[index]);
                 let call_site = site(&parameters, 0);
                 let (effects, returned) = self.run(Key::Function(index), &call_site, Some(call));
-                value.effects.extend(effects);
+                value.add_certain(effects);
                 value.value = returned;
                 return value;
             }
@@ -1374,12 +1457,12 @@ impl<'a> Analyzer<'a> {
                 let parameters = parameter_names(self.function(&key));
                 let call_site = site(&parameters, 0);
                 let (effects, returned) = self.run(key, &call_site, Some(call));
-                value.effects.extend(effects);
+                value.add_certain(effects);
                 value.value = returned;
                 return value;
             }
             let object_value = self.expression(object, true);
-            value.effects.extend(object_value.effects.iter().cloned());
+            value.add(&object_value);
             let receiver = object_value.value;
             let object_type = self.type_of(object);
             let method = field.name.as_str();
@@ -1395,14 +1478,14 @@ impl<'a> Analyzer<'a> {
                         value.value.deferred.extend(function);
                     } else {
                         if lazy {
-                            value.effects.extend(receiver.deferred);
+                            value.add_certain(receiver.deferred);
                         }
-                        value.effects.extend(function);
+                        value.add_certain(function);
                         value.value = self.unknown(call);
                     }
                 }
                 (Some(Type::Generator(_)), "to_list") => {
-                    value.effects.extend(receiver.deferred);
+                    value.add_certain(receiver.deferred);
                 }
                 (Some(Type::List(_)), "get") => {
                     value.value = self.with_type(receiver.element(), call);
@@ -1441,7 +1524,7 @@ impl<'a> Analyzer<'a> {
                         // A field holding a function, called.
                         let held = self.with_type(receiver.field(method), callee);
                         let call_site = site(&["self".to_string()], 0);
-                        value.effects.extend(self.callable(&held, call_site));
+                        value.add_certain(self.callable(&held, call_site));
                         value.value = self.unknown(call);
                     } else {
                         let parameters = self.method_parameters(&receiver, object_type, method);
@@ -1457,7 +1540,7 @@ impl<'a> Analyzer<'a> {
                             call_site,
                             Some(call),
                         );
-                        value.effects.extend(effects);
+                        value.add_certain(effects);
                         value.value = returned;
                     }
                 }
@@ -1468,7 +1551,7 @@ impl<'a> Analyzer<'a> {
         // Calling a value: a function value, a bound method, an object with
         // a `call` method.
         let callee_value = self.expression(callee, true);
-        value.effects.extend(callee_value.effects.iter().cloned());
+        value.add(&callee_value);
         let parameters = self.method_parameters(&callee_value.value, self.type_of(callee), "call");
         let mut call_site = site(&parameters, 1.min(parameters.len()));
         if !call_site.slots.is_empty() {
@@ -1477,9 +1560,7 @@ impl<'a> Analyzer<'a> {
                 expression: Some(callee),
             });
         }
-        value
-            .effects
-            .extend(self.callable(&callee_value.value, call_site));
+        value.add_certain(self.callable(&callee_value.value, call_site));
         value.value = self.unknown(call);
         value
     }
@@ -1895,8 +1976,11 @@ fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
             })
             .collect()
     };
+    let certain = forget(&value.certain());
+    let effects = forget(&value.effects);
     Value {
-        effects: forget(&value.effects),
+        conditional: effects.difference(&certain).cloned().collect(),
+        effects,
         value: value.value.map_targets(&forget),
     }
 }
@@ -2061,6 +2145,13 @@ impl Printer<'_> {
             let detail = " ".repeat(indent + number.len() + 2);
             if !node.effects.is_empty() {
                 let _ = writeln!(out, "{detail}effects: {}", self.targets(&node.effects));
+            }
+            if !node.conditional.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{detail}only in some branches: {}",
+                    self.targets(&node.conditional)
+                );
             }
             if !node.deferred.is_empty() {
                 let _ = writeln!(

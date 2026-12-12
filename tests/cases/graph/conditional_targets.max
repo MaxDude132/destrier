@@ -1,0 +1,26 @@
+// A wait for a target that only some branches act on is a maybe edge: once
+// the condition picks a branch, the runtime knows whether the target is used.
+fun save(verbose: Bool, text: String) -> Unit ! FileError {
+    write_file("log.txt", "start")?
+    if verbose {
+        write_file("log.txt", text)?            // only when verbose
+    }
+    write_file("log.txt", "end")?               // maybe after the if, surely after line 4
+}
+
+fun report(count: Int) {
+    if count > 0 {
+        print("some")
+    } else {
+        print("none")
+    }
+    print("done")                               // both branches print: a plain wait
+    match count {
+        0 => print("zero")
+        _ => {}
+    }
+    print("bye")                                // maybe after the match, surely after "done"
+}
+
+report(2)
+save(true, "hello")?

@@ -114,7 +114,15 @@ impl Simulation<'_> {
             .map(|node| {
                 node.effects
                     .iter()
-                    .map(|target| (target.clone(), self.concretize(target)))
+                    .map(|target| {
+                        let mut values = self.concretize(target);
+                        // A target only some branches act on: the branch
+                        // that ran may have left it alone.
+                        if node.conditional.contains(target) && self.random.next() & 1 == 0 {
+                            values.clear();
+                        }
+                        (target.clone(), values)
+                    })
                     .collect()
             })
             .collect();

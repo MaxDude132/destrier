@@ -48,7 +48,8 @@ top level
   53: origin = Point(0)
   54: if origin { …
       effects: console
-      after: 52 (console), 53 (origin)
+      only in some branches: console
+      after: 52 (maybe console), 53 (origin)
       then:
         55: print("not the origin")
             effects: console

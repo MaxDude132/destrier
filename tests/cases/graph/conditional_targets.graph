@@ -1,0 +1,47 @@
+fun save
+  effects: file "log.txt"
+  4: write_file("log.txt", "start")?
+     effects: file "log.txt"
+     may leave early
+  5: if verbose { …
+     effects: file "log.txt"
+     only in some branches: file "log.txt"
+     after: 4 (maybe file "log.txt")
+     may leave early
+     then:
+       6: write_file("log.txt", text)?
+          effects: file "log.txt"
+          may leave early
+  8: write_file("log.txt", "end")?
+     effects: file "log.txt"
+     after: 4 (file "log.txt"), 5 (maybe file "log.txt")
+     may leave early
+
+fun report
+  effects: console
+  12: if count > 0 { …
+      effects: console
+      then:
+        13: print("some")
+            effects: console
+      else:
+        15: print("none")
+            effects: console
+  17: print("done")
+      effects: console
+      after: 12 (console)
+  18: match count { …
+      effects: console
+      only in some branches: console
+      after: 17 (maybe console)
+  22: print("bye")
+      effects: console
+      after: 17 (console), 18 (maybe console)
+
+top level
+  effects: console, file "log.txt"
+  25: report(2)
+      effects: console
+  26: save(true, "hello")?
+      effects: file "log.txt"
+      may leave early
