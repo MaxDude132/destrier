@@ -107,7 +107,7 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 30. **How values print (decided).** `print` adds a line break. `Int` prints in decimal, `Bool` as `true` or `false`. A `Float` prints as the shortest text that reads back as the same number, always with a decimal point or an exponent so it still looks like a `Float`: `3.0`, `0.1`, `0.30000000000000004`, `1.5e+21`.
 
-31. **How the program stops (decided).** A failure passed up at the top level prints `error: ` and the error's `to_string()` on standard error, and exits with code 1. A panic (index out of bounds, division by zero, `panic(message)`) prints `panic: ` and the message on standard error and exits with code 101, like Rust.
+31. **How the program stops (decided).** A failure passed up at the top level prints `error: ` and the error's `to_string()` on standard error, and exits with code 1. A panic (division by zero, `panic(message)`) prints `panic: ` and the message on standard error and exits with code 101, like Rust.
 
 32. **Arithmetic limits (decided).** `Int` overflow is a bug: `+`, `-`, `*`, negation and `-9223372036854775808 / -1` panic with `integer overflow` instead of wrapping around. Dividing an `Int` by zero panics. `MIN % -1` is 0. `Float` division by zero follows IEEE (infinity or NaN). `Float.to_int()` truncates toward zero and saturates at the `Int` limits, with NaN giving 0. `%` keeps the sign of the left side, as in C and Rust (`-7 % 3` is `-1`).
 
@@ -263,3 +263,8 @@ Build step 5 (the thread pool) needed these.
     - What runs inside a block runs on one thread, in order; the block as a whole still runs in parallel with lines on other targets, ordered as usual with lines on the same targets (the graph shows it as one line with an `atomic:` body).
     - The block covers what it does while it runs, including inside the functions it calls. A function value made inside and called later is not covered.
     - Not covered: reading from the console, and anything outside the program. If moving one of several files into place fails at the end (for example the disk filled up), the program panics, since the files already moved cannot be put back; within one file system this does not happen in practice.
+
+59. **Panics reviewed (in progress).** Maxime asked on 2026-12-12 whether panics are a good idea. Panics stay uncatchable and mean "this is a bug". Before the review a program could panic on `Int` overflow, `Int` division or remainder by zero, `list[i]` out of range, `panic(message)`, running out of memory, and an atomic block that cannot move a file into place.
+    - **Getting an item from a list (decided).** Decided by Maxime: getting an item from a container gives the item or a failure. `list[i]` is a `T ! IndexError`; the built-in class `IndexError { index: Int, length: Int }` prints as `index 5 is out of bounds for a list of length 2`. Write `items[0]?`, `items[0] ?? fallback` or `match` on it. A negative index fails the same way. `list.get(i)` still gives `T?`, for when the reason does not matter.
+    - **Stack overflow (bug fix).** Recursion deeper than the stack used to kill the program with a signal and lose output still buffered. It is now a panic like the others: `panic: stack overflow`, exit code 101, earlier prints kept.
+    - Still to decide: `Int` overflow and division by zero.

@@ -1,1 +1,1 @@
-panic: index 3 is out of bounds for a list of length 3
+panic: division by zero

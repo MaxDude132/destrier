@@ -29,7 +29,7 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError`.
+    /// built-in `FileError` and `IndexError`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -85,7 +85,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 8] = [
+const BUILT_IN_TYPES: [&str; 9] = [
     "Int",
     "Float",
     "Bool",
@@ -94,6 +94,7 @@ const BUILT_IN_TYPES: [&str; 8] = [
     "List",
     "Generator",
     "FileError",
+    "IndexError",
 ];
 
 struct Local {
@@ -420,6 +421,30 @@ impl Checker {
             "FileError".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
+        self.types.classes.push(ClassInfo {
+            name: "IndexError".to_string(),
+            fields: vec![
+                ("index".to_string(), Type::Int),
+                ("length".to_string(), Type::Int),
+            ],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "IndexError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+    }
+
+    fn index_error(&self) -> Type {
+        match self.declarations.get("IndexError") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        }
     }
 
     fn file_error(&self) -> Type {
@@ -1894,7 +1919,8 @@ impl Checker {
                     );
                 }
                 match object_type {
-                    Type::List(element) => *element,
+                    // Getting an item gives the item or a failure.
+                    Type::List(element) => Type::Fallible(element, Box::new(self.index_error())),
                     Type::Error | Type::Never => Type::Error,
                     Type::Generator(_) => {
                         self.error(

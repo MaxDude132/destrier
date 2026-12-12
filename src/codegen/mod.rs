@@ -224,6 +224,7 @@ pub struct Generator<'ctx, 'program> {
     class_items: Vec<Option<&'program Class>>,
     class_names: HashMap<String, ClassId>,
     file_error: ClassId,
+    index_error: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -300,6 +301,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let file_error = class_items.len();
         class_names.insert("FileError".to_string(), file_error);
         class_items.push(None);
+        let index_error = class_items.len();
+        class_names.insert("IndexError".to_string(), index_error);
+        class_items.push(None);
 
         let module = context.create_module("program");
         let graph = crate::graph::build(program, checked);
@@ -321,6 +325,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             class_items,
             class_names,
             file_error,
+            index_error,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
@@ -931,7 +936,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "murmur_panic"
             | "murmur_panic_text"
             | "murmur_script_failed" => void.fn_type(&[pointer], false),
-            "murmur_index_out_of_bounds" => void.fn_type(&[i64_type, i64_type], false),
+            "murmur_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
             "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
@@ -992,10 +997,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "murmur_panic"
-                | "murmur_panic_text"
-                | "murmur_script_failed"
-                | "murmur_index_out_of_bounds"
+            "murmur_panic" | "murmur_panic_text" | "murmur_script_failed"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(

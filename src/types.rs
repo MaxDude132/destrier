@@ -1121,12 +1121,15 @@ impl Types {
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),
             Type::Optional(inner) => match **inner {
-                Type::Fallible(..) => format!("({})?", self.display(inner)),
+                Type::Fallible(..) | Type::Function(_) => format!("({})?", self.display(inner)),
                 _ => format!("{}?", self.display(inner)),
             },
-            Type::Fallible(success, error) => {
-                format!("{} ! {}", self.display(success), self.display(error))
-            }
+            Type::Fallible(success, error) => match **success {
+                Type::Function(_) => {
+                    format!("({}) ! {}", self.display(success), self.display(error))
+                }
+                _ => format!("{} ! {}", self.display(success), self.display(error)),
+            },
             Type::Class(id) => {
                 let info = &self.classes[*id];
                 if info.instance_of.is_none() && !info.type_parameters.is_empty() {

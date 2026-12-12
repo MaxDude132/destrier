@@ -800,6 +800,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 text
             }
+            CType::Class(instance) if self.class_of(instance) == self.index_error => {
+                // `IndexError.to_string()`.
+                let layout = self.instances[instance].llvm;
+                let object = value.value.into_pointer_value();
+                let index = self.load_field(layout, object, 2)?;
+                let length = self.load_field(layout, object, 3)?;
+                let text = self.call_runtime_value("murmur_index_error_text", &[index, length])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Class(_) | CType::Dynamic(_)
                 if self.enum_method(&value.ty, "to_string").is_some() =>
             {
@@ -986,7 +996,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(Some(self.text_of(value, span)?));
             }
             (CType::Class(instance), "to_string")
-                if self.class_of(*instance) == self.file_error =>
+                if self.class_of(*instance) == self.file_error
+                    || self.class_of(*instance) == self.index_error =>
             {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));

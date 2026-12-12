@@ -389,15 +389,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     unreachable!("checked index on a list")
                 };
                 let index_value = index.value.into_int_value();
-                self.check_bounds(list.value.into_pointer_value(), index_value)?;
-                let item =
-                    self.load_element(list.value.into_pointer_value(), &element, index_value)?;
-                self.retain(item, &element)?;
+                let result = self.get_item(
+                    list.value.into_pointer_value(),
+                    &element,
+                    index_value,
+                    expression.span,
+                )?;
                 self.done_with(&list, owned)?;
-                Ok(Value {
-                    value: item,
-                    ty: (*element).clone(),
-                })
+                Ok(result)
             }
             ExpressionKind::PassUp(inner) => self.lower_pass_up(inner, span),
             ExpressionKind::Presence {
@@ -585,25 +584,60 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .build_load(self.llvm_type(element), pointer, "")?)
     }
 
-    pub(super) fn check_bounds(
+    /// `list[index]`: the item (retained) or an `IndexError` failure.
+    fn get_item(
         &mut self,
         list: PointerValue<'ctx>,
+        element: &CType,
         index: IntValue<'ctx>,
-    ) -> Result<()> {
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.index_error)
+            .expect("IndexError has concrete fields");
+        let ty = CType::fallible(element.clone(), CType::Class(instance));
         let length = self.list_length(list)?;
         // Unsigned comparison also catches negative indexes.
         let inside = self
             .builder
             .build_int_compare(IntPredicate::ULT, index, length, "")?;
-        let fine = self.append_block("index.fine");
-        let outside = self.append_block("index.outside");
-        self.builder
-            .build_conditional_branch(inside, fine, outside)?;
-        self.builder.position_at_end(outside);
-        self.call_runtime("murmur_index_out_of_bounds", &[index.into(), length.into()])?;
-        self.builder.build_unreachable()?;
-        self.builder.position_at_end(fine);
-        Ok(())
+        let good = self.append_block("index.inside");
+        let bad = self.append_block("index.outside");
+        self.builder.build_conditional_branch(inside, good, bad)?;
+        self.builder.position_at_end(good);
+        let item = self.load_element(list, element, index)?;
+        self.retain(item, element)?;
+        let good_value = self.success(item, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let error = self.build_object(
+            instance,
+            vec![
+                Value {
+                    value: index.into(),
+                    ty: CType::Int,
+                },
+                Value {
+                    value: length.into(),
+                    ty: CType::Int,
+                },
+            ],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("index.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
     }
 
     fn lower_list(&mut self, items: &[Expression], span: Span) -> Result<Value<'ctx>> {

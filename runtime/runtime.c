@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <unistd.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -183,11 +184,15 @@ _Noreturn void murmur_panic(String *message) {
     murmur_panic_text(message->bytes);
 }
 
-_Noreturn void murmur_index_out_of_bounds(int64_t index, int64_t length) {
+String *murmur_string_new(const char *bytes, int64_t length);
+
+// The text of an `IndexError`.
+String *murmur_index_error_text(int64_t index, int64_t length) {
     char message[128];
-    snprintf(message, sizeof message, "index %" PRId64 " is out of bounds for a list of length %" PRId64,
-             index, length);
-    murmur_panic_text(message);
+    int size = snprintf(message, sizeof message,
+                        "index %" PRId64 " is out of bounds for a list of length %" PRId64, index,
+                        length);
+    return murmur_string_new(message, size);
 }
 
 // A failure passed up at the top level of the script: print it and stop.
@@ -1353,8 +1358,11 @@ static void help_until_done(_Atomic int32_t *remaining) {
     }
 }
 
+static void prepare_thread_stack(void);
+
 static void *worker_main(void *argument) {
     thread_index = (int)(intptr_t)argument;
+    prepare_thread_stack();
     _Atomic int32_t never = 1;
     help_until_done(&never);
     return NULL;
@@ -1953,8 +1961,43 @@ static Iterator *batch_start(Generator *generator, bool filter) {
 // recursion should not depend on the size of the process's main stack.
 static void (*script_function)(void);
 
+// Running past the end of a thread's stack (deep recursion that is not a tail
+// call) is a panic like any other: the handler runs on a small stack of its
+// own, keeps what was already printed and stops the program. Nothing else in
+// compiled code reads or writes memory it does not own, so any fault here is
+// taken to be the stack running out.
+static void stack_overflow(int signal) {
+    (void)signal;
+    fflush(stdout);
+    static const char message[] = "panic: stack overflow\n";
+    ssize_t written = write(STDERR_FILENO, message, sizeof message - 1);
+    (void)written;
+    _exit(101);
+}
+
+static void prepare_thread_stack(void) {
+    stack_t alternate;
+    alternate.ss_size = 64 * 1024;
+    alternate.ss_sp = malloc(alternate.ss_size);
+    alternate.ss_flags = 0;
+    if (alternate.ss_sp != NULL) {
+        sigaltstack(&alternate, NULL);
+    }
+}
+
+static void catch_stack_overflow(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = stack_overflow;
+    action.sa_flags = SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+}
+
 static void *script_main(void *argument) {
     (void)argument;
+    prepare_thread_stack();
     script_function();
     return NULL;
 }
@@ -1963,6 +2006,8 @@ int32_t murmur_main(void (*script)(void)) {
     script_function = script;
     track_peak = getenv("MURMUR_STATS") != NULL;
     atexit(remove_temporaries);
+    prepare_thread_stack();
+    catch_stack_overflow();
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
