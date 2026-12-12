@@ -1,8 +1,8 @@
-error: function types are written as shapes
+error: function types are written without `fun`
  --> errors/function_type.max:1:22
   |
 1 | fun apply(transform: fun(Int) -> Int, value: Int) -> Int {
-  |                      ^^^ `fun` cannot start a type
-  = help: a value that can be called is any value with a `call` method, for example `{ fun call(self, value: Int) -> Int }`
+  |                      ^^^ remove `fun`
+  = help: write a function type without `fun`: `(Int) -> Int`
 
 1 error found in errors/function_type.max

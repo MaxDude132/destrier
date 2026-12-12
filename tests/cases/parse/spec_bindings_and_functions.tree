@@ -24,7 +24,7 @@ Function uses_named_arguments() -> Int
       Integer 1
     Argument b
       Integer 2
-Function takes_a_function(numbers: List<Int>, transform: { fun call(self, number: Int) -> Int }) -> List<Int>
+Function takes_a_function(numbers: List<Int>, transform: ((Int) -> Int)) -> List<Int>
   Call
     Field .map
       Name numbers

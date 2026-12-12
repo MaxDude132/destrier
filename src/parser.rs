@@ -488,27 +488,15 @@ impl Parser {
                 }
                 TypeKind::Named { name, arguments }
             }
-            TokenKind::LeftParenthesis => {
-                let open = self.advance().span;
-                if self.eat(&TokenKind::RightParenthesis) {
-                    TypeKind::Unit
-                } else {
-                    let inner = self.type_expression()?;
-                    self.expect_closing(&TokenKind::RightParenthesis, open, "`)`")?;
-                    return Ok(inner);
-                }
-            }
+            TokenKind::LeftParenthesis => return self.parenthesized_type(),
             TokenKind::LeftBrace => TypeKind::Shape(self.shape()?),
             TokenKind::Fun => {
                 return Err(Diagnostic::error(
-                    "function types are written as shapes",
+                    "function types are written without `fun`",
                     self.peek().span,
                 )
-                .with_label("`fun` cannot start a type")
-                .with_help(
-                    "a value that can be called is any value with a `call` method, for example \
-                     `{ fun call(self, value: Int) -> Int }`",
-                ));
+                .with_label("remove `fun`")
+                .with_help("write a function type without `fun`: `(Int) -> Int`"));
             }
             _ => return Err(self.expected("a type")),
         };
@@ -516,6 +504,59 @@ impl Parser {
             kind,
             span: self.span_from(start),
         })
+    }
+
+    /// `()`, `(T)` for grouping, or a function type `(A, name: B) -> R`.
+    fn parenthesized_type(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let open = self.expect(&TokenKind::LeftParenthesis, "`(`")?.span;
+        let mut parameters = Vec::new();
+        self.skip_newlines();
+        while !self.at(&TokenKind::RightParenthesis) {
+            let name = match (self.peek_kind(), self.nth_kind(1)) {
+                (TokenKind::Identifier(_), TokenKind::Colon) => {
+                    let name = self.identifier("a parameter name")?;
+                    self.advance(); // `:`
+                    Some(name)
+                }
+                _ => None,
+            };
+            let type_expression = self.type_expression()?;
+            parameters.push(FunctionTypeParameter {
+                name,
+                type_expression,
+            });
+            self.skip_newlines();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect_closing(&TokenKind::RightParenthesis, open, "`,` or `)`")?;
+        if self.eat(&TokenKind::Arrow) {
+            self.skip_newlines();
+            let return_type = self.type_expression()?;
+            return Ok(TypeExpression {
+                kind: TypeKind::Function {
+                    parameters,
+                    return_type: Box::new(return_type),
+                },
+                span: self.span_from(start),
+            });
+        }
+        let span = self.span_from(start);
+        match parameters.len() {
+            0 => Ok(TypeExpression {
+                kind: TypeKind::Unit,
+                span,
+            }),
+            1 if parameters[0].name.is_none() => {
+                Ok(parameters.pop().expect("one parameter").type_expression)
+            }
+            _ => Err(self
+                .expected("`->` and a return type")
+                .with_help("a list of types in parentheses is a function type: `(Int, Int) -> Int`; tuples are not in V1")),
+        }
     }
 
     /// `{ field: Type  fun method(self) -> Type }`, members separated by new lines or commas.

@@ -8,23 +8,21 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. Eac
 
 1. **List literals.** Lists are written `[1, 2, 3]`, with an optional trailing comma.
 
-2. **Function types.** There is no function type syntax such as `fun(Int) -> Int`. In line with duck typing, a parameter that takes a function is a shape with a `call` method, and any value with a matching `call` method fits, including a named function:
+2. **Function types.** Written without `fun`: `(Int) -> Int`, `(Int, String) -> Bool`, `() -> Unit`. Parameters may be named for readability: `(number: Int) -> Int`. A function type is shorthand for a shape whose only member is a `call` method, which is what a function is under the hood, so `(Int) -> Int` means `{ fun call(self, value: Int) -> Int }`. Any value with a matching `call` method fits, including a named function, and calling a value calls its `call` method:
 
    ```maxlang
-   type IntegerTransform = { fun call(self, number: Int) -> Int }
-
    fun square(number: Int) -> Int {
        number * number
    }
 
-   fun apply_twice(transform: IntegerTransform, value: Int) -> Int {
-       transform(transform(value))          // calling a value calls its `call` method
+   fun apply_twice(transform: (Int) -> Int, value: Int) -> Int {
+       transform(transform(value))
    }
 
    apply_twice(square, 3)                   // 81
    ```
 
-   The parser rejects `fun(...)` in a type position and suggests the shape.
+   The arrow takes everything after it as the return type: `(Int) -> Int?` returns an optional; write `((Int) -> Int)?` for an optional function. `fun(Int) -> Int` is an error suggesting the form without `fun`, and `(Int, Int)` without an arrow is an error because tuples are not in V1.
 
 3. **Operator precedence.** The familiar C order, except that `??` binds tighter than comparisons, so `age ?? 0 > 18` means `(age ?? 0) > 18`. From loosest to tightest:
 

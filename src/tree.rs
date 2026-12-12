@@ -332,6 +332,25 @@ pub fn type_text(type_expression: &TypeExpression) -> String {
         TypeKind::Fallible { success, error } => {
             format!("({} ! {})", type_text(success), type_text(error))
         }
+        TypeKind::Function {
+            parameters,
+            return_type,
+        } => {
+            let parameters: Vec<_> = parameters
+                .iter()
+                .map(|parameter| match &parameter.name {
+                    Some(name) => {
+                        format!("{}: {}", name.name, type_text(&parameter.type_expression))
+                    }
+                    None => type_text(&parameter.type_expression),
+                })
+                .collect();
+            format!(
+                "(({}) -> {})",
+                parameters.join(", "),
+                type_text(return_type)
+            )
+        }
     }
 }
 

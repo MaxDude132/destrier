@@ -100,6 +100,18 @@ pub enum TypeKind {
         success: Box<TypeExpression>,
         error: Box<TypeExpression>,
     },
+    /// `(Int, String) -> Bool`: shorthand for a shape whose only member is
+    /// `fun call(self, ...)`. Parameters may be named: `(number: Int) -> Int`.
+    Function {
+        parameters: Vec<FunctionTypeParameter>,
+        return_type: Box<TypeExpression>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionTypeParameter {
+    pub name: Option<Identifier>,
+    pub type_expression: TypeExpression,
 }
 
 #[derive(Clone, Debug, PartialEq)]
