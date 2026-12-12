@@ -261,6 +261,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(value)
     }
 
+    /// Follows exposed fields from an object until it reaches the object
+    /// that has `name` itself: `account.greeting()` acts on
+    /// `account.owner`. Returns the value unchanged when it has `name`
+    /// itself or is not a class instance.
+    pub(super) fn reach_member(
+        &mut self,
+        mut value: Value<'ctx>,
+        mut owned: bool,
+        name: &str,
+    ) -> Result<(Value<'ctx>, bool)> {
+        while let CType::Class(instance) = value.ty
+            && let Some(index) = self
+                .checked
+                .types
+                .exposed_via(self.class_of(instance), name)
+        {
+            let layout = self.instances[instance].llvm;
+            let ty = self.instances[instance].fields[index].clone();
+            let loaded =
+                self.load_field(layout, value.value.into_pointer_value(), index as u32 + 2)?;
+            self.retain(loaded, &ty)?;
+            self.done_with(&value, owned)?;
+            value = Value { value: loaded, ty };
+            owned = true;
+        }
+        Ok((value, owned))
+    }
+
+    /// Whether `name` reaches a value of this type through an exposed field.
+    pub(super) fn has_exposed(&self, ty: &CType, name: &str) -> bool {
+        matches!(ty, CType::Class(instance)
+            if self.checked.types.exposed_via(self.class_of(*instance), name).is_some())
+    }
+
     /// Releases an operand if the caller owned it.
     pub(super) fn done_with(&mut self, value: &Value<'ctx>, owned: bool) -> Result<()> {
         if owned {
@@ -795,6 +829,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .call_runtime_value("murmur_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
+            CType::Class(_) if self.has_exposed(&left.ty, "equals") => {
+                let (inner, inner_owned) = self.reach_member(left.clone(), left_owned, "equals")?;
+                return self.equal(&inner, right, inner_owned, right_owned, span);
+            }
             CType::Class(instance) => {
                 let class = self.class_of(*instance);
                 let Some(callable) = self.method(class, "equals") else {
@@ -1390,6 +1428,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// The test of an `if`: a `Bool`, or a value with `to_bool()`.
     fn condition(&mut self, expression: &Expression) -> Result<Option<IntValue<'ctx>>> {
         let value = self.lower(expression)?;
+        let (value, _) = self.reach_member(value, true, "to_bool")?;
         match &value.ty {
             CType::Bool => Ok(Some(value.value.into_int_value())),
             CType::Never => Ok(None),

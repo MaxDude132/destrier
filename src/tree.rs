@@ -43,7 +43,12 @@ impl Printer {
                 self.nested(|printer| {
                     for field in &class.fields {
                         printer.line(format!(
-                            "Field {}: {}",
+                            "{} {}: {}",
+                            if field.exposed {
+                                "Exposed field"
+                            } else {
+                                "Field"
+                            },
                             field.name.name,
                             type_text(&field.type_expression)
                         ));

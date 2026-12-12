@@ -1,0 +1,61 @@
+// Mistakes with exposed fields.
+type Named = { name: String }
+
+class Address {
+    city: String
+}
+
+class Office {
+    city: String
+}
+
+class User {
+    name: String
+}
+
+// An exposed field must always hold a class or shape value.
+class Draft {
+    expose author: User?
+    expose count: Int
+}
+
+// Two exposed fields offering `city`, which the class does not define.
+class Branch {
+    expose address: Address
+    expose office: Office
+}
+
+// Defining the member itself settles it.
+class Settled {
+    expose address: Address
+    expose office: Office
+    city: String
+}
+
+// Exposing in a loop.
+class Left {
+    expose right: Right
+}
+
+class Right {
+    expose left: Left
+}
+
+// Through a shape, `with` and patterns cannot reach the field.
+class Card {
+    expose holder: Named
+}
+
+class Account {
+    expose owner: User
+    balance: Int
+}
+
+fun use(card: Card, account: Account) -> String {
+    renamed = card.with(name = "Bo")
+    label = match card {
+        Card { name, .. } => name
+    }
+    twice = account.with(owner = User(name = "A"), name = "B")
+    "{renamed.name} {label} {twice.name}"
+}

@@ -245,6 +245,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `T get(ptr object)`: the field's value, owned, as the shape's type.
+    /// A field reached through exposed fields is loaded through them.
     fn field_getter(
         &mut self,
         instance: usize,
@@ -252,12 +253,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         ty: &CType,
         span: Span,
     ) -> Result<FunctionValue<'ctx>> {
-        let Some(index) = self.field_index(instance, field) else {
+        let owner = self.exposed_owner(instance, field);
+        if owner.is_none_or(|owner| self.field_index(owner, field).is_none()) {
             return Err(CodegenError::new(
                 format!("internal error: no field `{field}` for a shape value"),
                 span,
             ));
-        };
+        }
         let function_type = self
             .llvm_type(ty)
             .fn_type(&[self.pointer_type().into()], false);
@@ -265,16 +267,32 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self
             .module
             .add_function(&name, function_type, Some(Linkage::Private));
-        let layout = self.instances[instance].llvm;
-        let field_type = self.instances[instance].fields[index].clone();
         let target = ty.clone();
         self.with_function(function, Returns::Known(target.clone()), |this| {
-            let object = function
-                .get_nth_param(0)
-                .expect("object")
-                .into_pointer_value();
-            let value = this.load_field(layout, object, index as u32 + 2)?;
+            let object = function.get_nth_param(0).expect("object");
+            let (inner, owned) = this.reach_member(
+                Value {
+                    value: object,
+                    ty: CType::Class(instance),
+                },
+                false,
+                field,
+            )?;
+            let CType::Class(inner_instance) = inner.ty else {
+                return Err(CodegenError::new(
+                    format!("internal error: no field `{field}` for a shape value"),
+                    span,
+                ));
+            };
+            let index = this
+                .field_index(inner_instance, field)
+                .expect("checked above");
+            let layout = this.instances[inner_instance].llvm;
+            let field_type = this.instances[inner_instance].fields[index].clone();
+            let value =
+                this.load_field(layout, inner.value.into_pointer_value(), index as u32 + 2)?;
             this.retain(value, &field_type)?;
+            this.done_with(&inner, owned)?;
             let converted = this.convert(
                 Value {
                     value,
@@ -289,6 +307,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(function)
     }
 
+    /// The instance that has `name` itself, following exposed fields from
+    /// `instance`. `None` when an exposed field on the way is not a single
+    /// class.
+    fn exposed_owner(&self, mut instance: usize, name: &str) -> Option<usize> {
+        while let Some(index) = self
+            .checked
+            .types
+            .exposed_via(self.class_of(instance), name)
+        {
+            match self.instances[instance].fields[index] {
+                CType::Class(next) => instance = next,
+                _ => return None,
+            }
+        }
+        Some(instance)
+    }
+
     /// `R call(ptr object, parameters...)`: calls the class's method. Takes
     /// the object and the arguments owned, as methods do.
     fn method_thunk(
@@ -299,15 +334,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         return_type: &CType,
         span: Span,
     ) -> Result<FunctionValue<'ctx>> {
-        let class = self.class_of(instance);
-        let Some(callable) = self.method(class, method) else {
-            return Err(CodegenError::new(
+        let unsupported = |this: &Self| {
+            CodegenError::new(
                 format!(
                     "code generation does not support the built-in method `{method}` of `{}` through a shape yet",
-                    self.checked.types.classes[class].name
+                    this.checked.types.classes[this.class_of(instance)].name
                 ),
                 span,
-            ));
+            )
+        };
+        let Some(owner) = self.exposed_owner(instance, method) else {
+            return Err(unsupported(self));
+        };
+        let Some(callable) = self.method(self.class_of(owner), method) else {
+            return Err(unsupported(self));
         };
         let mut llvm_parameters: Vec<BasicMetadataTypeEnum<'ctx>> =
             vec![self.pointer_type().into()];
@@ -320,15 +360,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self
             .module
             .add_function(&name, function_type, Some(Linkage::Private));
-        let mut key = vec![CType::Class(instance)];
+        let mut key = vec![CType::Class(owner)];
         key.extend(parameters.iter().cloned());
         let target = return_type.clone();
         self.with_function(function, Returns::Known(target.clone()), |this| {
             let copy = this.function_instance(callable, key, span)?;
-            let arguments: Vec<BasicMetadataValueEnum<'ctx>> = function
-                .get_param_iter()
-                .map(|parameter| parameter.into())
-                .collect();
+            let object = function.get_nth_param(0).expect("object");
+            let (inner, _) = this.reach_member(
+                Value {
+                    value: object,
+                    ty: CType::Class(instance),
+                },
+                true,
+                method,
+            )?;
+            let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = vec![inner.value.into()];
+            arguments.extend(
+                function
+                    .get_param_iter()
+                    .skip(1)
+                    .map(|parameter| -> BasicMetadataValueEnum<'ctx> { parameter.into() }),
+            );
             let call = this.builder.build_call(copy.function, &arguments, "")?;
             call.set_call_convention(FAST_CALL);
             let result = call.try_as_basic_value().basic().expect("a value");

@@ -1,0 +1,25 @@
+type Named = { name: String }
+type Located = { city: String }
+class Address
+  city: String
+  fun label(self) -> String
+class User
+  name: String
+  address: Address
+  fun greeting(self) -> String
+class Account
+  owner: User
+  balance: Int
+  fun summary(self) -> String
+fun describe(thing: Named) -> String
+fun where_is(thing: Located) -> String
+script
+  account: Account
+  name: String
+  city: String
+  greeting: String
+  bound: () -> String
+  described: String
+  located: String
+  moved: Account
+  found: String

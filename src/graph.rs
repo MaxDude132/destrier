@@ -1312,7 +1312,9 @@ impl<'a> Analyzer<'a> {
             PatternKind::Failure(inner) => self.declare_pattern(inner, &Abstract::any()),
             PatternKind::Destructure { fields, .. } => {
                 for field in fields {
-                    let value = matched.field(&field.name.name);
+                    let value = self
+                        .reach(matched.clone(), &field.name.name)
+                        .field(&field.name.name);
                     match &field.pattern {
                         Some(pattern) => self.declare_pattern(pattern, &value),
                         None => {
@@ -1393,7 +1395,8 @@ impl<'a> Analyzer<'a> {
             );
             Abstract::deferred(effects)
         } else {
-            self.with_type(object_value.value.field(&field.name), expression)
+            let reached = self.reach(object_value.value.clone(), &field.name);
+            self.with_type(reached.field(&field.name), expression)
         };
         Value {
             effects: object_value.effects,
@@ -1572,8 +1575,24 @@ impl<'a> Analyzer<'a> {
                     copy.origin = None;
                     for (argument, argument_value) in arguments.iter().zip(&argument_values) {
                         if let Some(name) = &argument.name {
-                            copy.fields
-                                .insert(name.name.clone(), argument_value.clone());
+                            match receiver.class.and_then(|class| {
+                                self.checked
+                                    .types
+                                    .exposed_via(class, &name.name)
+                                    .map(|index| {
+                                        self.checked.types.classes[class].fields[index].0.clone()
+                                    })
+                            }) {
+                                // Changed through an exposed field: what that
+                                // field now holds is not followed.
+                                Some(exposed) => {
+                                    copy.fields.remove(&exposed);
+                                }
+                                None => {
+                                    copy.fields
+                                        .insert(name.name.clone(), argument_value.clone());
+                                }
+                            }
                         }
                     }
                     if receiver.class.is_none() {
@@ -1692,6 +1711,17 @@ impl<'a> Analyzer<'a> {
         result: Option<&Expression>,
     ) -> (Targets, Abstract) {
         let unknown_result = || result.map_or_else(Abstract::any, |result| self.unknown(result));
+        let reached = self.reach(receiver.clone(), method);
+        let (receiver, receiver_type, call_site) = if reached.class != receiver.class {
+            let mut call_site = call_site;
+            if let Some(Some(slot)) = call_site.slots.first_mut() {
+                slot.value = reached.clone();
+                slot.expression = None;
+            }
+            (&reached, None, call_site)
+        } else {
+            (receiver, receiver_type, call_site)
+        };
         if let Some(class) = receiver.class {
             if self.method(class, method).is_none() {
                 // A built-in class such as `FileError`.
@@ -1734,15 +1764,64 @@ impl<'a> Analyzer<'a> {
         (effects, returned.unwrap_or_else(unknown_result))
     }
 
-    /// Program classes with an instance method `method` that fit the type.
+    /// Program classes with an instance method `method` that fit the type,
+    /// or that a fitting class reaches through its exposed fields.
     fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
-        (0..self.classes.len())
-            .filter(|&class| {
-                self.method(class, method).is_some_and(has_self)
-                    && receiver_type
-                        .is_none_or(|ty| self.checked.types.fits(&Type::Class(class), ty))
-            })
-            .collect()
+        let mut found = Vec::new();
+        for class in 0..self.classes.len() {
+            if receiver_type.is_some_and(|ty| !self.checked.types.fits(&Type::Class(class), ty)) {
+                continue;
+            }
+            if self.method(class, method).is_some_and(has_self) {
+                if !found.contains(&class) {
+                    found.push(class);
+                }
+                continue;
+            }
+            for provider in self.providers(class, method) {
+                if !found.contains(&provider) {
+                    found.push(provider);
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// The classes whose own method `method` a value of `class` runs through
+    /// its exposed fields.
+    fn providers(&self, class: ClassId, method: &str) -> Vec<ClassId> {
+        let Some(index) = self.checked.types.exposed_via(class, method) else {
+            return Vec::new();
+        };
+        match &self.checked.types.classes[class].fields[index].1 {
+            Type::Class(next) if self.method(*next, method).is_some() => vec![*next],
+            Type::Class(next) => self.providers(*next, method),
+            shape => self.fitting_classes(method, Some(shape)),
+        }
+    }
+
+    /// Follows exposed fields from a value of a known class to the object
+    /// that has `name` itself, as `account.greeting()` acts on
+    /// `account.owner`.
+    fn reach(&self, mut value: Abstract, name: &str) -> Abstract {
+        let mut hops = 0;
+        while let Some(class) = value.class
+            && class < self.checked.types.classes.len()
+            && let Some(index) = self.checked.types.exposed_via(class, name)
+            && hops < DEPTH
+        {
+            let field = self.checked.types.classes[class].fields[index].0.clone();
+            let mut inner = value.field(&field);
+            if inner.class.is_none()
+                && let Type::Class(next) = self.checked.types.classes[class].fields[index].1
+            {
+                inner.class = Some(next);
+            }
+            value = inner;
+            hops += 1;
+        }
+        value
     }
 
     /// What calling or consuming a value does. `call_site` holds the value
@@ -1828,7 +1907,7 @@ impl<'a> Analyzer<'a> {
             value = if step == ELEMENT {
                 value.element()
             } else {
-                value.field(step)
+                self.reach(value, step).field(step)
             };
         }
         match &access.method {
@@ -1865,7 +1944,7 @@ impl<'a> Analyzer<'a> {
                 found = if step == ELEMENT {
                     found.element()
                 } else {
-                    found.field(step)
+                    self.reach(found, step).field(step)
                 };
             }
             return found;

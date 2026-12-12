@@ -1,0 +1,6 @@
+// `expose` before a field; `expose` alone is still an ordinary name.
+class Account {
+    expose owner: User
+    balance: Int
+    expose: Bool
+}
