@@ -1,0 +1,10 @@
+class User {
+    name: String
+}
+
+fun find_user(id: Int) -> User? {
+    if id == 1 { User(name = "Max") }
+}
+
+user = find_user(1)
+print(user.name)

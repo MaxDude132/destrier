@@ -2,12 +2,16 @@
 //! compares the result with the expectation files next to it:
 //!
 //! - `name.tree`: the file must parse, and `maxlang parse` must print this tree.
+//! - `name.types`: the file must type check, and `maxlang check` must print
+//!   this summary of declarations and inferred binding types.
 //! - `name.errors`: the file must fail, and the errors printed must match.
+//!   Cases under `check/` are run with `maxlang check`, others with
+//!   `maxlang parse`.
 //! - `name.output`: `maxlang run` must print exactly this. Use it for programs
 //!   once code generation exists; until then such cases fail.
 //!
-//! A case needs at least one expectation file. To create or update `.tree` and
-//! `.errors` files from the current compiler output, run
+//! A case needs at least one expectation file. To create or update `.tree`,
+//! `.types` and `.errors` files from the current compiler output, run
 //!
 //! ```text
 //! MAXLANG_BLESS=1 cargo test --test cases
@@ -107,45 +111,52 @@ fn maxlang(root: &Path, command: &str, case: &str) -> Outcome {
 
 fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     let name = relative(root, case);
-    let tree_path = case.with_extension("tree");
+    let (command, success_extension, what) = if name.starts_with("check/") {
+        ("check", "types", "type summary")
+    } else {
+        ("parse", "tree", "syntax tree")
+    };
+    let success_path = case.with_extension(success_extension);
     let errors_path = case.with_extension("errors");
     let output_path = case.with_extension("output");
 
-    let parsed = maxlang(root, "parse", &name);
+    let result = maxlang(root, command, &name);
     if bless {
-        if parsed.success {
-            write(&tree_path, &parsed.stdout);
+        if result.success {
+            write(&success_path, &result.stdout);
             remove(&errors_path);
         } else {
-            write(&errors_path, &parsed.stderr);
-            remove(&tree_path);
+            write(&errors_path, &result.stderr);
+            remove(&success_path);
         }
     }
 
-    let expected_tree = read(&tree_path);
+    let expected_success = read(&success_path);
     let expected_errors = read(&errors_path);
     let expected_output = read(&output_path);
-    if expected_tree.is_none() && expected_errors.is_none() && expected_output.is_none() {
+    if expected_success.is_none() && expected_errors.is_none() && expected_output.is_none() {
         return Err(format!(
-            "no expectation file: add {name} with a .tree, .errors or .output file, \
+            "no expectation file: add {name} with a .{success_extension}, .errors or .output file, \
              or run with MAXLANG_BLESS=1 to record the current output"
         ));
     }
 
-    if let Some(expected) = expected_tree {
-        if !parsed.success {
+    if let Some(expected) = expected_success {
+        if !result.success {
             return Err(format!(
-                "expected the file to parse, but it failed:\n{}",
-                parsed.stderr
+                "expected `maxlang {command}` to succeed, but it failed:\n{}",
+                result.stderr
             ));
         }
-        compare("syntax tree", &expected, &parsed.stdout)?;
+        compare(what, &expected, &result.stdout)?;
     }
     if let Some(expected) = expected_errors {
-        if parsed.success {
-            return Err("expected errors, but the file parsed without any".to_string());
+        if result.success {
+            return Err(format!(
+                "expected errors, but `maxlang {command}` found none"
+            ));
         }
-        compare("errors", &expected, &parsed.stderr)?;
+        compare("errors", &expected, &result.stderr)?;
     }
     if let Some(expected) = expected_output {
         let ran = maxlang(root, "run", &name);

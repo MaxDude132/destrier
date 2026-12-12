@@ -1,0 +1,20 @@
+type Speaker = {
+    fun speak(self) -> String
+}
+
+class Robot {
+    fun speak(self) -> Int {
+        42
+    }
+}
+
+class Mime {
+    name: String
+}
+
+fun listen(speaker: Speaker) -> String {
+    speaker.speak() + speaker.volume
+}
+
+listen(Robot())
+listen(Mime(name = "Marcel"))

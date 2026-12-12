@@ -1,12 +1,15 @@
 //! The MaxLang compiler.
 //!
-//! The front end is in place: [`lexer`] turns text into tokens and [`parser`]
-//! turns tokens into the syntax tree defined in [`syntax`]. Type checking,
-//! code generation and the parallel runtime come next (see the README).
+//! [`lexer`] turns text into tokens, [`parser`] turns tokens into the syntax
+//! tree defined in [`syntax`], and [`checker`] checks its types, using the
+//! type representation in [`types`]. Code generation and the parallel
+//! runtime come next (see the README).
 
+pub mod checker;
 pub mod diagnostic;
 pub mod lexer;
 pub mod parser;
 pub mod source;
 pub mod syntax;
 pub mod tree;
+pub mod types;

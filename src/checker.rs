@@ -1,0 +1,2910 @@
+//! The type checker.
+//!
+//! Checks a parsed program against the V1 spec's static rules:
+//!
+//! - structural (duck) typing: a value fits a type when it has the type's
+//!   fields and methods, whatever class made it;
+//! - named `type` declarations, `&` intersections, and class names as shapes;
+//! - absence (`T?`) and failure (`T ! E`), with narrowing through `value? { }`,
+//!   `value ? a : b`, `match` and `is`;
+//! - failures that are never used, checked or passed up are errors;
+//! - `match` must cover every case;
+//! - bindings are immutable and a name still in scope cannot be bound again.
+//!
+//! Every function is checked on its own: parameter and return types are
+//! written down, and the types of local bindings are inferred. The top-level
+//! statements of the script are the program, checked like the body of a
+//! function returning `Unit ! E` where `E` is anything printable.
+
+use crate::diagnostic::Diagnostic;
+use crate::source::Span;
+use crate::syntax::*;
+use crate::types::*;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
+
+/// What the checker learned about a program: the resolved declarations and
+/// the inferred type of every binding, printed by `maxlang check`.
+pub struct Checked {
+    pub summary: String,
+}
+
+pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
+    let mut checker = Checker::default();
+    checker.declare(program);
+    checker.resolve_declarations(program);
+    checker.check_bodies(program);
+    checker
+        .diagnostics
+        .sort_by_key(|diagnostic| diagnostic.span.start);
+    let summary = checker.summary(program);
+    (Checked { summary }, checker.diagnostics)
+}
+
+/// Binding names and their inferred types, in order.
+type Bindings = Vec<(String, Type)>;
+
+/// What a top-level name refers to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Declaration {
+    Type(usize),
+    Class(ClassId),
+    Function(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Resolution {
+    Unresolved,
+    Resolving,
+    Done(Type),
+}
+
+/// The built-in functions of V1.
+const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
+const BUILT_IN_TYPES: [&str; 6] = ["Int", "Float", "Bool", "String", "Unit", "List"];
+
+struct Local {
+    name: String,
+    ty: Type,
+    span: Span,
+    used: bool,
+    /// For a narrowed copy (`user` inside `user? { }`), the binding it narrows.
+    origin: Option<usize>,
+}
+
+/// The function whose body is being checked.
+struct Context {
+    /// The declared return type. The script returns `Unit ! Printable`.
+    return_type: Type,
+    is_script: bool,
+    /// The class whose method is being checked, for `self`.
+    self_class: Option<ClassId>,
+    /// The bindings made with `=`, in order, for the summary.
+    bindings: Vec<(String, Type)>,
+}
+
+/// Which cases of a matched value a pattern, or a set of arms, covers.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cover {
+    none: bool,
+    failure: bool,
+    success: bool,
+    bool_true: bool,
+    bool_false: bool,
+}
+
+impl Cover {
+    fn everything() -> Cover {
+        Cover {
+            none: true,
+            failure: true,
+            success: true,
+            bool_true: true,
+            bool_false: true,
+        }
+    }
+
+    fn add(&mut self, other: Cover) {
+        self.none |= other.none;
+        self.failure |= other.failure;
+        self.success |= other.success;
+        self.bool_true |= other.bool_true;
+        self.bool_false |= other.bool_false;
+        if self.bool_true && self.bool_false {
+            self.success = true;
+        }
+    }
+}
+
+/// A matched type taken apart: `User? ! Error` is a `User`, possibly absent,
+/// possibly a failure carrying an `Error`.
+struct Parts {
+    success: Type,
+    optional: bool,
+    error: Option<Type>,
+}
+
+fn parts(ty: &Type) -> Parts {
+    match ty {
+        Type::Fallible(success, error) => {
+            let inner = parts(success);
+            Parts {
+                success: inner.success,
+                optional: inner.optional,
+                error: Some((**error).clone()),
+            }
+        }
+        Type::Optional(inner) => Parts {
+            success: (**inner).clone(),
+            optional: true,
+            error: None,
+        },
+        Type::None => Parts {
+            success: Type::Never,
+            optional: true,
+            error: None,
+        },
+        _ => Parts {
+            success: ty.clone(),
+            optional: false,
+            error: None,
+        },
+    }
+}
+
+/// Rebuilds a type from the cases of it that are still possible.
+fn rebuild(success: &Type, optional: bool, error: Option<&Type>) -> Type {
+    let mut ty = success.clone();
+    if optional {
+        ty = Type::optional(ty);
+    }
+    if let Some(error) = error {
+        ty = Type::Fallible(Box::new(ty), Box::new(error.clone()));
+    }
+    ty
+}
+
+#[derive(Default)]
+struct Checker {
+    types: Types,
+    diagnostics: Vec<Diagnostic>,
+    declarations: HashMap<String, Declaration>,
+    /// Indexed like the program's type declarations.
+    type_declarations: Vec<(String, Span)>,
+    type_resolutions: Vec<Resolution>,
+    /// Signatures of top-level functions, indexed like `functions`.
+    functions: Vec<Rc<Signature>>,
+    /// Class name spans, for messages.
+    class_spans: Vec<Span>,
+    locals: Vec<Local>,
+    scopes: Vec<Vec<usize>>,
+    context: Option<Context>,
+    /// Bindings of each function, in program order, for the summary.
+    function_bindings: HashMap<(Option<ClassId>, String), Bindings>,
+    script_bindings: Vec<(String, Type)>,
+}
+
+impl Checker {
+    fn error(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+    }
+
+    fn display(&self, ty: &Type) -> String {
+        self.types.display(ty)
+    }
+
+    // ----- Declarations ----------------------------------------------------
+
+    /// Records every top-level name, so that declarations can refer to each
+    /// other in any order.
+    fn declare(&mut self, program: &Program) {
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        for item in &program.items {
+            let (name, declaration) = match item {
+                Item::TypeDeclaration(declaration) => {
+                    self.type_declarations
+                        .push((declaration.name.name.clone(), declaration.name.span));
+                    self.type_resolutions.push(Resolution::Unresolved);
+                    (
+                        &declaration.name,
+                        Declaration::Type(self.type_declarations.len() - 1),
+                    )
+                }
+                Item::Class(class) => {
+                    self.types.classes.push(ClassInfo {
+                        name: class.name.name.clone(),
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                        static_methods: Vec::new(),
+                    });
+                    self.class_spans.push(class.name.span);
+                    (
+                        &class.name,
+                        Declaration::Class(self.types.classes.len() - 1),
+                    )
+                }
+                Item::Function(function) => {
+                    self.functions.push(Rc::new(Signature {
+                        name: function.name.name.clone(),
+                        parameters: Vec::new(),
+                        return_type: Type::Error,
+                    }));
+                    (
+                        &function.name,
+                        Declaration::Function(self.functions.len() - 1),
+                    )
+                }
+                Item::Statement(_) => continue,
+            };
+            if BUILT_IN_TYPES.contains(&name.name.as_str())
+                || BUILT_IN_FUNCTIONS.contains(&name.name.as_str())
+            {
+                self.error(
+                    Diagnostic::error(format!("`{}` is built in", name.name), name.span)
+                        .with_label("already defined by the language")
+                        .with_help("choose another name"),
+                );
+                continue;
+            }
+            if let Some(previous) = seen.get(&name.name) {
+                let previous = *previous;
+                self.error(
+                    Diagnostic::error(format!("`{}` is declared twice", name.name), name.span)
+                        .with_label("second declaration")
+                        .with_related(previous, "first declared here")
+                        .with_help("every function, class and type needs its own name"),
+                );
+                continue;
+            }
+            seen.insert(name.name.clone(), name.span);
+            self.declarations.insert(name.name.clone(), declaration);
+        }
+    }
+
+    fn resolve_declarations(&mut self, program: &Program) {
+        let declarations: Vec<&TypeDeclaration> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::TypeDeclaration(declaration) => Some(declaration),
+                _ => None,
+            })
+            .collect();
+        for index in 0..declarations.len() {
+            self.resolve_type_declaration(index, &declarations);
+        }
+
+        let mut class_index = 0;
+        let mut function_index = 0;
+        for item in &program.items {
+            match item {
+                Item::Class(class) => {
+                    self.resolve_class(class_index, class, &declarations);
+                    class_index += 1;
+                }
+                Item::Function(function) => {
+                    let (signature, _) = self.signature(function, &declarations, None);
+                    self.functions[function_index] = Rc::new(signature);
+                    function_index += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_type_declaration(
+        &mut self,
+        index: usize,
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        match &self.type_resolutions[index] {
+            Resolution::Done(ty) => return ty.clone(),
+            Resolution::Resolving => {
+                let (name, span) = self.type_declarations[index].clone();
+                self.error(
+                    Diagnostic::error(format!("type `{name}` refers to itself"), span)
+                        .with_label("recursive type")
+                        .with_help(
+                            "a `type` declaration cannot contain itself; use a class for recursive data, \
+                             as in `class Node { next: Node? }`",
+                        ),
+                );
+                self.type_resolutions[index] = Resolution::Done(Type::Error);
+                return Type::Error;
+            }
+            Resolution::Unresolved => {}
+        }
+        self.type_resolutions[index] = Resolution::Resolving;
+        let declaration = declarations[index];
+        let mut ty = self.resolve_type(&declaration.value, declarations);
+        if let Type::Shape(shape) = &ty {
+            let mut named = (**shape).clone();
+            named.name = Some(declaration.name.name.clone());
+            ty = Type::Shape(Rc::new(named));
+        }
+        if self.type_resolutions[index] == Resolution::Resolving {
+            self.type_resolutions[index] = Resolution::Done(ty.clone());
+        }
+        match &self.type_resolutions[index] {
+            Resolution::Done(ty) => ty.clone(),
+            _ => Type::Error,
+        }
+    }
+
+    fn resolve_class(&mut self, id: ClassId, class: &Class, declarations: &[&TypeDeclaration]) {
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        let mut names: HashMap<String, Span> = HashMap::new();
+        for field in &class.fields {
+            let ty = self.resolve_type(&field.type_expression, declarations);
+            if let Some(previous) = names.insert(field.name.name.clone(), field.name.span) {
+                self.duplicate_member(&field.name, previous, &class.name.name);
+                continue;
+            }
+            fields.push((field.name.name.clone(), ty));
+        }
+        let mut methods = Vec::new();
+        let mut static_methods = Vec::new();
+        for method in &class.methods {
+            let (signature, has_self) = self.signature(method, declarations, Some(id));
+            if let Some(previous) = names.insert(method.name.name.clone(), method.name.span) {
+                self.duplicate_member(&method.name, previous, &class.name.name);
+                continue;
+            }
+            if method.name.name == "with" {
+                self.error(
+                    Diagnostic::error("`with` is built into every class", method.name.span)
+                        .with_label("reserved method name")
+                        .with_help("`value.with(field = new_value)` makes an updated copy; choose another name"),
+                );
+                continue;
+            }
+            if has_self {
+                methods.push(signature);
+            } else {
+                static_methods.push(signature);
+            }
+        }
+        let info = &mut self.types.classes[id];
+        info.fields = fields;
+        info.methods = methods;
+        info.static_methods = static_methods;
+    }
+
+    fn duplicate_member(&mut self, name: &Identifier, previous: Span, class: &str) {
+        self.error(
+            Diagnostic::error(
+                format!("`{class}` has two members named `{}`", name.name),
+                name.span,
+            )
+            .with_label("second member")
+            .with_related(previous, "first one here"),
+        );
+    }
+
+    /// Resolves a function's signature. Returns whether it takes `self`.
+    fn signature(
+        &mut self,
+        function: &Function,
+        declarations: &[&TypeDeclaration],
+        class: Option<ClassId>,
+    ) -> (Signature, bool) {
+        let (parameters, has_self) =
+            self.parameters(&function.parameters, declarations, class.is_some());
+        let return_type = match &function.return_type {
+            Some(ty) => self.resolve_type(ty, declarations),
+            None => Type::Unit,
+        };
+        (
+            Signature {
+                name: function.name.name.clone(),
+                parameters,
+                return_type,
+            },
+            has_self,
+        )
+    }
+
+    fn parameters(
+        &mut self,
+        parameters: &[Parameter],
+        declarations: &[&TypeDeclaration],
+        in_class: bool,
+    ) -> (Vec<(String, Type)>, bool) {
+        let mut resolved: Vec<(String, Type)> = Vec::new();
+        let mut has_self = false;
+        let mut names: HashMap<String, Span> = HashMap::new();
+        for (index, parameter) in parameters.iter().enumerate() {
+            match parameter {
+                Parameter::SelfParameter(span) => {
+                    if !in_class {
+                        self.error(
+                            Diagnostic::error("`self` outside a class", *span)
+                                .with_label("not in a method")
+                                .with_help("only methods inside a class or a shape take `self`"),
+                        );
+                    } else if index != 0 {
+                        self.error(
+                            Diagnostic::error("`self` must be the first parameter", *span)
+                                .with_label("move this first"),
+                        );
+                    } else {
+                        has_self = true;
+                    }
+                }
+                Parameter::Named {
+                    name,
+                    type_expression,
+                } => {
+                    let ty = self.resolve_type(type_expression, declarations);
+                    if let Some(previous) = names.insert(name.name.clone(), name.span) {
+                        self.error(
+                            Diagnostic::error(
+                                format!("two parameters are named `{}`", name.name),
+                                name.span,
+                            )
+                            .with_label("second parameter")
+                            .with_related(previous, "first one here"),
+                        );
+                        continue;
+                    }
+                    resolved.push((name.name.clone(), ty));
+                }
+            }
+        }
+        (resolved, has_self)
+    }
+
+    // ----- Type expressions ------------------------------------------------
+
+    fn resolve_type(&mut self, ty: &TypeExpression, declarations: &[&TypeDeclaration]) -> Type {
+        match &ty.kind {
+            TypeKind::Unit => Type::Unit,
+            TypeKind::Named { name, arguments } => {
+                self.resolve_named_type(name, arguments, ty.span, declarations)
+            }
+            TypeKind::Shape(members) => {
+                let mut shape = Shape::default();
+                let mut names: HashMap<String, Span> = HashMap::new();
+                for member in members {
+                    match member {
+                        ShapeMember::Field(field) => {
+                            let field_type =
+                                self.resolve_type(&field.type_expression, declarations);
+                            if let Some(previous) =
+                                names.insert(field.name.name.clone(), field.name.span)
+                            {
+                                self.duplicate_member(&field.name, previous, "this shape");
+                                continue;
+                            }
+                            shape.fields.push((field.name.name.clone(), field_type));
+                        }
+                        ShapeMember::Method(method) => {
+                            let (parameters, has_self) =
+                                self.parameters(&method.parameters, declarations, true);
+                            if !has_self {
+                                self.error(
+                                    Diagnostic::error(
+                                        format!("method `{}` in a shape needs `self`", method.name.name),
+                                        method.name.span,
+                                    )
+                                    .with_label("no `self` parameter")
+                                    .with_help(format!(
+                                        "a shape describes values, so its methods are called on a value: write `fun {}(self, ...)`",
+                                        method.name.name
+                                    )),
+                                );
+                            }
+                            let return_type = match &method.return_type {
+                                Some(ty) => self.resolve_type(ty, declarations),
+                                None => Type::Unit,
+                            };
+                            if let Some(previous) =
+                                names.insert(method.name.name.clone(), method.name.span)
+                            {
+                                self.duplicate_member(&method.name, previous, "this shape");
+                                continue;
+                            }
+                            shape.methods.push(Signature {
+                                name: method.name.name.clone(),
+                                parameters,
+                                return_type,
+                            });
+                        }
+                    }
+                }
+                Type::Shape(Rc::new(shape))
+            }
+            TypeKind::Function {
+                parameters,
+                return_type,
+            } => {
+                let parameters = parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, parameter)| {
+                        let name = match &parameter.name {
+                            Some(name) => name.name.clone(),
+                            None if parameters.len() == 1 => "value".to_string(),
+                            None => format!("value{}", index + 1),
+                        };
+                        (
+                            name,
+                            self.resolve_type(&parameter.type_expression, declarations),
+                        )
+                    })
+                    .collect();
+                let return_type = self.resolve_type(return_type, declarations);
+                Type::Shape(Rc::new(Shape {
+                    name: None,
+                    fields: Vec::new(),
+                    methods: vec![Signature {
+                        name: "call".to_string(),
+                        parameters,
+                        return_type,
+                    }],
+                }))
+            }
+            TypeKind::Intersection(left, right) => {
+                let left_type = self.resolve_type(left, declarations);
+                let right_type = self.resolve_type(right, declarations);
+                self.intersect(&left_type, left.span, &right_type, right.span)
+            }
+            TypeKind::Optional(inner) => {
+                let inner_type = self.resolve_type(inner, declarations);
+                match inner_type {
+                    Type::Optional(_) => {
+                        self.error(
+                            Diagnostic::error("an optional cannot be optional again", ty.span)
+                                .with_label(format!(
+                                    "`{}` is already optional",
+                                    self.display(&inner_type)
+                                ))
+                                .with_help("when \"absent\" needs a reason, use a failure instead: `T ! E`"),
+                        );
+                        inner_type
+                    }
+                    Type::Fallible(..) => {
+                        self.error(
+                            Diagnostic::error("a failure type cannot be made optional", ty.span)
+                                .with_label("`?` around `T ! E`")
+                                .with_help("write `T? ! E`: the `!` comes last"),
+                        );
+                        Type::Error
+                    }
+                    Type::Unit => {
+                        self.error(
+                            Diagnostic::error("`Unit` cannot be optional", ty.span)
+                                .with_label("`Unit?`")
+                                .with_help("use `Bool` to say whether something happened"),
+                        );
+                        Type::Error
+                    }
+                    other => Type::optional(other),
+                }
+            }
+            TypeKind::Fallible { success, error } => {
+                let success_type = self.resolve_type(success, declarations);
+                let error_type = self.resolve_type(error, declarations);
+                for (part, span) in [(&success_type, success.span), (&error_type, error.span)] {
+                    if matches!(part, Type::Fallible(..)) {
+                        self.error(
+                            Diagnostic::error("a type can have only one `!`", span)
+                                .with_label(format!("`{}` already has one", self.display(part))),
+                        );
+                        return Type::Error;
+                    }
+                }
+                if matches!(error_type, Type::Optional(_)) {
+                    self.error(
+                        Diagnostic::error("the error of a failure cannot be optional", error.span)
+                            .with_label("optional error type"),
+                    );
+                    return Type::Error;
+                }
+                Type::Fallible(Box::new(success_type), Box::new(error_type))
+            }
+        }
+    }
+
+    fn resolve_named_type(
+        &mut self,
+        name: &Identifier,
+        arguments: &[TypeExpression],
+        span: Span,
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        let expected_arguments = if name.name == "List" { 1 } else { 0 };
+        if arguments.len() != expected_arguments {
+            let message = if name.name == "List" {
+                Diagnostic::error("`List` needs one type argument", span)
+                    .with_label("missing element type")
+                    .with_help("write the element type, as in `List<Int>`")
+            } else {
+                Diagnostic::error(
+                    format!("`{}` does not take type arguments", name.name),
+                    span,
+                )
+                .with_label("unexpected `<...>`")
+                .with_help("user-defined generics are planned after V1")
+            };
+            self.error(message);
+            return Type::Error;
+        }
+        match name.name.as_str() {
+            "Int" => return Type::Int,
+            "Float" => return Type::Float,
+            "Bool" => return Type::Bool,
+            "String" => return Type::String,
+            "Unit" => return Type::Unit,
+            "List" => {
+                let element = self.resolve_type(&arguments[0], declarations);
+                return Type::List(Box::new(element));
+            }
+            _ => {}
+        }
+        match self.declarations.get(&name.name).copied() {
+            Some(Declaration::Class(id)) => Type::Class(id),
+            Some(Declaration::Type(index)) => self.resolve_type_declaration(index, declarations),
+            Some(Declaration::Function(_)) => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{}` is a function, not a type", name.name),
+                        name.span,
+                    )
+                    .with_label("not a type")
+                    .with_help(
+                        "to accept a function, use a shape with a `call` method, \
+                             such as `{ fun call(self, value: Int) -> Int }`",
+                    ),
+                );
+                Type::Error
+            }
+            None => {
+                let mut candidates: Vec<&str> = BUILT_IN_TYPES.to_vec();
+                candidates.extend(self.declarations.iter().filter_map(|(name, declaration)| {
+                    matches!(declaration, Declaration::Class(_) | Declaration::Type(_))
+                        .then_some(name.as_str())
+                }));
+                let mut diagnostic =
+                    Diagnostic::error(format!("unknown type `{}`", name.name), name.span)
+                        .with_label("not declared");
+                if let Some(suggestion) = closest(&name.name, candidates) {
+                    diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+                }
+                self.error(diagnostic);
+                Type::Error
+            }
+        }
+    }
+
+    fn intersect(&mut self, left: &Type, left_span: Span, right: &Type, right_span: Span) -> Type {
+        if left.is_error() || right.is_error() {
+            return Type::Error;
+        }
+        let mut shape = Shape::default();
+        for (ty, span) in [(left, left_span), (right, right_span)] {
+            let members = match ty {
+                Type::Class(_) | Type::Shape(_) => self.types.members(ty).unwrap_or_default(),
+                _ => {
+                    self.error(
+                        Diagnostic::error("`&` combines shapes", span)
+                            .with_label(format!("`{}` is not a shape", self.display(ty)))
+                            .with_help(
+                                "both sides of `&` must be shapes, `type` names or class names",
+                            ),
+                    );
+                    return Type::Error;
+                }
+            };
+            for (name, field_type) in members.fields {
+                match shape.fields.iter().find(|(other, _)| *other == name) {
+                    Some((_, existing)) if *existing != field_type => {
+                        let message = format!(
+                            "field `{name}` is `{}` on one side of `&` and `{}` on the other",
+                            self.display(existing),
+                            self.display(&field_type)
+                        );
+                        self.error(
+                            Diagnostic::error(message, left_span.to(right_span))
+                                .with_label("conflicting field"),
+                        );
+                        return Type::Error;
+                    }
+                    Some(_) => {}
+                    None => shape.fields.push((name, field_type)),
+                }
+            }
+            for method in members.methods {
+                match shape.methods.iter().find(|other| other.name == method.name) {
+                    Some(existing) if *existing != method => {
+                        let message = format!(
+                            "method `{}` has different signatures on each side of `&`",
+                            method.name
+                        );
+                        self.error(
+                            Diagnostic::error(message, left_span.to(right_span))
+                                .with_label("conflicting method"),
+                        );
+                        return Type::Error;
+                    }
+                    Some(_) => {}
+                    None => shape.methods.push(method),
+                }
+            }
+        }
+        Type::Shape(Rc::new(shape))
+    }
+
+    // ----- Bodies ----------------------------------------------------------
+
+    fn check_bodies(&mut self, program: &Program) {
+        let mut class_index = 0;
+        let mut function_index = 0;
+        for item in &program.items {
+            match item {
+                Item::Function(function) => {
+                    let signature = self.functions[function_index].clone();
+                    self.check_function(function, &signature, None);
+                    function_index += 1;
+                }
+                Item::Class(class) => {
+                    for method in &class.methods {
+                        let info = &self.types.classes[class_index];
+                        let signature = info
+                            .methods
+                            .iter()
+                            .chain(&info.static_methods)
+                            .find(|signature| signature.name == method.name.name)
+                            .cloned();
+                        if let Some(signature) = signature {
+                            self.check_function(method, &signature, Some(class_index));
+                        }
+                    }
+                    class_index += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // The script: every top-level statement, in order.
+        let statements: Vec<&Statement> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Statement(statement) => Some(statement),
+                _ => None,
+            })
+            .collect();
+        self.context = Some(Context {
+            return_type: Type::Fallible(Box::new(Type::Unit), Box::new(Type::printable())),
+            is_script: true,
+            self_class: None,
+            bindings: Vec::new(),
+        });
+        self.locals.clear();
+        self.scopes = vec![Vec::new()];
+        let count = statements.len();
+        for (index, statement) in statements.into_iter().enumerate() {
+            let last = index + 1 == count;
+            let ty = self.statement(statement, false);
+            if last && let Statement::Expression(expression) = statement {
+                self.ignored_failure(&ty, expression.span);
+            }
+        }
+        self.report_unhandled_bindings();
+        let context = self.context.take().expect("script context");
+        self.script_bindings = context.bindings;
+    }
+
+    fn check_function(
+        &mut self,
+        function: &Function,
+        signature: &Signature,
+        class: Option<ClassId>,
+    ) {
+        let has_self = function
+            .parameters
+            .iter()
+            .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)));
+        self.context = Some(Context {
+            return_type: signature.return_type.clone(),
+            is_script: false,
+            self_class: if has_self { class } else { None },
+            bindings: Vec::new(),
+        });
+        self.locals.clear();
+        self.scopes = vec![Vec::new()];
+        for parameter in &function.parameters {
+            if let Parameter::Named { name, .. } = parameter
+                && let Some((_, ty)) = signature
+                    .parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name)
+            {
+                let index = self.push_local(&name.name, ty.clone(), name.span, None);
+                // Parameters are the caller's business: an unused fallible
+                // parameter is not an ignored failure.
+                self.locals[index].used = true;
+            }
+        }
+
+        let body_type = self.block_contents(&function.body, true);
+        let return_type = signature.return_type.clone();
+        let end_span = function
+            .body
+            .statements
+            .last()
+            .map_or(function.body.span, statement_span);
+        let unit_success = match &return_type {
+            Type::Unit => true,
+            Type::Fallible(success, _) => **success == Type::Unit,
+            _ => false,
+        };
+        if unit_success {
+            // A Unit function discards the value of its last statement, but
+            // must not discard a failure its own type cannot carry.
+            match (&body_type, &return_type) {
+                (Type::Fallible(_, error), Type::Fallible(_, expected_error)) => {
+                    if !self.types.fits(error, expected_error) {
+                        self.mismatch(
+                            &body_type,
+                            &return_type,
+                            end_span,
+                            "the last expression can fail with an error the function cannot return",
+                        );
+                    }
+                }
+                (Type::Fallible(..), _) => self.ignored_failure(&body_type, end_span),
+                _ => {}
+            }
+        } else if !self.types.fits(&body_type, &return_type) {
+            let message = format!(
+                "`{}` returns `{}`, but its body ends with `{}`",
+                function.name.name,
+                self.display(&return_type),
+                self.display(&body_type)
+            );
+            let mut diagnostic = Diagnostic::error(message, end_span)
+                .with_label(format!("this is `{}`", self.display(&body_type)))
+                .with_related(
+                    function
+                        .return_type
+                        .as_ref()
+                        .map_or(function.name.span, |ty| ty.span),
+                    "return type declared here",
+                );
+            for help in self.mismatch_help(&body_type, &return_type) {
+                diagnostic = diagnostic.with_help(help);
+            }
+            self.error(diagnostic);
+        }
+        self.report_unhandled_bindings();
+        let context = self.context.take().expect("function context");
+        self.function_bindings
+            .insert((class, function.name.name.clone()), context.bindings);
+    }
+
+    fn report_unhandled_bindings(&mut self) {
+        let unhandled: Vec<(String, Span, Type)> = self
+            .locals
+            .iter()
+            .filter(|local| {
+                local.origin.is_none() && !local.used && matches!(local.ty, Type::Fallible(..))
+            })
+            .map(|local| (local.name.clone(), local.span, local.ty.clone()))
+            .collect();
+        for (name, span, ty) in unhandled {
+            self.error(
+                Diagnostic::error(format!("the possible failure in `{name}` is never handled"), span)
+                    .with_label(format!("`{name}` is `{}`", self.display(&ty)))
+                    .with_help(format!(
+                        "use it: pass it up with `{name}?`, give a fallback with `{name} ?? value`, or check it with `match`"
+                    )),
+            );
+        }
+    }
+
+    // ----- Scopes ----------------------------------------------------------
+
+    fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .copied()
+            .find(|&index| self.locals[index].name == name)
+    }
+
+    fn push_local(&mut self, name: &str, ty: Type, span: Span, origin: Option<usize>) -> usize {
+        self.locals.push(Local {
+            name: name.to_string(),
+            ty,
+            span,
+            used: false,
+            origin,
+        });
+        let index = self.locals.len() - 1;
+        self.scopes
+            .last_mut()
+            .expect("there is always a scope")
+            .push(index);
+        index
+    }
+
+    /// Binds a new name, refusing one that is still in scope.
+    fn bind(&mut self, name: &str, ty: Type, span: Span) {
+        if let Some(previous) = self.lookup(name) {
+            let previous_span = self.locals[previous].span;
+            self.error(
+                Diagnostic::error(format!("`{name}` is already bound"), span)
+                    .with_label("bound again here")
+                    .with_related(previous_span, "first bound here")
+                    .with_help(
+                        "bindings never change, so a name still in scope cannot be bound again; choose a new name",
+                    ),
+            );
+            return;
+        }
+        self.push_local(name, ty, span, None);
+    }
+
+    /// Gives a name a more precise type inside a branch (`user? { ... }`).
+    fn narrow(&mut self, name: &str, ty: Type) {
+        if let Some(index) = self.lookup(name) {
+            let origin = self.locals[index].origin.unwrap_or(index);
+            let span = self.locals[index].span;
+            self.push_local(name, ty, span, Some(origin));
+        }
+    }
+
+    fn mark_used(&mut self, index: usize) {
+        self.locals[index].used = true;
+        if let Some(origin) = self.locals[index].origin {
+            self.locals[origin].used = true;
+        }
+    }
+
+    fn context(&self) -> &Context {
+        self.context.as_ref().expect("checking inside a body")
+    }
+
+    // ----- Statements ------------------------------------------------------
+
+    /// Checks a block in a new scope and returns its value's type.
+    fn block(&mut self, block: &Block, used: bool) -> Type {
+        self.push_scope();
+        let ty = self.block_contents(block, used);
+        self.pop_scope();
+        ty
+    }
+
+    fn block_contents(&mut self, block: &Block, used: bool) -> Type {
+        let mut ty = Type::Unit;
+        let count = block.statements.len();
+        for (index, statement) in block.statements.iter().enumerate() {
+            let last = index + 1 == count;
+            ty = self.statement(statement, last && used);
+            if !last && let Statement::Expression(expression) = statement {
+                self.ignored_failure(&ty, expression.span);
+            }
+        }
+        match block.statements.last() {
+            Some(Statement::Expression(_)) => ty,
+            _ => Type::Unit,
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement, used: bool) -> Type {
+        match statement {
+            Statement::Binding {
+                name,
+                type_expression,
+                value,
+                ..
+            } => {
+                let value_type = self.expression(value, true);
+                let ty = match type_expression {
+                    Some(annotation) => {
+                        let annotated = self.resolve_type(annotation, &[]);
+                        if !self.types.fits(&value_type, &annotated) {
+                            self.mismatch(
+                                &value_type,
+                                &annotated,
+                                value.span,
+                                &format!(
+                                    "`{}` is declared as `{}`",
+                                    name.name,
+                                    self.display(&annotated)
+                                ),
+                            );
+                        }
+                        annotated
+                    }
+                    None => {
+                        match &value_type {
+                            Type::None => {
+                                self.error(
+                                Diagnostic::error(
+                                    format!("the type of `{}` cannot be worked out from `none` alone", name.name),
+                                    value.span,
+                                )
+                                .with_label("`none` of what?")
+                                .with_help(format!("write the type: `{}: User? = none`", name.name)),
+                            );
+                                Type::Error
+                            }
+                            Type::List(element) if **element == Type::Never => {
+                                self.error(
+                                Diagnostic::error(
+                                    format!("the type of `{}` cannot be worked out from an empty list", name.name),
+                                    value.span,
+                                )
+                                .with_label("a list of what?")
+                                .with_help(format!("write the type: `{}: List<Int> = []`", name.name)),
+                            );
+                                Type::Error
+                            }
+                            Type::Unit if !matches!(value.kind, ExpressionKind::Unit) => {
+                                self.error(
+                                    Diagnostic::error(
+                                        format!("`{}` would hold no value", name.name),
+                                        value.span,
+                                    )
+                                    .with_label("this produces `Unit`")
+                                    .with_help(
+                                        "call it as a statement instead of binding its result",
+                                    ),
+                                );
+                                Type::Unit
+                            }
+                            Type::Never => Type::Error,
+                            _ => value_type,
+                        }
+                    }
+                };
+                self.bind(&name.name, ty.clone(), name.span);
+                if let Some(context) = self.context.as_mut() {
+                    context.bindings.push((name.name.clone(), ty));
+                }
+                Type::Unit
+            }
+            Statement::Expression(expression) => self.expression(expression, used),
+        }
+    }
+
+    /// Reports a failure that is dropped on the floor.
+    fn ignored_failure(&mut self, ty: &Type, span: Span) {
+        if let Type::Fallible(..) = ty {
+            self.error(
+                Diagnostic::error("this can fail, but the failure is ignored", span)
+                    .with_label(format!("this is `{}`", self.display(ty)))
+                    .with_help(
+                        "pass it up with `?`, give a fallback with `??`, or handle it with `match`",
+                    ),
+            );
+        }
+    }
+
+    // ----- Expressions -----------------------------------------------------
+
+    /// Checks an expression and returns its type. `used` is false when the
+    /// value is thrown away, such as a statement in the middle of a block;
+    /// branches then do not need to agree on a type.
+    fn expression(&mut self, expression: &Expression, used: bool) -> Type {
+        let span = expression.span;
+        match &expression.kind {
+            ExpressionKind::Integer(_) => Type::Int,
+            ExpressionKind::Float(_) => Type::Float,
+            ExpressionKind::Bool(_) => Type::Bool,
+            ExpressionKind::None => Type::None,
+            ExpressionKind::Unit => Type::Unit,
+            ExpressionKind::String(parts) => {
+                for part in parts {
+                    if let StringPart::Interpolation(inner) = part {
+                        let ty = self.expression(inner, true);
+                        self.require_printable(&ty, inner.span, "interpolated");
+                    }
+                }
+                Type::String
+            }
+            ExpressionKind::Name(name) => self.name(name, span),
+            ExpressionKind::SelfValue => match self.context().self_class {
+                Some(class) => Type::Class(class),
+                None => {
+                    self.error(
+                        Diagnostic::error("`self` is only available in methods", span)
+                            .with_label("no `self` here")
+                            .with_help("add `self` as the first parameter of the method"),
+                    );
+                    Type::Error
+                }
+            },
+            ExpressionKind::List(items) => {
+                let mut element = Type::Never;
+                for item in items {
+                    let ty = self.expression(item, true);
+                    match self.types.join(&element, &ty) {
+                        Some(joined) => element = joined,
+                        None => {
+                            let message = format!(
+                                "list items must have one type, but this one is `{}` and the ones before are `{}`",
+                                self.display(&ty),
+                                self.display(&element)
+                            );
+                            self.error(
+                                Diagnostic::error(message, item.span)
+                                    .with_label("different type")
+                                    .with_help("lists in V1 hold values of one type"),
+                            );
+                            element = Type::Error;
+                        }
+                    }
+                }
+                Type::List(Box::new(element))
+            }
+            ExpressionKind::Unary { operator, operand } => {
+                let ty = self.expression(operand, true);
+                let ok = match operator {
+                    UnaryOperator::Negate => matches!(ty, Type::Int | Type::Float),
+                    UnaryOperator::Not => ty == Type::Bool,
+                };
+                if ok || ty.is_error() || ty == Type::Never {
+                    return ty;
+                }
+                let wanted = match operator {
+                    UnaryOperator::Negate => "an `Int` or a `Float`",
+                    UnaryOperator::Not => "a `Bool`",
+                };
+                self.error(
+                    Diagnostic::error(
+                        format!("`{}` needs {wanted}", operator.symbol()),
+                        operand.span,
+                    )
+                    .with_label(format!("this is `{}`", self.display(&ty))),
+                );
+                Type::Error
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => self.binary(*operator, left, right, span),
+            ExpressionKind::Call { callee, arguments } => self.call(callee, arguments, span),
+            ExpressionKind::Field { object, field } => self.field(object, field),
+            ExpressionKind::Index { object, index } => {
+                let object_type = self.expression(object, true);
+                let index_type = self.expression(index, true);
+                if !self.types.fits(&index_type, &Type::Int) {
+                    self.mismatch(
+                        &index_type,
+                        &Type::Int,
+                        index.span,
+                        "list indexes are `Int`",
+                    );
+                }
+                match object_type {
+                    Type::List(element) => *element,
+                    Type::Error | Type::Never => Type::Error,
+                    other => {
+                        let message = format!("`{}` cannot be indexed", self.display(&other));
+                        self.error(
+                            Diagnostic::error(message, object.span)
+                                .with_label("not a list")
+                                .with_help("only lists support `value[index]`"),
+                        );
+                        Type::Error
+                    }
+                }
+            }
+            ExpressionKind::PassUp(inner) => self.pass_up(inner, span),
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                let subject_type = self.expression(subject, true);
+                let success = self.presence_subject(&subject_type, subject.span, "`value? { }`");
+                self.push_scope();
+                if let ExpressionKind::Name(name) = &subject.kind {
+                    self.narrow(name, success);
+                }
+                let then_type = self.block(then_block, used);
+                self.pop_scope();
+                match else_block {
+                    Some(else_block) => {
+                        let else_type = self.block(else_block, used);
+                        self.join_branches(&then_type, &else_type, else_block.span, used)
+                    }
+                    None => Type::optional(then_type),
+                }
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => {
+                let subject_type = self.expression(subject, true);
+                let success = self.presence_subject(&subject_type, subject.span, "`value ? a : b`");
+                self.push_scope();
+                if let ExpressionKind::Name(name) = &subject.kind {
+                    self.narrow(name, success);
+                }
+                let present = self.expression(when_present, used);
+                self.pop_scope();
+                let absent = self.expression(when_absent, used);
+                self.join_branches(&present, &absent, when_absent.span, used)
+            }
+            ExpressionKind::Is { value, pattern } => {
+                let value_type = self.expression(value, true);
+                let mut bindings = Vec::new();
+                self.pattern(pattern, &value_type, &mut bindings);
+                if let Some((name, _, span)) = bindings.first() {
+                    let name = name.clone();
+                    self.error(
+                        Diagnostic::error(format!("`{name}` would be bound nowhere"), *span)
+                            .with_label("binding in `is` outside an `if` condition")
+                            .with_help("bindings in `is` are only available in the body of `if value is Pattern { }`; use `_` here"),
+                    );
+                }
+                Type::Bool
+            }
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                self.push_scope();
+                if let ExpressionKind::Is { value, pattern } = &condition.kind {
+                    let value_type = self.expression(value, true);
+                    let mut bindings = Vec::new();
+                    self.pattern(pattern, &value_type, &mut bindings);
+                    for (name, ty, span) in bindings {
+                        self.bind(&name, ty, span);
+                    }
+                } else {
+                    let condition_type = self.expression(condition, true);
+                    self.require_condition(&condition_type, condition.span);
+                }
+                let then_type = self.block(then_block, used);
+                self.pop_scope();
+                match else_branch {
+                    Some(else_branch) => {
+                        let else_type = self.expression(else_branch, used);
+                        self.join_branches(&then_type, &else_type, else_branch.span, used)
+                    }
+                    None => Type::optional(then_type),
+                }
+            }
+            ExpressionKind::Match { subject, arms } => self.match_expression(subject, arms, used),
+            ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iterable_type = self.expression(iterable, true);
+                let element = match iterable_type {
+                    Type::List(element) => *element,
+                    Type::Error | Type::Never => Type::Error,
+                    other => {
+                        let message =
+                            format!("`for` cannot go through a `{}`", self.display(&other));
+                        self.error(
+                            Diagnostic::error(message, iterable.span)
+                                .with_label("not a list or a range")
+                                .with_help("loop over a list or a range such as `1..=10`"),
+                        );
+                        Type::Error
+                    }
+                };
+                self.push_scope();
+                self.bind(&variable.name, element, variable.span);
+                let body_type = self.block(body, used);
+                self.pop_scope();
+                match body_type {
+                    Type::Unit | Type::Never => Type::Unit,
+                    other => Type::List(Box::new(other)),
+                }
+            }
+            ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::Return(value) => {
+                let return_type = self.context().return_type.clone();
+                if self.context().is_script {
+                    self.error(
+                        Diagnostic::error("`return` outside a function", span)
+                            .with_label("the script has nothing to return to")
+                            .with_help("to stop the script with an error, use `fail error`"),
+                    );
+                    return Type::Never;
+                }
+                match value {
+                    Some(value) => {
+                        let ty = self.expression(value, true);
+                        if !self.types.fits(&ty, &return_type) {
+                            let message =
+                                format!("the function returns `{}`", self.display(&return_type));
+                            self.mismatch(&ty, &return_type, value.span, &message);
+                        }
+                    }
+                    None => {
+                        let unit = Type::Unit;
+                        if !self.types.fits(&unit, &return_type) {
+                            self.error(
+                                Diagnostic::error("`return` needs a value here", span).with_label(
+                                    format!(
+                                        "the function returns `{}`",
+                                        self.display(&return_type)
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Type::Never
+            }
+            ExpressionKind::Fail(value) => {
+                let ty = self.expression(value, true);
+                match self.context().return_type.clone() {
+                    Type::Fallible(_, error) => {
+                        if !self.types.fits(&ty, &error) {
+                            let message = if self.context().is_script {
+                                "the script fails with errors it can print".to_string()
+                            } else {
+                                format!("the function fails with `{}`", self.display(&error))
+                            };
+                            self.mismatch(&ty, &error, value.span, &message);
+                        }
+                    }
+                    other => {
+                        let help = format!(
+                            "declare that the function can fail: `-> {} ! {}`",
+                            self.display(&other),
+                            self.display(&ty)
+                        );
+                        self.error(
+                            Diagnostic::error("`fail` in a function that cannot fail", span)
+                                .with_label(format!(
+                                    "the function returns `{}`",
+                                    self.display(&other)
+                                ))
+                                .with_help(help),
+                        );
+                    }
+                }
+                Type::Never
+            }
+        }
+    }
+
+    fn name(&mut self, name: &str, span: Span) -> Type {
+        if let Some(index) = self.lookup(name) {
+            self.mark_used(index);
+            return self.locals[index].ty.clone();
+        }
+        match self.declarations.get(name).copied() {
+            Some(Declaration::Function(index)) => Type::Function(self.functions[index].clone()),
+            Some(Declaration::Class(_)) => {
+                self.error(
+                    Diagnostic::error(format!("`{name}` is a class, not a value"), span)
+                        .with_label("used as a value")
+                        .with_help(format!("call it to make one: `{name}(field = value)`")),
+                );
+                Type::Error
+            }
+            Some(Declaration::Type(_)) => {
+                self.error(
+                    Diagnostic::error(format!("`{name}` is a type, not a value"), span)
+                        .with_label("used as a value"),
+                );
+                Type::Error
+            }
+            None if BUILT_IN_FUNCTIONS.contains(&name) => {
+                self.error(
+                    Diagnostic::error(format!("built-in `{name}` cannot be used as a value"), span)
+                        .with_label("not called")
+                        .with_help(
+                            "call it directly, or wrap it in a named function to pass it around",
+                        ),
+                );
+                Type::Error
+            }
+            None => {
+                let mut candidates: Vec<&str> = self
+                    .scopes
+                    .iter()
+                    .flatten()
+                    .map(|&index| self.locals[index].name.as_str())
+                    .collect();
+                candidates.extend(self.declarations.iter().filter_map(|(name, declaration)| {
+                    matches!(declaration, Declaration::Function(_)).then_some(name.as_str())
+                }));
+                candidates.extend(BUILT_IN_FUNCTIONS);
+                let mut diagnostic = Diagnostic::error(format!("unknown name `{name}`"), span)
+                    .with_label("not found");
+                if let Some(suggestion) = closest(name, candidates) {
+                    diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+                } else if self.context().is_script {
+                    diagnostic = diagnostic.with_help("bindings must be made before they are used");
+                } else {
+                    diagnostic = diagnostic.with_help(
+                        "functions only see their parameters, their own bindings, and top-level declarations",
+                    );
+                }
+                self.error(diagnostic);
+                Type::Error
+            }
+        }
+    }
+
+    fn binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Expression,
+        right: &Expression,
+        span: Span,
+    ) -> Type {
+        if operator == BinaryOperator::Default {
+            return self.default_operator(left, right);
+        }
+        let left_type = self.expression(left, true);
+        let right_type = self.expression(right, true);
+        if left_type.is_error() || right_type.is_error() {
+            return match operator {
+                BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Less
+                | BinaryOperator::LessOrEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::GreaterOrEqual
+                | BinaryOperator::And
+                | BinaryOperator::Or => Type::Bool,
+                _ => Type::Error,
+            };
+        }
+        let symbol = operator.symbol();
+        let same = left_type == right_type;
+        match operator {
+            BinaryOperator::Add
+            | BinaryOperator::Subtract
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Remainder => {
+                let numeric = matches!(left_type, Type::Int | Type::Float);
+                if same
+                    && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
+                {
+                    return left_type;
+                }
+                let mut diagnostic = Diagnostic::error(
+                    format!(
+                        "`{symbol}` cannot combine `{}` and `{}`",
+                        self.display(&left_type),
+                        self.display(&right_type)
+                    ),
+                    span,
+                )
+                .with_label("incompatible operands");
+                let both_numbers = matches!(left_type, Type::Int | Type::Float)
+                    && matches!(right_type, Type::Int | Type::Float);
+                if both_numbers {
+                    diagnostic = diagnostic.with_help(
+                        "numbers are never converted implicitly: use `.to_float()` or `.to_int()`",
+                    );
+                } else if left_type == Type::String || right_type == Type::String {
+                    diagnostic = diagnostic.with_help(
+                        "to build text from values, use interpolation: `\"total: {value}\"`",
+                    );
+                } else if matches!(left_type, Type::Optional(_) | Type::Fallible(..))
+                    || matches!(right_type, Type::Optional(_) | Type::Fallible(..))
+                {
+                    diagnostic = diagnostic.with_help(
+                        "handle absence or failure first, for example with `value ?? fallback`",
+                    );
+                }
+                self.error(diagnostic);
+                Type::Error
+            }
+            BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                let comparable = matches!(
+                    left_type,
+                    Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
+                );
+                if !(same && comparable) {
+                    let mut diagnostic = Diagnostic::error(
+                        format!(
+                            "`{symbol}` cannot compare `{}` with `{}`",
+                            self.display(&left_type),
+                            self.display(&right_type)
+                        ),
+                        span,
+                    )
+                    .with_label("incompatible operands");
+                    if left_type == Type::None
+                        || right_type == Type::None
+                        || matches!(left_type, Type::Optional(_))
+                    {
+                        diagnostic = diagnostic.with_help(
+                            "to test for absence, use `value is none` or `value ? a : b`",
+                        );
+                    } else {
+                        diagnostic = diagnostic.with_help(
+                            "in V1, `==` compares two values of the same basic type: Int, Float, Bool, String or Unit",
+                        );
+                    }
+                    self.error(diagnostic);
+                }
+                Type::Bool
+            }
+            BinaryOperator::Less
+            | BinaryOperator::LessOrEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterOrEqual => {
+                if !(same && matches!(left_type, Type::Int | Type::Float | Type::String)) {
+                    let mut diagnostic = Diagnostic::error(
+                        format!(
+                            "`{symbol}` cannot compare `{}` with `{}`",
+                            self.display(&left_type),
+                            self.display(&right_type)
+                        ),
+                        span,
+                    )
+                    .with_label("incompatible operands")
+                    .with_help("ordering works on two `Int`, two `Float` or two `String` values");
+                    if matches!(left_type, Type::Optional(_) | Type::Fallible(..)) {
+                        diagnostic =
+                            diagnostic.with_help("give a fallback first, as in `value ?? 0 > 18`");
+                    }
+                    self.error(diagnostic);
+                }
+                Type::Bool
+            }
+            BinaryOperator::And | BinaryOperator::Or => {
+                for (ty, operand) in [(&left_type, left), (&right_type, right)] {
+                    if *ty != Type::Bool && *ty != Type::Never {
+                        let message = format!("`{symbol}` needs `Bool` values");
+                        self.error(
+                            Diagnostic::error(message, operand.span)
+                                .with_label(format!("this is `{}`", self.display(ty)))
+                                .with_help("truthiness is never inferred: compare explicitly, as in `count > 0`"),
+                        );
+                    }
+                }
+                Type::Bool
+            }
+            BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive => {
+                for (ty, operand) in [(&left_type, left), (&right_type, right)] {
+                    if *ty != Type::Int && *ty != Type::Never {
+                        self.error(
+                            Diagnostic::error("ranges are made of `Int` values", operand.span)
+                                .with_label(format!("this is `{}`", self.display(ty))),
+                        );
+                    }
+                }
+                Type::List(Box::new(Type::Int))
+            }
+            BinaryOperator::Default => unreachable!("handled above"),
+        }
+    }
+
+    /// `value ?? fallback`
+    fn default_operator(&mut self, left: &Expression, right: &Expression) -> Type {
+        let left_type = self.expression(left, true);
+        let right_type = self.expression(right, true);
+        if left_type.is_error() {
+            return Type::Error;
+        }
+        let success = match &left_type {
+            Type::Optional(inner) => (**inner).clone(),
+            Type::Fallible(success, _) => (**success).clone(),
+            Type::None => Type::Never,
+            other => {
+                let message = format!(
+                    "`??` needs an optional or a failure on its left, but this is `{}`",
+                    self.display(other)
+                );
+                self.error(
+                    Diagnostic::error(message, left.span)
+                        .with_label("always present")
+                        .with_help("remove `?? ...`: the value is never absent"),
+                );
+                return right_type;
+            }
+        };
+        match self.types.join(&success, &right_type) {
+            Some(joined) => joined,
+            None => {
+                let message = format!(
+                    "the fallback is `{}`, but the value is `{}`",
+                    self.display(&right_type),
+                    self.display(&success)
+                );
+                self.error(
+                    Diagnostic::error(message, right.span)
+                        .with_label("different type")
+                        .with_help("both sides of `??` must give the same type"),
+                );
+                Type::Error
+            }
+        }
+    }
+
+    /// `value?`
+    fn pass_up(&mut self, inner: &Expression, span: Span) -> Type {
+        let ty = self.expression(inner, true);
+        let return_type = self.context().return_type.clone();
+        let is_script = self.context().is_script;
+        match &ty {
+            Type::Error => Type::Error,
+            Type::Optional(success) => {
+                if !matches!(return_type, Type::Optional(_)) {
+                    let help = if is_script || matches!(return_type, Type::Fallible(..)) {
+                        "turn absence into a failure with `?? fail error`, or give a fallback with `??`"
+                            .to_string()
+                    } else {
+                        format!(
+                            "make the function return `{}?`, or give a fallback with `??`",
+                            self.display(&return_type)
+                        )
+                    };
+                    let message = if is_script {
+                        "`?` would pass `none` up, but the script cannot be absent".to_string()
+                    } else {
+                        format!(
+                            "`?` would pass `none` up, but the function returns `{}`",
+                            self.display(&return_type)
+                        )
+                    };
+                    self.error(
+                        Diagnostic::error(message, span)
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help(help),
+                    );
+                }
+                (**success).clone()
+            }
+            Type::Fallible(success, error) => {
+                match &return_type {
+                    Type::Fallible(_, expected) => {
+                        if !self.types.fits(error, expected) {
+                            let message = if is_script {
+                                format!(
+                                    "`?` would end the script with a `{}`, which cannot be printed",
+                                    self.display(error)
+                                )
+                            } else {
+                                format!(
+                                    "`?` would pass up a `{}`, but the function fails with `{}`",
+                                    self.display(error),
+                                    self.display(expected)
+                                )
+                            };
+                            let mut diagnostic = Diagnostic::error(message, span)
+                                .with_label("incompatible error type");
+                            if let Some(reason) = self.types.missing_member(error, expected) {
+                                diagnostic = diagnostic.with_help(reason);
+                            }
+                            self.error(diagnostic);
+                        }
+                    }
+                    other => {
+                        let help = format!(
+                            "declare that the function can fail: `-> {} ! {}`, or handle the failure with `??` or `match`",
+                            self.display(other),
+                            self.display(error)
+                        );
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "`?` would pass a failure up, but the function returns `{}`",
+                                    self.display(other)
+                                ),
+                                span,
+                            )
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help(help),
+                        );
+                    }
+                }
+                (**success).clone()
+            }
+            other => {
+                let message = format!(
+                    "`?` needs an optional or a failure, but this is `{}`",
+                    self.display(other)
+                );
+                self.error(
+                    Diagnostic::error(message, span)
+                        .with_label("nothing to pass up")
+                        .with_help("remove the `?`"),
+                );
+                ty
+            }
+        }
+    }
+
+    /// The present (or successful) type of the subject of `value? { }` or `value ? a : b`.
+    fn presence_subject(&mut self, ty: &Type, span: Span, construct: &str) -> Type {
+        match ty {
+            Type::Optional(inner) => (**inner).clone(),
+            Type::Fallible(success, _) => (**success).clone(),
+            Type::Error | Type::Never | Type::None => Type::Error,
+            other => {
+                let message = format!(
+                    "{construct} tests presence, but `{}` is always present",
+                    self.display(other)
+                );
+                let mut diagnostic = Diagnostic::error(message, span).with_label("never absent");
+                if *other == Type::Bool {
+                    diagnostic = diagnostic
+                        .with_help("`?` is never about truth: choose on a `Bool` with `if condition { a } else { b }`");
+                }
+                self.error(diagnostic);
+                Type::Error
+            }
+        }
+    }
+
+    fn require_condition(&mut self, ty: &Type, span: Span) {
+        if matches!(ty, Type::Bool | Type::Error | Type::Never) {
+            return;
+        }
+        let has_to_bool = self
+            .types
+            .members(ty)
+            .and_then(|members| members.method("to_bool").cloned())
+            .is_some_and(|method| method.parameters.is_empty() && method.return_type == Type::Bool);
+        if has_to_bool {
+            return;
+        }
+        let mut diagnostic = Diagnostic::error(
+            format!(
+                "an `if` condition must be a `Bool`, but this is `{}`",
+                self.display(ty)
+            ),
+            span,
+        )
+        .with_label("not a condition");
+        if matches!(ty, Type::Optional(_) | Type::Fallible(..)) {
+            diagnostic =
+                diagnostic.with_help("to test presence, use `value? { ... }` or `value ? a : b`");
+        } else {
+            diagnostic = diagnostic.with_help(
+                "truthiness is never inferred: compare explicitly, or give the type a `fun to_bool(self) -> Bool` method",
+            );
+        }
+        self.error(diagnostic);
+    }
+
+    fn require_printable(&mut self, ty: &Type, span: Span, role: &str) {
+        let printable = Type::printable();
+        if self.types.fits(ty, &printable) {
+            return;
+        }
+        let mut diagnostic = Diagnostic::error(
+            format!("`{}` cannot be {role} as text", self.display(ty)),
+            span,
+        )
+        .with_label("no `to_string` method");
+        diagnostic = match ty {
+            Type::Optional(_) => {
+                diagnostic.with_help("it may be absent: use `value ?? fallback` first")
+            }
+            Type::Fallible(..) => diagnostic
+                .with_help("it may be a failure: handle it with `?`, `??` or `match` first"),
+            _ => diagnostic.with_help("give the type a `fun to_string(self) -> String` method"),
+        };
+        self.error(diagnostic);
+    }
+
+    fn join_branches(&mut self, first: &Type, second: &Type, span: Span, used: bool) -> Type {
+        match self.types.join(first, second) {
+            Some(joined) => joined,
+            None if !used => Type::Unit,
+            None => {
+                let message = format!(
+                    "the branches give different types: `{}` and `{}`",
+                    self.display(first),
+                    self.display(second)
+                );
+                self.error(
+                    Diagnostic::error(message, span)
+                        .with_label(format!("this is `{}`", self.display(second)))
+                        .with_help("every branch of a value must give the same type"),
+                );
+                Type::Error
+            }
+        }
+    }
+
+    /// Reports that `actual` does not fit `expected`, with hints.
+    fn mismatch(&mut self, actual: &Type, expected: &Type, span: Span, context: &str) {
+        let message = format!(
+            "expected `{}`, found `{}`",
+            self.display(expected),
+            self.display(actual)
+        );
+        let mut diagnostic = Diagnostic::error(message, span).with_label(context.to_string());
+        for help in self.mismatch_help(actual, expected) {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.error(diagnostic);
+    }
+
+    fn mismatch_help(&self, actual: &Type, expected: &Type) -> Vec<String> {
+        let mut help = Vec::new();
+        match actual {
+            Type::Optional(inner) if self.types.fits(inner, expected) => help.push(
+                "the value may be absent: check it with `value? { }`, `value ? a : b`, or give a fallback with `??`"
+                    .to_string(),
+            ),
+            Type::Fallible(success, _) if self.types.fits(success, expected) => help.push(
+                "the value may be a failure: pass it up with `?`, give a fallback with `??`, or use `match`"
+                    .to_string(),
+            ),
+            Type::None => help.push(format!(
+                "`none` only fits an optional type, such as `{}?`",
+                self.display(expected)
+            )),
+            _ => {
+                if let Some(reason) = self.types.missing_member(actual, expected) {
+                    help.push(reason);
+                } else if matches!(
+                    (actual, expected),
+                    (Type::Int, Type::Float) | (Type::Float, Type::Int)
+                ) {
+                    help.push("numbers are never converted implicitly: use `.to_float()` or `.to_int()`".to_string());
+                }
+            }
+        }
+        help
+    }
+
+    // ----- Fields and calls ------------------------------------------------
+
+    fn class_named(&self, expression: &Expression) -> Option<ClassId> {
+        if let ExpressionKind::Name(name) = &expression.kind
+            && self.lookup(name).is_none()
+            && let Some(Declaration::Class(id)) = self.declarations.get(name)
+        {
+            return Some(*id);
+        }
+        None
+    }
+
+    fn field(&mut self, object: &Expression, field: &Identifier) -> Type {
+        if let Some(class) = self.class_named(object) {
+            let name = self.types.classes[class].name.clone();
+            let is_static = self.types.classes[class]
+                .static_methods
+                .iter()
+                .any(|method| method.name == field.name);
+            let diagnostic = if is_static {
+                Diagnostic::error("methods cannot be used as values in V1", field.span)
+                    .with_label("not called")
+                    .with_help(format!("call it: `{name}.{}()`", field.name))
+            } else {
+                Diagnostic::error(
+                    format!("`{name}` has no static method `{}`", field.name),
+                    field.span,
+                )
+                .with_label("not found")
+            };
+            self.error(diagnostic);
+            return Type::Error;
+        }
+        let object_type = self.expression(object, true);
+        match self.member(&object_type, field, object.span) {
+            Some(Member::Field(ty)) => ty,
+            Some(Member::Method(_)) => {
+                self.error(
+                    Diagnostic::error("methods cannot be used as values in V1", field.span)
+                        .with_label("not called")
+                        .with_help(format!("call it: `.{}()`", field.name)),
+                );
+                Type::Error
+            }
+            None => Type::Error,
+        }
+    }
+
+    /// Looks a member up on a value, reporting why when it is missing.
+    fn member(
+        &mut self,
+        object_type: &Type,
+        field: &Identifier,
+        object_span: Span,
+    ) -> Option<Member> {
+        if matches!(object_type, Type::Error | Type::Never) {
+            return None;
+        }
+        let name = &field.name;
+        match object_type {
+            Type::Optional(_) | Type::None => {
+                self.error(
+                    Diagnostic::error(format!("`.{name}` on a value that may be absent"), field.span)
+                        .with_label(format!("the value is `{}`", self.display(object_type)))
+                        .with_related(object_span, "may be `none`")
+                        .with_help(
+                            "check presence first: `value? { value.field }`, `value ? value.field : fallback`, or use `value?`",
+                        ),
+                );
+                return None;
+            }
+            Type::Fallible(..) => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`.{name}` on a value that may be a failure"),
+                        field.span,
+                    )
+                    .with_label(format!("the value is `{}`", self.display(object_type)))
+                    .with_related(object_span, "may be a failure")
+                    .with_help(
+                        "handle the failure first: `value?`, `value ?? fallback`, or `match`",
+                    ),
+                );
+                return None;
+            }
+            _ => {}
+        }
+        let members = self.types.members(object_type).unwrap_or_default();
+        if let Some(ty) = members.field(name) {
+            return Some(Member::Field(ty.clone()));
+        }
+        if let Some(method) = members.method(name) {
+            return Some(Member::Method(method.clone()));
+        }
+        let mut candidates: Vec<&str> = members
+            .fields
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        candidates.extend(members.methods.iter().map(|method| method.name.as_str()));
+        let mut diagnostic = Diagnostic::error(
+            format!(
+                "`{}` has no field or method `{name}`",
+                self.display(object_type)
+            ),
+            field.span,
+        )
+        .with_label("not found");
+        if let Some(suggestion) = closest(name, candidates) {
+            diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+        } else if matches!(object_type, Type::Shape(_)) {
+            diagnostic = diagnostic.with_help(
+                "only the members listed in the parameter's type can be used; add it to the shape",
+            );
+        }
+        self.error(diagnostic);
+        None
+    }
+
+    fn call(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
+        // Built-in functions, top-level functions and constructors.
+        if let ExpressionKind::Name(name) = &callee.kind
+            && self.lookup(name).is_none()
+        {
+            if let Some(ty) = self.built_in_call(name, arguments, span) {
+                return ty;
+            }
+            match self.declarations.get(name).copied() {
+                Some(Declaration::Function(index)) => {
+                    let signature = self.functions[index].clone();
+                    return self.call_signature(&signature, arguments, span, &format!("`{name}`"));
+                }
+                Some(Declaration::Class(id)) => return self.construct(id, arguments, span),
+                _ => {}
+            }
+        }
+
+        if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Class.static_method(...)`
+            if let Some(class) = self.class_named(object) {
+                let info = &self.types.classes[class];
+                let class_name = info.name.clone();
+                if let Some(signature) = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == field.name)
+                    .cloned()
+                {
+                    return self.call_signature(
+                        &signature,
+                        arguments,
+                        span,
+                        &format!("`{class_name}.{}`", field.name),
+                    );
+                }
+                let message = if info.methods.iter().any(|method| method.name == field.name) {
+                    Diagnostic::error(format!("`{}` takes `self`", field.name), field.span)
+                        .with_label("called on the class")
+                        .with_help(format!("call it on a value: `value.{}()`", field.name))
+                } else {
+                    Diagnostic::error(
+                        format!("`{class_name}` has no static method `{}`", field.name),
+                        field.span,
+                    )
+                    .with_label("not found")
+                };
+                self.error(message);
+                self.skip_arguments(arguments);
+                return Type::Error;
+            }
+
+            let object_type = self.expression(object, true);
+            if let Some(ty) = self.built_in_method(&object_type, field, arguments, span) {
+                return ty;
+            }
+            return match self.member(&object_type, field, object.span) {
+                Some(Member::Method(signature)) => {
+                    self.call_signature(&signature, arguments, span, &format!("`.{}`", field.name))
+                }
+                Some(Member::Field(field_type)) => self.call_value(
+                    &field_type,
+                    arguments,
+                    span,
+                    field.span,
+                    &format!("`.{}`", field.name),
+                ),
+                None => {
+                    self.skip_arguments(arguments);
+                    Type::Error
+                }
+            };
+        }
+
+        let callee_type = self.expression(callee, true);
+        let description = match &callee.kind {
+            ExpressionKind::Name(name) => format!("`{name}`"),
+            _ => "this value".to_string(),
+        };
+        self.call_value(&callee_type, arguments, span, callee.span, &description)
+    }
+
+    /// Calls a value: a function value or anything with a `call` method.
+    fn call_value(
+        &mut self,
+        ty: &Type,
+        arguments: &[Argument],
+        span: Span,
+        callee_span: Span,
+        description: &str,
+    ) -> Type {
+        if matches!(ty, Type::Error | Type::Never) {
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        match self.callable(ty) {
+            Some(signature) => self.call_signature(&signature, arguments, span, description),
+            None => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "{description} cannot be called: `{}` has no `call` method",
+                            self.display(ty)
+                        ),
+                        callee_span,
+                    )
+                    .with_label("not callable")
+                    .with_help("a value can be called when its type has a `call` method"),
+                );
+                self.skip_arguments(arguments);
+                Type::Error
+            }
+        }
+    }
+
+    /// The signature used when calling a value of this type.
+    fn callable(&self, ty: &Type) -> Option<Signature> {
+        self.types
+            .members(ty)
+            .and_then(|members| members.method("call").cloned())
+    }
+
+    fn skip_arguments(&mut self, arguments: &[Argument]) {
+        for argument in arguments {
+            self.expression(&argument.value, true);
+        }
+    }
+
+    /// Checks arguments against parameters and returns the call's type.
+    fn call_signature(
+        &mut self,
+        signature: &Signature,
+        arguments: &[Argument],
+        span: Span,
+        description: &str,
+    ) -> Type {
+        let parameters = signature.parameters.clone();
+        let matched = self.match_arguments(&parameters, arguments, span, description);
+        for ((name, expected), argument) in parameters.iter().zip(matched) {
+            if let Some((ty, value_span)) = argument
+                && !self.types.fits(&ty, expected)
+            {
+                self.mismatch(&ty, expected, value_span, &format!("argument `{name}`"));
+            }
+        }
+        signature.return_type.clone()
+    }
+
+    /// Lines arguments up with parameters: positional ones in order, then
+    /// named ones by name. Returns each parameter's argument type and span.
+    fn match_arguments(
+        &mut self,
+        parameters: &[(String, Type)],
+        arguments: &[Argument],
+        span: Span,
+        description: &str,
+    ) -> Vec<Option<(Type, Span)>> {
+        let mut matched: Vec<Option<(Type, Span)>> = vec![None; parameters.len()];
+        for (position, argument) in arguments.iter().enumerate() {
+            let ty = self.expression(&argument.value, true);
+            let slot = match &argument.name {
+                None => {
+                    if position >= parameters.len() {
+                        let expected = parameters.len();
+                        let noun = if expected == 1 {
+                            "argument"
+                        } else {
+                            "arguments"
+                        };
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "{description} takes {expected} {noun}, but more are given"
+                                ),
+                                argument.value.span,
+                            )
+                            .with_label("extra argument"),
+                        );
+                        continue;
+                    }
+                    position
+                }
+                Some(name) => match parameters
+                    .iter()
+                    .position(|(parameter, _)| *parameter == name.name)
+                {
+                    Some(slot) => slot,
+                    None => {
+                        let candidates = parameters.iter().map(|(name, _)| name.as_str());
+                        let mut diagnostic = Diagnostic::error(
+                            format!("{description} has no parameter `{}`", name.name),
+                            name.span,
+                        )
+                        .with_label("unknown parameter");
+                        if let Some(suggestion) = closest(&name.name, candidates) {
+                            diagnostic =
+                                diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+                        }
+                        self.error(diagnostic);
+                        continue;
+                    }
+                },
+            };
+            if matched[slot].is_some() {
+                let name = &parameters[slot].0;
+                self.error(
+                    Diagnostic::error(format!("`{name}` is given twice"), argument.value.span)
+                        .with_label("second value for this parameter"),
+                );
+                continue;
+            }
+            matched[slot] = Some((ty, argument.value.span));
+        }
+        let missing: Vec<String> = parameters
+            .iter()
+            .zip(&matched)
+            .filter(|(_, argument)| argument.is_none())
+            .map(|((name, _), _)| format!("`{name}`"))
+            .collect();
+        if !missing.is_empty() {
+            let noun = if missing.len() == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            self.error(
+                Diagnostic::error(
+                    format!("{description} is missing {noun} {}", missing.join(", ")),
+                    span,
+                )
+                .with_label("incomplete call"),
+            );
+        }
+        matched
+    }
+
+    /// `Class(field = value, ...)`
+    fn construct(&mut self, class: ClassId, arguments: &[Argument], span: Span) -> Type {
+        let info = self.types.classes[class].clone();
+        if let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) {
+            let example = info
+                .fields
+                .first()
+                .map_or(String::new(), |(name, _)| format!("{name} = ..."));
+            self.error(
+                Diagnostic::error(
+                    "constructor arguments are passed by name",
+                    argument.value.span,
+                )
+                .with_label("no field name")
+                .with_help(format!("name each field: `{}({example})`", info.name)),
+            );
+            self.skip_arguments(arguments);
+            return Type::Class(class);
+        }
+        let description = format!("`{}`", info.name);
+        let matched = self.match_arguments(&info.fields, arguments, span, &description);
+        for ((name, expected), argument) in info.fields.iter().zip(matched) {
+            if let Some((ty, value_span)) = argument
+                && !self.types.fits(&ty, expected)
+            {
+                self.mismatch(&ty, expected, value_span, &format!("field `{name}`"));
+            }
+        }
+        Type::Class(class)
+    }
+
+    /// `print`, `read_line`, `read_file`, `write_file` and `panic`.
+    fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
+        let (parameters, return_type) = match name {
+            "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
+            "read_line" => (Vec::new(), Type::optional(Type::String)),
+            "read_file" => (
+                vec![("path".to_string(), Type::String)],
+                Type::Fallible(Box::new(Type::String), Box::new(Type::String)),
+            ),
+            "write_file" => (
+                vec![
+                    ("path".to_string(), Type::String),
+                    ("contents".to_string(), Type::String),
+                ],
+                Type::Fallible(Box::new(Type::Unit), Box::new(Type::String)),
+            ),
+            "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
+            _ => return None,
+        };
+        if name == "print" {
+            // Check printability with the dedicated message.
+            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
+            if let Some(Some((ty, value_span))) = matched.first() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_printable(&ty, value_span, "printed");
+            }
+            return Some(Type::Unit);
+        }
+        let signature = Signature {
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        Some(self.call_signature(&signature, arguments, span, &format!("`{name}`")))
+    }
+
+    /// `with` on classes and the generic list methods `map`, `filter` and `fold`.
+    fn built_in_method(
+        &mut self,
+        object_type: &Type,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Option<Type> {
+        match (object_type, field.name.as_str()) {
+            (Type::Class(class), "with") => {
+                let info = self.types.classes[*class].clone();
+                if let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) {
+                    self.error(
+                        Diagnostic::error(
+                            "`with` takes the fields to change by name",
+                            argument.value.span,
+                        )
+                        .with_label("no field name")
+                        .with_help("write `value.with(field = new_value)`"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Some(object_type.clone());
+                }
+                for argument in arguments {
+                    let ty = self.expression(&argument.value, true);
+                    let name = argument.name.as_ref().expect("checked above");
+                    match info.fields.iter().find(|(field, _)| *field == name.name) {
+                        Some((_, expected)) => {
+                            if !self.types.fits(&ty, expected) {
+                                self.mismatch(
+                                    &ty,
+                                    expected,
+                                    argument.value.span,
+                                    &format!("field `{}`", name.name),
+                                );
+                            }
+                        }
+                        None => {
+                            let candidates = info.fields.iter().map(|(name, _)| name.as_str());
+                            let mut diagnostic = Diagnostic::error(
+                                format!("`{}` has no field `{}`", info.name, name.name),
+                                name.span,
+                            )
+                            .with_label("unknown field");
+                            if let Some(suggestion) = closest(&name.name, candidates) {
+                                diagnostic =
+                                    diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+                            }
+                            self.error(diagnostic);
+                        }
+                    }
+                }
+                Some(object_type.clone())
+            }
+            (Type::List(element), "map" | "filter" | "fold") => {
+                let element = (**element).clone();
+                let method = field.name.as_str();
+                let parameters: Vec<(String, Type)> = match method {
+                    "fold" => vec![
+                        ("initial".to_string(), Type::Error),
+                        ("combine".to_string(), Type::Error),
+                    ],
+                    "map" => vec![("transform".to_string(), Type::Error)],
+                    _ => vec![("keep".to_string(), Type::Error)],
+                };
+                let description = format!("`.{method}`");
+                let matched = self.match_arguments(&parameters, arguments, span, &description);
+                let function = matched.last().cloned().flatten();
+                let Some((function_type, function_span)) = function else {
+                    return Some(Type::Error);
+                };
+                if function_type.is_error() {
+                    return Some(Type::Error);
+                }
+                let Some(signature) = self.callable(&function_type) else {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "{description} needs a function, but this is `{}`",
+                                self.display(&function_type)
+                            ),
+                            function_span,
+                        )
+                        .with_label("not callable")
+                        .with_help("pass a named function, as in `numbers.map(square)`"),
+                    );
+                    return Some(Type::Error);
+                };
+                let expected_count = if method == "fold" { 2 } else { 1 };
+                let shape_help = match method {
+                    "map" => format!("`fun transform(item: {}) -> T`", self.display(&element)),
+                    "filter" => format!("`fun keep(item: {}) -> Bool`", self.display(&element)),
+                    _ => format!(
+                        "`fun combine(total: T, item: {}) -> T`",
+                        self.display(&element)
+                    ),
+                };
+                if signature.parameters.len() != expected_count {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "{description} calls its function with {expected_count} {}, but `{}` takes {}",
+                                if expected_count == 1 { "argument" } else { "arguments" },
+                                signature.name,
+                                signature.parameters.len()
+                            ),
+                            function_span,
+                        )
+                        .with_label("wrong number of parameters")
+                        .with_help(format!("the function should look like {shape_help}")),
+                    );
+                    return Some(Type::Error);
+                }
+                let item_parameter = &signature.parameters[expected_count - 1].1;
+                if !self.types.fits(&element, item_parameter) {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "`{}` takes `{}`, but the list holds `{}`",
+                                signature.name,
+                                self.display(item_parameter),
+                                self.display(&element)
+                            ),
+                            function_span,
+                        )
+                        .with_label("incompatible function")
+                        .with_help(format!("the function should look like {shape_help}")),
+                    );
+                    return Some(Type::Error);
+                }
+                match method {
+                    "map" => Some(Type::List(Box::new(signature.return_type.clone()))),
+                    "filter" => {
+                        if signature.return_type != Type::Bool {
+                            self.error(
+                                Diagnostic::error(
+                                    format!(
+                                        "`.filter` needs a function returning `Bool`, but `{}` returns `{}`",
+                                        signature.name,
+                                        self.display(&signature.return_type)
+                                    ),
+                                    function_span,
+                                )
+                                .with_label("not a test"),
+                            );
+                        }
+                        Some(Type::List(Box::new(element)))
+                    }
+                    _ => {
+                        let total = signature.parameters[0].1.clone();
+                        if let Some(Some((initial, initial_span))) = matched.first()
+                            && !self.types.fits(initial, &total)
+                        {
+                            let (initial, initial_span) = (initial.clone(), *initial_span);
+                            self.mismatch(&initial, &total, initial_span, "the starting value");
+                        }
+                        if !self.types.fits(&signature.return_type, &total) {
+                            self.error(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{}` returns `{}`, but `.fold` passes that back as its first argument, `{}`",
+                                        signature.name,
+                                        self.display(&signature.return_type),
+                                        self.display(&total)
+                                    ),
+                                    function_span,
+                                )
+                                .with_label("incompatible function")
+                                .with_help(format!("the function should look like {shape_help}")),
+                            );
+                        }
+                        Some(signature.return_type.clone())
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // ----- Match and patterns ----------------------------------------------
+
+    fn match_expression(&mut self, subject: &Expression, arms: &[MatchArm], used: bool) -> Type {
+        let subject_type = self.expression(subject, true);
+        let Parts {
+            success,
+            optional,
+            error,
+        } = parts(&subject_type);
+        let mut covered = Cover::default();
+        let mut result: Option<Type> = None;
+        let mut reported_unreachable = false;
+        for arm in arms {
+            let done = covered.success
+                && (covered.none || !optional)
+                && (covered.failure || error.is_none());
+            if done && !reported_unreachable && !subject_type.is_error() {
+                self.error(
+                    Diagnostic::error("this arm can never run", arm.pattern.span)
+                        .with_label("unreachable")
+                        .with_help("the arms above already cover every case"),
+                );
+                reported_unreachable = true;
+            }
+            // Bindings see only the cases still possible: after a `none` arm,
+            // `user` is a `User`.
+            let remaining = rebuild(
+                &success,
+                optional && !covered.none,
+                if covered.failure {
+                    None
+                } else {
+                    error.as_ref()
+                },
+            );
+            self.push_scope();
+            let mut bindings = Vec::new();
+            let cover = self.pattern(&arm.pattern, &remaining, &mut bindings);
+            for (name, ty, binding_span) in bindings {
+                self.bind(&name, ty, binding_span);
+            }
+            if let Some(guard) = &arm.guard {
+                let guard_type = self.expression(guard, true);
+                self.require_condition(&guard_type, guard.span);
+            } else {
+                covered.add(cover);
+            }
+            let body_type = self.expression(&arm.body, used);
+            self.pop_scope();
+            result = Some(match result {
+                None => body_type,
+                Some(previous) => self.join_branches(&previous, &body_type, arm.body.span, used),
+            });
+        }
+
+        let mut missing = Vec::new();
+        if optional && !covered.none {
+            missing.push("`none`".to_string());
+        }
+        if error.is_some() && !covered.failure {
+            missing.push("`Failure(_)`".to_string());
+        }
+        if !covered.success && !subject_type.is_error() && success != Type::Never {
+            if success == Type::Bool {
+                if !covered.bool_true {
+                    missing.push("`true`".to_string());
+                }
+                if !covered.bool_false {
+                    missing.push("`false`".to_string());
+                }
+            } else {
+                missing.push(format!("other `{}` values", self.display(&success)));
+            }
+        }
+        if !missing.is_empty() {
+            self.error(
+                Diagnostic::error("`match` does not cover every case", subject.span)
+                    .with_label(format!("missing {}", missing.join(", ")))
+                    .with_help("add arms for the missing cases, or end with `_ => ...`"),
+            );
+        }
+        result.unwrap_or(Type::Unit)
+    }
+
+    /// Checks a pattern against the type it matches, collecting its bindings,
+    /// and returns which cases it covers unconditionally.
+    fn pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Type,
+        bindings: &mut Vec<(String, Type, Span)>,
+    ) -> Cover {
+        let span = pattern.span;
+        let Parts {
+            success,
+            optional,
+            error,
+        } = parts(ty);
+        let unknown = ty.is_error();
+        match &pattern.kind {
+            PatternKind::Wildcard => Cover::everything(),
+            PatternKind::Binding(name) => {
+                bindings.push((name.clone(), ty.clone(), span));
+                Cover::everything()
+            }
+            PatternKind::None => {
+                if !optional && !unknown {
+                    self.error(
+                        Diagnostic::error("`none` can never match here", span).with_label(format!(
+                            "the value is `{}`, never absent",
+                            self.display(ty)
+                        )),
+                    );
+                }
+                Cover {
+                    none: true,
+                    ..Cover::default()
+                }
+            }
+            PatternKind::Failure(inner) => {
+                let error_type = match &error {
+                    Some(error) => error.clone(),
+                    None => {
+                        if !unknown {
+                            self.error(
+                                Diagnostic::error("`Failure(...)` can never match here", span)
+                                    .with_label(format!(
+                                        "the value is `{}`, which cannot fail",
+                                        self.display(ty)
+                                    )),
+                            );
+                        }
+                        Type::Error
+                    }
+                };
+                let inner_cover = self.pattern(inner, &error_type, bindings);
+                Cover {
+                    failure: inner_cover.success,
+                    ..Cover::default()
+                }
+            }
+            PatternKind::Integer(_) | PatternKind::Range { .. } => {
+                self.literal_pattern(&success, &Type::Int, span, unknown);
+                Cover::default()
+            }
+            PatternKind::Float(_) => {
+                self.literal_pattern(&success, &Type::Float, span, unknown);
+                Cover::default()
+            }
+            PatternKind::String(_) => {
+                self.literal_pattern(&success, &Type::String, span, unknown);
+                Cover::default()
+            }
+            PatternKind::Bool(value) => {
+                self.literal_pattern(&success, &Type::Bool, span, unknown);
+                Cover {
+                    bool_true: *value,
+                    bool_false: !*value,
+                    ..Cover::default()
+                }
+            }
+            PatternKind::Destructure {
+                class,
+                fields,
+                has_rest,
+            } => self
+                .destructure_pattern(class, fields, *has_rest, &success, unknown, span, bindings),
+        }
+    }
+
+    fn literal_pattern(&mut self, success: &Type, literal: &Type, span: Span, unknown: bool) {
+        if unknown || matches!(success, Type::Error | Type::Never) || success == literal {
+            return;
+        }
+        let message = format!(
+            "this pattern is a `{}`, but the value is `{}`",
+            self.display(literal),
+            self.display(success)
+        );
+        self.error(Diagnostic::error(message, span).with_label("can never match"));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn destructure_pattern(
+        &mut self,
+        class: &Identifier,
+        fields: &[FieldPattern],
+        has_rest: bool,
+        success: &Type,
+        unknown: bool,
+        span: Span,
+        bindings: &mut Vec<(String, Type, Span)>,
+    ) -> Cover {
+        let Some(Declaration::Class(id)) = self.declarations.get(&class.name).copied() else {
+            // Bind the fields anyway, so the arm's body is still checked
+            // without a cascade of unknown names.
+            for field in fields {
+                match &field.pattern {
+                    None => bindings.push((field.name.name.clone(), Type::Error, field.name.span)),
+                    Some(inner) => {
+                        self.pattern(inner, &Type::Error, bindings);
+                    }
+                }
+            }
+            self.error(
+                Diagnostic::error(format!("unknown class `{}`", class.name), class.span)
+                    .with_label("unknown class")
+                    .with_help("destructuring patterns name a class: `User { name, .. }`"),
+            );
+            return Cover::default();
+        };
+        let class_type = Type::Class(id);
+        let mut covers = false;
+        match success {
+            Type::Class(actual) if *actual == id => covers = true,
+            Type::Class(actual) => {
+                let message = format!(
+                    "the value is a `{}`, so it can never be a `{}`",
+                    self.types.classes[*actual].name, class.name
+                );
+                self.error(Diagnostic::error(message, class.span).with_label("can never match"));
+            }
+            Type::Error | Type::Never => {}
+            _ if unknown => {}
+            other => {
+                if !self.types.fits(&class_type, other) {
+                    let message = format!(
+                        "a `{}` can never be a `{}`",
+                        self.display(other),
+                        class.name
+                    );
+                    self.error(
+                        Diagnostic::error(message, class.span).with_label("can never match"),
+                    );
+                }
+            }
+        }
+        let info = self.types.classes[id].clone();
+        let mut all_irrefutable = true;
+        for field in fields {
+            let Some((_, field_type)) = info
+                .fields
+                .iter()
+                .find(|(name, _)| *name == field.name.name)
+            else {
+                let candidates = info.fields.iter().map(|(name, _)| name.as_str());
+                let mut diagnostic = Diagnostic::error(
+                    format!("`{}` has no field `{}`", info.name, field.name.name),
+                    field.name.span,
+                )
+                .with_label("unknown field");
+                if let Some(suggestion) = closest(&field.name.name, candidates) {
+                    diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
+                }
+                self.error(diagnostic);
+                all_irrefutable = false;
+                continue;
+            };
+            match &field.pattern {
+                None => {
+                    bindings.push((field.name.name.clone(), field_type.clone(), field.name.span))
+                }
+                Some(inner) => {
+                    let cover = self.pattern(inner, field_type, bindings);
+                    let parts = parts(field_type);
+                    let full = cover.success
+                        && (cover.none || !parts.optional)
+                        && (cover.failure || parts.error.is_none());
+                    all_irrefutable &= full;
+                }
+            }
+        }
+        if !has_rest {
+            let missing: Vec<String> = info
+                .fields
+                .iter()
+                .filter(|(name, _)| !fields.iter().any(|field| field.name.name == *name))
+                .map(|(name, _)| format!("`{name}`"))
+                .collect();
+            if !missing.is_empty() {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "the pattern does not mention {} of `{}`",
+                            missing.join(", "),
+                            info.name
+                        ),
+                        span,
+                    )
+                    .with_label("fields left out")
+                    .with_help("list every field, or add `..` to ignore the rest"),
+                );
+            }
+        }
+        Cover {
+            success: covers && all_irrefutable,
+            ..Cover::default()
+        }
+    }
+
+    // ----- Summary ---------------------------------------------------------
+
+    fn summary(&self, program: &Program) -> String {
+        let mut out = String::new();
+        let mut class_index = 0;
+        let mut function_index = 0;
+        let mut type_index = 0;
+        let bindings = |out: &mut String, list: &[(String, Type)], indent: &str| {
+            for (name, ty) in list {
+                writeln!(out, "{indent}{name}: {}", self.display(ty)).unwrap();
+            }
+        };
+        for item in &program.items {
+            match item {
+                Item::TypeDeclaration(declaration) => {
+                    let ty = match &self.type_resolutions[type_index] {
+                        Resolution::Done(ty) => ty.clone(),
+                        _ => Type::Error,
+                    };
+                    let shown = match &ty {
+                        Type::Shape(shape) => self.types.display_shape(shape),
+                        other => self.display(other),
+                    };
+                    writeln!(out, "type {} = {shown}", declaration.name.name).unwrap();
+                    type_index += 1;
+                }
+                Item::Class(class) => {
+                    let info = &self.types.classes[class_index];
+                    writeln!(out, "class {}", info.name).unwrap();
+                    for (name, ty) in &info.fields {
+                        writeln!(out, "  {name}: {}", self.display(ty)).unwrap();
+                    }
+                    for method in &class.methods {
+                        let signature = info
+                            .methods
+                            .iter()
+                            .map(|signature| (signature, true))
+                            .chain(
+                                info.static_methods
+                                    .iter()
+                                    .map(|signature| (signature, false)),
+                            )
+                            .find(|(signature, _)| signature.name == method.name.name);
+                        if let Some((signature, has_self)) = signature {
+                            writeln!(
+                                out,
+                                "  {}",
+                                self.types.display_signature(signature, has_self)
+                            )
+                            .unwrap();
+                            if let Some(list) = self
+                                .function_bindings
+                                .get(&(Some(class_index), method.name.name.clone()))
+                            {
+                                bindings(&mut out, list, "    ");
+                            }
+                        }
+                    }
+                    class_index += 1;
+                }
+                Item::Function(function) => {
+                    let signature = &self.functions[function_index];
+                    writeln!(out, "{}", self.types.display_signature(signature, false)).unwrap();
+                    if let Some(list) = self
+                        .function_bindings
+                        .get(&(None, function.name.name.clone()))
+                    {
+                        bindings(&mut out, list, "  ");
+                    }
+                    function_index += 1;
+                }
+                Item::Statement(_) => {}
+            }
+        }
+        if !self.script_bindings.is_empty()
+            || program
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Statement(_)))
+        {
+            writeln!(out, "script").unwrap();
+            bindings(&mut out, &self.script_bindings, "  ");
+        }
+        out
+    }
+}
+
+enum Member {
+    Field(Type),
+    Method(Signature),
+}
+
+fn statement_span(statement: &Statement) -> Span {
+    match statement {
+        Statement::Binding { span, .. } => *span,
+        Statement::Expression(expression) => expression.span,
+    }
+}
+
+/// The candidate closest to `name`, if it is close enough to be a typo.
+fn closest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (name.chars().count() / 3).clamp(1, 3);
+    candidates
+        .into_iter()
+        .filter(|candidate| *candidate != name)
+        .map(|candidate| (edit_distance(name, candidate), candidate))
+        .filter(|(distance, _)| *distance <= limit)
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, left_char) in left.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, right_char) in right.iter().enumerate() {
+            let substitution = previous + usize::from(left_char != *right_char);
+            previous = row[j + 1];
+            row[j + 1] = substitution.min(row[j] + 1).min(previous + 1);
+        }
+    }
+    row[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_distance_counts_changes() {
+        assert_eq!(edit_distance("name", "name"), 0);
+        assert_eq!(edit_distance("nme", "name"), 1);
+        assert_eq!(edit_distance("greting", "greeting"), 1);
+        assert_eq!(closest("nmae", ["name", "age"]), None);
+        assert_eq!(closest("nme", ["name", "age"]), Some("name"));
+        assert_eq!(closest("zzz", ["name", "age"]), None);
+    }
+}

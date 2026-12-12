@@ -1,0 +1,19 @@
+class Counter
+  count: Int
+  fun increment(self) -> Counter
+  fun zero() -> Counter
+  fun to_bool(self) -> Bool
+fun grade(n: Int) -> String
+fun early(n: Int) -> Int
+script
+  squares: List<Int>
+  counter: Counter
+  active: String
+  first: Int
+  maybe_first: Int?
+  size: Int
+  ratio: Float
+  negative: Int
+  flags: Bool
+  text: String
+  nothing: Unit

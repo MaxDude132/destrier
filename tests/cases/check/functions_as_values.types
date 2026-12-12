@@ -1,0 +1,15 @@
+type Transform = (Int) -> Int
+class Doubler
+  fun call(self, value: Int) -> Int
+fun square(number: Int) -> Int
+fun add(total: Int, item: Int) -> Int
+fun is_even(number: Int) -> Bool
+fun apply_twice(transform: Transform, value: Int) -> Int
+fun describe(transform: (Int) -> String, value: Int) -> String
+script
+  numbers: List<Int>
+  squares: List<Int>
+  evens: List<Int>
+  total: Int
+  a: Int
+  b: Int

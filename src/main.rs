@@ -2,13 +2,14 @@
 
 use maxlang::diagnostic::render_all;
 use maxlang::source::SourceFile;
-use maxlang::{lexer, parser, tree};
+use maxlang::{checker, lexer, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: maxlang <command> <file.max>
 
 Commands:
+  check    Check the file's types and print what was inferred
   parse    Parse the file and print its syntax tree
   tokens   Print the tokens of the file
   build    Compile the file to a native program (not implemented yet)
@@ -28,7 +29,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !matches!(command, "parse" | "tokens" | "build" | "run") {
+    if !matches!(command, "check" | "parse" | "tokens" | "build" | "run") {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
         return ExitCode::from(2);
@@ -60,14 +61,24 @@ fn main() -> ExitCode {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;
     }
+    if command == "parse" {
+        print!("{}", tree::print_program(&program));
+        return ExitCode::SUCCESS;
+    }
+
+    let (checked, diagnostics) = checker::check_program(&program);
+    if !diagnostics.is_empty() {
+        eprint!("{}", render_all(&diagnostics, &source));
+        return ExitCode::FAILURE;
+    }
     match command {
-        "parse" => {
-            print!("{}", tree::print_program(&program));
+        "check" => {
+            print!("{}", checked.summary);
             ExitCode::SUCCESS
         }
         _ => {
             eprintln!(
-                "error: `maxlang {command}` is not implemented yet: the compiler currently stops after parsing"
+                "error: `maxlang {command}` is not implemented yet: the compiler currently stops after type checking"
             );
             ExitCode::from(3)
         }

@@ -1,0 +1,15 @@
+class Problem {
+    code: Int
+}
+
+fun risky() -> Int ! Problem {
+    fail Problem(code = 1)
+}
+
+fun lookup() -> Int? {
+    none
+}
+
+value = risky()?
+other = lookup()?
+fail Problem(code = 2)

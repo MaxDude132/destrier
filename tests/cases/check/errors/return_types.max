@@ -1,0 +1,17 @@
+fun name() -> String {
+    42
+}
+
+fun find(id: Int) -> Int? {
+    if id > 0 { "found" }
+}
+
+fun branches(flag: Bool) -> Int {
+    if flag { 1 } else { "two" }
+}
+
+fun missing_value() -> Int {
+    return
+}
+
+return 1

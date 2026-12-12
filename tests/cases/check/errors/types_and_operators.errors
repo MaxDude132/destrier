@@ -1,0 +1,103 @@
+error: `+` cannot combine `Int` and `Float`
+  --> check/errors/types_and_operators.max:10:9
+   |
+10 | total = 1 + 2.5
+   |         ^^^^^^^ incompatible operands
+   = help: numbers are never converted implicitly: use `.to_float()` or `.to_int()`
+
+error: `+` cannot combine `String` and `Int`
+  --> check/errors/types_and_operators.max:11:9
+   |
+11 | words = "age: " + 30
+   |         ^^^^^^^^^^^^ incompatible operands
+   = help: to build text from values, use interpolation: `"total: {value}"`
+
+error: `==` cannot compare `User` with `User`
+  --> check/errors/types_and_operators.max:12:8
+   |
+12 | same = User(name = "a", age = 1) == User(name = "a", age = 1)
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
+   = help: in V1, `==` compares two values of the same basic type: Int, Float, Bool, String or Unit
+
+error: an `if` condition must be a `Bool`, but this is `Int`
+  --> check/errors/types_and_operators.max:13:14
+   |
+13 | counted = if 3 { "yes" } else { "no" }
+   |              ^ not a condition
+   = help: truthiness is never inferred: compare explicitly, or give the type a `fun to_bool(self) -> Bool` method
+
+error: `User` is missing argument `age`
+  --> check/errors/types_and_operators.max:14:8
+   |
+14 | user = User(name = "Max")
+   |        ^^^^^^^^^^^^^^^^^^ incomplete call
+
+error: constructor arguments are passed by name
+  --> check/errors/types_and_operators.max:15:14
+   |
+15 | other = User("Max", 30)
+   |              ^^^^^ no field name
+   = help: name each field: `User(name = ...)`
+
+error: `add` is missing argument `b`
+  --> check/errors/types_and_operators.max:16:7
+   |
+16 | sum = add(1, c = 2)
+   |       ^^^^^^^^^^^^^ incomplete call
+
+error: `add` has no parameter `c`
+  --> check/errors/types_and_operators.max:16:14
+   |
+16 | sum = add(1, c = 2)
+   |              ^ unknown parameter
+   = help: did you mean `a`?
+
+error: `User` has no field `agee`
+  --> check/errors/types_and_operators.max:17:19
+   |
+17 | older = user.with(agee = 31)
+   |                   ^^^^ unknown field
+   = help: did you mean `age`?
+
+error: expected `Int`, found `String`
+  --> check/errors/types_and_operators.max:18:13
+   |
+18 | wrong = add("one", 2)
+   |             ^^^^^ argument `a`
+
+error: unknown name `usr`
+  --> check/errors/types_and_operators.max:19:12
+   |
+19 | mistyped = usr.name
+   |            ^^^ not found
+   = help: did you mean `user`?
+
+error: unknown type `Strin`
+  --> check/errors/types_and_operators.max:20:10
+   |
+20 | unknown: Strin = "x"
+   |          ^^^^^ not declared
+   = help: did you mean `String`?
+
+error: the type of `nobody` cannot be worked out from `none` alone
+  --> check/errors/types_and_operators.max:21:10
+   |
+21 | nobody = none
+   |          ^^^^ `none` of what?
+   = help: write the type: `nobody: User? = none`
+
+error: the type of `empty` cannot be worked out from an empty list
+  --> check/errors/types_and_operators.max:22:9
+   |
+22 | empty = []
+   |         ^^ a list of what?
+   = help: write the type: `empty: List<Int> = []`
+
+error: list items must have one type, but this one is `String` and the ones before are `Int`
+  --> check/errors/types_and_operators.max:23:13
+   |
+23 | mixed = [1, "two"]
+   |             ^^^^^ different type
+   = help: lists in V1 hold values of one type
+
+15 errors found in check/errors/types_and_operators.max

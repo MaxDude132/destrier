@@ -1,0 +1,15 @@
+error: this can fail, but the failure is ignored
+ --> check/errors/ignored_failure.max:6:5
+  |
+6 |     parse_age("12")
+  |     ^^^^^^^^^^^^^^^ this is `Int ! String`
+  = help: pass it up with `?`, give a fallback with `??`, or handle it with `match`
+
+error: the possible failure in `age` is never handled
+  --> check/errors/ignored_failure.max:10:1
+   |
+10 | age = parse_age("x")
+   | ^^^ `age` is `Int ! String`
+   = help: use it: pass it up with `age?`, give a fallback with `age ?? value`, or check it with `match`
+
+2 errors found in check/errors/ignored_failure.max

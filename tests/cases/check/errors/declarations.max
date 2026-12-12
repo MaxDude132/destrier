@@ -1,0 +1,23 @@
+type Loop = {
+    next: Loop
+}
+
+type Twice = Int?
+type Worse = Twice?
+
+class User {
+    name: String
+    name: Int
+}
+
+fun User() -> Int {
+    1
+}
+
+fun print(value: String) {
+}
+
+type Combined = Int & { name: String }
+
+fun take(callback: fun_name) {
+}

@@ -1,0 +1,34 @@
+type Transform = (Int) -> Int
+
+class Doubler {
+    fun call(self, value: Int) -> Int {
+        value * 2
+    }
+}
+
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun is_even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+fun apply_twice(transform: Transform, value: Int) -> Int {
+    transform(transform(value))
+}
+
+fun describe(transform: (number: Int) -> String, value: Int) -> String {
+    transform(number = value)
+}
+
+numbers = [1, 2, 3, 4]
+squares = numbers.map(square)
+evens = numbers.filter(is_even)
+total = numbers.fold(0, add)
+a = apply_twice(square, 3)
+b = apply_twice(Doubler(), 3)

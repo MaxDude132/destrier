@@ -1,0 +1,43 @@
+error: an `if` condition must be a `Bool`, but this is `Int?`
+ --> check/errors/conditions.max:6:8
+  |
+6 | a = if found { "yes" } else { "no" }
+  |        ^^^^^ not a condition
+  = help: to test presence, use `value? { ... }` or `value ? a : b`
+
+error: `value ? a : b` tests presence, but `Int` is always present
+ --> check/errors/conditions.max:7:5
+  |
+7 | b = 3 ? "yes" : "no"
+  |     ^ never absent
+
+error: `>` cannot compare `Int?` with `Int`
+ --> check/errors/conditions.max:9:5
+  |
+9 | d = found > 2
+  |     ^^^^^^^^^ incompatible operands
+  = help: ordering works on two `Int`, two `Float` or two `String` values
+  = help: give a fallback first, as in `value ?? 0 > 18`
+
+error: `&&` needs `Bool` values
+  --> check/errors/conditions.max:10:13
+   |
+10 | e = true && 1
+   |             ^ this is `Int`
+   = help: truthiness is never inferred: compare explicitly, as in `count > 0`
+
+error: `Int?` cannot be printed as text
+  --> check/errors/conditions.max:11:7
+   |
+11 | print(found)
+   |       ^^^^^ no `to_string` method
+   = help: it may be absent: use `value ?? fallback` first
+
+error: `Int?` cannot be interpolated as text
+  --> check/errors/conditions.max:12:9
+   |
+12 | print("{found}")
+   |         ^^^^^ no `to_string` method
+   = help: it may be absent: use `value ?? fallback` first
+
+6 errors found in check/errors/conditions.max

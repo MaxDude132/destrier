@@ -1,0 +1,12 @@
+fun find(id: Int) -> Int? {
+    if id > 0 { id }
+}
+
+found = find(1)
+a = if found { "yes" } else { "no" }
+b = 3 ? "yes" : "no"
+c = if found is none { "absent" } else { "present" }
+d = found > 2
+e = true && 1
+print(found)
+print("{found}")

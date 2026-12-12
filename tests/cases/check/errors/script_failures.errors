@@ -1,0 +1,22 @@
+error: `?` would end the script with a `Problem`, which cannot be printed
+  --> check/errors/script_failures.max:13:9
+   |
+13 | value = risky()?
+   |         ^^^^^^^^ incompatible error type
+   = help: `Problem` has no method `to_string`
+
+error: `?` would pass `none` up, but the script cannot be absent
+  --> check/errors/script_failures.max:14:9
+   |
+14 | other = lookup()?
+   |         ^^^^^^^^^ this is `Int?`
+   = help: turn absence into a failure with `?? fail error`, or give a fallback with `??`
+
+error: expected `Printable`, found `Problem`
+  --> check/errors/script_failures.max:15:6
+   |
+15 | fail Problem(code = 2)
+   |      ^^^^^^^^^^^^^^^^^ the script fails with errors it can print
+   = help: `Problem` has no method `to_string`
+
+3 errors found in check/errors/script_failures.max
