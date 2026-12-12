@@ -51,6 +51,8 @@ pub struct BlockPlan {
 
 pub struct PlanNode {
     pub span: Span,
+    /// The statement may leave the function (`?`, `return`, `fail`).
+    pub may_exit: bool,
     pub after: Vec<(usize, Vec<Reason>)>,
     pub branches: Option<Branching>,
 }
@@ -70,6 +72,7 @@ fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
         .iter()
         .map(|node| PlanNode {
             span: node.span,
+            may_exit: node.may_exit,
             after: node
                 .after
                 .iter()
@@ -138,17 +141,52 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // the others, so that a tail call stays a tail call.
         let inline_last = tail && matches!(statements.last(), Some(Statement::Expression(_)));
         let count = statements.len() - usize::from(inline_last);
-        if !self.worth_running_in_parallel(&statements[..count], &plan) {
+        let barriers = self.exit_barriers(&statements[..count], &plan);
+        if !self.worth_running_in_parallel(&statements[..count], &plan, &barriers) {
             return Ok(None);
         }
         self.state().tail = false;
-        let value = self.emit_parallel(statements, &plan, count, used)?;
+        let value = self.emit_parallel(statements, &plan, count, used, &barriers)?;
         Ok(Some(value))
+    }
+
+    /// Edges (earlier, later) keeping a statement that may call a recursive
+    /// function from starting before an earlier statement that may leave
+    /// the function has finished (see recursion.rs).
+    fn exit_barriers(&self, statements: &[&Statement], plan: &BlockPlan) -> Vec<(usize, usize)> {
+        let bound: Vec<&str> = statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Binding { name, .. } => Some(name.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let is_local = |name: &str| bound.contains(&name) || self.lookup(name).is_some();
+        let mut barriers = Vec::new();
+        for (later, statement) in statements.iter().enumerate() {
+            if !(0..later).any(|earlier| plan.nodes[earlier].may_exit) {
+                continue;
+            }
+            if !self.recursion.may_recurse(statement, &is_local) {
+                continue;
+            }
+            for earlier in 0..later {
+                if plan.nodes[earlier].may_exit {
+                    barriers.push((earlier, later));
+                }
+            }
+        }
+        barriers
     }
 
     /// True when some statement doing real work does not depend, directly
     /// or not, on every other statement, or the other way around.
-    fn worth_running_in_parallel(&self, statements: &[&Statement], plan: &BlockPlan) -> bool {
+    fn worth_running_in_parallel(
+        &self,
+        statements: &[&Statement],
+        plan: &BlockPlan,
+        barriers: &[(usize, usize)],
+    ) -> bool {
         let count = statements.len();
         if count < 2 {
             return false;
@@ -156,7 +194,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // before[i][j]: statement i waits for statement j, directly or not.
         let mut before = vec![vec![false; count]; count];
         for index in 0..count {
-            for (earlier, _) in &plan.nodes[index].after {
+            let extra = barriers
+                .iter()
+                .filter(|(_, later)| *later == index)
+                .map(|(earlier, _)| *earlier);
+            let waits: Vec<usize> = plan.nodes[index]
+                .after
+                .iter()
+                .map(|(earlier, _)| *earlier)
+                .chain(extra)
+                .collect();
+            for earlier in &waits {
                 if *earlier >= count {
                     continue;
                 }
@@ -223,6 +271,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         plan: &BlockPlan,
         count: usize,
         used: bool,
+        barriers: &[(usize, usize)],
     ) -> Result<Value<'ctx>> {
         // The names each statement reads, and which come from around the
         // block.
@@ -265,6 +314,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 edges.push((*earlier, index, true));
                 edge_reasons.push(reasons.clone());
             }
+        }
+        for (earlier, later) in barriers {
+            edges.push((*earlier, *later, false));
+            edge_reasons.push(Vec::new());
         }
 
         let block_name = self.fresh("block");
@@ -830,7 +883,7 @@ fn collect_statement_names(statement: &Statement, names: &mut Vec<String>) {
 
 /// Calls `f` on an expression and every expression inside it, including
 /// inside nested blocks.
-fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
+pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
     f(expression);
     let block = |block: &Block, f: &mut dyn FnMut(&Expression)| {
         for statement in &block.statements {

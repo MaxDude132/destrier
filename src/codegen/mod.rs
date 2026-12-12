@@ -31,6 +31,7 @@ mod calls;
 mod lower;
 mod parallel;
 mod patterns;
+mod recursion;
 pub mod types;
 
 use crate::checker::Checked;
@@ -240,6 +241,8 @@ pub struct Generator<'ctx, 'program> {
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
     counter: usize,
+    /// Which code may call a recursive function.
+    recursion: recursion::Recursion,
     exit_narrowing: Option<lower::ExitNarrowing>,
 }
 
@@ -293,6 +296,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             states: Vec::new(),
             plans: parallel::plans(&crate::graph::build(program, checked)),
             counter: 0,
+            recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
         }
     }

@@ -216,6 +216,7 @@ The runtime starts one thread per core (or `MAXLANG_THREADS`). In a block where 
 - **Ordering.** Effects on the same target follow the graph's edges. A `maybe` edge for a target that only some branches of an `if`, `match` or presence block act on is released as soon as the statement picks a branch that does not act on it. Other `maybe` edges (paths and functions known only at run time) are kept: the later statement waits.
 - **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
 - **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues. Loop iterations run in order for now.
+- **Recursion.** A statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` stops the recursion with any number of threads.
 - **Memory.** Reference counts are atomic, so a value can be shared by statements running on different threads; each statement borrows what it reads from the frame, and the frame keeps every binding alive until the block ends.
 
 The script itself runs on a thread with a 256 MB stack, as do the pool's threads, since a thread waiting for a block may run other statements on top of its own calls.
@@ -262,6 +263,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/graph.rs` | Effect inference (which targets each function acts on) and the dependency graph of every block |
 | `src/codegen/` | Code generation to LLVM IR: concrete types and copies per class (`types.rs`, `mod.rs`), statements and expressions (`lower.rs`), calls (`calls.rs`), `match` (`patterns.rs`) |
 | `src/codegen/parallel.rs` | Blocks run on the thread pool: one function per statement, the frame, and the table of the graph's edges |
+| `src/codegen/recursion.rs` | Which code may call a recursive function, so it never runs ahead of an early exit |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/diagnostic.rs` | Error messages and their rendering |
