@@ -21,7 +21,7 @@
 //! tell which layout the object has.
 
 use super::types::CType;
-use super::{CodegenError, FAST_CALL, Generator, Result, Returns, Value};
+use super::{Callable, CodegenError, FAST_CALL, Generator, Result, Returns, Value};
 use crate::source::Span;
 use crate::types::{Shape, Type};
 use inkwell::IntPredicate;
@@ -346,8 +346,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let Some(owner) = self.exposed_owner(instance, method) else {
             return Err(unsupported(self));
         };
-        let Some(callable) = self.method(self.class_of(owner), method) else {
-            return Err(unsupported(self));
+        let callable = match self.method(self.class_of(owner), method) {
+            Some(callable) => callable,
+            // A method of the variant's enum: the function `Enum.method`.
+            None => match self.enum_method(&CType::Class(owner), method) {
+                Some(function) => Callable::Function(function),
+                None => return Err(unsupported(self)),
+            },
         };
         let mut llvm_parameters: Vec<BasicMetadataTypeEnum<'ctx>> =
             vec![self.pointer_type().into()];

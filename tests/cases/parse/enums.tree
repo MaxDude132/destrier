@@ -1,0 +1,27 @@
+Enum Shape
+  Variants Circle, Save, Empty, Other
+  Methods area
+Class Shape.Circle
+  Field radius: Float
+Class Shape.Save
+  Field path: String
+  Field text: String
+Class Shape.Empty
+Class Shape.Other
+Function Shape.area(self: Shape) -> Float
+  Float 0.0
+Binding circle
+  Call
+    Name Shape.Circle
+    Argument radius
+      Float 1.0
+Binding empty
+  Call
+    Name Shape.Empty
+Binding label
+  Match
+    Name circle
+    Arm Shape.Circle { radius }
+      Name radius
+    Arm Shape.Empty { .. }
+      Float 0.0

@@ -1,0 +1,13 @@
+// Enum declarations, variant construction and patterns.
+enum Shape {
+    Circle { radius: Float }
+    Save { path: String, text: String }
+    Empty, Other
+    fun area(self) -> Float { 0.0 }
+}
+circle = Shape.Circle(radius = 1.0)
+empty = Shape.Empty
+label = match circle {
+    Shape.Circle { radius } => radius
+    Shape.Empty => 0.0
+}

@@ -282,6 +282,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut covered = (false, false);
         let mut branches = Vec::new();
         for arm in arms {
+            // An arm for another class than the value's, in this copy of the
+            // code: it can never run, and its bindings have no values.
+            if let (CType::Class(instance), PatternKind::Destructure { class, .. }) =
+                (&value.ty, &arm.pattern.kind)
+                && self.class_names.get(&class.name).copied() != Some(self.class_of(*instance))
+            {
+                continue;
+            }
             let next = self.append_block("match.next");
             self.push_scope();
             let mut bindings = Vec::new();

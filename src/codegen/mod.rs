@@ -1243,6 +1243,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 CType::fallible(self.concretize(success)?, self.concretize(error)?)
             }
             Type::Class(id) => CType::Class(self.default_instance(*id)?),
+            Type::Enum(_) => {
+                let shape = self.checked.types.enum_shape(ty);
+                return self.dynamic_for(&shape).map(CType::Dynamic);
+            }
             Type::Shape(shape) => {
                 // A function type is a shape with only `call`; any other
                 // shape is a value of any class that fits it.

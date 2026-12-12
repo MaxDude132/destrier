@@ -68,6 +68,7 @@ type Bindings = Vec<(String, Type)>;
 enum Declaration {
     Type(usize),
     Class(ClassId),
+    Enum(EnumId),
     Function(usize),
 }
 
@@ -121,6 +122,8 @@ struct Cover {
     success: bool,
     bool_true: bool,
     bool_false: bool,
+    /// For a value of an enum: the variants covered, by position.
+    variants: u128,
 }
 
 impl Cover {
@@ -131,6 +134,7 @@ impl Cover {
             success: true,
             bool_true: true,
             bool_false: true,
+            variants: 0,
         }
     }
 
@@ -140,6 +144,7 @@ impl Cover {
         self.success |= other.success;
         self.bool_true |= other.bool_true;
         self.bool_false |= other.bool_false;
+        self.variants |= other.variants;
         if self.bool_true && self.bool_false {
             self.success = true;
         }
@@ -261,6 +266,7 @@ impl Checker {
                         methods: Vec::new(),
                         static_methods: Vec::new(),
                         exposed: Vec::new(),
+                        enumeration: None,
                     });
                     self.class_spans.push(class.name.span);
                     (
@@ -277,6 +283,18 @@ impl Checker {
                     (
                         &function.name,
                         Declaration::Function(self.functions.len() - 1),
+                    )
+                }
+                Item::Enum(enumeration) => {
+                    self.types.enums.push(EnumInfo {
+                        name: enumeration.name.name.clone(),
+                        variants: Vec::new(),
+                        methods: Vec::new(),
+                        static_methods: Vec::new(),
+                    });
+                    (
+                        &enumeration.name,
+                        Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
                 Item::Statement(_) => continue,
@@ -305,6 +323,24 @@ impl Checker {
             self.declarations.insert(name.name.clone(), declaration);
         }
 
+        // Variants are the classes named `Enum.Variant` right after it.
+        for item in &program.items {
+            if let Item::Enum(enumeration) = item
+                && let Some(Declaration::Enum(id)) =
+                    self.declarations.get(&enumeration.name.name).copied()
+            {
+                for variant in &enumeration.variants {
+                    let name = format!("{}.{}", enumeration.name.name, variant.name);
+                    if let Some(Declaration::Class(class)) = self.declarations.get(&name).copied()
+                        && self.types.classes[class].enumeration.is_none()
+                    {
+                        self.types.classes[class].enumeration = Some(id);
+                        self.types.enums[id].variants.push(class);
+                    }
+                }
+            }
+        }
+
         // Built-in classes come after the program's own, so that program
         // classes keep their positions.
         self.types.classes.push(ClassInfo {
@@ -320,6 +356,7 @@ impl Checker {
             }],
             static_methods: Vec::new(),
             exposed: Vec::new(),
+            enumeration: None,
         });
         self.declarations.insert(
             "FileError".to_string(),
@@ -364,6 +401,69 @@ impl Checker {
             }
         }
         self.check_exposures(program);
+        self.resolve_enum_methods(program);
+    }
+
+    /// The methods of an enum are the functions `Enum.method`; those whose
+    /// first parameter is `self` are methods of its values.
+    fn resolve_enum_methods(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Enum(enumeration) = item else {
+                continue;
+            };
+            let Some(Declaration::Enum(id)) =
+                self.declarations.get(&enumeration.name.name).copied()
+            else {
+                continue;
+            };
+            for method in &enumeration.methods {
+                let name = format!("{}.{}", enumeration.name.name, method.name);
+                let Some(Declaration::Function(index)) = self.declarations.get(&name).copied()
+                else {
+                    continue;
+                };
+                let signature = (*self.functions[index]).clone();
+                let has_self = signature
+                    .parameters
+                    .first()
+                    .is_some_and(|(parameter, _)| parameter == "self");
+                if has_self {
+                    for &variant in &self.types.enums[id].variants.clone() {
+                        let class = &self.types.classes[variant];
+                        if class.fields.iter().any(|(field, _)| *field == method.name)
+                            || class.methods.iter().any(|other| other.name == method.name)
+                        {
+                            let class_name = class.name.clone();
+                            self.error(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{class_name}` also defines `{}`",
+                                        method.name
+                                    ),
+                                    self.class_spans[variant],
+                                )
+                                .with_label(format!("has its own `{}`", method.name))
+                                .with_related(method.span, "the enum's method")
+                                .with_help(
+                                    "a variant cannot replace a method of its enum: rename one of them",
+                                ),
+                            );
+                        }
+                    }
+                    self.types.enums[id].methods.push(Signature {
+                        name: method.name.clone(),
+                        parameters: signature.parameters[1..].to_vec(),
+                        return_type: signature.return_type,
+                    });
+                } else {
+                    self.types.enums[id].static_methods.push(Signature {
+                        name: method.name.clone(),
+                        parameters: signature.parameters,
+                        return_type: signature.return_type,
+                    });
+                }
+            }
+        }
     }
 
     /// Exposed fields may not lead back to their own class, and two of them
@@ -865,6 +965,7 @@ impl Checker {
         }
         match self.declarations.get(&name.name).copied() {
             Some(Declaration::Class(id)) => Type::Class(id),
+            Some(Declaration::Enum(id)) => Type::Enum(id),
             Some(Declaration::Type(index)) => self.resolve_type_declaration(index, declarations),
             Some(Declaration::Function(_)) => {
                 self.error(
@@ -883,8 +984,11 @@ impl Checker {
             None => {
                 let mut candidates: Vec<&str> = BUILT_IN_TYPES.to_vec();
                 candidates.extend(self.declarations.iter().filter_map(|(name, declaration)| {
-                    matches!(declaration, Declaration::Class(_) | Declaration::Type(_))
-                        .then_some(name.as_str())
+                    matches!(
+                        declaration,
+                        Declaration::Class(_) | Declaration::Type(_) | Declaration::Enum(_)
+                    )
+                    .then_some(name.as_str())
                 }));
                 let mut diagnostic =
                     Diagnostic::error(format!("unknown type `{}`", name.name), name.span)
@@ -1409,6 +1513,8 @@ impl Checker {
             ExpressionKind::Name(name) => self.name(name, span),
             ExpressionKind::SelfValue => match self.context().self_class {
                 Some(class) => Type::Class(class),
+                // A method written in an enum body: `self` is its parameter.
+                None if self.lookup("self").is_some() => self.name("self", span),
                 None => {
                     self.error(
                         Diagnostic::error("`self` is only available in methods", span)
@@ -1785,6 +1891,14 @@ impl Checker {
                 self.error(
                     Diagnostic::error(format!("`{name}` is a type, not a value"), span)
                         .with_label("used as a value"),
+                );
+                Type::Error
+            }
+            Some(Declaration::Enum(_)) => {
+                self.error(
+                    Diagnostic::error(format!("`{name}` is an enum, not a value"), span)
+                        .with_label("used as a value")
+                        .with_help(format!("make one of its variants: `{name}.Variant(...)`")),
                 );
                 Type::Error
             }
@@ -2291,6 +2405,39 @@ impl Checker {
 
     // ----- Fields and calls ------------------------------------------------
 
+    /// `Shape.Triangle` where `Shape` is an enum without that variant or
+    /// function (known ones were resolved after parsing). Reports it.
+    fn unknown_enum_member(&mut self, object: &Expression, field: &Identifier) -> bool {
+        let ExpressionKind::Name(name) = &object.kind else {
+            return false;
+        };
+        if self.lookup(name).is_some() {
+            return false;
+        }
+        let Some(Declaration::Enum(id)) = self.declarations.get(name).copied() else {
+            return false;
+        };
+        let info = &self.types.enums[id];
+        let prefix = format!("{name}.");
+        let candidates: Vec<String> = info
+            .variants
+            .iter()
+            .map(|variant| self.types.classes[*variant].name[prefix.len()..].to_string())
+            .chain(info.methods.iter().map(|method| method.name.clone()))
+            .chain(info.static_methods.iter().map(|method| method.name.clone()))
+            .collect();
+        let mut diagnostic = Diagnostic::error(
+            format!("`{name}` has no variant or function `{}`", field.name),
+            field.span,
+        )
+        .with_label("not found");
+        if let Some(suggestion) = closest(&field.name, candidates.iter().map(String::as_str)) {
+            diagnostic = diagnostic.with_help(format!("did you mean `{name}.{suggestion}`?"));
+        }
+        self.error(diagnostic);
+        true
+    }
+
     fn class_named(&self, expression: &Expression) -> Option<ClassId> {
         if let ExpressionKind::Name(name) = &expression.kind
             && self.lookup(name).is_none()
@@ -2302,6 +2449,9 @@ impl Checker {
     }
 
     fn field(&mut self, object: &Expression, field: &Identifier) -> Type {
+        if self.unknown_enum_member(object, field) {
+            return Type::Error;
+        }
         if let Some(class) = self.class_named(object) {
             let info = &self.types.classes[class];
             let name = info.name.clone();
@@ -2441,6 +2591,10 @@ impl Checker {
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
+            if self.unknown_enum_member(object, field) {
+                self.skip_arguments(arguments);
+                return Type::Error;
+            }
             // `Class.static_method(...)`
             if let Some(class) = self.class_named(object) {
                 let info = &self.types.classes[class];
@@ -2980,6 +3134,14 @@ impl Checker {
                 self.require_condition(&guard_type, guard.span);
             } else {
                 covered.add(cover);
+                // Every variant of an enum covered: the whole enum is.
+                if let Type::Enum(id) = success {
+                    let count = self.types.enums[id].variants.len();
+                    if count > 0 && count <= 128 && covered.variants.count_ones() as usize == count
+                    {
+                        covered.success = true;
+                    }
+                }
             }
             let body_type = self.expression(&arm.body, used);
             self.pop_scope();
@@ -3008,6 +3170,12 @@ impl Checker {
                 }
                 if !covered.bool_false {
                     missing.push("`false`".to_string());
+                }
+            } else if let Type::Enum(id) = success {
+                for (position, variant) in self.types.enums[id].variants.iter().enumerate() {
+                    if position >= 128 || covered.variants & (1u128 << position) == 0 {
+                        missing.push(format!("`{}`", self.types.classes[*variant].name));
+                    }
                 }
             } else {
                 missing.push(format!("other `{}` values", self.display(&success)));
@@ -3250,8 +3418,18 @@ impl Checker {
                 );
             }
         }
+        let variant = match success {
+            Type::Enum(enumeration) => self.types.enums[*enumeration]
+                .variants
+                .iter()
+                .position(|variant| *variant == id)
+                .filter(|&position| position < 128 && all_irrefutable)
+                .map_or(0, |position| 1u128 << position),
+            _ => 0,
+        };
         Cover {
             success: covers && all_irrefutable,
+            variants: variant,
             ..Cover::default()
         }
     }
@@ -3281,6 +3459,9 @@ impl Checker {
                     };
                     writeln!(out, "type {} = {shown}", declaration.name.name).unwrap();
                     type_index += 1;
+                }
+                Item::Enum(enumeration) => {
+                    writeln!(out, "enum {}", enumeration.name.name).unwrap();
                 }
                 Item::Class(class) => {
                     let info = &self.types.classes[class_index];

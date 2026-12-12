@@ -11,6 +11,7 @@ pub mod checker;
 pub mod codegen;
 pub mod diagnostic;
 pub mod driver;
+pub mod enums;
 pub mod graph;
 pub mod lexer;
 pub mod parser;

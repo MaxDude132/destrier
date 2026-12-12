@@ -38,6 +38,21 @@ impl Printer {
     fn item(&mut self, item: &Item) {
         match item {
             Item::Function(function) => self.function(function),
+            Item::Enum(enumeration) => {
+                let names = |list: &[crate::syntax::Identifier]| {
+                    list.iter()
+                        .map(|name| name.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                self.line(format!("Enum {}", enumeration.name.name));
+                self.nested(|printer| {
+                    printer.line(format!("Variants {}", names(&enumeration.variants)));
+                    if !enumeration.methods.is_empty() {
+                        printer.line(format!("Methods {}", names(&enumeration.methods)));
+                    }
+                });
+            }
             Item::Class(class) => {
                 self.line(format!("Class {}", class.name.name));
                 self.nested(|printer| {
