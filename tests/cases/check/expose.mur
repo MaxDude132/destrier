@@ -4,19 +4,19 @@ type Located = { city: String }
 
 class Address {
     city: String
-    fun label(self) -> String { "in {self.city}" }
+    fun label() -> String { "in {self.city}" }
 }
 
 class User {
     name: String
     expose address: Address
-    fun greeting(self) -> String { "Hello, {self.name}" }
+    fun greeting() -> String { "Hello, {self.name}" }
 }
 
 class Account {
     expose owner: User
     balance: Int
-    fun summary(self) -> String { "{self.name} has {self.balance} {self.label()}" }
+    fun summary() -> String { "{self.name} has {self.balance} {self.label()}" }
 }
 
 fun describe(thing: Named) -> String { thing.name }

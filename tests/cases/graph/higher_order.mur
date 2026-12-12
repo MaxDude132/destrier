@@ -2,11 +2,11 @@
 class Logger {
     prefix: String
 
-    fun call(self, message: String) -> Unit {
+    fun call(message: String) -> Unit {
         print("{self.prefix}{message}")
     }
 
-    fun log(self, message: String) -> Unit {
+    fun log(message: String) -> Unit {
         print("{self.prefix}{message}")
     }
 }

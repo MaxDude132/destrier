@@ -2129,6 +2129,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Vec<CType>,
         span: Span,
     ) -> Result<Value<'ctx>> {
+        if let Callable::Method {
+            has_self: false, ..
+        } = callable
+        {
+            // A class function that does not use `self`.
+            self.discard(object)?;
+            return self.static_closure(callable, parameters, span);
+        }
         self.partial_closure(vec![object], callable, parameters, span)
     }
 

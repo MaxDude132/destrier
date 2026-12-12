@@ -3,7 +3,7 @@ enum Tree<T> {
     Branch { left: Tree<T>, right: Tree<T> }
     Empty
 
-    fun count(self) -> Int {
+    fun count() -> Int {
         match self {
             Tree.Leaf { value } => 1
             Tree.Branch { left, right } => left.count() + right.count()
@@ -11,7 +11,7 @@ enum Tree<T> {
         }
     }
 
-    fun first(self) -> T? {
+    fun first() -> T? {
         match self {
             Tree.Leaf { value } => value
             Tree.Branch { left, right } => left.first() ?? right.first()

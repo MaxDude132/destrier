@@ -1,6 +1,6 @@
 class Shop
   name: String
-  fun labels(self, items: List<String>) -> List<String>
+  fun labels(items: List<String>) -> List<String>
 fun scale(numbers: List<Int>, factor: Int) -> List<Int>
 fun countdown(start: Int) -> Int
   offset: Int

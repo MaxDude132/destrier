@@ -430,6 +430,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let signature = self.callable_signature(callable);
         let mut parameter_types = Vec::new();
         let mut converted: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        // A class function that does not use `self`, called on a value: the
+        // value is not passed.
+        let receiver = match (callable, receiver) {
+            (
+                Callable::Method {
+                    has_self: false, ..
+                },
+                Some(receiver),
+            ) => {
+                self.discard(receiver)?;
+                None
+            }
+            (_, receiver) => receiver,
+        };
         if let Some(receiver) = &receiver {
             parameter_types.push(receiver.ty.clone());
             converted.push(receiver.value);

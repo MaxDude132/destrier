@@ -1,7 +1,7 @@
 class Counter {
     count: Int
 
-    fun increment(self) -> Counter {
+    fun increment() -> Counter {
         self.with(count = self.count + 1)
     }
 
@@ -9,7 +9,7 @@ class Counter {
         Counter(count = 0)
     }
 
-    fun to_bool(self) -> Bool {
+    fun to_bool() -> Bool {
         self.count > 0
     }
 }

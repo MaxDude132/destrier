@@ -1714,7 +1714,7 @@ impl<'a> Analyzer<'a> {
         if let Some(class) = receiver.class
             && let Some(function) = self.method(class, method)
         {
-            return parameter_names(function);
+            return with_receiver(function);
         }
         // Classes that fit share the method's signature, and so its
         // parameter names; take them from the first one.
@@ -1722,7 +1722,7 @@ impl<'a> Analyzer<'a> {
         if let Some(&class) = fitting.first()
             && let Some(function) = self.method(class, method)
         {
-            return parameter_names(function);
+            return with_receiver(function);
         }
         vec!["self".to_string()]
     }
@@ -1812,7 +1812,7 @@ impl<'a> Analyzer<'a> {
                 // A built-in class such as `FileError`.
                 return (Targets::new(), unknown_result());
             }
-            return self.run(Key::Method(class, method.to_string()), &call_site, result);
+            return self.run_method(class, method, &call_site, result);
         }
         if let Some(origin) = &receiver.origin {
             return (
@@ -1839,7 +1839,7 @@ impl<'a> Analyzer<'a> {
                 receiver_slot.value.class = Some(class);
             }
             let (class_effects, class_returned) =
-                self.run(Key::Method(class, method.to_string()), &call_site, result);
+                self.run_method(class, method, &call_site, result);
             effects.extend(class_effects);
             returned = Some(match returned {
                 Some(previous) => previous.join(&class_returned),
@@ -1875,6 +1875,35 @@ impl<'a> Analyzer<'a> {
         (effects, returned.unwrap_or_else(unknown_result))
     }
 
+    /// Runs a method called on a value; the call site's first slot is the
+    /// value. A class function that does not use `self` is not given it.
+    fn run_method(
+        &self,
+        class: ClassId,
+        method: &str,
+        call_site: &CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let key = Key::Method(class, method.to_string());
+        if self.method(class, method).is_some_and(has_self) {
+            return self.run(key, call_site, result);
+        }
+        let without_receiver = CallSite {
+            slots: call_site
+                .slots
+                .iter()
+                .skip(1)
+                .map(|slot| {
+                    slot.as_ref().map(|slot| Slot {
+                        value: slot.value.clone(),
+                        expression: slot.expression,
+                    })
+                })
+                .collect(),
+        };
+        self.run(key, &without_receiver, result)
+    }
+
     /// Whether values of a program class may fit `ty`: for a generic class,
     /// whether it or any of its filled-in classes (`Box<Int>`) does.
     fn class_may_fit(&self, class: ClassId, ty: &Type) -> bool {
@@ -1897,7 +1926,7 @@ impl<'a> Analyzer<'a> {
             if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {
                 continue;
             }
-            if self.method(class, method).is_some_and(has_self) {
+            if self.method(class, method).is_some() {
                 if !found.contains(&class) {
                     found.push(class);
                 }
@@ -2156,6 +2185,17 @@ fn line_up(parameters: &[String], arguments: &[Argument]) -> Vec<Option<usize>> 
         }
     }
     slots
+}
+
+/// Parameter names of a method called on a value, the value first: a class
+/// function that does not use `self` still has the value in the call (it is
+/// dropped when the function runs, see `run_method`).
+fn with_receiver(function: &Function) -> Vec<String> {
+    let mut names = parameter_names(function);
+    if !has_self(function) {
+        names.insert(0, "self".to_string());
+    }
+    names
 }
 
 fn has_self(function: &Function) -> bool {

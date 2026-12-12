@@ -812,11 +812,13 @@ impl Checker {
                 );
                 continue;
             }
-            if has_self {
-                methods.push(signature);
-            } else {
-                static_methods.push(signature);
+            // A function that never uses `self` is called on the class
+            // (`Counter.zero()`), and on a value too, so that it still counts
+            // as a method for shapes (`fun corners() -> Int { 4 }`).
+            if !has_self {
+                static_methods.push(signature.clone());
             }
+            methods.push(signature);
         }
         let info = &mut self.types.classes[id];
         info.fields = fields;
@@ -982,19 +984,7 @@ impl Checker {
                         ShapeMember::Method(method) => {
                             let (parameters, has_self) =
                                 self.parameters(&method.parameters, declarations, true);
-                            if !has_self {
-                                self.error(
-                                    Diagnostic::error(
-                                        format!("method `{}` in a shape needs `self`", method.name.name),
-                                        method.name.span,
-                                    )
-                                    .with_label("no `self` parameter")
-                                    .with_help(format!(
-                                        "a shape describes values, so its methods are called on a value: write `fun {}(self, ...)`",
-                                        method.name.name
-                                    )),
-                                );
-                            }
+                            debug_assert!(has_self, "the parser gives shape methods `self`");
                             let return_type = match &method.return_type {
                                 Some(ty) => self.resolve_type(ty, declarations),
                                 None => Type::Unit,
@@ -1202,7 +1192,7 @@ impl Checker {
                     .with_label("not a type")
                     .with_help(
                         "to accept a function, use a shape with a `call` method, \
-                             such as `{ fun call(self, value: Int) -> Int }`",
+                             such as `{ fun call(value: Int) -> Int }`",
                     ),
                 );
                 Type::Error
@@ -2541,7 +2531,7 @@ impl Checker {
                         left_type,
                         Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
                     );
-                // Other values opt in with `fun equals(self, other: T) -> Bool`.
+                // Other values opt in with `fun equals(other: T) -> Bool`.
                 let equals = self
                     .types
                     .members(&left_type)
@@ -2570,13 +2560,13 @@ impl Checker {
                         );
                     } else if let Some(equals) = &equals {
                         diagnostic = diagnostic.with_help(format!(
-                            "`==` calls `equals`, but `{}` is not `fun equals(self, other: {}) -> Bool`",
-                            self.types.display_signature(equals, true),
+                            "`==` calls `equals`, but `{}` is not `fun equals(other: {}) -> Bool`",
+                            self.types.display_signature(equals),
                             self.display(&right_type)
                         ));
                     } else if matches!(left_type, Type::Class(_)) {
                         diagnostic = diagnostic.with_help(format!(
-                            "to compare `{}` values, give the class a `fun equals(self, other: {}) -> Bool` method",
+                            "to compare `{}` values, give the class a `fun equals(other: {}) -> Bool` method",
                             self.display(&left_type),
                             self.display(&right_type)
                         ));
@@ -2834,7 +2824,7 @@ impl Checker {
                 diagnostic.with_help("to test presence, use `value? { ... }` or `value ? a : b`");
         } else {
             diagnostic = diagnostic.with_help(
-                "truthiness is never inferred: compare explicitly, or give the type a `fun to_bool(self) -> Bool` method",
+                "truthiness is never inferred: compare explicitly, or give the type a `fun to_bool() -> Bool` method",
             );
         }
         self.error(diagnostic);
@@ -2856,7 +2846,7 @@ impl Checker {
             }
             Type::Fallible(..) => diagnostic
                 .with_help("it may be a failure: handle it with `?`, `??` or `match` first"),
-            _ => diagnostic.with_help("give the type a `fun to_string(self) -> String` method"),
+            _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
     }
@@ -4115,20 +4105,10 @@ impl Checker {
                         let signature = info
                             .methods
                             .iter()
-                            .map(|signature| (signature, true))
-                            .chain(
-                                info.static_methods
-                                    .iter()
-                                    .map(|signature| (signature, false)),
-                            )
-                            .find(|(signature, _)| signature.name == method.name.name);
-                        if let Some((signature, has_self)) = signature {
-                            writeln!(
-                                out,
-                                "  {}",
-                                self.types.display_signature(signature, has_self)
-                            )
-                            .unwrap();
+                            .chain(&info.static_methods)
+                            .find(|signature| signature.name == method.name.name);
+                        if let Some(signature) = signature {
+                            writeln!(out, "  {}", self.types.display_signature(signature)).unwrap();
                             if let Some(list) = self
                                 .function_bindings
                                 .get(&(Some(class_index), method.name.name.clone()))
@@ -4141,7 +4121,7 @@ impl Checker {
                 }
                 Item::Function(function) => {
                     let signature = &self.functions[function_index];
-                    let shown = self.types.display_signature(signature, false);
+                    let shown = self.types.display_signature(signature);
                     let shown = match self.type_parameter_list(&function.type_parameters, signature)
                     {
                         Some(list) => shown.replacen(

@@ -3,7 +3,7 @@ enum Shape {
     Circle { radius: Float }
     Save { path: String, text: String }
     Empty, Other
-    fun area(self) -> Float { 0.0 }
+    fun area() -> Float { match self { _ => 0.0 } }
 }
 circle = Shape.Circle(radius = 1.0)
 empty = Shape.Empty

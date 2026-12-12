@@ -393,7 +393,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self
             .module
             .add_function(&name, function_type, Some(Linkage::Private));
-        let mut key = vec![CType::Class(owner)];
+        // A class function that does not use `self` is not given the object.
+        let without_self = matches!(
+            callable,
+            Callable::Method {
+                has_self: false,
+                ..
+            }
+        );
+        let mut key = if without_self {
+            Vec::new()
+        } else {
+            vec![CType::Class(owner)]
+        };
         key.extend(parameters.iter().cloned());
         let target = return_type.clone();
         self.with_function(function, Returns::Known(target.clone()), |this| {
@@ -407,7 +419,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 true,
                 method,
             )?;
-            let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = vec![inner.value.into()];
+            let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = if without_self {
+                this.discard(inner)?;
+                Vec::new()
+            } else {
+                vec![inner.value.into()]
+            };
             arguments.extend(
                 function
                     .get_param_iter()

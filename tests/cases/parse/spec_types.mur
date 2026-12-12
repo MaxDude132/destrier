@@ -3,19 +3,19 @@ type Named = {
 }
 
 type Printable = {
-    fun to_string(self) -> String
+    fun to_string() -> String
 }
 
 type Pet = Named & {
     species: String
-    fun speak(self) -> String
+    fun speak() -> String
 }
 
 type Inline = { x: Int, y: Int }
 type Lookup = User? ! DatabaseError
 type Callback = (Int, String) -> Bool
 type Transform = (number: Int) -> Int?
-type Callable = { fun call(self, number: Int) -> Int }
+type Callable = { fun call(number: Int) -> Int }
 type Optional = ((Int) -> Int)?
 type Producer = () -> ()
 type Nothing = ()

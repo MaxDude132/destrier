@@ -68,7 +68,7 @@ fun sometimes(flag: Bool) -> Int {
 class Counter {
     start: Int
 
-    fun both(self) -> Int {
+    fun both() -> Int {
         x = slow_double(self.start)
         y = slow_double(self.start + 1)
         x + y

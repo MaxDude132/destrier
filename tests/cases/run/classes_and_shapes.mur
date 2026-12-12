@@ -5,7 +5,7 @@ type Named = {
 
 type Pet = Named & {
     species: String
-    fun speak(self) -> String
+    fun speak() -> String
 }
 
 class Address {
@@ -18,15 +18,15 @@ class User {
     age: Int
     home: Address
 
-    fun greeting(self) -> String {
+    fun greeting() -> String {
         "Hello, {self.name}"
     }
 
-    fun is_adult(self) -> Bool {
+    fun is_adult() -> Bool {
         self.age >= 18
     }
 
-    fun to_string(self) -> String {
+    fun to_string() -> String {
         "User({self.name}, {self.age})"
     }
 
@@ -39,7 +39,7 @@ class Dog {
     name: String
     species: String
 
-    fun speak(self) -> String {
+    fun speak() -> String {
         "Woof, I am {self.name}"
     }
 }
@@ -48,7 +48,7 @@ class Point {
     x: Int
     y: Int
 
-    fun equals(self, other: Point) -> Bool {
+    fun equals(other: Point) -> Bool {
         self.x == other.x && self.y == other.y
     }
 }
@@ -60,7 +60,7 @@ class Box {
 class Switch {
     on: Bool
 
-    fun to_bool(self) -> Bool {
+    fun to_bool() -> Bool {
         self.on
     }
 }
@@ -78,7 +78,7 @@ fun show(value: Printable) -> String {
 }
 
 type Printable = {
-    fun to_string(self) -> String
+    fun to_string() -> String
 }
 
 max = User(name = "Max", age = 30, home = Address(city = "Montreal", country = "Canada"))

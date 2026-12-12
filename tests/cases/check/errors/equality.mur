@@ -5,7 +5,7 @@ class Point {
 class Pair {
     left: Int
 
-    fun equals(self, other: Pair) -> Int {
+    fun equals(other: Pair) -> Int {
         1
     }
 }

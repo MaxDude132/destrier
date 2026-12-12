@@ -1,13 +1,13 @@
 type Named = { name: String }
-type Printable = { fun to_string(self) -> String }
-type Pet = { name: String, species: String, fun speak(self) -> String }
+type Printable = { fun to_string() -> String }
+type Pet = { name: String, species: String, fun speak() -> String }
 class User
   name: String
   age: Int
 class Dog
   name: String
   species: String
-  fun speak(self) -> String
+  fun speak() -> String
 fun describe(thing: Named) -> String
 fun introduce(pet: Pet) -> String
 fun show(value: Printable) -> String

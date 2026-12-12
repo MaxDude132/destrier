@@ -2,7 +2,7 @@ class Node {
     value: Int
     next: Node?
 
-    fun total(self) -> Int {
+    fun total() -> Int {
         match self.next {
             none => self.value
             next => self.value + next.total()

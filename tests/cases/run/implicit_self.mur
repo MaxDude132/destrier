@@ -1,0 +1,48 @@
+// `self` is never written as a parameter. A class function whose body uses
+// `self` is a method; one that does not can be called on the class, and on a
+// value too.
+type Shape = { fun corners() -> Int }
+
+class Counter {
+    count: Int
+
+    fun zero() -> Counter {
+        Counter(count = 0)
+    }
+
+    fun increment() -> Counter {
+        self.with(count = self.count + 1)
+    }
+
+    fun describe() -> String {
+        fun twice() -> Int { self.count * 2 }
+        "{self.count}, twice {twice()}"
+    }
+}
+
+class Triangle {
+    fun corners() -> Int { 3 }
+}
+
+class Square {
+    fun corners() -> Int { 4 }
+}
+
+fun total(shapes: List<Shape>) -> Int {
+    shapes.map(corners_of).fold(0, add)
+}
+
+fun corners_of(shape: Shape) -> Int {
+    shape.corners()
+}
+
+fun add(a: Int, b: Int) -> Int { a + b }
+
+counter = Counter.zero().increment().increment()
+print(counter.describe())
+print(counter.zero().count)
+print(Triangle.corners())
+print(Square().corners())
+print(total([Triangle(), Square()]))
+make = Counter.zero
+print(make().increment().count)

@@ -3,7 +3,7 @@ class Button {
     label: String
     on_click: (String) -> Unit
 
-    fun click(self) -> Unit {
+    fun click() -> Unit {
         self.on_click(self.label)
     }
 }

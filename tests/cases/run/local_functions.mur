@@ -1,7 +1,7 @@
 class Shop {
     name: String
 
-    fun labels(self, items: List<String>) -> List<String> {
+    fun labels(items: List<String>) -> List<String> {
         fun label(item: String) -> String {
             "{item} from {self.name}"
         }

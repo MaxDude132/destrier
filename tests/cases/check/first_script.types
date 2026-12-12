@@ -2,7 +2,7 @@ type Named = { name: String }
 class User
   name: String
   age: Int
-  fun greeting(self) -> String
+  fun greeting() -> String
 fun describe(thing: Named) -> String
 fun fibonacci(n: Int) -> Int
 fun parse_age(text: String) -> Int ! String

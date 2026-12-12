@@ -2,15 +2,15 @@ type Named = { name: String }
 type Located = { city: String }
 class Address
   city: String
-  fun label(self) -> String
+  fun label() -> String
 class User
   name: String
   address: Address
-  fun greeting(self) -> String
+  fun greeting() -> String
 class Account
   owner: User
   balance: Int
-  fun summary(self) -> String
+  fun summary() -> String
 fun describe(thing: Named) -> String
 fun where_is(thing: Located) -> String
 script

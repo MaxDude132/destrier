@@ -4,26 +4,26 @@ type Located = { city: String }
 
 class Address {
     city: String
-    fun label(self) -> String { "in {self.city}" }
+    fun label() -> String { "in {self.city}" }
 }
 
 class User {
     name: String
     expose address: Address
-    fun greeting(self) -> String { "Hello, {self.name}" }
-    fun to_string(self) -> String { "user {self.name}" }
-    fun equals(self, other: User) -> Bool { self.name == other.name }
+    fun greeting() -> String { "Hello, {self.name}" }
+    fun to_string() -> String { "user {self.name}" }
+    fun equals(other: User) -> Bool { self.name == other.name }
 }
 
 class Account {
     expose owner: User
     balance: Int
-    fun summary(self) -> String { "{self.name} has {self.balance} {self.label()}" }
+    fun summary() -> String { "{self.name} has {self.balance} {self.label()}" }
 }
 
 class Flag {
     on: Bool
-    fun to_bool(self) -> Bool { self.on }
+    fun to_bool() -> Bool { self.on }
 }
 
 class Feature {

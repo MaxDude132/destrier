@@ -3,12 +3,12 @@ class User
   name: String
 class Box<T>
   value: T
-  fun get(self) -> T
-  fun replace(self, value: T) -> Box<T>
+  fun get() -> T
+  fun replace(value: T) -> Box<T>
 class Pair<A, B>
   left: A
   right: B
-  fun swap(self) -> Pair<B, A>
+  fun swap() -> Pair<B, A>
 class Node<T>
   value: T
   next: Node<T>?

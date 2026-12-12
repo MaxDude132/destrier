@@ -4,11 +4,11 @@ enum Shape {
     Circle { radius: Float }
     Square {
         side: Float
-        fun corners(self) -> Int { 4 }
+        fun corners() -> Int { 4 }
     }
     Empty
 
-    fun area(self) -> Float {
+    fun area() -> Float {
         match self {
             Shape.Circle { radius } => 3.0 * radius * radius
             Shape.Square { side } => side * side
@@ -42,14 +42,14 @@ enum Tree {
     Leaf
     Node { value: Int, left: Tree, right: Tree }
 
-    fun total(self) -> Int {
+    fun total() -> Int {
         match self {
             Tree.Leaf => 0
             Tree.Node { value, left, right } => value + left.total() + right.total()
         }
     }
 
-    fun to_string(self) -> String {
+    fun to_string() -> String {
         match self {
             Tree.Leaf => "."
             Tree.Node { value, left, right } => "({left} {value} {right})"
@@ -62,7 +62,7 @@ enum Tree {
 enum Light {
     Red
     Green
-    fun equals(self, other: Light) -> Bool {
+    fun equals(other: Light) -> Bool {
         match self {
             Light.Red => other is Light.Red
             Light.Green => other is Light.Green

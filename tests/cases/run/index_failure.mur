@@ -17,5 +17,5 @@ print(match second(["solo"]) {
     name => name
 })
 print(names.get(7) ?? "get gives none")
-names[9]?
+print(names[9]?)
 print("never")

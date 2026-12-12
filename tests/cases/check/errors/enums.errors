@@ -10,7 +10,7 @@ error: `Light.Red` also defines `name`
    |
 16 |     Red {
    |     ^^^ has its own `name`
-21 |     fun name(self) -> String { "a light" }
+21 |     fun name() -> String { match self { _ => "a light" } }
    |         ^^^^ the enum's method
    = help: a variant cannot replace a method of its enum: rename one of them
 
