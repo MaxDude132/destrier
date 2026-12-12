@@ -1240,6 +1240,689 @@ void murmur_list_fold(List *list, void *total, Closure *function, Adapter2 adapt
     }
 }
 
+// ----- Library: strings ------------------------------------------------------
+//
+// Methods of built-in types (spec-questions item 64). Arguments are borrowed;
+// results are owned. Positions are counted in characters (code points), as
+// `length` counts them.
+
+static inline bool is_continuation(char byte) {
+    return ((unsigned char)byte & 0xC0) == 0x80;
+}
+
+// The byte offset of character `position`, or the string's byte length when
+// the string has fewer characters.
+static int64_t byte_offset(const String *string, int64_t position) {
+    int64_t seen = 0;
+    for (int64_t index = 0; index < string->length; index++) {
+        if (!is_continuation(string->bytes[index])) {
+            if (seen == position) {
+                return index;
+            }
+            seen++;
+        }
+    }
+    return string->length;
+}
+
+static int64_t character_count(const char *bytes, int64_t length) {
+    int64_t count = 0;
+    for (int64_t index = 0; index < length; index++) {
+        if (!is_continuation(bytes[index])) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// The byte offset of the first occurrence of `part` at or after `from`, or -1.
+static int64_t find_bytes(const String *string, const String *part, int64_t from) {
+    if (part->length == 0) {
+        return from <= string->length ? from : -1;
+    }
+    for (int64_t index = from; index + part->length <= string->length; index++) {
+        if (memcmp(string->bytes + index, part->bytes, (size_t)part->length) == 0) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+static String *string_retained(String *string) {
+    murmur_retain(string);
+    return string;
+}
+
+bool murmur_string_contains(String *string, String *part) {
+    return find_bytes(string, part, 0) >= 0;
+}
+
+bool murmur_string_starts_with(String *string, String *prefix) {
+    return prefix->length <= string->length &&
+           memcmp(string->bytes, prefix->bytes, (size_t)prefix->length) == 0;
+}
+
+bool murmur_string_ends_with(String *string, String *suffix) {
+    return suffix->length <= string->length &&
+           memcmp(string->bytes + string->length - suffix->length, suffix->bytes,
+                  (size_t)suffix->length) == 0;
+}
+
+// The character position of the first occurrence, or -1.
+int64_t murmur_string_index_of(String *string, String *part) {
+    int64_t offset = find_bytes(string, part, 0);
+    return offset < 0 ? -1 : character_count(string->bytes, offset);
+}
+
+// A list of strings that grows as pieces are added.
+typedef struct Pieces {
+    List *list;
+    int64_t capacity;
+} Pieces;
+
+static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, int64_t length) {
+    if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
+        int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
+        List *grown = murmur_list_new(info, capacity);
+        grown->length = 0;
+        if (pieces->list != NULL) {
+            memcpy(grown->data, pieces->list->data,
+                   (size_t)(pieces->list->length * (int64_t)sizeof(String *)));
+            grown->length = pieces->list->length;
+            // The strings moved to the new list.
+            pieces->list->length = 0;
+            murmur_release(pieces->list);
+        }
+        pieces->list = grown;
+        pieces->capacity = capacity;
+    }
+    String *piece = murmur_string_new(bytes, length);
+    memcpy(pieces->list->data + pieces->list->length * (int64_t)sizeof(String *), &piece,
+           sizeof(String *));
+    pieces->list->length++;
+}
+
+static List *pieces_finish(Pieces *pieces, const TypeInfo *info) {
+    if (pieces->list == NULL) {
+        List *empty = murmur_list_new(info, 0);
+        return empty;
+    }
+    return pieces->list;
+}
+
+List *murmur_string_characters(String *string, const TypeInfo *info) {
+    Pieces pieces = {0};
+    int64_t start = 0;
+    while (start < string->length) {
+        int64_t end = start + 1;
+        while (end < string->length && is_continuation(string->bytes[end])) {
+            end++;
+        }
+        pieces_add(&pieces, info, string->bytes + start, end - start);
+        start = end;
+    }
+    return pieces_finish(&pieces, info);
+}
+
+// Splits at every occurrence of `separator`; an empty separator splits into
+// characters.
+List *murmur_string_split(String *string, String *separator, const TypeInfo *info) {
+    if (separator->length == 0) {
+        return murmur_string_characters(string, info);
+    }
+    Pieces pieces = {0};
+    int64_t start = 0;
+    for (;;) {
+        int64_t found = find_bytes(string, separator, start);
+        if (found < 0) {
+            pieces_add(&pieces, info, string->bytes + start, string->length - start);
+            break;
+        }
+        pieces_add(&pieces, info, string->bytes + start, found - start);
+        start = found + separator->length;
+    }
+    return pieces_finish(&pieces, info);
+}
+
+// Splits at "\n" (and "\r\n"); a final line break does not start another line.
+List *murmur_string_lines(String *string, const TypeInfo *info) {
+    Pieces pieces = {0};
+    int64_t start = 0;
+    while (start < string->length) {
+        int64_t end = start;
+        while (end < string->length && string->bytes[end] != '\n') {
+            end++;
+        }
+        int64_t stop = end;
+        if (stop > start && string->bytes[stop - 1] == '\r') {
+            stop--;
+        }
+        pieces_add(&pieces, info, string->bytes + start, stop - start);
+        start = end + 1;
+    }
+    return pieces_finish(&pieces, info);
+}
+
+static bool is_space(unsigned char byte) {
+    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\v' ||
+           byte == '\f';
+}
+
+// `mode`: 0 both ends, 1 the start, 2 the end.
+String *murmur_string_trim(String *string, int64_t mode) {
+    int64_t start = 0;
+    int64_t end = string->length;
+    if (mode != 2) {
+        while (start < end && is_space((unsigned char)string->bytes[start])) {
+            start++;
+        }
+    }
+    if (mode != 1) {
+        while (end > start && is_space((unsigned char)string->bytes[end - 1])) {
+            end--;
+        }
+    }
+    if (start == 0 && end == string->length) {
+        return string_retained(string);
+    }
+    return murmur_string_new(string->bytes + start, end - start);
+}
+
+// Decodes one UTF-8 character at `bytes`, storing its byte length.
+static uint32_t decode_character(const char *bytes, int64_t available, int64_t *length) {
+    unsigned char first = (unsigned char)bytes[0];
+    int64_t count = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+    if (count > available) {
+        count = available;
+    }
+    uint32_t code = count == 1 ? first : count == 2 ? first & 0x1F : count == 3 ? first & 0x0F
+                                                                                 : first & 0x07;
+    for (int64_t index = 1; index < count; index++) {
+        code = (code << 6) | ((unsigned char)bytes[index] & 0x3F);
+    }
+    *length = count;
+    return code;
+}
+
+static int64_t encode_character(uint32_t code, char *out) {
+    if (code < 0x80) {
+        out[0] = (char)code;
+        return 1;
+    }
+    if (code < 0x800) {
+        out[0] = (char)(0xC0 | (code >> 6));
+        out[1] = (char)(0x80 | (code & 0x3F));
+        return 2;
+    }
+    if (code < 0x10000) {
+        out[0] = (char)(0xE0 | (code >> 12));
+        out[1] = (char)(0x80 | ((code >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (code & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (code >> 18));
+    out[1] = (char)(0x80 | ((code >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((code >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (code & 0x3F));
+    return 4;
+}
+
+// Simple one-to-one case mapping for Latin, Greek and Cyrillic letters. In
+// Latin Extended-A, pairs sit side by side; `shifted` marks the stretches
+// where the capital letter is the odd one.
+static uint32_t change_case(uint32_t code, bool upper) {
+    if (upper) {
+        if ((code >= 'a' && code <= 'z') || (code >= 0xE0 && code <= 0xFE && code != 0xF7) ||
+            (code >= 0x3B1 && code <= 0x3C9 && code != 0x3C2) || (code >= 0x430 && code <= 0x44F)) {
+            return code - 0x20;
+        }
+        if (code >= 0x450 && code <= 0x45F) {
+            return code - 0x50;
+        }
+        if (code >= 0x100 && code <= 0x17F && code != 0x130 && code != 0x131 && code != 0x138 &&
+            code != 0x149 && code != 0x17F) {
+            bool shifted = (code >= 0x139 && code <= 0x148) || (code >= 0x179 && code <= 0x17E);
+            if (shifted ? (code % 2 == 0) : (code % 2 == 1)) {
+                return code - 1;
+            }
+        }
+        if (code == 0xFF) {
+            return 0x178;
+        }
+        return code;
+    }
+    if (code == 0x178) {
+        return 0xFF;
+    }
+    if ((code >= 'A' && code <= 'Z') || (code >= 0xC0 && code <= 0xDE && code != 0xD7) ||
+        (code >= 0x391 && code <= 0x3A9 && code != 0x3A2) || (code >= 0x410 && code <= 0x42F)) {
+        return code + 0x20;
+    }
+    if (code >= 0x400 && code <= 0x40F) {
+        return code + 0x50;
+    }
+    if (code >= 0x100 && code <= 0x17F && code != 0x130 && code != 0x131 && code != 0x138 &&
+        code != 0x149 && code != 0x17F) {
+        bool shifted = (code >= 0x139 && code <= 0x148) || (code >= 0x179 && code <= 0x17E);
+        if (shifted ? (code % 2 == 1) : (code % 2 == 0)) {
+            return code + 1;
+        }
+    }
+    return code;
+}
+
+String *murmur_string_case(String *string, int64_t upper) {
+    // A changed letter never needs more bytes than it had, except ÿ to Ÿ (2
+    // bytes each); a buffer twice as long is always enough.
+    char *buffer = allocate_bytes((size_t)string->length * 2 + 1);
+    int64_t written = 0;
+    int64_t index = 0;
+    while (index < string->length) {
+        int64_t length;
+        uint32_t code = decode_character(string->bytes + index, string->length - index, &length);
+        written += encode_character(change_case(code, upper != 0), buffer + written);
+        index += length;
+    }
+    String *result = murmur_string_new(buffer, written);
+    free(buffer);
+    return result;
+}
+
+// Every occurrence of `old` replaced by `new`; an empty `old` changes nothing.
+String *murmur_string_replace(String *string, String *old, String *new) {
+    if (old->length == 0 || find_bytes(string, old, 0) < 0) {
+        return string_retained(string);
+    }
+    int64_t count = 0;
+    for (int64_t at = find_bytes(string, old, 0); at >= 0;
+         at = find_bytes(string, old, at + old->length)) {
+        count++;
+    }
+    int64_t length = string->length + count * (new->length - old->length);
+    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    result->length = length;
+    int64_t from = 0;
+    int64_t written = 0;
+    for (int64_t at = find_bytes(string, old, 0); at >= 0;
+         at = find_bytes(string, old, at + old->length)) {
+        memcpy(result->bytes + written, string->bytes + from, (size_t)(at - from));
+        written += at - from;
+        memcpy(result->bytes + written, new->bytes, (size_t)new->length);
+        written += new->length;
+        from = at + old->length;
+    }
+    memcpy(result->bytes + written, string->bytes + from, (size_t)(string->length - from));
+    result->bytes[length] = '\0';
+    return result;
+}
+
+// The string `times` times over; none for zero or less.
+String *murmur_string_repeat(String *string, int64_t times) {
+    if (times <= 0 || string->length == 0) {
+        return murmur_string_new("", 0);
+    }
+    if (times == 1) {
+        return string_retained(string);
+    }
+    if (string->length > INT64_MAX / 2 / times) {
+        out_of_memory();
+    }
+    int64_t length = string->length * times;
+    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    result->length = length;
+    for (int64_t index = 0; index < times; index++) {
+        memcpy(result->bytes + index * string->length, string->bytes, (size_t)string->length);
+    }
+    result->bytes[length] = '\0';
+    return result;
+}
+
+// Characters from `start` up to (not including) `end`, both clamped to the
+// string.
+String *murmur_string_slice(String *string, int64_t start, int64_t end) {
+    if (start < 0) {
+        start = 0;
+    }
+    if (end <= start) {
+        return murmur_string_new("", 0);
+    }
+    int64_t first = byte_offset(string, start);
+    int64_t last = byte_offset(string, end);
+    if (first == 0 && last == string->length) {
+        return string_retained(string);
+    }
+    return murmur_string_new(string->bytes + first, last - first);
+}
+
+// ----- Library: numbers ------------------------------------------------------
+
+// An `Int` as a plain 64-bit number, saturated: used for positions and
+// counts, where anything that large is past the end anyway.
+int64_t murmur_int_clamp(int64_t word) {
+    if (is_small(word)) {
+        return small_value(word);
+    }
+    return big_of(word)->negative ? INT64_MIN : INT64_MAX;
+}
+
+int64_t murmur_int_absolute(int64_t word) {
+    if (murmur_int_compare(word, small_word(0)) < 0) {
+        return murmur_int_negate(word);
+    }
+    murmur_int_retain(word);
+    return word;
+}
+
+// The larger (`want_larger`) or smaller of two numbers, retained.
+int64_t murmur_int_pick(int64_t a, int64_t b, int64_t want_larger) {
+    int64_t order = murmur_int_compare(a, b);
+    int64_t picked = (want_larger ? order >= 0 : order <= 0) ? a : b;
+    murmur_int_retain(picked);
+    return picked;
+}
+
+// `operation`: 0 absolute, 1 square root, 2 floor, 3 ceiling, 4 round (half
+// away from zero).
+double murmur_float_math(double value, int64_t operation) {
+    switch (operation) {
+    case 0:
+        return fabs(value);
+    case 1:
+        return sqrt(value);
+    case 2:
+        return floor(value);
+    case 3:
+        return ceil(value);
+    default:
+        return round(value);
+    }
+}
+
+double murmur_float_power(double base, double exponent) {
+    return pow(base, exponent);
+}
+
+// The larger or smaller of two numbers; NaN if either is NaN.
+double murmur_float_pick(double a, double b, int64_t want_larger) {
+    if (isnan(a) || isnan(b)) {
+        return NAN;
+    }
+    return want_larger ? (a >= b ? a : b) : (a <= b ? a : b);
+}
+
+// ----- Library: lists --------------------------------------------------------
+
+typedef bool (*EqualFunction)(void *left, void *right);
+typedef int64_t (*CompareFunction)(void *left, void *right);
+
+static inline char *element_at(const List *list, int64_t index) {
+    return (char *)list->data + index * list->element->size;
+}
+
+static inline void retain_element(const TypeInfo *element, void *slot) {
+    if (element->retain != NULL) {
+        element->retain(slot);
+    }
+}
+
+// A new list holding (retained) copies of `count` elements from `first`.
+static List *copy_elements(const TypeInfo *element, const char *first, int64_t count) {
+    List *copy = murmur_list_new(element, count);
+    memcpy(copy->data, first, (size_t)(count * element->size));
+    for (int64_t index = 0; index < count; index++) {
+        retain_element(element, copy->data + index * element->size);
+    }
+    return copy;
+}
+
+// Elements from `start` up to (not including) `end`, both clamped.
+List *murmur_list_slice(List *list, int64_t start, int64_t end) {
+    if (start < 0) {
+        start = 0;
+    }
+    if (end > list->length) {
+        end = list->length;
+    }
+    if (end <= start) {
+        return murmur_list_new(list->element, 0);
+    }
+    if (start == 0 && end == list->length) {
+        murmur_retain(list);
+        return list;
+    }
+    return copy_elements(list->element, element_at(list, start), end - start);
+}
+
+List *murmur_list_reversed(List *list) {
+    int64_t size = list->element->size;
+    List *reversed = murmur_list_new(list->element, list->length);
+    for (int64_t index = 0; index < list->length; index++) {
+        char *slot = reversed->data + (list->length - 1 - index) * size;
+        memcpy(slot, element_at(list, index), (size_t)size);
+        retain_element(list->element, slot);
+    }
+    return reversed;
+}
+
+// A copy with `item` (owned, moved in) added at the end.
+List *murmur_list_append(List *list, void *item) {
+    int64_t size = list->element->size;
+    List *longer = murmur_list_new(list->element, list->length + 1);
+    memcpy(longer->data, list->data, (size_t)(list->length * size));
+    for (int64_t index = 0; index < list->length; index++) {
+        retain_element(list->element, longer->data + index * size);
+    }
+    memcpy(longer->data + list->length * size, item, (size_t)size);
+    return longer;
+}
+
+List *murmur_list_append_all(List *list, List *other) {
+    if (other->length == 0) {
+        murmur_retain(list);
+        return list;
+    }
+    if (list->length == 0) {
+        murmur_retain(other);
+        return other;
+    }
+    int64_t size = list->element->size;
+    List *joined = murmur_list_new(list->element, list->length + other->length);
+    memcpy(joined->data, list->data, (size_t)(list->length * size));
+    memcpy(joined->data + list->length * size, other->data, (size_t)(other->length * size));
+    for (int64_t index = 0; index < joined->length; index++) {
+        retain_element(list->element, joined->data + index * size);
+    }
+    return joined;
+}
+
+// The position of the first element equal to `item` (borrowed), or -1.
+int64_t murmur_list_index_of(List *list, void *item, EqualFunction equal) {
+    for (int64_t index = 0; index < list->length; index++) {
+        if (equal(element_at(list, index), item)) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+// Calls a test on each element in order. `mode` 0: the position of the first
+// element that passes, 1: of the first that does not (-1 for none), 2: how
+// many pass.
+int64_t murmur_list_search(List *list, Closure *function, Adapter1 adapter, int64_t mode) {
+    int64_t count = 0;
+    int64_t size = list->element->size;
+    for (int64_t index = 0; index < list->length; index++) {
+        char argument[size];
+        memcpy(argument, element_at(list, index), (size_t)size);
+        retain_element(list->element, argument);
+        bool passed = false;
+        adapter(function, argument, &passed);
+        if (mode == 2) {
+            count += passed;
+        } else if (passed == (mode == 0)) {
+            return index;
+        }
+    }
+    return mode == 2 ? count : -1;
+}
+
+// Sorts positions `order[0..count)` by the values at `keys + position *
+// size`, stable (merge sort).
+static void sort_positions(int64_t *order, int64_t count, const char *keys, int64_t size,
+                           CompareFunction compare) {
+    int64_t *scratch = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    for (int64_t width = 1; width < count; width *= 2) {
+        for (int64_t low = 0; low < count; low += 2 * width) {
+            int64_t middle = low + width < count ? low + width : count;
+            int64_t high = low + 2 * width < count ? low + 2 * width : count;
+            int64_t left = low;
+            int64_t right = middle;
+            int64_t out = low;
+            while (left < middle && right < high) {
+                // Take from the right only when strictly smaller: stable.
+                if (compare((void *)(keys + order[right] * size),
+                            (void *)(keys + order[left] * size)) < 0) {
+                    scratch[out++] = order[right++];
+                } else {
+                    scratch[out++] = order[left++];
+                }
+            }
+            while (left < middle) {
+                scratch[out++] = order[left++];
+            }
+            while (right < high) {
+                scratch[out++] = order[right++];
+            }
+        }
+        memcpy(order, scratch, (size_t)count * sizeof(int64_t));
+    }
+    free(scratch);
+}
+
+static List *list_in_order(List *list, const int64_t *order) {
+    int64_t size = list->element->size;
+    List *sorted = murmur_list_new(list->element, list->length);
+    for (int64_t index = 0; index < list->length; index++) {
+        char *slot = sorted->data + index * size;
+        memcpy(slot, element_at(list, order[index]), (size_t)size);
+        retain_element(list->element, slot);
+    }
+    return sorted;
+}
+
+static int64_t *identity_order(int64_t count) {
+    int64_t *order = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    for (int64_t index = 0; index < count; index++) {
+        order[index] = index;
+    }
+    return order;
+}
+
+List *murmur_list_sorted(List *list, CompareFunction compare) {
+    int64_t *order = identity_order(list->length);
+    sort_positions(order, list->length, list->data, list->element->size, compare);
+    List *sorted = list_in_order(list, order);
+    free(order);
+    return sorted;
+}
+
+// Sorted by the key the function gives for each element, computed once each.
+List *murmur_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
+                            const TypeInfo *key_type, CompareFunction compare) {
+    int64_t size = list->element->size;
+    int64_t key_size = key_type->size;
+    char *keys = allocate_bytes((size_t)(list->length > 0 ? list->length : 1) * (size_t)key_size);
+    for (int64_t index = 0; index < list->length; index++) {
+        char argument[size];
+        memcpy(argument, element_at(list, index), (size_t)size);
+        retain_element(list->element, argument);
+        adapter(function, argument, keys + index * key_size);
+    }
+    int64_t *order = identity_order(list->length);
+    sort_positions(order, list->length, keys, key_size, compare);
+    List *sorted = list_in_order(list, order);
+    if (key_type->release != NULL) {
+        for (int64_t index = 0; index < list->length; index++) {
+            key_type->release(keys + index * key_size);
+        }
+    }
+    free(keys);
+    free(order);
+    return sorted;
+}
+
+// The position of the first largest (`want_larger`) or smallest element, or
+// -1 for an empty list.
+int64_t murmur_list_extreme(List *list, CompareFunction compare, int64_t want_larger) {
+    if (list->length == 0) {
+        return -1;
+    }
+    int64_t best = 0;
+    for (int64_t index = 1; index < list->length; index++) {
+        int64_t order = compare(element_at(list, index), element_at(list, best));
+        if (want_larger ? order > 0 : order < 0) {
+            best = index;
+        }
+    }
+    return best;
+}
+
+String *murmur_list_join(List *list, String *separator) {
+    String **items = (String **)list->data;
+    int64_t length = list->length > 0 ? separator->length * (list->length - 1) : 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        length += items[index]->length;
+    }
+    String *joined = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    joined->length = length;
+    int64_t written = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        if (index > 0) {
+            memcpy(joined->bytes + written, separator->bytes, (size_t)separator->length);
+            written += separator->length;
+        }
+        memcpy(joined->bytes + written, items[index]->bytes, (size_t)items[index]->length);
+        written += items[index]->length;
+    }
+    joined->bytes[length] = '\0';
+    return joined;
+}
+
+int64_t murmur_list_sum_int(List *list) {
+    int64_t *items = (int64_t *)list->data;
+    int64_t total = small_word(0);
+    for (int64_t index = 0; index < list->length; index++) {
+        int64_t next = murmur_int_add(total, items[index]);
+        murmur_int_release(total);
+        total = next;
+    }
+    return total;
+}
+
+double murmur_list_sum_float(List *list) {
+    double *items = (double *)list->data;
+    double total = 0.0;
+    for (int64_t index = 0; index < list->length; index++) {
+        total += items[index];
+    }
+    return total;
+}
+
+// Comparisons the compiler passes for basic element types.
+int64_t murmur_compare_int(void *left, void *right) {
+    return murmur_int_compare(*(int64_t *)left, *(int64_t *)right);
+}
+
+int64_t murmur_compare_float(void *left, void *right) {
+    double a = *(double *)left;
+    double b = *(double *)right;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+int64_t murmur_compare_string(void *left, void *right) {
+    return murmur_string_compare(*(String **)left, *(String **)right);
+}
+
 // ----- Generators ------------------------------------------------------------
 //
 // A generator describes a lazy sequence and can be consumed any number of

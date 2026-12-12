@@ -888,7 +888,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `==`: built in for basic types, the `equals` method otherwise. Takes
     /// the operands as given by `lower_operand` and releases them.
-    fn equal(
+    pub(super) fn equal(
         &mut self,
         left: &Value<'ctx>,
         right: &Value<'ctx>,

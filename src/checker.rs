@@ -3661,8 +3661,186 @@ impl Checker {
                     }
                 }
             }
+            (Type::List(element), "find" | "any" | "all" | "count" | "sorted_by") => {
+                Some(self.list_test_method(element, field, arguments, span))
+            }
+            (
+                Type::List(element),
+                "contains" | "index_of" | "sorted" | "minimum" | "maximum" | "join" | "sum",
+            ) => Some(self.list_item_method(element, field, arguments, span)),
             _ => None,
         }
+    }
+
+    /// Whether `==` works on two values of this type: basic types, and
+    /// values with a fitting `equals` method.
+    fn supports_equality(&self, ty: &Type) -> bool {
+        if matches!(
+            ty,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
+        ) {
+            return true;
+        }
+        self.types
+            .members(ty)
+            .and_then(|members| members.method("equals").cloned())
+            .is_some_and(|equals| {
+                equals.parameters.len() == 1
+                    && equals.return_type == Type::Bool
+                    && self.types.fits(ty, &equals.parameters[0].1)
+            })
+    }
+
+    /// List methods that need something of the items: `contains` and
+    /// `index_of` compare them with `==`, `sorted`, `minimum` and `maximum`
+    /// order them, `join` needs strings and `sum` numbers.
+    fn list_item_method(
+        &mut self,
+        element: &Type,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let method = field.name.as_str();
+        let item = element.clone();
+        let list = Type::List(Box::new(item.clone()));
+        let (parameters, return_type, fits, need, help): (Vec<(String, Type)>, Type, bool, &str, String) =
+            match method {
+                "contains" | "index_of" => (
+                    vec![("item".to_string(), item.clone())],
+                    if method == "contains" {
+                        Type::Bool
+                    } else {
+                        Type::optional(Type::Int)
+                    },
+                    self.supports_equality(&item),
+                    "items that can be compared with `==`",
+                    format!(
+                        "give `{}` a method `fun equals(other: {}) -> Bool`",
+                        self.display(&item),
+                        self.display(&item)
+                    ),
+                ),
+                "sorted" | "minimum" | "maximum" => (
+                    Vec::new(),
+                    if method == "sorted" {
+                        list
+                    } else {
+                        Type::optional(item.clone())
+                    },
+                    is_ordered(&item),
+                    "`Int`, `Float` or `String` items",
+                    "to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
+                ),
+                "join" => (
+                    vec![("separator".to_string(), Type::String)],
+                    Type::String,
+                    matches!(item, Type::String | Type::Never | Type::Error),
+                    "`String` items",
+                    "turn the items into strings first, as in `items.map(describe).join(\", \")`".to_string(),
+                ),
+                _ => (
+                    Vec::new(),
+                    match item {
+                        Type::Float => Type::Float,
+                        _ => Type::Int,
+                    },
+                    matches!(item, Type::Int | Type::Float | Type::Never | Type::Error),
+                    "`Int` or `Float` items",
+                    "add other values with `.fold`".to_string(),
+                ),
+            };
+        if !fits {
+            self.error(
+                Diagnostic::error(
+                    format!(
+                        "`.{method}` needs {need}, but the list holds `{}`",
+                        self.display(&item)
+                    ),
+                    field.span,
+                )
+                .with_label("unsupported items")
+                .with_help(help),
+            );
+        }
+        let signature = Signature {
+            name: method.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`.{method}`"))
+    }
+
+    /// List methods that call a function on each item: `find`, `any`, `all`
+    /// and `count` take a test, `sorted_by` a key.
+    fn list_test_method(
+        &mut self,
+        element: &Type,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let method = field.name.as_str();
+        let item = element.clone();
+        let result = match method {
+            "find" => Type::optional(item.clone()),
+            "any" | "all" => Type::Bool,
+            "count" => Type::Int,
+            _ => Type::List(Box::new(item.clone())),
+        };
+        let parameter = if method == "sorted_by" { "key" } else { "test" };
+        let description = format!("`.{method}`");
+        let parameters = vec![(parameter.to_string(), Type::Error)];
+        let matched = self.match_arguments(&parameters, arguments, span, &description);
+        let Some(Some((function_type, function_span))) = matched.first().cloned() else {
+            return result;
+        };
+        if function_type.is_error() {
+            return result;
+        }
+        let shape = if method == "sorted_by" {
+            format!(
+                "`fun key(item: {}) -> Int` (or `Float`, `String`)",
+                self.display(&item)
+            )
+        } else {
+            format!("`fun test(item: {}) -> Bool`", self.display(&item))
+        };
+        let Some(signature) = self.callable(&function_type) else {
+            self.error(
+                Diagnostic::error(
+                    format!(
+                        "{description} needs a function, but this is `{}`",
+                        self.display(&function_type)
+                    ),
+                    function_span,
+                )
+                .with_label("not callable")
+                .with_help(format!("pass a named function like {shape}")),
+            );
+            return result;
+        };
+        let takes_item =
+            signature.parameters.len() == 1 && self.types.fits(&item, &signature.parameters[0].1);
+        let returns = if method == "sorted_by" {
+            is_ordered(&signature.return_type)
+        } else {
+            signature.return_type == Type::Bool
+        };
+        if !takes_item || !returns {
+            self.error(
+                Diagnostic::error(
+                    format!(
+                        "{description} cannot use `{}` here",
+                        self.display(&function_type)
+                    ),
+                    function_span,
+                )
+                .with_label("incompatible function")
+                .with_help(format!("the function should look like {shape}")),
+            );
+        }
+        result
     }
 
     // ----- Match and patterns ----------------------------------------------
@@ -4225,6 +4403,14 @@ fn edit_distance(left: &str, right: &str) -> usize {
         }
     }
     row[right.len()]
+}
+
+/// Types `<`, `sorted` and `minimum` can order.
+fn is_ordered(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int | Type::Float | Type::String | Type::Never | Type::Error
+    )
 }
 
 #[cfg(test)]

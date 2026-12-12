@@ -1,0 +1,19 @@
+// List methods that call functions carry their effects.
+fun loud(number: Int) -> Bool {
+    print("checking {number}")
+    number > 1
+}
+
+class Tag {
+    name: String
+    fun equals(other: Tag) -> Bool {
+        print("comparing")
+        self.name == other.name
+    }
+}
+
+numbers = [1, 2, 3]
+found = numbers.any(loud)
+tags = [Tag(name = "a")]
+has = tags.contains(Tag(name = "b"))
+write_file("out.txt", "x")?

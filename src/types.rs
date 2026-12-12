@@ -138,6 +138,18 @@ impl Members {
     }
 }
 
+/// Builds a method signature with parameters.
+fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signature {
+    Signature {
+        name: name.to_string(),
+        parameters: parameters
+            .iter()
+            .map(|(name, ty)| (name.to_string(), ty.clone()))
+            .collect(),
+        return_type,
+    }
+}
+
 /// Builds a method signature without parameters.
 fn method(name: &str, return_type: Type) -> Signature {
     Signature {
@@ -206,30 +218,83 @@ impl Types {
             Type::Int => vec![
                 method("to_string", Type::String),
                 method("to_float", Type::Float),
+                method("absolute", Type::Int),
+                taking("minimum", &[("other", Type::Int)], Type::Int),
+                taking("maximum", &[("other", Type::Int)], Type::Int),
             ],
             Type::Float => vec![
                 method("to_string", Type::String),
                 // Infinity and NaN have no Int: a `FloatError`.
                 method("to_int", self.float_to_int_type()),
+                method("absolute", Type::Float),
+                method("square_root", Type::Float),
+                method("floor", Type::Float),
+                method("ceiling", Type::Float),
+                method("round", Type::Float),
+                taking("power", &[("exponent", Type::Float)], Type::Float),
+                taking("minimum", &[("other", Type::Float)], Type::Float),
+                taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
-            Type::String => vec![
-                method("to_string", Type::String),
-                method("length", Type::Int),
-                method("is_empty", Type::Bool),
-                method("to_int", Type::optional(Type::Int)),
-                method("to_float", Type::optional(Type::Float)),
-            ],
+            Type::String => {
+                let strings = Type::List(Box::new(Type::String));
+                vec![
+                    method("to_string", Type::String),
+                    method("length", Type::Int),
+                    method("is_empty", Type::Bool),
+                    method("to_int", Type::optional(Type::Int)),
+                    method("to_float", Type::optional(Type::Float)),
+                    taking("contains", &[("part", Type::String)], Type::Bool),
+                    taking("starts_with", &[("prefix", Type::String)], Type::Bool),
+                    taking("ends_with", &[("suffix", Type::String)], Type::Bool),
+                    taking(
+                        "index_of",
+                        &[("part", Type::String)],
+                        Type::optional(Type::Int),
+                    ),
+                    taking("split", &[("separator", Type::String)], strings.clone()),
+                    method("lines", strings.clone()),
+                    method("characters", strings),
+                    method("trim", Type::String),
+                    method("trim_start", Type::String),
+                    method("trim_end", Type::String),
+                    method("uppercase", Type::String),
+                    method("lowercase", Type::String),
+                    taking(
+                        "replace",
+                        &[("old", Type::String), ("new", Type::String)],
+                        Type::String,
+                    ),
+                    taking("repeat", &[("times", Type::Int)], Type::String),
+                    taking(
+                        "slice",
+                        &[("start", Type::Int), ("end", Type::Int)],
+                        Type::String,
+                    ),
+                ]
+            }
             Type::Generator(element) => vec![method("to_list", Type::List(element.clone()))],
-            Type::List(element) => vec![
-                method("length", Type::Int),
-                method("is_empty", Type::Bool),
-                Signature {
-                    name: "get".to_string(),
-                    parameters: vec![("index".to_string(), Type::Int)],
-                    return_type: Type::optional((**element).clone()),
-                },
-            ],
+            Type::List(element) => {
+                let item = (**element).clone();
+                let list = Type::List(element.clone());
+                vec![
+                    method("length", Type::Int),
+                    method("is_empty", Type::Bool),
+                    taking("get", &[("index", Type::Int)], Type::optional(item.clone())),
+                    method("first", Type::optional(item.clone())),
+                    method("last", Type::optional(item.clone())),
+                    taking("append", &[("item", item)], list.clone()),
+                    taking("append_all", &[("items", list.clone())], list.clone()),
+                    method("reversed", list.clone()),
+                    taking(
+                        "slice",
+                        &[("start", Type::Int), ("end", Type::Int)],
+                        list.clone(),
+                    ),
+                    taking("take", &[("count", Type::Int)], list.clone()),
+                    taking("skip", &[("count", Type::Int)], list),
+                ]
+            }
             Type::Class(id) => {
                 let class = &self.classes[*id];
                 let mut members = Members {

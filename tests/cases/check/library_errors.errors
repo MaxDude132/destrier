@@ -1,0 +1,55 @@
+error: `.contains` needs items that can be compared with `==`, but the list holds `Point`
+  --> check/library_errors.mur:14:14
+   |
+14 | print(points.contains(Point(x = 1)))
+   |              ^^^^^^^^ unsupported items
+   = help: give `Point` a method `fun equals(other: Point) -> Bool`
+
+error: `.sorted` needs `Int`, `Float` or `String` items, but the list holds `Point`
+  --> check/library_errors.mur:15:14
+   |
+15 | print(points.sorted().length())
+   |              ^^^^^^ unsupported items
+   = help: to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key
+
+error: `.sum` needs `Int` or `Float` items, but the list holds `Point`
+  --> check/library_errors.mur:16:14
+   |
+16 | print(points.sum())
+   |              ^^^ unsupported items
+   = help: add other values with `.fold`
+
+error: `.join` needs `String` items, but the list holds `Int`
+  --> check/library_errors.mur:17:14
+   |
+17 | print([1, 2].join(", "))
+   |              ^^^^ unsupported items
+   = help: turn the items into strings first, as in `items.map(describe).join(", ")`
+
+error: `.sorted_by` cannot use `(String) -> Bool` here
+  --> check/library_errors.mur:18:24
+   |
+18 | print(points.sorted_by(is_short).length())
+   |                        ^^^^^^^^ incompatible function
+   = help: the function should look like `fun key(item: Point) -> Int` (or `Float`, `String`)
+
+error: `.any` cannot use `(Point) -> Int` here
+  --> check/library_errors.mur:19:18
+   |
+19 | print(points.any(x_of))
+   |                  ^^^^ incompatible function
+   = help: the function should look like `fun test(item: Point) -> Bool`
+
+error: expected `String`, found `Int`
+  --> check/library_errors.mur:20:19
+   |
+20 | print("abc".split(1).length())
+   |                   ^ argument `separator`
+
+error: expected `Int`, found `String`
+  --> check/library_errors.mur:21:21
+   |
+21 | print([1, 2].append("three").length())
+   |                     ^^^^^^^ argument `item`
+
+8 errors found in check/library_errors.mur

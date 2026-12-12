@@ -283,6 +283,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                             | "is_empty"
                             | "get"
                             | "with"
+                            | "first"
+                            | "last"
+                            | "absolute"
+                            | "square_root"
+                            | "floor"
+                            | "ceiling"
+                            | "round"
+                            | "power"
+                            | "starts_with"
+                            | "ends_with"
                     );
                     if !cheap {
                         found = true;
