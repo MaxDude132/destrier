@@ -1,0 +1,16 @@
+// A panic in one statement waits for the statements written before it.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun boom(n: Int) -> Int {
+    if n > 0 {
+        panic("boom {n}")
+    }
+    n
+}
+
+a = fibonacci(27)
+print("before {a}")
+b = boom(1)
+print("after {b}")

@@ -24,10 +24,99 @@ print("fibonacci sum: {a + b}")
 | 1 | Lexer and parser to a syntax tree, with good error messages | Done |
 | 2 | Type checker: shapes, structural checks, narrowing, exhaustive match, unhandled failures | Done |
 | 3 | Sequential code generation to LLVM IR | Done |
-| 4 | Effect inference and the dependency graph | Done (still run in source order) |
-| 5 | Thread pool runtime running the graph in parallel | Not started |
+| 4 | Effect inference and the dependency graph | Done |
+| 5 | Thread pool runtime running the graph in parallel | Done (loop iterations still run in order, see below) |
 
-Today the compiler reads a `.max` file, checks it, and compiles it through LLVM to a native program that runs on a single thread, in source order. It also works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`maxlang graph`), but nothing runs in parallel yet: running the graph on a thread pool is step 5. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+The compiler reads a `.max` file, checks it, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`maxlang graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+
+## Getting started
+
+Build the compiler (see [Building](#building) for what to install first):
+
+```sh
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+```
+
+Write `hello.max`:
+
+```maxlang
+print("Hello, world")
+```
+
+and run it:
+
+```sh
+maxlang run hello.max      # compiles to a temporary program and runs it
+maxlang build hello.max    # or write a native program named `hello`
+./hello
+```
+
+A file is a script: its top-level statements are the program, and there is no `main`. Functions and classes can be declared anywhere in it. A slightly bigger program, which is the spec's first script with a few extras:
+
+```maxlang
+// Types are shapes: anything with a `name` field fits `Named`.
+type Named = {
+    name: String
+}
+
+class User {
+    name: String
+    age: Int
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+}
+
+fun describe(thing: Named) -> String {
+    "This is {thing.name}"
+}
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+// `Int ! String` is an Int, or a failure carrying a String.
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+a = fibonacci(30)          // these two run at the same time
+b = fibonacci(31)
+max = User(name = "Max", age = parse_age("30")?)   // `?` passes a failure up
+print(max.greeting())
+print(describe(max))
+print("fibonacci sum: {a + b}")
+
+nickname: String? = none   // `T?` is a T or nothing
+print(nickname ?? "no nickname")
+for n in 1..=3 {
+    print("{n} squared is {n * n}")
+}
+```
+
+It prints:
+
+```text
+Hello, Max
+This is Max
+fibonacci sum: 2178309
+no nickname
+1 squared is 1
+2 squared is 4
+3 squared is 9
+```
+
+Things to know while writing a first script:
+
+- Nothing is ever changed in place: `name = value` makes a new binding, and a name cannot be bound twice in the same scope. Build new values instead (`older = max.with(age = 31)`), and loop with `for`, `fold` or recursion.
+- There is no `async` or `await`. Each statement starts as soon as the bindings it reads exist; `print`s, and reads and writes of the same file, still happen in the order they are written, so the output is the same as if everything ran in order.
+- A failure passed up at the top level (`parse_age("x")?`) prints `error: not a number: x` and exits with code 1. A panic (`panic("...")`, an index out of bounds, an `Int` overflow) prints `panic: ...` and exits with code 101.
+- `maxlang check file.max` shows the type the compiler inferred for every binding, and `maxlang graph file.max` shows what each statement waits for.
+- `MAXLANG_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MAXLANG_STATS=1` prints how much ran in parallel when the program ends.
+
+The full language is described in the MaxLang V1 spec; the examples under [tests/cases/run](tests/cases/run) are small programs with their expected output.
 
 ## Building
 
@@ -112,11 +201,24 @@ git diff tests/cases                       # check they are right
 
 To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
-`tests/graph_properties.rs` checks the dependency graph of every case that type checks against the ordering rule: it gives every target known only at run time random values, drops the edges the runtime would drop, and checks that any two effects on the same target are still ordered.
+`tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MAXLANG_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MAXLANG_STATS` to check that independent calls, and effects on different targets, really run at the same time.
+
+`tests/graph_properties.rs` checks the dependency graph of every case that type checks against the ordering rule: it gives every target known only at run time random values, picks a branch for every `if`, `match` and presence block, drops the edges the runtime would drop, and checks that any two effects on the same target are still ordered.
 
 ## How programs run
 
 Each function is compiled once per combination of concrete classes passed to it, so a parameter typed by a shape costs nothing at run time. Optional values and failures are small structs (`{ present, value }` and `{ failed, value, error }`), never heap allocations. Strings, lists, generators, objects and function values live on the heap with an atomic reference count, as in V1 of the spec's Memory section; releasing is iterative, so freeing a list of a million nodes cannot overflow the stack. Values are released when the scope that holds them ends, not yet right after their last use. Functions use LLVM's `fastcc` with `-tailcallopt`, so tail calls never grow the stack, including between different functions.
+
+### On the thread pool
+
+The runtime starts one thread per core (or `MAXLANG_THREADS`). In a block where a statement doing real work (a call to a function of the program or to a function value, a loop, a file operation) does not depend on every other statement, each statement of the block becomes a task: a function of its own that reads the bindings it needs from the block's frame, on the stack of the function running the block, and stores the binding it makes there. A statement is queued once every statement it waits for in the graph has finished, so a thread never waits in the middle of one; a thread waiting for a whole block to finish runs other queued statements meanwhile, and idle threads steal work from each other. The block ends once all its statements are done, and its bindings then belong to the enclosing scope as usual. Other blocks run in order, as before, and so does the value of a function's last statement, so that tail calls stay tail calls.
+
+- **Ordering.** Effects on the same target follow the graph's edges. A `maybe` edge for a target that only some branches of an `if`, `match` or presence block act on is released as soon as the statement picks a branch that does not act on it. Other `maybe` edges (paths and functions known only at run time) are kept: the later statement waits.
+- **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
+- **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues. Loop iterations run in order for now.
+- **Memory.** Reference counts are atomic, so a value can be shared by statements running on different threads; each statement borrows what it reads from the frame, and the frame keeps every binding alive until the block ends.
+
+The script itself runs on a thread with a 256 MB stack, as do the pool's threads, since a thread waiting for a block may run other statements on top of its own calls.
 
 ## The dependency graph
 
@@ -159,9 +261,11 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/tree.rs` | Prints a syntax tree as indented text |
 | `src/graph.rs` | Effect inference (which targets each function acts on) and the dependency graph of every block |
 | `src/codegen/` | Code generation to LLVM IR: concrete types and copies per class (`types.rs`, `mod.rs`), statements and expressions (`lower.rs`), calls (`calls.rs`), `match` (`patterns.rs`) |
+| `src/codegen/parallel.rs` | Blocks run on the thread pool: one function per statement, the frame, and the table of the graph's edges |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
-| `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files |
+| `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup |
 | `src/main.rs` | The `maxlang` command line tool |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
+| `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

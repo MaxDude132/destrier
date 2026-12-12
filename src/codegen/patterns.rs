@@ -298,6 +298,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     _ => {}
                 }
             }
+            self.enter_branch(arm.body.span)?;
+            if let ExpressionKind::Block(block) = &arm.body.kind {
+                self.enter_branch(block.span)?;
+            }
             self.state().tail = tail;
             let body = self.lower_expression(&arm.body, used)?;
             self.state().tail = false;

@@ -119,7 +119,7 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 ## Effects and the dependency graph
 
-Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 41 and 43 were decided by Maxime on 2026-12-12; item 42 is how the compiler reads the spec and is being reviewed.
+Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 43 were decided by Maxime on 2026-12-12.
 
 36. **Which code a call reaches (decided).** Effects are inferred per copy of a function, like the copies code generation makes for each set of argument classes, so a method call runs exactly the method of the value's class: `label(quiet)` is pure when `Quiet.describe` is, even if another class's `describe` prints. Inside a function, a method called on a parameter shows as `effects of <thing>.describe`, filled in by each caller. Only when a value's class cannot be followed at all does a call get the effects of every class's method of that name that fits the value's type.
 
@@ -133,6 +133,22 @@ Build step 4 (effect inference and the dependency graph) needed these. None of t
 
 41. **Reads (decided).** Reads of the same file may run at the same time. A write waits for every earlier read and write of its file, and a read waits for the last write before it. `maxlang graph` marks reads with `(read)`.
 
-42. **Branches.** An `if`, `match` or presence block is one statement for the graph of its block: its effects are those of every branch, since which branch runs is only known at run time. Inside each branch the same rules apply again.
+42. **Branches (decided: only the branch that runs).** An `if`, `match` or presence block is one statement for the graph of its block, and its effects are those of every branch. A target that only some branches act on (not the condition, the subject or a guard, which run before a branch is chosen) gives later statements a `maybe` edge, and never ends their search for earlier effects on that target. At run time the edge is released as soon as the statement picks a branch that cannot act on the target, so `if verbose { print("...") } else { ... }` holds back the next `print` only when it prints. A missing `else` counts as a branch acting on nothing, but releases nothing early. Inside each branch the same rules apply again.
 
-43. **Early exit and earlier effects (decided).** When a function leaves early (`?`, `return`, `fail`, `panic`), only the effects written after the exit in source order are cancelled if they have not started. Effects written before it always run, `panic` included, so a `print` before a failing line always appears and output never depends on timing. This matters once the thread pool runs the graph (build step 5).
+43. **Early exit and earlier effects (decided).** When a function leaves early (`?`, `return`, `fail`, `panic`), only the effects written after the exit in source order are cancelled if they have not started. Effects written before it always run, `panic` included, so a `print` before a failing line always appears. Effects written after it on other targets may already have started (item 44).
+
+## The parallel runtime
+
+Build step 5 (the thread pool) needed these.
+
+44. **Effects after a line that may fail (decided).** Effects do not wait for earlier statements that may leave early: `write_file("a.txt", a)?` followed by `print("done")` may print before the write fails. When nothing fails, the output is exactly that of running the statements in order; when something fails, effects on other targets written after the failing line may or may not have happened, as the spec's Guarantees section says. The other choice, making every effect wait for each earlier statement that may leave, would make output identical in every case but would run file operations written with `?` one at a time. Decided by Maxime on 2026-12-12: keep the spec.
+
+45. **Which exit wins.** When several statements of a block leave early at the same time, the one written first wins, and what the others return is discarded. A panic counts as leaving at its statement: if an earlier statement fails normally, the function returns that failure and the later panic is dropped, as it would never have happened when running in order. (How the compiler reads the spec; it keeps output closest to running in order.)
+
+46. **What runs as a task (how the compiler reads "can run as soon as ready is a permission").** A block runs on the pool when one of its statements does real work (calls a function of the program or a function value, runs a loop, or reads or writes a file) and does not depend, directly or not, on every other statement of the block. Then every statement of the block is a task, except the value of a function's last statement, which runs in the function after the others so that a tail call stays a tail call. Blocks whose runs take less than about 20 microseconds stop using the pool after a few runs, and a block runs in order whenever the pool has more queued tasks than threads. None of this changes what a program prints.
+
+47. **Not done yet in V1 (gaps, not choices).**
+    - Loop iterations run in order. The spec allows V1 to start with coarse tasks, and the iterations of a `for` body, `map`, `filter` and `fold` are the next place to add parallelism (pure bodies first, then bodies whose effects act on different targets in different iterations).
+    - A `maybe` edge for a target known only at run time (a path computed at run time, a function passed as an argument) is kept: the later statement waits even when the two targets turn out to differ. Only edges from branches (item 42) are released early. Comparing paths at run time (item 40) needs the runtime to know each statement's path before it starts.
+    - Values are released when their scope ends, not right after their last use, and every count is atomic. The spec's Memory section stages "drop after last use" into V1; it is still to do.
+    - `MAXLANG_THREADS` sets the number of threads and `MAXLANG_STATS` prints what ran in parallel. They are for testing and tuning, not part of the language.

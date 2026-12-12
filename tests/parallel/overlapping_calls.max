@@ -1,0 +1,8 @@
+// Two slow calls that do not depend on each other run at the same time.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+a = fibonacci(32)
+b = fibonacci(32)
+print("{a + b}")

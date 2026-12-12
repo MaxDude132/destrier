@@ -42,13 +42,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         block: &Block,
         used: bool,
     ) -> Result<Value<'ctx>> {
+        let statements: Vec<&Statement> = block.statements.iter().collect();
+        self.lower_statements(&statements, block.span, used)
+    }
+
+    /// The statements of a block (or the script, whose span is the default
+    /// one) in the current scope: on the thread pool when the dependency
+    /// graph says some of their work can overlap, otherwise in order.
+    pub(super) fn lower_statements(
+        &mut self,
+        statements: &[&Statement],
+        span: Span,
+        used: bool,
+    ) -> Result<Value<'ctx>> {
+        if let Some(value) = self.lower_parallel(statements, span, used)? {
+            return Ok(value);
+        }
         let tail = std::mem::replace(&mut self.state().tail, false);
-        let count = block.statements.len();
+        let count = statements.len();
         let mut result = Value {
             value: self.unit_value(),
             ty: CType::Unit,
         };
-        for (index, statement) in block.statements.iter().enumerate() {
+        for (index, statement) in statements.iter().copied().enumerate() {
             let last = index + 1 == count;
             if last {
                 self.state().tail = tail && matches!(statement, Statement::Expression(_));
@@ -62,7 +78,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             self.apply_exit_narrowing(statement)?;
         }
-        if count == 0 || !matches!(block.statements.last(), Some(Statement::Expression(_))) {
+        if count == 0 || !matches!(statements.last(), Some(Statement::Expression(_))) {
             // A block ending in a binding has no value, unless it never ends.
             if result.ty != CType::Never {
                 result = Value {
@@ -98,8 +114,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
     ) -> Result<Value<'ctx>> {
         match statement {
+            Statement::Binding { name, .. } => {
+                let lowered = self.lower_binding_value(statement)?;
+                let never = lowered.ty == CType::Never;
+                self.bind(&name.name, lowered.value, lowered.ty, true);
+                Ok(Value {
+                    value: self.unit_value(),
+                    ty: if never { CType::Never } else { CType::Unit },
+                })
+            }
+            Statement::Expression(expression) => self.lower_expression(expression, used),
+        }
+    }
+
+    /// The value a binding statement binds, converted to its declared type.
+    pub(super) fn lower_binding_value(&mut self, statement: &Statement) -> Result<Value<'ctx>> {
+        match statement {
             Statement::Binding {
-                name,
                 type_expression,
                 value,
                 ..
@@ -124,14 +155,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         ty: target,
                     };
                 }
-                let never = lowered.ty == CType::Never;
-                self.bind(&name.name, lowered.value, lowered.ty, true);
-                Ok(Value {
-                    value: self.unit_value(),
-                    ty: if never { CType::Never } else { CType::Unit },
-                })
+                Ok(lowered)
             }
-            Statement::Expression(expression) => self.lower_expression(expression, used),
+            Statement::Expression(expression) => self.lower(expression),
         }
     }
 
@@ -1031,11 +1057,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Leaves the function with a failure carrying `error` (owned).
     fn leave_with_failure(&mut self, error: Value<'ctx>, span: Span) -> Result<()> {
-        match self.state().returns.clone() {
+        match self.state().returns.base().clone() {
             Returns::Script => {
                 let message = self.text_of(error, span)?;
-                self.call_runtime("maxlang_script_failed", &[message.value])?;
-                self.builder.build_unreachable()?;
+                self.leave_with_exit_value(message.value)?;
             }
             Returns::Known(return_type) => {
                 let CType::Fallible(_, expected) = &return_type else {
@@ -1046,27 +1071,48 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let converted = self.convert(error, expected, span)?;
                 let result = self.failure(converted, &return_type)?;
-                self.release_all_locals()?;
-                self.builder.build_return(Some(&result))?;
+                self.leave_with_exit_value(result)?;
             }
             Returns::Inferring(mut found) => {
                 found.push(CType::fallible(CType::Never, error.ty));
                 self.state().returns = Returns::Inferring(found);
                 self.builder.build_unreachable()?;
             }
-            Returns::LazyBody => return Err(lazy_exit(span)),
+            Returns::LazyBody | Returns::Node(_) => return Err(lazy_exit(span)),
         }
         self.start_dead_block();
         Ok(())
     }
 
+    /// Leaves the function with what it returns, already converted: for the
+    /// script, the message of the failure it passes up. In the function of a
+    /// node, the value goes to the block's frame and the node returns 1.
+    pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        match self.state().returns.clone() {
+            Returns::Script => {
+                self.call_runtime("maxlang_script_failed", &[value])?;
+                self.builder.build_unreachable()?;
+            }
+            Returns::Node(_) => {
+                self.store_exit_value(value)?;
+                self.release_all_locals()?;
+                let one = self.context.i32_type().const_int(1, false);
+                self.builder.build_return(Some(&one))?;
+            }
+            _ => {
+                self.release_all_locals()?;
+                self.builder.build_return(Some(&value))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Leaves the function returning `none`.
     fn leave_with_none(&mut self, span: Span) -> Result<()> {
-        match self.state().returns.clone() {
+        match self.state().returns.base().clone() {
             Returns::Known(return_type) => {
                 let result = self.none_of(&return_type);
-                self.release_all_locals()?;
-                self.builder.build_return(Some(&result))?;
+                self.leave_with_exit_value(result)?;
             }
             Returns::Inferring(mut found) => {
                 found.push(CType::None);
@@ -1079,18 +1125,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     span,
                 ));
             }
-            Returns::LazyBody => return Err(lazy_exit(span)),
+            Returns::LazyBody | Returns::Node(_) => return Err(lazy_exit(span)),
         }
         self.start_dead_block();
         Ok(())
     }
 
     fn lower_return(&mut self, value: Option<&Expression>, span: Span) -> Result<Value<'ctx>> {
-        let returns = self.state().returns.clone();
+        let in_node = matches!(self.state().returns, Returns::Node(_));
+        let returns = self.state().returns.base().clone();
         if matches!(returns, Returns::LazyBody) {
             return Err(lazy_exit(span));
         }
-        self.state().tail = true;
+        // A node's function returns a status, so the call cannot be a tail
+        // call there.
+        self.state().tail = !in_node;
         let result = match value {
             Some(value) => self.lower(value)?,
             None => Value {
@@ -1103,8 +1152,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             match returns {
                 Returns::Known(return_type) => {
                     let converted = self.convert(result, &return_type, span)?;
-                    self.release_all_locals()?;
-                    self.builder.build_return(Some(&converted))?;
+                    self.leave_with_exit_value(converted)?;
                 }
                 Returns::Inferring(mut found) => {
                     found.push(result.ty);
@@ -1127,7 +1175,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     fn lower_fail(&mut self, value: &Expression, span: Span) -> Result<Value<'ctx>> {
-        let hint = match &self.state().returns {
+        let hint = match self.state().returns.base() {
             Returns::Known(CType::Fallible(_, error)) => Some((**error).clone()),
             _ => None,
         };
@@ -1211,6 +1259,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.bind(name, narrowed.value, narrowed.ty, false);
         }
         self.state().tail = tail;
+        self.enter_branch(then_block.span)?;
         let then_value = self.lower_block(then_block, used)?;
         self.pop_scope()?;
         let mut branches = vec![Branch {
@@ -1221,6 +1270,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(else_start);
         let else_value = match else_block {
             Some(block) => {
+                self.enter_branch(block.span)?;
                 self.state().tail = tail;
                 self.lower_block(block, used)?
             }
@@ -1382,6 +1432,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         self.state().tail = tail && else_branch.is_some();
+        self.enter_branch(then_block.span)?;
         let then_value = self.lower_block(then_block, used)?;
         self.pop_scope()?;
         let then_never = then_value.ty == CType::Never;
@@ -1393,6 +1444,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(else_start);
         let else_value = match else_branch {
             Some(branch) => {
+                if let ExpressionKind::Block(block) = &branch.kind {
+                    self.enter_branch(block.span)?;
+                }
+                if !matches!(branch.kind, ExpressionKind::If { .. }) {
+                    self.enter_branch(branch.span)?;
+                }
                 self.state().tail = tail;
                 self.lower_expression(branch, used)?
             }

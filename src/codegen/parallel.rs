@@ -1,0 +1,932 @@
+//! Running the statements of a block on the thread pool (build step 5).
+//!
+//! When the dependency graph of a block says that some of its work can
+//! overlap, each statement becomes a *node*: a function of its own that reads
+//! the bindings it needs from the block's *frame* and stores the binding it
+//! makes there. The block itself becomes a call to `maxlang_run_block` with a
+//! constant table of the nodes and of the graph's edges; the runtime starts
+//! each node once every node it waits for has finished, and returns once all
+//! of them are done. The bindings then move from the frame into the scope of
+//! the block, as if the statements had run in order.
+//!
+//! The frame is an array of pointers to slots in the stack frame of the
+//! function running the block. Slot `i` of each kind belongs to statement
+//! `i`:
+//!
+//! | Slots | Contents |
+//! | --- | --- |
+//! | captures | values from around the block that the statements read (borrowed) |
+//! | bindings | the value each binding statement makes (owned by the frame) |
+//! | exits | what the function returns when this statement leaves it early |
+//! | result | the value of the last statement, which is the block's value |
+//!
+//! Every slot starts zeroed, so releasing a slot whose statement never ran
+//! (because an earlier statement left the function) does nothing.
+//!
+//! Granularity: spawning a task costs far more than an addition, so a block
+//! only runs on the pool when one of its statements does real work (calls a
+//! function of the program, calls a function value, runs a loop or touches a
+//! file) and that statement does not depend, directly or not, on every other
+//! statement of the block. Everything else runs in order, as before. The
+//! value of a function body's last statement is computed after the others,
+//! in the function itself, so a tail call stays a tail call.
+
+use super::types::CType;
+use super::{Generator, Result, Returns, Value};
+use crate::graph::{
+    BlockGraph, Branching, Edge, ProgramGraph, Reason, Targets, released_by_branch,
+};
+use crate::source::Span;
+use crate::syntax::*;
+use inkwell::IntPredicate;
+use inkwell::module::Linkage;
+use inkwell::values::{BasicValueEnum, PointerValue};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+/// The dependency graph of one block, as code generation needs it.
+pub struct BlockPlan {
+    pub nodes: Vec<PlanNode>,
+}
+
+pub struct PlanNode {
+    pub span: Span,
+    pub after: Vec<(usize, Vec<Reason>)>,
+    pub branches: Option<Branching>,
+}
+
+/// Collects the graph of every block, by the span of the block.
+pub fn plans(graph: &ProgramGraph) -> HashMap<Span, Rc<BlockPlan>> {
+    let mut plans = HashMap::new();
+    for function in &graph.functions {
+        collect(&function.body, &mut plans);
+    }
+    plans
+}
+
+fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
+    let nodes = block
+        .nodes
+        .iter()
+        .map(|node| PlanNode {
+            span: node.span,
+            after: node
+                .after
+                .iter()
+                .map(|Edge { node, reasons }| (*node, reasons.clone()))
+                .collect(),
+            branches: node.branches.clone(),
+        })
+        .collect();
+    plans.insert(block.span, Rc::new(BlockPlan { nodes }));
+    for node in &block.nodes {
+        for (_, child) in &node.children {
+            collect(child, plans);
+        }
+    }
+}
+
+/// What the function of a node needs while it is compiled.
+pub(super) struct NodeState<'ctx> {
+    /// The node's two parameters: the frame and the runtime's block.
+    frame: PointerValue<'ctx>,
+    block: PointerValue<'ctx>,
+    index: u32,
+    /// The frame slot for what the function returns when it leaves early.
+    exit_slot: u32,
+    /// The type stored there, once the node leaves somewhere.
+    exit_type: Option<CType>,
+    /// For each branch of the statement, by the span of its body: the edges
+    /// (waiting node, edge index) released as soon as the branch is chosen.
+    drops: HashMap<Span, Vec<(u32, u32)>>,
+}
+
+/// A name narrowed by a statement that always leaves when the name is absent
+/// or failed, for the statements after it.
+struct Narrowing {
+    node: usize,
+    narrowing: super::lower::ExitNarrowing,
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// Compiles the statements as a parallel block when that is worth it,
+    /// returning the block's value; `None` when they should run in order.
+    pub(super) fn lower_parallel(
+        &mut self,
+        statements: &[&Statement],
+        span: Span,
+        used: bool,
+    ) -> Result<Option<Value<'ctx>>> {
+        // Working out a return type compiles into a scratch function.
+        if matches!(self.state().returns.base(), Returns::Inferring(_)) {
+            return Ok(None);
+        }
+        let Some(plan) = self.plans.get(&span).cloned() else {
+            return Ok(None);
+        };
+        if plan.nodes.len() != statements.len()
+            || plan
+                .nodes
+                .iter()
+                .zip(statements)
+                .any(|(node, statement)| node.span != statement_span(statement))
+        {
+            return Ok(None);
+        }
+        let tail = self.state().tail;
+        // The last statement of a function body stays in the function, after
+        // the others, so that a tail call stays a tail call.
+        let inline_last = tail && matches!(statements.last(), Some(Statement::Expression(_)));
+        let count = statements.len() - usize::from(inline_last);
+        if !self.worth_running_in_parallel(&statements[..count], &plan) {
+            return Ok(None);
+        }
+        self.state().tail = false;
+        let value = self.emit_parallel(statements, &plan, count, used)?;
+        Ok(Some(value))
+    }
+
+    /// True when some statement doing real work does not depend, directly
+    /// or not, on every other statement, or the other way around.
+    fn worth_running_in_parallel(&self, statements: &[&Statement], plan: &BlockPlan) -> bool {
+        let count = statements.len();
+        if count < 2 {
+            return false;
+        }
+        // before[i][j]: statement i waits for statement j, directly or not.
+        let mut before = vec![vec![false; count]; count];
+        for index in 0..count {
+            for (earlier, _) in &plan.nodes[index].after {
+                if *earlier >= count {
+                    continue;
+                }
+                before[index][*earlier] = true;
+                let further = before[*earlier].clone();
+                for (reached, through) in before[index].iter_mut().zip(further) {
+                    *reached |= through;
+                }
+            }
+        }
+        (0..count).any(|heavy| {
+            self.does_work(statements[heavy])
+                && (0..count)
+                    .any(|other| other != heavy && !before[heavy][other] && !before[other][heavy])
+        })
+    }
+
+    /// Whether a statement may do enough work to be worth a task of its own.
+    fn does_work(&self, statement: &Statement) -> bool {
+        let expression = match statement {
+            Statement::Binding { value, .. } => value,
+            Statement::Expression(expression) => expression,
+        };
+        let mut found = false;
+        visit(expression, &mut |expression| match &expression.kind {
+            ExpressionKind::For { .. } => found = true,
+            ExpressionKind::Call { callee, .. } => match &callee.kind {
+                ExpressionKind::Name(name) => {
+                    let builtin_file =
+                        matches!(name.as_str(), "read_file" | "write_file" | "read_line");
+                    let program_function = self.function_names.contains_key(name);
+                    let class = self.class_names.contains_key(name);
+                    let value =
+                        !program_function && !class && !matches!(name.as_str(), "print" | "panic");
+                    if builtin_file || program_function || value {
+                        found = true;
+                    }
+                }
+                ExpressionKind::Field { field, .. } => {
+                    let cheap = matches!(
+                        field.name.as_str(),
+                        "to_string"
+                            | "to_int"
+                            | "to_float"
+                            | "length"
+                            | "is_empty"
+                            | "get"
+                            | "with"
+                    );
+                    if !cheap {
+                        found = true;
+                    }
+                }
+                _ => found = true,
+            },
+            _ => {}
+        });
+        found
+    }
+
+    fn emit_parallel(
+        &mut self,
+        statements: &[&Statement],
+        plan: &BlockPlan,
+        count: usize,
+        used: bool,
+    ) -> Result<Value<'ctx>> {
+        // The names each statement reads, and which come from around the
+        // block.
+        let mut reads: Vec<Vec<String>> = Vec::new();
+        let mut bound_by: HashMap<String, usize> = HashMap::new();
+        let mut captures: Vec<(String, BasicValueEnum<'ctx>, CType)> = Vec::new();
+        for (index, statement) in statements[..count].iter().enumerate() {
+            let mut names = Vec::new();
+            collect_statement_names(statement, &mut names);
+            let mut unique = Vec::new();
+            for name in names {
+                if unique.contains(&name) {
+                    continue;
+                }
+                if !bound_by.contains_key(&name)
+                    && !captures.iter().any(|(other, _, _)| *other == name)
+                    && let Some(local) = self.lookup(&name)
+                {
+                    captures.push((name.clone(), local.value, local.ty.clone()));
+                }
+                unique.push(name);
+            }
+            reads.push(unique);
+            if let Statement::Binding { name, .. } = statement {
+                bound_by.insert(name.name.clone(), index);
+            }
+        }
+        let capture_count = captures.len() as u32;
+        let binding_slot = |index: usize| capture_count + index as u32;
+        let exit_slot = |index: usize| capture_count + (count + index) as u32;
+        let result_slot = capture_count + 2 * count as u32;
+        let frame_length = result_slot + 1;
+
+        // Edge indices: the graph's edges first, then the edges that
+        // narrowing adds, as they are found.
+        let mut edges: Vec<(usize, usize, bool)> = Vec::new(); // (from, to, droppable reasons)
+        let mut edge_reasons: Vec<Vec<Reason>> = Vec::new();
+        for (index, node) in plan.nodes[..count].iter().enumerate() {
+            for (earlier, reasons) in &node.after {
+                edges.push((*earlier, index, true));
+                edge_reasons.push(reasons.clone());
+            }
+        }
+
+        let block_name = self.fresh("block");
+        let pointer = self.pointer_type();
+        let i32_type = self.context.i32_type();
+        let node_type = i32_type.fn_type(&[pointer.into(), pointer.into()], false);
+
+        let mut functions = Vec::new();
+        let mut binding_types: Vec<Option<CType>> = vec![None; count];
+        let mut exit_types: Vec<Option<CType>> = vec![None; count];
+        let mut result_type: Option<CType> = None;
+        let mut never = false;
+        let mut narrowings: Vec<Narrowing> = Vec::new();
+        let last = statements.len() - 1;
+        for (index, statement) in statements[..count].iter().copied().enumerate() {
+            let function = self.module.add_function(
+                &format!("{block_name}.node{index}"),
+                node_type,
+                Some(Linkage::Private),
+            );
+            functions.push(function);
+            // Edges this node can release as soon as it picks a branch.
+            let drops = self.branch_drops(plan, index, &edges, &edge_reasons);
+
+            // The bindings it reads: (name, frame slot, type).
+            let mut inputs: Vec<(String, u32, CType)> = Vec::new();
+            for name in &reads[index] {
+                if let Some(&earlier) = bound_by.get(name)
+                    && earlier < index
+                {
+                    if let Some(ty) = &binding_types[earlier] {
+                        inputs.push((name.clone(), binding_slot(earlier), ty.clone()));
+                    }
+                } else if let Some(position) =
+                    captures.iter().position(|(other, _, _)| other == name)
+                {
+                    inputs.push((name.clone(), position as u32, captures[position].2.clone()));
+                }
+            }
+            // Statements narrowing a name it reads must come first.
+            let mut narrowed = Vec::new();
+            for narrowing in &narrowings {
+                if reads[index].contains(&narrowing.narrowing.name) {
+                    edges.push((narrowing.node, index, false));
+                    edge_reasons.push(Vec::new());
+                    narrowed.push(super::lower::ExitNarrowing {
+                        span: narrowing.narrowing.span,
+                        name: narrowing.narrowing.name.clone(),
+                        none: narrowing.narrowing.none,
+                        failure: narrowing.narrowing.failure,
+                    });
+                }
+            }
+
+            let is_result = index == last && matches!(statement, Statement::Expression(_));
+            let returns = Returns::Node(Box::new(self.state().returns.clone()));
+            let ((made, exited, narrowing), _) = self.with_function(function, returns, |this| {
+                let frame = function
+                    .get_nth_param(0)
+                    .expect("frame")
+                    .into_pointer_value();
+                let block = function
+                    .get_nth_param(1)
+                    .expect("block")
+                    .into_pointer_value();
+                this.state().node = Some(NodeState {
+                    frame,
+                    block,
+                    index: index as u32,
+                    exit_slot: exit_slot(index),
+                    exit_type: None,
+                    drops,
+                });
+                this.push_scope();
+                for (name, slot, ty) in &inputs {
+                    let value = this.load_frame_slot(frame, *slot, ty)?;
+                    this.bind(name, value, ty.clone(), false);
+                }
+                for narrowing in narrowed {
+                    if let Some(local) = this.lookup(&narrowing.name).cloned() {
+                        let value =
+                            this.strip(local.value, &local.ty, narrowing.none, narrowing.failure)?;
+                        this.bind(&narrowing.name, value.value, value.ty, false);
+                    }
+                }
+                let made = match statement {
+                    Statement::Binding { .. } => {
+                        let value = this.lower_binding_value(statement)?;
+                        if value.ty != CType::Never {
+                            let slot = this.frame_slot(frame, binding_slot(index))?;
+                            this.builder.build_store(slot, value.value)?;
+                        }
+                        Some(value.ty)
+                    }
+                    Statement::Expression(expression) => {
+                        let value = this.lower_expression(expression, is_result && used)?;
+                        if is_result {
+                            if value.ty != CType::Never {
+                                let slot = this.frame_slot(frame, result_slot)?;
+                                this.builder.build_store(slot, value.value)?;
+                            }
+                            Some(value.ty)
+                        } else {
+                            let ty = value.ty.clone();
+                            this.discard(value)?;
+                            (ty == CType::Never).then_some(CType::Never)
+                        }
+                    }
+                };
+                let narrowing = match (this.exit_narrowing.take(), statement) {
+                    (Some(narrowing), Statement::Expression(expression))
+                        if narrowing.span == expression.span =>
+                    {
+                        Some(narrowing)
+                    }
+                    _ => None,
+                };
+                this.pop_scope()?;
+                let zero = this.context.i32_type().const_zero();
+                this.builder.build_return(Some(&zero))?;
+                let exited = this
+                    .state()
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.exit_type.clone());
+                Ok((made, exited, narrowing))
+            })?;
+            if let Some(narrowing) = narrowing {
+                narrowings.push(Narrowing {
+                    node: index,
+                    narrowing,
+                });
+            }
+            exit_types[index] = exited;
+            match (statement, made) {
+                (_, Some(CType::Never)) => never = true,
+                (Statement::Binding { .. }, Some(ty)) => binding_types[index] = Some(ty),
+                (Statement::Expression(_), Some(ty)) if is_result => result_type = Some(ty),
+                _ => {}
+            }
+        }
+
+        // The table the runtime reads.
+        let info = self.block_info(&block_name, &functions, &edges)?;
+
+        // The frame, in this function's stack frame.
+        let frame_array = pointer.array_type(frame_length);
+        let frame = self.entry_alloca_llvm(frame_array.into())?;
+        for (index, (_, value, ty)) in captures.iter().enumerate() {
+            let slot = self.entry_alloca(ty)?;
+            self.builder.build_store(slot, *value)?;
+            self.set_frame_slot(frame, index as u32, slot)?;
+        }
+        let mut binding_slots = Vec::new();
+        for (index, ty) in binding_types.iter().enumerate() {
+            binding_slots.push(match ty {
+                Some(ty) => Some(self.zeroed_frame_slot(frame, binding_slot(index), ty)?),
+                None => None,
+            });
+        }
+        let mut exit_slots = Vec::new();
+        for (index, ty) in exit_types.iter().enumerate() {
+            exit_slots.push(match ty {
+                Some(ty) => Some((
+                    index,
+                    self.zeroed_frame_slot(frame, exit_slot(index), ty)?,
+                    ty.clone(),
+                )),
+                None => None,
+            });
+        }
+        let result = match &result_type {
+            Some(ty) if *ty != CType::Never => {
+                Some(self.zeroed_frame_slot(frame, result_slot, ty)?)
+            }
+            _ => None,
+        };
+
+        let winner = self
+            .call_runtime_value("maxlang_run_block", &[info.into(), frame.into()])?
+            .into_int_value();
+
+        // The bindings move into the block's scope.
+        for (index, statement) in statements[..count].iter().enumerate() {
+            if let (Statement::Binding { name, .. }, Some(slot), Some(ty)) =
+                (statement, binding_slots[index], &binding_types[index])
+            {
+                let value = self.builder.build_load(self.llvm_type(ty), slot, "")?;
+                self.bind(&name.name, value, ty.clone(), true);
+            }
+        }
+        for narrowing in &narrowings {
+            if let Some(local) = self.lookup(&narrowing.narrowing.name).cloned() {
+                let value = self.strip(
+                    local.value,
+                    &local.ty,
+                    narrowing.narrowing.none,
+                    narrowing.narrowing.failure,
+                )?;
+                self.bind(&narrowing.narrowing.name, value.value, value.ty, false);
+            }
+        }
+
+        // Leaving early: the earliest exit wins, the others are released.
+        let exits: Vec<(usize, PointerValue<'ctx>, CType)> =
+            exit_slots.into_iter().flatten().collect();
+        if !exits.is_empty() {
+            for (index, slot, ty) in &exits {
+                let keep = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    winner,
+                    i32_type.const_int(*index as u64, false),
+                    "",
+                )?;
+                let release = self.append_block("exit.release");
+                let next = self.append_block("exit.next");
+                self.builder.build_conditional_branch(keep, next, release)?;
+                self.builder.position_at_end(release);
+                let value = self.builder.build_load(self.llvm_type(ty), *slot, "")?;
+                self.release(value, ty)?;
+                self.builder.build_unconditional_branch(next)?;
+                self.builder.position_at_end(next);
+            }
+            for (index, slot, ty) in &exits {
+                let leaves = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    winner,
+                    i32_type.const_int(*index as u64, false),
+                    "",
+                )?;
+                let leave = self.append_block("exit.leave");
+                let next = self.append_block("exit.next");
+                self.builder.build_conditional_branch(leaves, leave, next)?;
+                self.builder.position_at_end(leave);
+                let value = self.builder.build_load(self.llvm_type(ty), *slot, "")?;
+                self.leave_with_exit_value(value)?;
+                self.builder.position_at_end(next);
+            }
+        }
+        if never {
+            // A statement that never finishes normally: the block only ends
+            // by leaving the function.
+            self.builder.build_unreachable()?;
+            self.start_dead_block();
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Never,
+            });
+        }
+
+        if count < statements.len() {
+            // The last statement, in the function itself.
+            self.state().tail = true;
+            let statement = statements[last];
+            let value = self.lower_statement(statement, used)?;
+            self.state().tail = false;
+            self.apply_exit_narrowing(statement)?;
+            return Ok(value);
+        }
+        Ok(match (result_type, result) {
+            (Some(ty), Some(slot)) => Value {
+                value: self.builder.build_load(self.llvm_type(&ty), slot, "")?,
+                ty,
+            },
+            _ => Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            },
+        })
+    }
+
+    /// The edges node `index` may release once it has chosen a branch, by
+    /// the span of the branch's body: those whose only reasons are targets
+    /// the branch (and what runs before any branch) cannot act on.
+    fn branch_drops(
+        &self,
+        plan: &BlockPlan,
+        index: usize,
+        edges: &[(usize, usize, bool)],
+        reasons: &[Vec<Reason>],
+    ) -> HashMap<Span, Vec<(u32, u32)>> {
+        let mut drops = HashMap::new();
+        let Some(branching) = &plan.nodes[index].branches else {
+            return drops;
+        };
+        for (span, arm) in &branching.arms {
+            let Some(span) = span else { continue };
+            let mut acted: Targets = branching.always.clone();
+            acted.extend(arm.iter().cloned());
+            let mut released = Vec::new();
+            for (edge, (from, to, droppable)) in edges.iter().enumerate() {
+                if *from != index || !droppable {
+                    continue;
+                }
+                if released_by_branch(&acted, &reasons[edge]) {
+                    released.push((*to as u32, edge as u32));
+                }
+            }
+            if !released.is_empty() {
+                drops.insert(*span, released);
+            }
+        }
+        drops
+    }
+
+    /// Called where the body of a branch starts: in the function of a node,
+    /// releases the edges that this branch makes unnecessary.
+    pub(super) fn enter_branch(&mut self, span: Span) -> Result<()> {
+        let Some(node) = self.state().node.as_mut() else {
+            return Ok(());
+        };
+        let Some(released) = node.drops.remove(&span) else {
+            return Ok(());
+        };
+        let block = node.block;
+        let index = node.index;
+        let i32_type = self.context.i32_type();
+        let pair = self
+            .context
+            .struct_type(&[i32_type.into(), i32_type.into()], false);
+        let entries: Vec<_> = released
+            .iter()
+            .map(|(to, edge)| {
+                pair.const_named_struct(&[
+                    i32_type.const_int(*to as u64, false).into(),
+                    i32_type.const_int(*edge as u64, false).into(),
+                ])
+            })
+            .collect();
+        let array = pair.const_array(&entries);
+        let name = self.fresh("released");
+        let global = self.module.add_global(array.get_type(), None, &name);
+        global.set_initializer(&array);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.call_runtime(
+            "maxlang_release_edges",
+            &[
+                block.into(),
+                i32_type.const_int(index as u64, false).into(),
+                global.as_pointer_value().into(),
+                i32_type.const_int(released.len() as u64, false).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Stores what the function returns, in the function of a node.
+    pub(super) fn store_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        let base = self.state().returns.base().clone();
+        let ty = match base {
+            Returns::Known(ty) => ty,
+            _ => CType::String,
+        };
+        let node = self
+            .state()
+            .node
+            .as_mut()
+            .expect("in the function of a node");
+        node.exit_type = Some(ty);
+        let (frame, slot) = (node.frame, node.exit_slot);
+        let pointer = self.frame_slot(frame, slot)?;
+        self.builder.build_store(pointer, value)?;
+        Ok(())
+    }
+
+    /// The constant table describing a block to the runtime.
+    fn block_info(
+        &mut self,
+        name: &str,
+        functions: &[inkwell::values::FunctionValue<'ctx>],
+        edges: &[(usize, usize, bool)],
+    ) -> Result<PointerValue<'ctx>> {
+        let i32_type = self.context.i32_type();
+        let pointer = self.pointer_type();
+        let successor = self
+            .context
+            .struct_type(&[i32_type.into(), i32_type.into()], false);
+        let node_info = self.context.struct_type(
+            &[
+                pointer.into(),
+                i32_type.into(),
+                i32_type.into(),
+                pointer.into(),
+            ],
+            false,
+        );
+        let mut nodes = Vec::new();
+        for (index, function) in functions.iter().enumerate() {
+            let predecessors = edges.iter().filter(|(_, to, _)| *to == index).count();
+            let successors: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .filter(|(_, (from, _, _))| *from == index)
+                .map(|(edge, (_, to, _))| {
+                    successor.const_named_struct(&[
+                        i32_type.const_int(*to as u64, false).into(),
+                        i32_type.const_int(edge as u64, false).into(),
+                    ])
+                })
+                .collect();
+            let successors_pointer = if successors.is_empty() {
+                pointer.const_null()
+            } else {
+                let array = successor.const_array(&successors);
+                let global = self.module.add_global(
+                    array.get_type(),
+                    None,
+                    &format!("{name}.successors{index}"),
+                );
+                global.set_initializer(&array);
+                global.set_constant(true);
+                global.set_linkage(Linkage::Private);
+                global.as_pointer_value()
+            };
+            nodes.push(node_info.const_named_struct(&[
+                function.as_global_value().as_pointer_value().into(),
+                i32_type.const_int(predecessors as u64, false).into(),
+                i32_type.const_int(successors.len() as u64, false).into(),
+                successors_pointer.into(),
+            ]));
+        }
+        let nodes_array = node_info.const_array(&nodes);
+        let nodes_global =
+            self.module
+                .add_global(nodes_array.get_type(), None, &format!("{name}.nodes"));
+        nodes_global.set_initializer(&nodes_array);
+        nodes_global.set_constant(true);
+        nodes_global.set_linkage(Linkage::Private);
+        // Written by the runtime: how long the block's runs take.
+        let i64_type = self.context.i64_type();
+        let profile_type = self
+            .context
+            .struct_type(&[i64_type.into(), i64_type.into()], false);
+        let profile = self
+            .module
+            .add_global(profile_type, None, &format!("{name}.profile"));
+        profile.set_initializer(&profile_type.const_zero());
+        profile.set_linkage(Linkage::Private);
+        let info_type = self.context.struct_type(
+            &[
+                i32_type.into(),
+                i32_type.into(),
+                pointer.into(),
+                pointer.into(),
+            ],
+            false,
+        );
+        let info = info_type.const_named_struct(&[
+            i32_type.const_int(functions.len() as u64, false).into(),
+            i32_type.const_int(edges.len() as u64, false).into(),
+            nodes_global.as_pointer_value().into(),
+            profile.as_pointer_value().into(),
+        ]);
+        let global = self.module.add_global(info_type, None, name);
+        global.set_initializer(&info);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        Ok(global.as_pointer_value())
+    }
+
+    /// The address of entry `slot` of a frame.
+    fn frame_slot(&self, frame: PointerValue<'ctx>, slot: u32) -> Result<PointerValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let entry = unsafe {
+            self.builder.build_gep(
+                pointer,
+                frame,
+                &[self.context.i32_type().const_int(slot as u64, false)],
+                "",
+            )?
+        };
+        Ok(self
+            .builder
+            .build_load(pointer, entry, "")?
+            .into_pointer_value())
+    }
+
+    fn set_frame_slot(
+        &self,
+        frame: PointerValue<'ctx>,
+        slot: u32,
+        value: PointerValue<'ctx>,
+    ) -> Result<()> {
+        let pointer = self.pointer_type();
+        let entry = unsafe {
+            self.builder.build_gep(
+                pointer,
+                frame,
+                &[self.context.i32_type().const_int(slot as u64, false)],
+                "",
+            )?
+        };
+        self.builder.build_store(entry, value)?;
+        Ok(())
+    }
+
+    fn load_frame_slot(
+        &self,
+        frame: PointerValue<'ctx>,
+        slot: u32,
+        ty: &CType,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let pointer = self.frame_slot(frame, slot)?;
+        Ok(self.builder.build_load(self.llvm_type(ty), pointer, "")?)
+    }
+
+    /// Stack memory for a slot, zeroed here and pointed to by the frame.
+    fn zeroed_frame_slot(
+        &self,
+        frame: PointerValue<'ctx>,
+        slot: u32,
+        ty: &CType,
+    ) -> Result<PointerValue<'ctx>> {
+        let memory = self.entry_alloca(ty)?;
+        self.builder.build_store(memory, self.zero(ty))?;
+        self.set_frame_slot(frame, slot, memory)?;
+        Ok(memory)
+    }
+
+    /// Stack memory of any LLVM type, allocated once in the entry block.
+    fn entry_alloca_llvm(
+        &self,
+        ty: inkwell::types::BasicTypeEnum<'ctx>,
+    ) -> Result<PointerValue<'ctx>> {
+        let function = self.current_function();
+        let entry = function.get_first_basic_block().expect("entry block");
+        let saved = self.current_block();
+        match entry.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(entry),
+        }
+        let slot = self.builder.build_alloca(ty, "frame")?;
+        self.builder.position_at_end(saved);
+        Ok(slot)
+    }
+}
+
+fn statement_span(statement: &Statement) -> Span {
+    match statement {
+        Statement::Binding { span, .. } => *span,
+        Statement::Expression(expression) => expression.span,
+    }
+}
+
+fn collect_statement_names(statement: &Statement, names: &mut Vec<String>) {
+    let mut set = BTreeSet::new();
+    let expression = match statement {
+        Statement::Binding { value, .. } => value,
+        Statement::Expression(expression) => expression,
+    };
+    visit(expression, &mut |expression| match &expression.kind {
+        ExpressionKind::Name(name) => {
+            set.insert(name.clone());
+        }
+        ExpressionKind::SelfValue => {
+            set.insert("self".to_string());
+        }
+        _ => {}
+    });
+    names.extend(set);
+}
+
+/// Calls `f` on an expression and every expression inside it, including
+/// inside nested blocks.
+fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
+    f(expression);
+    let block = |block: &Block, f: &mut dyn FnMut(&Expression)| {
+        for statement in &block.statements {
+            match statement {
+                Statement::Binding { value, .. } => visit_dyn(value, f),
+                Statement::Expression(expression) => visit_dyn(expression, f),
+            }
+        }
+    };
+    match &expression.kind {
+        ExpressionKind::String(parts) => {
+            for part in parts {
+                if let StringPart::Interpolation(inner) = part {
+                    visit(inner, f);
+                }
+            }
+        }
+        ExpressionKind::List(items) => items.iter().for_each(|item| visit(item, f)),
+        ExpressionKind::Unary { operand, .. } => visit(operand, f),
+        ExpressionKind::Binary { left, right, .. } => {
+            visit(left, f);
+            visit(right, f);
+        }
+        ExpressionKind::Call { callee, arguments } => {
+            visit(callee, f);
+            for argument in arguments {
+                visit(&argument.value, f);
+            }
+        }
+        ExpressionKind::Field { object, .. } => visit(object, f),
+        ExpressionKind::Index { object, index } => {
+            visit(object, f);
+            visit(index, f);
+        }
+        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => visit(inner, f),
+        ExpressionKind::Presence {
+            subject,
+            then_block,
+            else_block,
+        } => {
+            visit(subject, f);
+            block(then_block, f);
+            if let Some(else_block) = else_block {
+                block(else_block, f);
+            }
+        }
+        ExpressionKind::Choose {
+            subject,
+            when_present,
+            when_absent,
+        } => {
+            visit(subject, f);
+            visit(when_present, f);
+            visit(when_absent, f);
+        }
+        ExpressionKind::Is { value, .. } => visit(value, f),
+        ExpressionKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            visit(condition, f);
+            block(then_block, f);
+            if let Some(branch) = else_branch {
+                visit(branch, f);
+            }
+        }
+        ExpressionKind::Match { subject, arms } => {
+            visit(subject, f);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    visit(guard, f);
+                }
+                visit(&arm.body, f);
+            }
+        }
+        ExpressionKind::For { iterable, body, .. } => {
+            visit(iterable, f);
+            block(body, f);
+        }
+        ExpressionKind::Block(inner) => block(inner, f),
+        ExpressionKind::Return(value) => {
+            if let Some(value) = value {
+                visit(value, f);
+            }
+        }
+        ExpressionKind::Integer(_)
+        | ExpressionKind::Float(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None
+        | ExpressionKind::Unit
+        | ExpressionKind::Name(_)
+        | ExpressionKind::SelfValue => {}
+    }
+}
+
+fn visit_dyn(expression: &Expression, f: &mut dyn FnMut(&Expression)) {
+    visit(expression, &mut |inner| f(inner));
+}

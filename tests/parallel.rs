@@ -1,0 +1,230 @@
+//! Tests of the parallel runtime (build step 5 of the spec).
+//!
+//! - Every program under `tests/cases/run` is compiled once and run many
+//!   times with 1, 2, 4 and 8 threads. Each run must print exactly the
+//!   expected output and errors, exit the same way, and free every value
+//!   (`MAXLANG_CHECK_LEAKS`). Set `MAXLANG_STRESS_RUNS` to change how many
+//!   times each program runs per thread count (default 25).
+//! - The programs under `tests/parallel` check that work really overlaps,
+//!   using the statistics the runtime prints when `MAXLANG_STATS` is set:
+//!   "peak busy threads" counts threads running statements at the same time.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+/// A temporary directory, removed when dropped.
+struct Work(PathBuf);
+
+impl Work {
+    fn new(name: &str) -> Work {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "maxlang-parallel-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("temporary directory");
+        Work(path)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Compiles a program into `work`, returning the executable.
+fn build(source: &Path, work: &Work) -> PathBuf {
+    let output = Command::new(env!("CARGO_BIN_EXE_maxlang"))
+        .arg("build")
+        .arg(source)
+        .current_dir(&work.0)
+        .output()
+        .expect("the maxlang binary runs");
+    assert!(
+        output.status.success(),
+        "{} does not compile:\n{}",
+        source.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    work.0.join(source.file_stem().expect("a file name"))
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(executable: &Path, work: &Work, threads: usize, stats: bool) -> Run {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(&work.0)
+        .env("MAXLANG_CHECK_LEAKS", "1")
+        .env("MAXLANG_THREADS", threads.to_string())
+        .stdin(Stdio::null());
+    if stats {
+        command.env("MAXLANG_STATS", "1");
+    }
+    let output = command.output().expect("the program runs");
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A number from the statistics line, such as "peak busy threads".
+fn statistic(stderr: &str, name: &str) -> i64 {
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("stats: "))
+        .unwrap_or_else(|| panic!("no statistics in:\n{stderr}"));
+    line.trim_start_matches("stats: ")
+        .split(", ")
+        .find_map(|part| part.strip_prefix(name)?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no `{name}` in `{line}`"))
+}
+
+#[test]
+fn programs_give_the_same_output_with_any_number_of_threads() {
+    let runs: usize = std::env::var("MAXLANG_STRESS_RUNS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(25);
+    let directory = root().join("cases").join("run");
+    let mut cases: Vec<PathBuf> = std::fs::read_dir(&directory)
+        .expect("tests/cases/run")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "max"))
+        .collect();
+    cases.sort();
+    let work = Work::new("stress");
+    for case in cases {
+        let expected_output = std::fs::read_to_string(case.with_extension("output"))
+            .expect("every run case has an .output file");
+        let expected_errors = std::fs::read_to_string(case.with_extension("errors")).ok();
+        let executable = build(&case, &work);
+        for threads in [1, 2, 4, 8] {
+            for attempt in 0..runs {
+                let result = run(&executable, &work, threads, false);
+                let context = format!(
+                    "{} with {threads} threads, run {}",
+                    case.display(),
+                    attempt + 1
+                );
+                assert_eq!(result.stdout, expected_output, "{context}: output differs");
+                match &expected_errors {
+                    Some(errors) => {
+                        assert_eq!(&result.stderr, errors, "{context}: errors differ");
+                        assert_ne!(result.code, Some(0), "{context}: should fail");
+                    }
+                    None => assert_eq!(
+                        result.code,
+                        Some(0),
+                        "{context}: failed (a leak exits with 3):\n{}",
+                        result.stderr
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn overlap_program(name: &str) -> (Work, PathBuf) {
+    let work = Work::new(name);
+    let executable = build(&root().join("parallel").join(format!("{name}.max")), &work);
+    (work, executable)
+}
+
+/// Runs a program until a run shows what `check` wants, at most a few times:
+/// a thread can be slow to wake on a loaded machine.
+fn eventually(name: &str, threads: usize, check: impl Fn(&Run) -> bool) -> Run {
+    let (work, executable) = overlap_program(name);
+    let mut last = None;
+    for _ in 0..5 {
+        let result = run(&executable, &work, threads, true);
+        assert_eq!(result.code, Some(0), "{name} failed:\n{}", result.stderr);
+        if check(&result) {
+            return result;
+        }
+        last = Some(result);
+    }
+    let last = last.expect("ran at least once");
+    panic!("{name}: no run showed what was expected:\n{}", last.stderr);
+}
+
+#[test]
+fn independent_slow_calls_overlap() {
+    let result = eventually("overlapping_calls", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "4356618\n");
+}
+
+#[test]
+fn the_first_script_computes_both_fibonacci_numbers_at_once() {
+    let work = Work::new("first-script");
+    let executable = build(
+        &root().join("cases").join("run").join("first_script.max"),
+        &work,
+    );
+    let mut overlapped = false;
+    for _ in 0..5 {
+        let result = run(&executable, &work, 4, true);
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+        if statistic(&result.stderr, "peak busy threads") >= 2 {
+            overlapped = true;
+            break;
+        }
+    }
+    assert!(
+        overlapped,
+        "fibonacci(30) and fibonacci(31) never ran together"
+    );
+}
+
+#[test]
+fn effects_on_different_targets_overlap() {
+    let result = eventually("overlapping_targets", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "console 2178309\nfile 2178309\n");
+}
+
+#[test]
+fn a_branch_without_the_target_releases_the_next_effect_early() {
+    let result = eventually("branch_release", 4, |run| {
+        statistic(&run.stderr, "edges dropped early") >= 1
+    });
+    assert_eq!(result.stdout, "report\n75025\n");
+}
+
+#[test]
+fn one_thread_never_uses_the_pool() {
+    let (work, executable) = overlap_program("overlapping_calls");
+    let result = run(&executable, &work, 1, true);
+    assert_eq!(result.stdout, "4356618\n");
+    assert_eq!(statistic(&result.stderr, "parallel blocks"), 0);
+    assert_eq!(statistic(&result.stderr, "peak busy threads"), 1);
+}
+
+#[test]
+fn small_blocks_stop_using_the_pool() {
+    let (work, executable) = overlap_program("small_blocks");
+    let result = run(&executable, &work, 4, true);
+    assert_eq!(result.stdout, "80000400000\n");
+    let parallel = statistic(&result.stderr, "parallel blocks");
+    let sequential = statistic(&result.stderr, "sequential blocks");
+    assert!(
+        parallel * 100 < sequential,
+        "{parallel} blocks used the pool and {sequential} did not"
+    );
+}

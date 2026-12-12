@@ -1,0 +1,11 @@
+// An effect on a file and an effect on the console act on different
+// targets, so the slow work behind each runs at the same time. Reading the
+// file back waits for the write.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+write_file("maxlang-overlap.txt", "file {fibonacci(32)}")?
+print("console {fibonacci(32)}")
+contents = read_file("maxlang-overlap.txt")?
+print(contents)

@@ -1,0 +1,15 @@
+// The script leaves through the earliest failing statement; statements
+// written before it still run, even when they finish later.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun parse(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+slow = fibonacci(27)
+print("slow {slow}")
+first = parse("x")?
+second = parse("y")?
+print("never {first} {second}")

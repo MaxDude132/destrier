@@ -7,7 +7,7 @@
 //! ordered: the later one must reach the earlier one through the edges left.
 
 use maxlang::checker::check_program;
-use maxlang::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target};
+use maxlang::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target, Targets};
 use maxlang::parser::parse_program;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -107,12 +107,32 @@ impl Simulation<'_> {
     }
 
     fn check_block(&mut self, block: &BlockGraph, path: &str) -> Result<(), String> {
+        // A statement that is an `if`, `match` or presence block runs one
+        // branch: pick it, and keep only what it and the code before any
+        // branch act on. `None` when it is not such a statement or the
+        // branch chosen is a missing `else`, which releases nothing early.
+        let mut chosen: Vec<Option<Targets>> = Vec::new();
+        let mut acts: Vec<Targets> = Vec::new();
+        for node in &block.nodes {
+            match &node.branches {
+                Some(branching) if !branching.arms.is_empty() => {
+                    let (span, arm) = self.random.pick(&branching.arms).clone();
+                    let mut acted = branching.always.clone();
+                    acted.extend(arm);
+                    acts.push(acted.clone());
+                    chosen.push(span.map(|_| acted));
+                }
+                _ => {
+                    acts.push(node.effects.clone());
+                    chosen.push(None);
+                }
+            }
+        }
         // Each statement's targets, as concrete values per symbolic target.
-        let concrete: Vec<Vec<(Target, BTreeSet<Effect>)>> = block
-            .nodes
+        let concrete: Vec<Vec<(Target, BTreeSet<Effect>)>> = acts
             .iter()
-            .map(|node| {
-                node.effects
+            .map(|targets| {
+                targets
                     .iter()
                     .map(|target| (target.clone(), self.concretize(target)))
                     .collect()
@@ -131,6 +151,13 @@ impl Simulation<'_> {
             for edge in &node.after {
                 assert!(edge.node < index, "edges point to earlier statements");
                 let earlier = all(edge.node);
+                // The runtime releases the edge once the earlier statement
+                // picks a branch that cannot act on its targets.
+                if let Some(acted) = &chosen[edge.node]
+                    && graph::released_by_branch(acted, &edge.reasons)
+                {
+                    continue;
+                }
                 let keep = edge.reasons.iter().any(|reason| match reason {
                     Reason::Data(_) | Reason::Target(_) => true,
                     Reason::MaybeTarget(target) => concrete[index]

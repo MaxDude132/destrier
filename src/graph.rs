@@ -27,8 +27,9 @@
 //!
 //! The analysis is conservative: when it cannot tell which code a call
 //! reaches, it assumes every method that fits, or any target
-//! ([`Target::Any`]), which orders the call after every earlier effect. Code generation does not use the graph yet; the
-//! parallel runtime (build step 5) will.
+//! ([`Target::Any`]), which orders the call after every earlier effect.
+//! Code generation turns the graph of a block into tasks for the runtime's
+//! thread pool (`codegen/parallel.rs`).
 
 use crate::checker::Checked;
 use crate::source::{SourceFile, Span};
@@ -196,6 +197,9 @@ pub struct FunctionGraph {
 
 #[derive(Default)]
 pub struct BlockGraph {
+    /// The span of the block in the source; the default span for the
+    /// top-level statements.
+    pub span: Span,
     pub nodes: Vec<Node>,
 }
 
@@ -220,6 +224,15 @@ pub struct Node {
     /// The targets this statement acts on when it runs, including the effects
     /// of the functions it calls and of its nested blocks.
     pub effects: Targets,
+    /// The part of `effects` that only some branches act on: the statement
+    /// is an `if`, `match` or presence block and only some of its branches
+    /// touch these targets. Later statements get `maybe` edges for them,
+    /// dropped at run time once a branch that does not touch them is chosen.
+    pub partial: Targets,
+    /// For a statement that is an `if`, `match` or presence block (or a
+    /// binding of one): what it acts on whichever branch runs, and what each
+    /// branch adds, by the span of the branch's body.
+    pub branches: Option<Branching>,
     /// For a binding: the targets acted on later, when the bound value is
     /// called (a function value) or consumed (a generator).
     pub deferred: Targets,
@@ -229,6 +242,46 @@ pub struct Node {
     pub after: Vec<Edge>,
     /// The graphs of the blocks nested in this statement.
     pub children: Vec<(Label, BlockGraph)>,
+}
+
+/// The branches of a statement that is an `if`, `match` or presence block.
+#[derive(Clone, Debug, Default)]
+pub struct Branching {
+    /// Acted on before a branch is chosen: conditions, the subject, guards.
+    pub always: Targets,
+    /// Each branch: the span of its body and the targets it acts on. A
+    /// missing `else` counts as a branch acting on nothing, without a span.
+    pub arms: Vec<(Option<Span>, Targets)>,
+}
+
+impl Branching {
+    /// The targets acted on whichever branch runs.
+    pub fn sure(&self) -> Targets {
+        let mut sure: Option<Targets> = None;
+        for (_, arm) in &self.arms {
+            sure = Some(match sure {
+                None => arm.clone(),
+                Some(sure) => sure.intersection(arm).cloned().collect(),
+            });
+        }
+        let mut sure = sure.unwrap_or_default();
+        sure.extend(self.always.iter().cloned());
+        sure
+    }
+}
+
+/// Whether an edge with these reasons is no longer needed once the earlier
+/// statement has chosen a branch, when it then acts only on `acted` (what
+/// runs before any branch, and the chosen branch): the edge carries no data
+/// and none of its targets can be one of those.
+pub fn released_by_branch(acted: &Targets, reasons: &[Reason]) -> bool {
+    !reasons.is_empty()
+        && reasons.iter().all(|reason| match reason {
+            Reason::Data(_) => false,
+            Reason::Target(target) | Reason::MaybeTarget(target) => acted
+                .iter()
+                .all(|other| conflict(target, other) == Overlap::Different),
+        })
 }
 
 pub struct Edge {
@@ -553,6 +606,10 @@ struct Local {
 struct StatementState {
     may_exit: bool,
     children: Vec<(Label, BlockGraph)>,
+    /// The span of the expression that is the whole statement (or the value
+    /// of the binding), whose branches are recorded.
+    top: Option<Span>,
+    branching: Option<Branching>,
 }
 
 /// The arguments of a call, one slot per parameter of the callee (`self`
@@ -715,7 +772,8 @@ impl<'a> Analyzer<'a> {
         self.scopes = vec![parameters];
         self.returns = None;
         let statements: Vec<&Statement> = function.body.statements.iter().collect();
-        let (graph, value) = self.block_statements(&statements, true);
+        let (mut graph, value) = self.block_statements(&statements, true);
+        graph.span = function.body.span;
         self.scopes.clear();
         let returned = match self.returns.take() {
             Some(returned) => returned.join(&value.value),
@@ -744,7 +802,8 @@ impl<'a> Analyzer<'a> {
     fn block(&mut self, block: &Block, used: bool) -> (BlockGraph, Value) {
         self.scopes.push(HashMap::new());
         let statements: Vec<&Statement> = block.statements.iter().collect();
-        let (graph, value) = self.block_statements(&statements, used);
+        let (mut graph, value) = self.block_statements(&statements, used);
+        graph.span = block.span;
         let scope = self.scopes.pop().expect("block scope");
         (graph, forget_scope(value, &scope))
     }
@@ -756,7 +815,13 @@ impl<'a> Analyzer<'a> {
         let count = statements.len();
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == count;
-            self.statements.push(StatementState::default());
+            self.statements.push(StatementState {
+                top: Some(match statement {
+                    Statement::Binding { value, .. } => value.span,
+                    Statement::Expression(expression) => expression.span,
+                }),
+                ..StatementState::default()
+            });
             let (binds, result) = self.statement(statement, last && used);
             let state = self.statements.pop().expect("statement state");
             if state.may_exit
@@ -775,13 +840,24 @@ impl<'a> Analyzer<'a> {
             }
             for target in &result.effects {
                 for (earlier, node) in nodes.iter().enumerate().rev() {
-                    let found = node
+                    // Targets only some branches of the earlier statement
+                    // act on give `maybe` edges and never end the search.
+                    let sure = node
                         .effects
+                        .iter()
+                        .filter(|other| !node.partial.contains(other));
+                    let found_sure = sure
+                        .clone()
+                        .map(|other| conflict(target, other))
+                        .max()
+                        .unwrap_or(Overlap::Different);
+                    let found_partial = node
+                        .partial
                         .iter()
                         .map(|other| conflict(target, other))
                         .max()
                         .unwrap_or(Overlap::Different);
-                    match found {
+                    match found_sure.max(found_partial.min(Overlap::Maybe)) {
                         Overlap::Different => {}
                         Overlap::Maybe => after
                             .entry(earlier)
@@ -794,7 +870,7 @@ impl<'a> Analyzer<'a> {
                                 .push(Reason::Target(target.clone()));
                             // A read after reads keeps looking for the
                             // write before them; a write ends the search.
-                            if node.effects.iter().any(|other| ends_search(target, other)) {
+                            if sure.clone().any(|other| ends_search(target, other)) {
                                 break;
                             }
                         }
@@ -813,7 +889,16 @@ impl<'a> Analyzer<'a> {
                     Abstract::default()
                 };
             }
+            let partial = match &state.branching {
+                Some(branching) => {
+                    let sure = branching.sure();
+                    result.effects.difference(&sure).cloned().collect()
+                }
+                None => Targets::new(),
+            };
             nodes.push(Node {
+                partial,
+                branches: state.branching,
                 span: statement_span(statement),
                 deferred: if binds.is_some() {
                     result.value.deferred
@@ -830,7 +915,13 @@ impl<'a> Analyzer<'a> {
                 children: state.children,
             });
         }
-        (BlockGraph { nodes }, value)
+        (
+            BlockGraph {
+                span: Span::default(),
+                nodes,
+            },
+            value,
+        )
     }
 
     fn statement(&mut self, statement: &Statement, used: bool) -> (Option<String>, Value) {
@@ -864,6 +955,16 @@ impl<'a> Analyzer<'a> {
     fn mark_exit(&mut self) {
         if let Some(state) = self.statements.last_mut() {
             state.may_exit = true;
+        }
+    }
+
+    /// Keeps the branches of the expression that is the whole statement.
+    fn record_branching(&mut self, span: Span, branching: Branching) {
+        if let Some(state) = self.statements.last_mut()
+            && state.top == Some(span)
+            && state.branching.is_none()
+        {
+            state.branching = Some(branching);
         }
     }
 
@@ -977,16 +1078,29 @@ impl<'a> Analyzer<'a> {
                 else_block,
             } => {
                 value.effects = self.expression(subject, true).effects;
+                let mut branching = Branching {
+                    always: value.effects.clone(),
+                    arms: Vec::new(),
+                };
                 let (graph, then_value) = self.block(then_block, used);
                 self.add_child(Label::WhenPresent, graph);
+                branching
+                    .arms
+                    .push((Some(then_block.span), then_value.effects.clone()));
                 value.effects.extend(then_value.effects);
                 value.value = then_value.value;
                 if let Some(else_block) = else_block {
                     let (graph, else_value) = self.block(else_block, used);
                     self.add_child(Label::Otherwise, graph);
+                    branching
+                        .arms
+                        .push((Some(else_block.span), else_value.effects.clone()));
                     value.effects.extend(else_value.effects);
                     value.value = value.value.join(&else_value.value);
+                } else {
+                    branching.arms.push((None, Targets::new()));
                 }
+                self.record_branching(expression.span, branching);
             }
             ExpressionKind::Choose {
                 subject,
@@ -1014,17 +1128,24 @@ impl<'a> Analyzer<'a> {
                 then_block,
                 else_branch,
             } => {
+                let mut branching = Branching::default();
                 value = self.if_expression(
                     condition,
                     then_block,
                     else_branch.as_deref(),
                     used,
                     Label::Then,
+                    &mut branching,
                 );
+                self.record_branching(expression.span, branching);
             }
             ExpressionKind::Match { subject, arms } => {
                 let matched = self.expression(subject, true);
                 value.effects = matched.effects;
+                let mut branching = Branching {
+                    always: value.effects.clone(),
+                    arms: Vec::new(),
+                };
                 let mut joined: Option<Abstract> = None;
                 for arm in arms {
                     self.scopes.push(HashMap::new());
@@ -1032,6 +1153,9 @@ impl<'a> Analyzer<'a> {
                     if let Some(guard) = &arm.guard {
                         let result = self.expression(guard, true);
                         let implicit = self.implicit_method(guard, &result.value, "to_bool", &[]);
+                        // Guards run before an arm is chosen.
+                        branching.always.extend(result.effects.iter().cloned());
+                        branching.always.extend(implicit.iter().cloned());
                         value.effects.extend(result.effects);
                         value.effects.extend(implicit);
                     }
@@ -1044,6 +1168,9 @@ impl<'a> Analyzer<'a> {
                     };
                     let scope = self.scopes.pop().expect("arm scope");
                     let result = forget_scope(result, &scope);
+                    branching
+                        .arms
+                        .push((Some(arm.body.span), result.effects.clone()));
                     value.effects.extend(result.effects);
                     joined = Some(match joined {
                         Some(joined) => joined.join(&result.value),
@@ -1051,6 +1178,7 @@ impl<'a> Analyzer<'a> {
                     });
                 }
                 value.value = joined.unwrap_or_default();
+                self.record_branching(expression.span, branching);
             }
             ExpressionKind::For {
                 variable,
@@ -1112,6 +1240,7 @@ impl<'a> Analyzer<'a> {
         else_branch: Option<&Expression>,
         used: bool,
         then_label: Label,
+        branching: &mut Branching,
     ) -> Value {
         let mut value = Value::default();
         // The scope holds names bound by `if value is Failure(message)`.
@@ -1121,16 +1250,25 @@ impl<'a> Analyzer<'a> {
         value
             .effects
             .extend(self.implicit_method(condition, &tested.value, "to_bool", &[]));
+        // Counting every condition of an `else if` chain as run before a
+        // branch is chosen overstates what surely runs, which is safe.
+        branching.always.extend(value.effects.iter().cloned());
         let (graph, then_value) = self.block(then_block, used);
         let scope = self.scopes.pop().expect("condition scope");
         let then_value = forget_scope(then_value, &scope);
         self.add_child(then_label, graph);
+        branching
+            .arms
+            .push((Some(then_block.span), then_value.effects.clone()));
         value.effects.extend(then_value.effects);
         value.value = then_value.value;
         let other = match else_branch.map(|branch| &branch.kind) {
             Some(ExpressionKind::Block(block)) => {
                 let (graph, else_value) = self.block(block, used);
                 self.add_child(Label::Else, graph);
+                branching
+                    .arms
+                    .push((Some(block.span), else_value.effects.clone()));
                 Some(else_value)
             }
             Some(ExpressionKind::If {
@@ -1143,9 +1281,20 @@ impl<'a> Analyzer<'a> {
                 else_branch.as_deref(),
                 used,
                 Label::ElseIfThen,
+                branching,
             )),
-            Some(_) => Some(self.expression(else_branch.expect("matched above"), used)),
-            None => None,
+            Some(_) => {
+                let other = else_branch.expect("matched above");
+                let result = self.expression(other, used);
+                branching
+                    .arms
+                    .push((Some(other.span), result.effects.clone()));
+                Some(result)
+            }
+            None => {
+                branching.arms.push((None, Targets::new()));
+                None
+            }
         };
         if let Some(other) = other {
             value.effects.extend(other.effects);
