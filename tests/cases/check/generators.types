@@ -1,0 +1,12 @@
+fun square(number: Int) -> Int
+fun is_even(number: Int) -> Bool
+fun add(total: Int, item: Int) -> Int
+fun total(numbers: List<Int>) -> Int
+script
+  range: Generator<Int>
+  squares: Generator<Int>
+  evens: Generator<Int>
+  listed: List<Int>
+  sum: Int
+  mapped: List<Int>
+  folded: Int

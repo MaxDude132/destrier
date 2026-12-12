@@ -1,0 +1,31 @@
+class User {
+    name: String
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+
+    fun greet(self, other: String) -> String {
+        "{self.name} greets {other}"
+    }
+
+    fun guest() -> User {
+        User("Guest")
+    }
+}
+
+fun call_twice(action: () -> String) -> String {
+    action() + action()
+}
+
+fun apply(action: (String) -> String, value: String) -> String {
+    action(value)
+}
+
+max = User("Max")
+greeting = max.greeting                     // remembers max
+twice = call_twice(greeting)
+greeted = apply(max.greet, "Rex")
+make_guest = User.guest                     // static methods are plain functions
+guest = make_guest()
+names = ["a", "b"].map(max.greet)

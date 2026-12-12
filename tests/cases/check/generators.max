@@ -1,0 +1,26 @@
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun is_even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun total(numbers: List<Int>) -> Int {
+    numbers.fold(0, add)
+}
+
+range = 1..=10                              // lazy: nothing is computed yet
+squares = for n in range { n * n }          // lazy too
+evens = squares.filter(is_even)             // still lazy
+listed = evens.to_list()                    // runs the loop
+sum = total(listed)
+mapped = (0..5).map(square).to_list()
+folded = (1..=3).fold(0, add)
+for value in squares {                      // a for statement consumes its generator
+    print(value)
+}

@@ -1,0 +1,43 @@
+class User {
+    name: String
+}
+
+fun find_user(id: Int) -> User? {
+    if id == 1 { User("Max") }
+}
+
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun greet(id: Int) -> String {
+    user = find_user(id)
+    if user is none {
+        return "nobody"
+    }
+    "hello {user.name}"                     // user is a User here
+}
+
+fun double_age(text: String) -> Int ! String {
+    age = parse_age(text)
+    if age is Failure(message) {
+        fail "bad age: {message}"
+    }
+    age * 2                                 // age is an Int here
+}
+
+fun shout(id: Int) -> String ! String {
+    user = find_user(id)
+    user? {
+        print("found")
+    } else {
+        fail "no user {id}"
+    }
+    user.name                               // still a User after the block
+}
+
+maybe = find_user(2)
+if maybe is none {
+    fail "missing"
+}
+print(maybe.name)

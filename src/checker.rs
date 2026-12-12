@@ -62,7 +62,16 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 6] = ["Int", "Float", "Bool", "String", "Unit", "List"];
+const BUILT_IN_TYPES: [&str; 8] = [
+    "Int",
+    "Float",
+    "Bool",
+    "String",
+    "Unit",
+    "List",
+    "Generator",
+    "FileError",
+];
 
 struct Local {
     name: String,
@@ -183,6 +192,9 @@ struct Checker {
     /// Bindings of each function, in program order, for the summary.
     function_bindings: HashMap<(Option<ClassId>, String), Bindings>,
     script_bindings: Vec<(String, Type)>,
+    /// Set by an `if` or presence block whose absent or failing branch always
+    /// exits: after that statement, the name keeps its narrowed type.
+    exit_narrowing: Option<(Span, String, Type)>,
 }
 
 impl Checker {
@@ -259,6 +271,33 @@ impl Checker {
             }
             seen.insert(name.name.clone(), name.span);
             self.declarations.insert(name.name.clone(), declaration);
+        }
+
+        // Built-in classes come after the program's own, so that program
+        // classes keep their positions.
+        self.types.classes.push(ClassInfo {
+            name: "FileError".to_string(),
+            fields: vec![
+                ("path".to_string(), Type::String),
+                ("message".to_string(), Type::String),
+            ],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            static_methods: Vec::new(),
+        });
+        self.declarations.insert(
+            "FileError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+    }
+
+    fn file_error(&self) -> Type {
+        match self.declarations.get("FileError") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
         }
     }
 
@@ -614,12 +653,16 @@ impl Checker {
         span: Span,
         declarations: &[&TypeDeclaration],
     ) -> Type {
-        let expected_arguments = if name.name == "List" { 1 } else { 0 };
+        let generic = matches!(name.name.as_str(), "List" | "Generator");
+        let expected_arguments = usize::from(generic);
         if arguments.len() != expected_arguments {
-            let message = if name.name == "List" {
-                Diagnostic::error("`List` needs one type argument", span)
+            let message = if generic {
+                Diagnostic::error(format!("`{}` needs one type argument", name.name), span)
                     .with_label("missing element type")
-                    .with_help("write the element type, as in `List<Int>`")
+                    .with_help(format!(
+                        "write the element type, as in `{}<Int>`",
+                        name.name
+                    ))
             } else {
                 Diagnostic::error(
                     format!("`{}` does not take type arguments", name.name),
@@ -640,6 +683,10 @@ impl Checker {
             "List" => {
                 let element = self.resolve_type(&arguments[0], declarations);
                 return Type::List(Box::new(element));
+            }
+            "Generator" => {
+                let element = self.resolve_type(&arguments[0], declarations);
+                return Type::Generator(Box::new(element));
             }
             _ => {}
         }
@@ -791,6 +838,7 @@ impl Checker {
             if last && let Statement::Expression(expression) = statement {
                 self.ignored_failure(&ty, expression.span);
             }
+            self.narrow_after(statement);
         }
         self.report_unhandled_bindings();
         let context = self.context.take().expect("script context");
@@ -996,10 +1044,24 @@ impl Checker {
             if !last && let Statement::Expression(expression) = statement {
                 self.ignored_failure(&ty, expression.span);
             }
+            self.narrow_after(statement);
         }
         match block.statements.last() {
             Some(Statement::Expression(_)) => ty,
             _ => Type::Unit,
+        }
+    }
+
+    /// After `if user is none { return 0 }` or `user? { } else { fail error }`,
+    /// `user` is known to be present for the rest of the block.
+    fn narrow_after(&mut self, statement: &Statement) {
+        let Some((span, name, ty)) = self.exit_narrowing.take() else {
+            return;
+        };
+        if let Statement::Expression(expression) = statement
+            && expression.span == span
+        {
+            self.narrow(&name, ty);
         }
     }
 
@@ -1130,8 +1192,42 @@ impl Checker {
             },
             ExpressionKind::List(items) => {
                 let mut element = Type::Never;
+                let mut first_class: Option<(ClassId, Span)> = None;
                 for item in items {
                     let ty = self.expression(item, true);
+                    // V1 compiles one copy of the code per concrete class, so a
+                    // list cannot mix classes even when they share a shape.
+                    let class = match &ty {
+                        Type::Class(id) => Some(*id),
+                        Type::Optional(inner) => match **inner {
+                            Type::Class(id) => Some(id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(class) = class {
+                        match first_class {
+                            None => first_class = Some((class, item.span)),
+                            Some((first, first_span)) if first != class => {
+                                let message = format!(
+                                    "a list cannot mix `{}` and `{}` values in V1",
+                                    self.types.classes[first].name, self.types.classes[class].name
+                                );
+                                self.error(
+                                    Diagnostic::error(message, item.span)
+                                        .with_label(format!("a `{}`", self.types.classes[class].name))
+                                        .with_related(
+                                            first_span,
+                                            format!("a `{}`", self.types.classes[first].name),
+                                        )
+                                        .with_help("each list holds values of one class until runtime dispatch arrives after V1"),
+                                );
+                                element = Type::Error;
+                                continue;
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     match self.types.join(&element, &ty) {
                         Some(joined) => element = joined,
                         None => {
@@ -1194,6 +1290,16 @@ impl Checker {
                 match object_type {
                     Type::List(element) => *element,
                     Type::Error | Type::Never => Type::Error,
+                    Type::Generator(_) => {
+                        self.error(
+                            Diagnostic::error("a generator cannot be indexed", object.span)
+                                .with_label(format!("this is `{}`", self.display(&object_type)))
+                                .with_help(
+                                    "generators are lazy; make a list first with `.to_list()`",
+                                ),
+                        );
+                        Type::Error
+                    }
                     other => {
                         let message = format!("`{}` cannot be indexed", self.display(&other));
                         self.error(
@@ -1213,6 +1319,7 @@ impl Checker {
             } => {
                 let subject_type = self.expression(subject, true);
                 let success = self.presence_subject(&subject_type, subject.span, "`value? { }`");
+                let success_type = success.clone();
                 self.push_scope();
                 if let ExpressionKind::Name(name) = &subject.kind {
                     self.narrow(name, success);
@@ -1222,6 +1329,13 @@ impl Checker {
                 match else_block {
                     Some(else_block) => {
                         let else_type = self.block(else_block, used);
+                        // `name? { } else { exit }` narrows `name` afterwards.
+                        if else_type == Type::Never
+                            && let ExpressionKind::Name(name) = &subject.kind
+                            && !success_type.is_error()
+                        {
+                            self.exit_narrowing = Some((span, name.clone(), success_type));
+                        }
                         self.join_branches(&then_type, &else_type, else_block.span, used)
                     }
                     None => Type::optional(then_type),
@@ -1263,6 +1377,8 @@ impl Checker {
                 else_branch,
             } => {
                 self.push_scope();
+                // `if name is none { exit }` narrows `name` afterwards.
+                let mut narrowed_after_exit = None;
                 if let ExpressionKind::Is { value, pattern } = &condition.kind {
                     let value_type = self.expression(value, true);
                     let mut bindings = Vec::new();
@@ -1270,12 +1386,34 @@ impl Checker {
                     for (name, ty, span) in bindings {
                         self.bind(&name, ty, span);
                     }
+                    if let ExpressionKind::Name(name) = &value.kind {
+                        let Parts {
+                            success,
+                            optional,
+                            error,
+                        } = parts(&value_type);
+                        narrowed_after_exit = match &pattern.kind {
+                            PatternKind::None if optional => {
+                                Some((name.clone(), rebuild(&success, false, error.as_ref())))
+                            }
+                            PatternKind::Failure(_) if error.is_some() => {
+                                Some((name.clone(), rebuild(&success, optional, None)))
+                            }
+                            _ => None,
+                        };
+                    }
                 } else {
                     let condition_type = self.expression(condition, true);
                     self.require_condition(&condition_type, condition.span);
                 }
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
+                if else_branch.is_none()
+                    && then_type == Type::Never
+                    && let Some((name, ty)) = narrowed_after_exit
+                {
+                    self.exit_narrowing = Some((span, name, ty));
+                }
                 match else_branch {
                     Some(else_branch) => {
                         let else_type = self.expression(else_branch, used);
@@ -1292,15 +1430,17 @@ impl Checker {
             } => {
                 let iterable_type = self.expression(iterable, true);
                 let element = match iterable_type {
-                    Type::List(element) => *element,
+                    Type::List(element) | Type::Generator(element) => *element,
                     Type::Error | Type::Never => Type::Error,
                     other => {
                         let message =
                             format!("`for` cannot go through a `{}`", self.display(&other));
                         self.error(
                             Diagnostic::error(message, iterable.span)
-                                .with_label("not a list or a range")
-                                .with_help("loop over a list or a range such as `1..=10`"),
+                                .with_label("not a list or a generator")
+                                .with_help(
+                                    "loop over a list, a range such as `1..=10`, or another `for`",
+                                ),
                         );
                         Type::Error
                     }
@@ -1309,9 +1449,11 @@ impl Checker {
                 self.bind(&variable.name, element, variable.span);
                 let body_type = self.block(body, used);
                 self.pop_scope();
+                // A `for` expression is a lazy generator: nothing runs until it
+                // is consumed. A `for` statement consumes it at once.
                 match body_type {
                     Type::Unit | Type::Never => Type::Unit,
-                    other => Type::List(Box::new(other)),
+                    other => Type::Generator(Box::new(other)),
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
@@ -1513,11 +1655,22 @@ impl Checker {
                 Type::Error
             }
             BinaryOperator::Equal | BinaryOperator::NotEqual => {
-                let comparable = matches!(
-                    left_type,
-                    Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
-                );
-                if !(same && comparable) {
+                let basic = same
+                    && matches!(
+                        left_type,
+                        Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
+                    );
+                // Other values opt in with `fun equals(self, other: T) -> Bool`.
+                let equals = self
+                    .types
+                    .members(&left_type)
+                    .and_then(|members| members.method("equals").cloned());
+                let opted_in = equals.as_ref().is_some_and(|equals| {
+                    equals.parameters.len() == 1
+                        && equals.return_type == Type::Bool
+                        && self.types.fits(&right_type, &equals.parameters[0].1)
+                });
+                if !(basic || opted_in) {
                     let mut diagnostic = Diagnostic::error(
                         format!(
                             "`{symbol}` cannot compare `{}` with `{}`",
@@ -1534,9 +1687,21 @@ impl Checker {
                         diagnostic = diagnostic.with_help(
                             "to test for absence, use `value is none` or `value ? a : b`",
                         );
+                    } else if let Some(equals) = &equals {
+                        diagnostic = diagnostic.with_help(format!(
+                            "`==` calls `equals`, but `{}` is not `fun equals(self, other: {}) -> Bool`",
+                            self.types.display_signature(equals, true),
+                            self.display(&right_type)
+                        ));
+                    } else if matches!(left_type, Type::Class(_)) {
+                        diagnostic = diagnostic.with_help(format!(
+                            "to compare `{}` values, give the class a `fun equals(self, other: {}) -> Bool` method",
+                            self.display(&left_type),
+                            self.display(&right_type)
+                        ));
                     } else {
                         diagnostic = diagnostic.with_help(
-                            "in V1, `==` compares two values of the same basic type: Int, Float, Bool, String or Unit",
+                            "`==` compares two values of the same basic type, or values whose type has an `equals` method",
                         );
                     }
                     self.error(diagnostic);
@@ -1588,7 +1753,7 @@ impl Checker {
                         );
                     }
                 }
-                Type::List(Box::new(Type::Int))
+                Type::Generator(Box::new(Type::Int))
             }
             BinaryOperator::Default => unreachable!("handled above"),
         }
@@ -1849,6 +2014,12 @@ impl Checker {
                 "the value may be a failure: pass it up with `?`, give a fallback with `??`, or use `match`"
                     .to_string(),
             ),
+            Type::Generator(element)
+                if matches!(expected, Type::List(_))
+                    && self.types.fits(&Type::List(element.clone()), expected) =>
+            {
+                help.push("a generator is lazy: turn it into a list with `.to_list()`".to_string())
+            }
             Type::None => help.push(format!(
                 "`none` only fits an optional type, such as `{}?`",
                 self.display(expected)
@@ -1881,15 +2052,26 @@ impl Checker {
 
     fn field(&mut self, object: &Expression, field: &Identifier) -> Type {
         if let Some(class) = self.class_named(object) {
-            let name = self.types.classes[class].name.clone();
-            let is_static = self.types.classes[class]
+            let info = &self.types.classes[class];
+            let name = info.name.clone();
+            // A static method is a plain function: it can be passed around.
+            if let Some(signature) = info
                 .static_methods
                 .iter()
-                .any(|method| method.name == field.name);
-            let diagnostic = if is_static {
-                Diagnostic::error("methods cannot be used as values in V1", field.span)
-                    .with_label("not called")
-                    .with_help(format!("call it: `{name}.{}()`", field.name))
+                .find(|method| method.name == field.name)
+            {
+                return Type::Function(Rc::new(signature.clone()));
+            }
+            let diagnostic = if info.methods.iter().any(|method| method.name == field.name) {
+                Diagnostic::error(
+                    format!("`{}` needs a value to act on", field.name),
+                    field.span,
+                )
+                .with_label("method taken from the class")
+                .with_help(format!(
+                    "take it from a value instead: `value.{}` is a function bound to `value`",
+                    field.name
+                ))
             } else {
                 Diagnostic::error(
                     format!("`{name}` has no static method `{}`", field.name),
@@ -1903,14 +2085,17 @@ impl Checker {
         let object_type = self.expression(object, true);
         match self.member(&object_type, field, object.span) {
             Some(Member::Field(ty)) => ty,
-            Some(Member::Method(_)) => {
-                self.error(
-                    Diagnostic::error("methods cannot be used as values in V1", field.span)
-                        .with_label("not called")
-                        .with_help(format!("call it: `.{}()`", field.name)),
-                );
-                Type::Error
-            }
+            // A bound method: `max.greeting` is a `() -> String` that
+            // remembers `max`.
+            Some(Member::Method(signature)) => Type::Shape(Rc::new(Shape {
+                name: None,
+                fields: Vec::new(),
+                methods: vec![Signature {
+                    name: "call".to_string(),
+                    parameters: signature.parameters,
+                    return_type: signature.return_type,
+                }],
+            })),
             None => Type::Error,
         }
     }
@@ -2225,22 +2410,8 @@ impl Checker {
     /// `Class(field = value, ...)`
     fn construct(&mut self, class: ClassId, arguments: &[Argument], span: Span) -> Type {
         let info = self.types.classes[class].clone();
-        if let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) {
-            let example = info
-                .fields
-                .first()
-                .map_or(String::new(), |(name, _)| format!("{name} = ..."));
-            self.error(
-                Diagnostic::error(
-                    "constructor arguments are passed by name",
-                    argument.value.span,
-                )
-                .with_label("no field name")
-                .with_help(format!("name each field: `{}({example})`", info.name)),
-            );
-            self.skip_arguments(arguments);
-            return Type::Class(class);
-        }
+        // Fields are passed like function arguments: positional ones in
+        // declaration order, then named ones.
         let description = format!("`{}`", info.name);
         let matched = self.match_arguments(&info.fields, arguments, span, &description);
         for ((name, expected), argument) in info.fields.iter().zip(matched) {
@@ -2260,14 +2431,14 @@ impl Checker {
             "read_line" => (Vec::new(), Type::optional(Type::String)),
             "read_file" => (
                 vec![("path".to_string(), Type::String)],
-                Type::Fallible(Box::new(Type::String), Box::new(Type::String)),
+                Type::Fallible(Box::new(Type::String), Box::new(self.file_error())),
             ),
             "write_file" => (
                 vec![
                     ("path".to_string(), Type::String),
                     ("contents".to_string(), Type::String),
                 ],
-                Type::Fallible(Box::new(Type::Unit), Box::new(Type::String)),
+                Type::Fallible(Box::new(Type::Unit), Box::new(self.file_error())),
             ),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
             _ => return None,
@@ -2343,7 +2514,16 @@ impl Checker {
                 }
                 Some(object_type.clone())
             }
-            (Type::List(element), "map" | "filter" | "fold") => {
+            (Type::List(element) | Type::Generator(element), "map" | "filter" | "fold") => {
+                // On a list these build a list; on a generator they stay lazy.
+                let lazy = matches!(object_type, Type::Generator(_));
+                let wrap = move |element: Type| {
+                    if lazy {
+                        Type::Generator(Box::new(element))
+                    } else {
+                        Type::List(Box::new(element))
+                    }
+                };
                 let element = (**element).clone();
                 let method = field.name.as_str();
                 let parameters: Vec<(String, Type)> = match method {
@@ -2420,7 +2600,7 @@ impl Checker {
                     return Some(Type::Error);
                 }
                 match method {
-                    "map" => Some(Type::List(Box::new(signature.return_type.clone()))),
+                    "map" => Some(wrap(signature.return_type.clone())),
                     "filter" => {
                         if signature.return_type != Type::Bool {
                             self.error(
@@ -2435,7 +2615,7 @@ impl Checker {
                                 .with_label("not a test"),
                             );
                         }
-                        Some(Type::List(Box::new(element)))
+                        Some(wrap(element))
                     }
                     _ => {
                         let total = signature.parameters[0].1.clone();

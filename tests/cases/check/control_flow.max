@@ -29,7 +29,7 @@ fun early(n: Int) -> Int {
     n * 2
 }
 
-squares = for n in 1..=10 { n * n }
+squares = (for n in 1..=10 { n * n }).to_list()
 for word in ["a", "b"] {
     print(word)
 }

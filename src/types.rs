@@ -20,6 +20,9 @@ pub enum Type {
     String,
     Unit,
     List(Box<Type>),
+    /// A lazy sequence: ranges and `for` expressions. Nothing runs until it
+    /// is consumed by a `for` statement, `fold`, or `.to_list()`.
+    Generator(Box<Type>),
     /// `T?`
     Optional(Box<Type>),
     /// `T ! E`
@@ -150,6 +153,7 @@ impl Types {
                 method("to_int", Type::optional(Type::Int)),
                 method("to_float", Type::optional(Type::Float)),
             ],
+            Type::Generator(element) => vec![method("to_list", Type::List(element.clone()))],
             Type::List(element) => vec![
                 method("length", Type::Int),
                 method("is_empty", Type::Bool),
@@ -215,7 +219,8 @@ impl Types {
             | (Type::String, Type::String)
             | (Type::Unit, Type::Unit)
             | (Type::None, Type::None) => true,
-            (Type::List(actual), Type::List(expected)) => self.fits(actual, expected),
+            (Type::List(actual), Type::List(expected))
+            | (Type::Generator(actual), Type::Generator(expected)) => self.fits(actual, expected),
             (Type::Class(actual_id), Type::Class(expected_id)) => {
                 if actual_id == expected_id {
                     return true;
@@ -268,6 +273,39 @@ impl Types {
             let name = &required_method.name;
             match offered.method(name) {
                 None => return Some(format!("`{actual_name}` has no method `{name}`")),
+                Some(offered_method)
+                    if name == "call" && !self.signature_fits(offered_method, required_method) =>
+                {
+                    // Function values: say what differs in function terms.
+                    let parameters_fit = offered_method.parameters.len()
+                        == required_method.parameters.len()
+                        && offered_method
+                            .parameters
+                            .iter()
+                            .zip(&required_method.parameters)
+                            .all(|((_, offered), (_, required))| self.fits(required, offered));
+                    let list = |signature: &Signature| {
+                        signature
+                            .parameters
+                            .iter()
+                            .map(|(_, ty)| self.display(ty))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return Some(if parameters_fit {
+                        format!(
+                            "it returns `{}`, but `{}` is needed",
+                            self.display(&offered_method.return_type),
+                            self.display(&required_method.return_type)
+                        )
+                    } else {
+                        format!(
+                            "it takes `({})`, but it must accept `({})`",
+                            list(offered_method),
+                            list(required_method)
+                        )
+                    });
+                }
                 Some(offered_method) if !self.signature_fits(offered_method, required_method) => {
                     return Some(format!(
                         "method `{name}` of `{actual_name}` is `{}`, but `{}` is needed",
@@ -325,6 +363,7 @@ impl Types {
             Type::String => "String".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::List(element) => format!("List<{}>", self.display(element)),
+            Type::Generator(element) => format!("Generator<{}>", self.display(element)),
             Type::Optional(inner) => match **inner {
                 Type::Fallible(..) => format!("({})?", self.display(inner)),
                 _ => format!("{}?", self.display(inner)),
@@ -337,7 +376,18 @@ impl Types {
                 Some(name) => name.clone(),
                 None => self.display_shape(shape),
             },
-            Type::Function(signature) => self.display_signature(signature, false),
+            Type::Function(signature) => {
+                let parameters: Vec<String> = signature
+                    .parameters
+                    .iter()
+                    .map(|(_, ty)| self.display(ty))
+                    .collect();
+                format!(
+                    "({}) -> {}",
+                    parameters.join(", "),
+                    self.display(&signature.return_type)
+                )
+            }
             Type::None => "none".to_string(),
             Type::Never => "Never".to_string(),
             Type::Error => "{unknown}".to_string(),
