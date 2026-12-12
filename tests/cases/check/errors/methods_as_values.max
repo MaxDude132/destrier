@@ -1,0 +1,10 @@
+class User {
+    name: String
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+}
+
+unbound = User.greeting
+wrong: () -> Int = User("Max").greeting

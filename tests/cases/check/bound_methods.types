@@ -1,0 +1,15 @@
+class User
+  name: String
+  fun greeting(self) -> String
+  fun greet(self, other: String) -> String
+  fun guest() -> User
+fun call_twice(action: () -> String) -> String
+fun apply(action: (String) -> String, value: String) -> String
+script
+  max: User
+  greeting: () -> String
+  twice: String
+  greeted: String
+  make_guest: () -> User
+  guest: User
+  names: List<String>

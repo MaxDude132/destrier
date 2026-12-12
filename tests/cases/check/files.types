@@ -1,0 +1,4 @@
+fun describe(error: FileError) -> String
+script
+  contents: String ! FileError
+  message: String

@@ -1,0 +1,23 @@
+error: a generator cannot be indexed
+  --> check/errors/generators_and_lists.max:14:9
+   |
+14 | value = squares[0]
+   |         ^^^^^^^ this is `Generator<Int>`
+   = help: generators are lazy; make a list first with `.to_list()`
+
+error: expected `List<Int>`, found `Generator<Int>`
+  --> check/errors/generators_and_lists.max:15:14
+   |
+15 | head = first(squares)
+   |              ^^^^^^^ argument `numbers`
+   = help: a generator is lazy: turn it into a list with `.to_list()`
+
+error: a list cannot mix `User` and `Dog` values in V1
+  --> check/errors/generators_and_lists.max:16:23
+   |
+16 | mixed = [User("Max"), Dog("Rex")]
+   |                       ^^^^^^^^^^ a `Dog`
+   |          ^^^^^^^^^^^ a `User`
+   = help: each list holds values of one class until runtime dispatch arrives after V1
+
+3 errors found in check/errors/generators_and_lists.max

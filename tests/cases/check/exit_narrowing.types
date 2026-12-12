@@ -1,0 +1,12 @@
+class User
+  name: String
+fun find_user(id: Int) -> User?
+fun parse_age(text: String) -> Int ! String
+fun greet(id: Int) -> String
+  user: User?
+fun double_age(text: String) -> Int ! String
+  age: Int ! String
+fun shout(id: Int) -> String ! String
+  user: User?
+script
+  maybe: User?

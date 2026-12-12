@@ -1,0 +1,15 @@
+class Point {
+    x: Int
+}
+
+class Pair {
+    left: Int
+
+    fun equals(self, other: Pair) -> Int {
+        1
+    }
+}
+
+a = Point(1) == Point(1)
+b = Pair(1) == Pair(2)
+c = [1] == [1]

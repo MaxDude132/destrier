@@ -67,34 +67,34 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. Eac
 
 14. The Build order section said the compiler host was "not yet confirmed" while the Decisions table said it was. Fixed in the spec: Rust with inkwell, confirmed.
 
-## Open: choices made by the type checker
+## Answered: type checker questions
 
-The spec did not settle these. The type checker makes the choice described under each one; each is small to change.
+The type checker raised these. Items marked "decided" were Maxime's choice; the others are smaller details that follow from the spec.
 
-15. **Ranges.** `1..=10` is a `List<Int>`, so it works anywhere a list does (`for`, `map`, indexing).
+15. **Ranges and `for` expressions (decided).** Both are lazy generators of type `Generator<T>`: nothing runs until the generator is consumed. `1..=10` is a `Generator<Int>`, and `for n in numbers { n * n }` used as a value is a `Generator<Int>` that has not run yet. A `for` statement (its value unused) consumes its generator at once, so `for user in users { print(user.name) }` prints right away. `.to_list()` turns a generator into a `List<T>`; `map` and `filter` on a generator stay lazy, `fold` consumes it. A generator cannot be indexed, and passing one where a `List` is expected suggests `.to_list()`.
 
-16. **Equality.** `==` and `!=` compare two values of the same basic type: `Int`, `Float`, `Bool`, `String` or `Unit`. Comparing class instances or lists is an error for now. `value == none` is an error suggesting `value is none`.
+16. **Equality (decided).** `==` and `!=` are built in for two values of the same basic type (`Int`, `Float`, `Bool`, `String`, `Unit`). Any other type opts in by defining `fun equals(self, other: T) -> Bool`, which `==` calls. Lists have no `equals` in V1. `value == none` is an error suggesting `value is none`.
 
-17. **Built-in functions.** `print(value)` takes anything with `to_string()`. `read_line() -> String?` (absent at the end of input). `read_file(path: String) -> String ! String` and `write_file(path: String, contents: String) -> Unit ! String`, with the error message as a `String`. `panic(message: String)` never returns. Built-ins cannot be passed as values.
+17. **File errors (decided).** `read_file(path: String) -> String ! FileError` and `write_file(path: String, contents: String) -> Unit ! FileError`. `FileError` is a built-in class with `path: String`, `message: String` and `to_string()`, so it can be matched on and still printed when the script fails. `read_line() -> String?` is absent at the end of input, `print(value)` takes anything with `to_string()`, and `panic(message: String)` never returns.
 
-18. **Built-in methods.** `Int`: `to_string`, `to_float`. `Float`: `to_string`, `to_int`. `Bool`: `to_string`. `String`: `to_string`, `length`, `is_empty`, `to_int() -> Int?`, `to_float() -> Float?`. `List<T>`: `length`, `is_empty`, `get(index) -> T?`, `map`, `filter`, `fold`. Classes get `with`. `map`, `filter` and `fold` are the only generic methods, built into the checker.
+18. **Built-in methods.** `Int`: `to_string`, `to_float`. `Float`: `to_string`, `to_int`. `Bool`: `to_string`. `String`: `to_string`, `length`, `is_empty`, `to_int() -> Int?`, `to_float() -> Float?`. `List<T>`: `length`, `is_empty`, `get(index) -> T?`, `map`, `filter`, `fold`. `Generator<T>`: `to_list`, `map`, `filter`, `fold`. Classes get `with`. `map`, `filter` and `fold` are the only generic methods, built into the checker.
 
 19. **Interpolation.** `"{value}"` needs a value with `to_string()`. Optionals and failures must be handled first.
 
-20. **Constructors.** Arguments are passed by name only, as the spec says (`User(name = "Max", age = 30)`); a positional argument is an error showing the named form.
+20. **Constructors (decided).** Same rules as any call: positional arguments in field order, then named ones. `User("Max", 30)`, `User("Max", age = 30)` and `User(name = "Max", age = 30)` all work.
 
-21. **The script.** Top-level statements are checked like the body of a function returning `Unit ! E`, where `E` is anything with `to_string()`, since the error is printed. `return` is not allowed at the top level (use `fail`). Top-level bindings are not visible inside functions: functions see only their parameters, their own bindings and top-level declarations.
+21. **The script (decided).** Top-level statements are checked like the body of a function returning `Unit ! E`, where `E` is anything with `to_string()`, since the error is printed. Top-level bindings are not visible inside functions: functions see only their parameters, their own bindings and top-level declarations. `return` is not allowed at the top level (use `fail`).
 
 22. **Optional `if` around an optional.** `if c { find_user(1) }` is a `User?`, not a `User??`: both kinds of absence are the same `none`.
 
-23. **Narrowing.** Applies to names in `value? { }`, `value ? a : b` and `match` arms, as the spec says. `if value is Failure(message) { ... }` binds `message` in the body only when the `is` is the whole condition (not inside `&&`). There is no flow narrowing yet: after `value? { } else { return }`, `value` is still optional.
+23. **Narrowing (decided).** Names are narrowed inside `value? { }`, `value ? a : b` and `match` arms, and also after a branch that always exits: after `if user is none { return 0 }`, `if age is Failure(message) { fail ... }` or `user? { ... } else { fail ... }`, the name keeps its narrowed type for the rest of the block. `if value is Failure(message) { ... }` binds `message` only when the `is` is the whole condition (not inside `&&`).
 
 24. **Unused failures.** A statement whose value can fail, and a binding holding a `T ! E` that is never read, are errors. Parameters of type `T ! E` are exempt: they are the caller's failure.
 
-25. **Methods as values.** Only named top-level functions can be passed as values; `numbers.map(user.greeting)` is an error.
+25. **Methods as values (decided).** A method taken from a value is bound to it: `max.greeting` is a `() -> String` that remembers `max`, and `["a", "b"].map(max.greet)` works. This is the one kind of closure in V1. A static method taken from its class (`User.guest`) is a plain function. An instance method taken from the class (`User.greeting`) is an error suggesting a bound method.
 
 26. **Function type parameter names.** An unnamed parameter in `(Int) -> Int` is called `value` (`value1`, `value2` when there are several), which only matters for named arguments when calling it.
 
 27. **`match` on shapes.** A `User { .. }` pattern on a value typed by a shape (not the class itself) is allowed when `User` fits the shape, but it does not count toward exhaustiveness.
 
-28. **Mixed classes in a list.** The spec says a `List<Named>` must hold one concrete class in V1, because of monomorphization. The type checker does not enforce this yet; code generation will.
+28. **Mixed classes in a list (decided).** Because V1 compiles one copy of the code per concrete class, a list literal mixing classes (`[user, dog]`) is a type error until runtime dispatch arrives after V1. Two parameters typed by the same shape can still hold different classes; code generation will report that case.

@@ -1,0 +1,11 @@
+fun describe(error: FileError) -> String {
+    "could not use {error.path}: {error.message}"
+}
+
+contents = read_file("settings.txt")
+message = match contents {
+    Failure(error) => describe(error)
+    text => text
+}
+write_file("copy.txt", read_file("settings.txt")?)?
+print(message)

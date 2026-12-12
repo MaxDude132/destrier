@@ -1,0 +1,16 @@
+class User {
+    name: String
+}
+
+class Dog {
+    name: String
+}
+
+fun first(numbers: List<Int>) -> Int {
+    numbers[0]
+}
+
+squares = for n in 1..=3 { n * n }
+value = squares[0]
+head = first(squares)
+mixed = [User("Max"), Dog("Rex")]

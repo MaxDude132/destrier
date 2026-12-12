@@ -17,7 +17,7 @@ error: `==` cannot compare `User` with `User`
    |
 12 | same = User(name = "a", age = 1) == User(name = "a", age = 1)
    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
-   = help: in V1, `==` compares two values of the same basic type: Int, Float, Bool, String or Unit
+   = help: to compare `User` values, give the class a `fun equals(self, other: User) -> Bool` method
 
 error: an `if` condition must be a `Bool`, but this is `Int`
   --> check/errors/types_and_operators.max:13:14
@@ -31,13 +31,6 @@ error: `User` is missing argument `age`
    |
 14 | user = User(name = "Max")
    |        ^^^^^^^^^^^^^^^^^^ incomplete call
-
-error: constructor arguments are passed by name
-  --> check/errors/types_and_operators.max:15:14
-   |
-15 | other = User("Max", 30)
-   |              ^^^^^ no field name
-   = help: name each field: `User(name = ...)`
 
 error: `add` is missing argument `b`
   --> check/errors/types_and_operators.max:16:7
@@ -100,4 +93,4 @@ error: list items must have one type, but this one is `String` and the ones befo
    |             ^^^^^ different type
    = help: lists in V1 hold values of one type
 
-15 errors found in check/errors/types_and_operators.max
+14 errors found in check/errors/types_and_operators.max

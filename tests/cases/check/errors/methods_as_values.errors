@@ -1,0 +1,15 @@
+error: `greeting` needs a value to act on
+ --> check/errors/methods_as_values.max:9:16
+  |
+9 | unbound = User.greeting
+  |                ^^^^^^^^ method taken from the class
+  = help: take it from a value instead: `value.greeting` is a function bound to `value`
+
+error: expected `() -> Int`, found `() -> String`
+  --> check/errors/methods_as_values.max:10:20
+   |
+10 | wrong: () -> Int = User("Max").greeting
+   |                    ^^^^^^^^^^^^^^^^^^^^ `wrong` is declared as `() -> Int`
+   = help: it returns `String`, but `Int` is needed
+
+2 errors found in check/errors/methods_as_values.max
