@@ -55,10 +55,20 @@ static void *allocate_bytes(size_t size) {
 // Objects allocated and not yet freed, checked at the end of the program
 // when the environment variable MAXLANG_CHECK_LEAKS is set.
 static _Atomic int64_t live_objects;
+// The most objects alive at once, tracked only with MAXLANG_STATS.
+static bool track_peak;
+static _Atomic int64_t peak_objects;
 
 void *maxlang_allocate(int64_t size, void (*drop)(Object *)) {
     Object *object = allocate_bytes((size_t)size);
-    atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed);
+    int64_t live = atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed) + 1;
+    if (track_peak) {
+        int64_t peak = atomic_load_explicit(&peak_objects, memory_order_relaxed);
+        while (live > peak && !atomic_compare_exchange_weak_explicit(&peak_objects, &peak, live,
+                                                                      memory_order_relaxed,
+                                                                      memory_order_relaxed)) {
+        }
+    }
     atomic_init(&object->count, 1);
     object->drop = drop;
     return object;
@@ -870,6 +880,10 @@ typedef struct BlockInfo {
     int32_t edge_count;
     const NodeInfo *nodes;
     BlockProfile *profile;
+    // Nodes from this index on are helpers the compiler adds (comparing
+    // paths, freeing a value after its last use), not statements. Run in
+    // order, a helper runs as soon as what it waits for is done.
+    int32_t statement_count;
 } BlockInfo;
 
 enum { NODE_DONE = 0, NODE_EXITED = 1, NODE_PANICKED = 2, NODE_SKIPPED = 3 };
@@ -928,9 +942,11 @@ static void print_statistics(void) {
     }
     fprintf(stderr,
             "stats: threads %d, parallel blocks %" PRId64 ", sequential blocks %" PRId64
-            ", nodes %" PRId64 ", peak busy threads %d, edges dropped early %" PRId64 "\n",
+            ", nodes %" PRId64 ", peak busy threads %d, edges dropped early %" PRId64
+            ", peak objects %" PRId64 "\n",
             thread_count, atomic_load(&parallel_blocks), atomic_load(&sequential_blocks),
-            atomic_load(&nodes_run), (int)atomic_load(&peak_busy), atomic_load(&edges_dropped));
+            atomic_load(&nodes_run), (int)atomic_load(&peak_busy), atomic_load(&edges_dropped),
+            atomic_load(&peak_objects));
 }
 
 // Wakes every sleeping thread: a node was queued or a block finished.
@@ -1191,6 +1207,24 @@ static void record_run(const BlockInfo *info, int64_t elapsed) {
 // here, once the nodes before it are done.
 static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel);
 
+// In a block run in order: counts down the helpers waiting for `node` and
+// runs those that wait for nothing else any more.
+static void run_ready_helpers(Block *block, int32_t node) {
+    const BlockInfo *info = block->info;
+    const NodeInfo *node_info = &info->nodes[node];
+    for (int32_t index = 0; index < node_info->successor_count; index++) {
+        Successor successor = node_info->successors[index];
+        if (successor.node < info->statement_count) {
+            continue;
+        }
+        if (atomic_fetch_sub_explicit(&block->waiting[successor.node], 1, memory_order_relaxed) == 1) {
+            run_node(block, successor.node);
+            atomic_store_explicit(&block->waiting[successor.node], -1, memory_order_relaxed);
+            run_ready_helpers(block, successor.node);
+        }
+    }
+}
+
 int32_t maxlang_run_block(const BlockInfo *info, void *frame) {
     pthread_once(&pool_once, start_pool);
     return run_block_with(info, frame, should_run_in_parallel(info));
@@ -1232,8 +1266,15 @@ static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel)
         help_until_done(&block.remaining);
     } else {
         atomic_fetch_add(&sequential_blocks, 1);
-        for (int32_t node = 0; node < count; node++) {
+        for (int32_t node = 0; node < info->statement_count; node++) {
             run_node(&block, node);
+            run_ready_helpers(&block, node);
+        }
+        for (int32_t node = info->statement_count; node < count; node++) {
+            if (atomic_load_explicit(&block.waiting[node], memory_order_relaxed) != -1) {
+                // A helper waiting for no statement.
+                run_node(&block, node);
+            }
         }
     }
 
@@ -1407,7 +1448,7 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
         for (int64_t index = 0; index < chunks; index++) {
             nodes[index] = (NodeInfo){batch_chunk, 0, 0, NULL};
         }
-        BlockInfo info = {(int32_t)chunks, 0, nodes, NULL};
+        BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
         run_block_with(&info, batch, true);
         free(nodes);
     } else {
@@ -1677,6 +1718,7 @@ static void *script_main(void *argument) {
 
 int32_t maxlang_main(void (*script)(void)) {
     script_function = script;
+    track_peak = getenv("MAXLANG_STATS") != NULL;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);

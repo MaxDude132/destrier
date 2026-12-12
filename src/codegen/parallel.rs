@@ -490,6 +490,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // Nodes that compare file paths known only at run time, and release
         // the edges between effects on files that turn out to differ.
         let graph_edges = edges.len();
+        let mut path_readers: Vec<(usize, usize)> = Vec::new();
         for edge in 0..graph_edges {
             let (from, to, droppable) = edges[edge];
             if !droppable {
@@ -534,11 +535,53 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             functions.push(function);
             for binder in waits {
                 edges.push((binder, check, false));
+                path_readers.push((binder, check));
+            }
+        }
+
+        // Drop after last use: a binding no statement after the block reads
+        // is released by a small task once every statement reading it is
+        // done, instead of when the block ends.
+        let mut read_after = Vec::new();
+        for statement in &statements[count..] {
+            collect_statement_names(statement, &mut read_after);
+        }
+        for (binder, statement) in statements[..count].iter().enumerate() {
+            let Statement::Binding { name, .. } = statement else {
+                continue;
+            };
+            let Some(ty) = binding_types[binder].clone() else {
+                continue;
+            };
+            if !ty.is_counted()
+                || read_after.contains(&name.name)
+                || narrowings
+                    .iter()
+                    .any(|narrowing| narrowing.narrowing.name == name.name)
+            {
+                continue;
+            }
+            let mut waits: BTreeSet<usize> = BTreeSet::from([binder]);
+            for (reader, names) in reads.iter().enumerate() {
+                if reader > binder && names.contains(&name.name) {
+                    waits.insert(reader);
+                }
+            }
+            for (path_binder, check) in &path_readers {
+                if *path_binder == binder {
+                    waits.insert(*check);
+                }
+            }
+            let drop = functions.len();
+            let function = self.drop_node(&block_name, drop, binding_slot(binder), &ty)?;
+            functions.push(function);
+            for waited in waits {
+                edges.push((waited, drop, false));
             }
         }
 
         // The table the runtime reads.
-        let info = self.block_info(&block_name, &functions, &edges)?;
+        let info = self.block_info(&block_name, &functions, &edges, count)?;
 
         // The frame, in this function's stack frame.
         let frame_array = pointer.array_type(frame_length);
@@ -856,6 +899,41 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(function)
     }
 
+    /// `i32 drop(frame, block, index)`: releases a binding's value and
+    /// zeroes its slot, so that the end of the block releases nothing.
+    fn drop_node(
+        &mut self,
+        block_name: &str,
+        index: usize,
+        slot: u32,
+        ty: &CType,
+    ) -> Result<inkwell::values::FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let i32_type = self.context.i32_type();
+        let node_type = i32_type.fn_type(&[pointer.into(), pointer.into(), i32_type.into()], false);
+        let function = self.module.add_function(
+            &format!("{block_name}.drop{index}"),
+            node_type,
+            Some(Linkage::Private),
+        );
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(function, "entry");
+        self.builder.position_at_end(entry);
+        let frame = function
+            .get_nth_param(0)
+            .expect("frame")
+            .into_pointer_value();
+        let memory = self.frame_slot(frame, slot)?;
+        let value = self.builder.build_load(self.llvm_type(ty), memory, "")?;
+        self.builder.build_store(memory, self.zero(ty))?;
+        self.release(value, ty)?;
+        self.builder.build_return(Some(&i32_type.const_zero()))?;
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        Ok(function)
+    }
+
     pub(super) fn enter_branch(&mut self, span: Span) -> Result<()> {
         let Some(node) = self.state().node.as_mut() else {
             return Ok(());
@@ -921,6 +999,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         name: &str,
         functions: &[inkwell::values::FunctionValue<'ctx>],
         edges: &[(usize, usize, bool)],
+        statement_count: usize,
     ) -> Result<PointerValue<'ctx>> {
         let i32_type = self.context.i32_type();
         let pointer = self.pointer_type();
@@ -986,6 +1065,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 i32_type.into(),
                 pointer.into(),
                 pointer.into(),
+                i32_type.into(),
             ],
             false,
         );
@@ -994,6 +1074,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             i32_type.const_int(edges.len() as u64, false).into(),
             nodes_global.as_pointer_value().into(),
             profile.into(),
+            i32_type.const_int(statement_count as u64, false).into(),
         ]);
         let global = self.module.add_global(info_type, None, name);
         global.set_initializer(&info);

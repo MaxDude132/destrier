@@ -1,0 +1,8 @@
+// A value is freed right after the last statement that reads it, not when
+// its block ends: each list is gone before the next one is made.
+first = (for n in 0..2000 { "first {n}" }).to_list()
+a = first.length()
+second = (for n in 0..a { "second {n}" }).to_list()
+b = second.length()
+third = (for n in 0..b { "third {n}" }).to_list()
+print(third.length())

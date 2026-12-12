@@ -256,3 +256,27 @@ fn writes_to_paths_that_differ_at_run_time_overlap() {
     });
     assert_eq!(result.stdout, "2178309 2178309\n514229\n");
 }
+
+#[test]
+fn values_are_freed_after_their_last_use() {
+    let (work, executable) = overlap_program("last_use");
+    let result = run(&executable, &work, 1, true);
+    assert_eq!(result.stdout, "2000\n");
+    let peak = statistic(&result.stderr, "peak objects");
+    // Each list holds 2001 objects; keeping all three would need 6003.
+    assert!(peak < 4100, "{peak} objects were alive at once");
+}
+
+#[test]
+fn values_are_freed_after_their_last_use_on_the_pool() {
+    let (work, executable) = overlap_program("last_use_parallel");
+    for threads in [1, 4] {
+        let result = run(&executable, &work, threads, true);
+        assert_eq!(result.stdout, "834040\n");
+        let peak = statistic(&result.stderr, "peak objects");
+        assert!(
+            peak < 4100,
+            "{peak} objects were alive at once with {threads} threads"
+        );
+    }
+}

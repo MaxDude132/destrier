@@ -64,6 +64,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             value: self.unit_value(),
             ty: CType::Unit,
         };
+        // The names each statement and those after it read: a binding of
+        // this block is released right after the last statement reading it.
+        let mut read_from: Vec<std::collections::HashSet<String>> =
+            vec![Default::default(); count + 1];
+        for index in (0..count).rev() {
+            let mut names = Vec::new();
+            super::parallel::collect_statement_names(statements[index], &mut names);
+            let mut set = read_from[index + 1].clone();
+            set.extend(names);
+            read_from[index] = set;
+        }
         for (index, statement) in statements.iter().copied().enumerate() {
             let last = index + 1 == count;
             if last {
@@ -77,6 +88,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.discard(value)?;
             }
             self.apply_exit_narrowing(statement)?;
+            if !last {
+                self.release_unused_locals(&read_from[index + 1])?;
+            }
         }
         if count == 0 || !matches!(statements.last(), Some(Statement::Expression(_))) {
             // A block ending in a binding has no value, unless it never ends.
@@ -88,6 +102,32 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         Ok(result)
+    }
+
+    /// Releases the values that bindings of the innermost scope own when
+    /// no later statement of the block reads them (drop after last use).
+    /// Names the compiler makes up start with a space and stay.
+    fn release_unused_locals(
+        &mut self,
+        read_later: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let mut released = Vec::new();
+        if let Some(scope) = self.state().scopes.last_mut() {
+            for local in scope.iter_mut().rev() {
+                if local.owned
+                    && !local.name.starts_with(' ')
+                    && !read_later.contains(&local.name)
+                    && local.ty.is_counted()
+                {
+                    local.owned = false;
+                    released.push((local.value, local.ty.clone()));
+                }
+            }
+        }
+        for (value, ty) in released {
+            self.release(value, &ty)?;
+        }
+        Ok(())
     }
 
     pub(super) fn apply_exit_narrowing(&mut self, statement: &Statement) -> Result<()> {

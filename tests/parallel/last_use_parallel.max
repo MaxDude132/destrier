@@ -1,0 +1,15 @@
+// The same inside a block that runs on the thread pool: a binding is freed
+// by a small task once every statement reading it is done.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+fun texts(prefix: String, count: Int) -> List<String> {
+    (for n in 0..count { "{prefix} {n}" }).to_list()
+}
+first = texts("a", 2000)
+a = first.length()
+slow = fibonacci(30)
+second = texts("b", a)
+b = second.length()
+third = texts("c", b)
+print(third.length() + slow)
