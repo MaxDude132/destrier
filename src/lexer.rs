@@ -237,6 +237,14 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     (lexer.tokens, lexer.diagnostics)
 }
 
+/// Where every comment of `text` is (`// ...` up to the end of its line, or
+/// `/* ... */`), in order. Comments are not tokens; the formatter needs them.
+pub fn comments(text: &str) -> Vec<Span> {
+    let mut lexer = Lexer::new(text, 0, false);
+    lexer.run();
+    lexer.comments
+}
+
 struct Lexer<'a> {
     text: &'a str,
     position: usize,
@@ -248,6 +256,8 @@ struct Lexer<'a> {
     /// unmatched closing brace.
     interpolation: bool,
     space_before: bool,
+    /// Where each comment is, for the formatter.
+    comments: Vec<Span>,
 }
 
 impl<'a> Lexer<'a> {
@@ -260,6 +270,7 @@ impl<'a> Lexer<'a> {
             open_brackets: Vec::new(),
             interpolation,
             space_before: true,
+            comments: Vec::new(),
         }
     }
 
@@ -325,9 +336,14 @@ impl<'a> Lexer<'a> {
                         }
                         self.bump();
                     }
+                    let end = self.text[start..self.position].trim_end().len() + start;
+                    self.comments.push(Span::new(start, end));
                     self.space_before = true;
                 }
-                '/' if self.peek_at(1) == Some('*') => self.block_comment(),
+                '/' if self.peek_at(1) == Some('*') => {
+                    self.block_comment();
+                    self.comments.push(Span::new(start, self.position));
+                }
                 '"' => self.string(),
                 '0'..='9' => self.number(),
                 'a'..='z' | 'A'..='Z' | '_' => self.identifier(),

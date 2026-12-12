@@ -3,11 +3,12 @@
 use murmur::diagnostic::render_all;
 use murmur::driver::{self, BuildError};
 use murmur::source::{SourceFile, SourceMap};
-use murmur::{checker, graph, lexer, lift, modules, parser, tree};
+use murmur::{checker, format, graph, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: mur <command> <file.mur>
+       mur format [--check] <file.mur or folder>...
 
 Commands:
   check    Check the file's types and print what was inferred
@@ -17,10 +18,16 @@ Commands:
   build    Compile the file to a native program, named after the file
   run      Compile the file and run it
   llvm     Print the LLVM IR generated for the file
+  format   Rewrite files in the Murmur style; with --check, only list the
+           files that would change (exit code 1 if any). A folder means
+           every .mur file in it.
 ";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|command| command == "format") {
+        return format_files(&arguments[1..]);
+    }
     let (command, path) = match arguments.as_slice() {
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
@@ -148,4 +155,84 @@ fn single_file(command: &str, source: &SourceMap) -> ExitCode {
     }
     print!("{}", tree::print_program(&program));
     ExitCode::SUCCESS
+}
+
+/// `mur format [--check] paths...`
+fn format_files(arguments: &[String]) -> ExitCode {
+    let check = arguments.iter().any(|argument| argument == "--check");
+    let paths: Vec<&String> = arguments
+        .iter()
+        .filter(|argument| *argument != "--check")
+        .collect();
+    if paths.is_empty() {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for path in paths {
+        let path = std::path::Path::new(path);
+        if path.is_dir() {
+            collect_murmur_files(path, &mut files);
+        } else {
+            files.push(path.to_path_buf());
+        }
+    }
+    let mut failed = false;
+    let mut unformatted = false;
+    for file in files {
+        let shown = file.display().to_string();
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read `{shown}`: {error}");
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match format::format(&text) {
+            Ok(formatted) => formatted,
+            Err(diagnostics) => {
+                let source = SourceMap::single(SourceFile::new(shown, text));
+                eprint!("{}", render_all(&diagnostics, &source));
+                failed = true;
+                continue;
+            }
+        };
+        if formatted == text {
+            continue;
+        }
+        if check {
+            println!("{shown}");
+            unformatted = true;
+        } else if let Err(error) = std::fs::write(&file, formatted) {
+            eprintln!("error: cannot write `{shown}`: {error}");
+            failed = true;
+        }
+    }
+    if failed || unformatted {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Every `.mur` file under `directory`, in a stable order.
+fn collect_murmur_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_murmur_files(&path, files);
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == modules::EXTENSION)
+        {
+            files.push(path);
+        }
+    }
 }

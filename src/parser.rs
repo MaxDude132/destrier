@@ -58,6 +58,19 @@ pub fn parse_program_at(text: &str, base: usize) -> (Program, Vec<Diagnostic>) {
     (program, diagnostics)
 }
 
+/// Parses a program as written, for the formatter: `Shape.Circle` stays a
+/// field of `Shape` instead of becoming the name `Shape.Circle`.
+pub fn parse_as_written(text: &str) -> (Program, Vec<Diagnostic>) {
+    let (tokens, mut diagnostics) = lexer::lex(text);
+    let mut parser = Parser::new(tokens);
+    parser.resolve_enums = false;
+    let program = parser.program();
+    diagnostics.append(&mut parser.diagnostics);
+    diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+    diagnostics.truncate(MAXIMUM_ERRORS);
+    (program, diagnostics)
+}
+
 /// Moves the spans inside string interpolations `base` bytes forward.
 fn shift_pieces(pieces: &mut [StringPiece], base: usize) {
     for piece in pieces {
@@ -84,6 +97,9 @@ struct Parser {
     /// `value? {` is read as `value?` followed by the body, and `Name {` is
     /// not read as a destructuring pattern.
     no_block: bool,
+    /// Whether to resolve `Enum.Variant` names after parsing (see
+    /// [`crate::enums`]). The formatter wants the program as written.
+    resolve_enums: bool,
 }
 
 impl Parser {
@@ -93,6 +109,7 @@ impl Parser {
             position: 0,
             diagnostics: Vec::new(),
             no_block: false,
+            resolve_enums: true,
         }
     }
 
@@ -303,7 +320,9 @@ impl Parser {
             self.declaration_into(&mut items);
         }
         let mut program = Program { items, private };
-        crate::enums::resolve(&mut program);
+        if self.resolve_enums {
+            crate::enums::resolve(&mut program);
+        }
         program
     }
 

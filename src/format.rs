@@ -1,0 +1,1471 @@
+//! `mur format`: prints a program in the one Murmur style.
+//!
+//! There are no options. The style:
+//!
+//! - Four spaces of indentation, lines up to 100 columns.
+//! - Argument, parameter and list brackets that do not fit on one line put
+//!   one item per line, with a trailing comma. A long binary expression
+//!   breaks after an operator, and a long method chain puts each `.call()`
+//!   on its own line.
+//! - A block, class or enum body that is written on one line stays on one
+//!   line if it fits and holds a single statement or member; otherwise each
+//!   statement or member goes on its own line. `match` arms always do.
+//! - Blank lines between statements and declarations are kept, at most one
+//!   in a row. Comments are kept: a comment on a line of its own stays on its
+//!   own line, a comment after code stays after that code. A comment in the
+//!   middle of an expression moves to its own line before the statement.
+//! - Parentheses are only written where the meaning needs them.
+//!
+//! The formatter works on the syntax tree, so it only formats programs that
+//! parse. It never changes what a program means: the tree of the output is
+//! the tree of the input (tests check this for every case file).
+
+use crate::diagnostic::Diagnostic;
+use crate::lexer;
+use crate::parser;
+use crate::source::Span;
+use crate::syntax::*;
+use std::cell::Cell;
+use std::collections::HashSet;
+
+/// Marks where a comment after code starts, until `align_comments`.
+const COMMENT_MARKER: char = '\u{1}';
+
+/// Comments after code on neighbouring lines start in the same column, one
+/// space after the longest code; a line without such a comment ends the run.
+fn align_comments(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        if !lines[index].contains(COMMENT_MARKER) {
+            out.push(lines[index].to_string());
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < lines.len() && lines[end].contains(COMMENT_MARKER) {
+            end += 1;
+        }
+        let column = lines[index..end]
+            .iter()
+            .map(|line| {
+                line.split(COMMENT_MARKER)
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        for line in &lines[index..end] {
+            let (code, comment) = line.split_once(COMMENT_MARKER).unwrap_or((line, ""));
+            let padding = column - code.chars().count() + 1;
+            out.push(format!("{code}{}{comment}", " ".repeat(padding)));
+        }
+        index = end;
+    }
+    out.join("\n")
+}
+
+/// The longest line the formatter aims for.
+pub const WIDTH: usize = 100;
+const INDENT: usize = 4;
+
+/// Formats `text`, a whole `.mur` file. Fails with the parser's errors when
+/// the file does not parse.
+pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
+    let (program, diagnostics) = parser::parse_as_written(text);
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    let formatter = Formatter {
+        text,
+        comments: lexer::comments(text)
+            .into_iter()
+            .map(|span| Comment {
+                span,
+                used: Cell::new(false),
+            })
+            .collect(),
+        private: program.private.iter().map(|name| name.span).collect(),
+    };
+    let doc = formatter.program(&program);
+    let mut out = align_comments(&render(&doc));
+    // One newline at the end, none for an empty file.
+    let trimmed = out.trim_end().len();
+    out.truncate(trimmed);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// ----- Documents -----------------------------------------------------------
+//
+// The printer builds a document, which the renderer lays out in the given
+// width: Wadler's "prettier printer", as Prettier does it.
+
+#[derive(Clone, Debug)]
+enum Doc {
+    Text(String),
+    /// A space, or a new line when its group is broken.
+    Line,
+    /// Nothing, or a new line when its group is broken.
+    SoftLine,
+    /// Always a new line; breaks every group around it.
+    HardLine,
+    /// Nothing; breaks every group around it.
+    BreakParent,
+    Concat(Vec<Doc>),
+    /// Its new lines are indented one more step.
+    Nest(Box<Doc>),
+    /// Laid out flat if it fits, broken otherwise. The flag says it must
+    /// break (it holds a hard line).
+    Group(Box<Doc>, bool),
+    /// The first text when the group is broken, the second when flat.
+    IfBreak(&'static str, &'static str),
+}
+
+fn text(value: impl Into<String>) -> Doc {
+    Doc::Text(value.into())
+}
+
+fn concat(parts: Vec<Doc>) -> Doc {
+    Doc::Concat(parts)
+}
+
+fn nest(doc: Doc) -> Doc {
+    Doc::Nest(Box::new(doc))
+}
+
+fn group(doc: Doc) -> Doc {
+    let broken = must_break(&doc);
+    Doc::Group(Box::new(doc), broken)
+}
+
+fn must_break(doc: &Doc) -> bool {
+    match doc {
+        Doc::HardLine | Doc::BreakParent => true,
+        Doc::Concat(parts) => parts.iter().any(must_break),
+        Doc::Nest(inner) => must_break(inner),
+        Doc::Group(_, broken) => *broken,
+        Doc::Text(_) | Doc::Line | Doc::SoftLine | Doc::IfBreak(..) => false,
+    }
+}
+
+/// `items` separated by `separator`.
+fn join(items: Vec<Doc>, separator: Vec<Doc>) -> Doc {
+    let mut parts = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            parts.extend(separator.iter().cloned());
+        }
+        parts.push(item);
+    }
+    concat(parts)
+}
+
+/// `(a, b)`, or one item per line with a trailing comma.
+fn bracketed(open: &str, items: Vec<Doc>, close: &str) -> Doc {
+    if items.is_empty() {
+        return text(format!("{open}{close}"));
+    }
+    group(concat(vec![
+        text(open),
+        nest(concat(vec![
+            Doc::SoftLine,
+            join(items, vec![text(","), Doc::Line]),
+            Doc::IfBreak(",", ""),
+        ])),
+        Doc::SoftLine,
+        text(close),
+    ]))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Flat,
+    Break,
+}
+
+fn render(doc: &Doc) -> String {
+    let mut out = String::new();
+    let mut column = 0usize;
+    let mut stack: Vec<(usize, Mode, &Doc)> = vec![(0, Mode::Break, doc)];
+    let newline = |out: &mut String, column: &mut usize, indent: usize| {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('\n');
+        out.push_str(&" ".repeat(indent));
+        *column = indent;
+    };
+    while let Some((indent, mode, doc)) = stack.pop() {
+        match doc {
+            Doc::Text(value) => {
+                out.push_str(value);
+                column += value.chars().count();
+            }
+            Doc::Line => match mode {
+                Mode::Flat => {
+                    out.push(' ');
+                    column += 1;
+                }
+                Mode::Break => newline(&mut out, &mut column, indent),
+            },
+            Doc::SoftLine => {
+                if mode == Mode::Break {
+                    newline(&mut out, &mut column, indent);
+                }
+            }
+            Doc::HardLine => newline(&mut out, &mut column, indent),
+            Doc::BreakParent => {}
+            Doc::Concat(parts) => {
+                for part in parts.iter().rev() {
+                    stack.push((indent, mode, part));
+                }
+            }
+            Doc::Nest(inner) => stack.push((indent + INDENT, mode, inner)),
+            Doc::Group(inner, broken) => {
+                let flat = mode == Mode::Flat
+                    || (!broken
+                        && fits(
+                            WIDTH as isize - column as isize,
+                            (indent, Mode::Flat, inner),
+                            &stack,
+                        ));
+                let chosen = if flat { Mode::Flat } else { Mode::Break };
+                stack.push((indent, chosen, inner));
+            }
+            Doc::IfBreak(broken, flat) => {
+                let value = if mode == Mode::Break { broken } else { flat };
+                out.push_str(value);
+                column += value.len();
+            }
+        }
+    }
+    out
+}
+
+/// Whether `next`, then what follows it up to the next possible line break,
+/// fits in `width` columns.
+fn fits(mut width: isize, next: (usize, Mode, &Doc), rest: &[(usize, Mode, &Doc)]) -> bool {
+    let mut local = vec![next];
+    let mut rest_index = rest.len();
+    loop {
+        if width < 0 {
+            return false;
+        }
+        let (indent, mode, doc) = match local.pop() {
+            Some(item) => item,
+            None => {
+                if rest_index == 0 {
+                    return true;
+                }
+                rest_index -= 1;
+                rest[rest_index]
+            }
+        };
+        match doc {
+            Doc::Text(value) => width -= value.chars().count() as isize,
+            Doc::Line => match mode {
+                Mode::Flat => width -= 1,
+                Mode::Break => return true,
+            },
+            Doc::SoftLine => {
+                if mode == Mode::Break {
+                    return true;
+                }
+            }
+            Doc::HardLine => return true,
+            Doc::BreakParent => {}
+            Doc::Concat(parts) => {
+                for part in parts.iter().rev() {
+                    local.push((indent, mode, part));
+                }
+            }
+            Doc::Nest(inner) => local.push((indent + INDENT, mode, inner)),
+            Doc::Group(inner, broken) => {
+                let mode = if *broken { Mode::Break } else { mode };
+                local.push((indent, mode, inner));
+            }
+            Doc::IfBreak(broken, flat) => {
+                let value = if mode == Mode::Break { broken } else { flat };
+                width -= value.len() as isize;
+            }
+        }
+    }
+}
+
+// ----- The printer ---------------------------------------------------------
+
+struct Comment {
+    span: Span,
+    used: Cell<bool>,
+}
+
+struct Formatter<'a> {
+    text: &'a str,
+    comments: Vec<Comment>,
+    /// The name spans of declarations written `private`.
+    private: HashSet<Span>,
+}
+
+/// How tightly an expression binds, loosest first (see the table at the top
+/// of the parser).
+mod level {
+    /// `return`, `fail`, `if`, `match` and other expressions that are
+    /// statements first: always in parentheses as an operand.
+    pub const STATEMENT: u8 = 0;
+    pub const CHOOSE: u8 = 1;
+    pub const OR: u8 = 2;
+    pub const AND: u8 = 3;
+    pub const COMPARISON: u8 = 4;
+    pub const DEFAULT: u8 = 5;
+    pub const RANGE: u8 = 6;
+    pub const ADDITIVE: u8 = 7;
+    pub const MULTIPLICATIVE: u8 = 8;
+    pub const UNARY: u8 = 9;
+    pub const POSTFIX: u8 = 10;
+}
+
+fn binary_level(operator: BinaryOperator) -> u8 {
+    use BinaryOperator::*;
+    match operator {
+        Or => level::OR,
+        And => level::AND,
+        Equal | NotEqual | Less | LessOrEqual | Greater | GreaterOrEqual => level::COMPARISON,
+        Default => level::DEFAULT,
+        RangeExclusive | RangeInclusive => level::RANGE,
+        Add | Subtract => level::ADDITIVE,
+        Multiply | Divide | Remainder => level::MULTIPLICATIVE,
+    }
+}
+
+fn expression_level(expression: &Expression) -> u8 {
+    match &expression.kind {
+        ExpressionKind::Choose { .. } => level::CHOOSE,
+        ExpressionKind::Binary { operator, .. } => binary_level(*operator),
+        ExpressionKind::Is { .. } => level::COMPARISON,
+        ExpressionKind::Unary { .. } => level::UNARY,
+        ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
+        | ExpressionKind::Float(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None
+        | ExpressionKind::Unit
+        | ExpressionKind::String(_)
+        | ExpressionKind::Name(_)
+        | ExpressionKind::SelfValue
+        | ExpressionKind::List(_)
+        | ExpressionKind::Call { .. }
+        | ExpressionKind::Field { .. }
+        | ExpressionKind::Index { .. }
+        | ExpressionKind::PassUp(_)
+        | ExpressionKind::Partial { .. } => level::POSTFIX,
+        ExpressionKind::Presence { .. }
+        | ExpressionKind::If { .. }
+        | ExpressionKind::Match { .. }
+        | ExpressionKind::For { .. }
+        | ExpressionKind::Block(_)
+        | ExpressionKind::Atomic(_)
+        | ExpressionKind::Return(_)
+        | ExpressionKind::Fail(_) => level::STATEMENT,
+    }
+}
+
+impl Formatter<'_> {
+    fn slice(&self, span: Span) -> &str {
+        &self.text[span.start..span.end]
+    }
+
+    fn is_multiline(&self, span: Span) -> bool {
+        self.slice(span).contains('\n')
+    }
+
+    /// Whether there is an empty line between two positions.
+    fn blank_between(&self, start: usize, end: usize) -> bool {
+        start < end && self.text[start..end].matches('\n').count() >= 2
+    }
+
+    fn comment_doc(&self, comment: &Comment) -> Doc {
+        comment.used.set(true);
+        let body = self.slice(comment.span);
+        if body.starts_with("//") {
+            concat(vec![text(body), Doc::BreakParent])
+        } else {
+            text(body)
+        }
+    }
+
+    /// Unused comments that start before `position`.
+    fn comments_before(&self, position: usize) -> Vec<&Comment> {
+        self.comments
+            .iter()
+            .filter(|comment| !comment.used.get() && comment.span.start < position)
+            .collect()
+    }
+
+    /// The unused comment right after `position` on the same line, if any.
+    fn trailing_comment(&self, position: usize) -> Option<&Comment> {
+        self.comments.iter().find(|comment| {
+            !comment.used.get()
+                && comment.span.start >= position
+                && !self.text[position..comment.span.start].contains('\n')
+        })
+    }
+
+    /// Statements, members or arms, one per line, with their comments and
+    /// the blank lines between them. `end` is where the enclosing body
+    /// ends: comments before it that are left over go last.
+    fn lines<T>(
+        &self,
+        items: &[T],
+        span: impl Fn(&T) -> Span,
+        print: impl Fn(&T) -> Doc,
+        end: usize,
+    ) -> Doc {
+        let mut parts: Vec<Doc> = Vec::new();
+        let mut previous_end: Option<usize> = None;
+        let push = |parts: &mut Vec<Doc>, previous_end: Option<usize>, start: usize, doc: Doc| {
+            if !parts.is_empty() {
+                parts.push(Doc::HardLine);
+                if let Some(previous) = previous_end
+                    && self.blank_between(previous, start)
+                {
+                    parts.push(Doc::HardLine);
+                }
+            }
+            parts.push(doc);
+        };
+        for item in items {
+            let item_span = span(item);
+            for comment in self.comments_before(item_span.start) {
+                let doc = self.comment_doc(comment);
+                push(&mut parts, previous_end, comment.span.start, doc);
+                previous_end = Some(comment.span.end);
+            }
+            let doc = print(item);
+            // Comments inside the item that no nested body took: before it.
+            for comment in self.comments_before(item_span.end) {
+                let doc = self.comment_doc(comment);
+                push(&mut parts, previous_end, comment.span.start, doc);
+                previous_end = Some(item_span.start);
+            }
+            push(&mut parts, previous_end, item_span.start, doc);
+            previous_end = Some(item_span.end);
+            if let Some(comment) = self.trailing_comment(item_span.end)
+                && comment.span.start < end
+            {
+                let doc = self.comment_doc(comment);
+                if let Some(last) = parts.last_mut() {
+                    // The marker lets `align_comments` line up the comments
+                    // of neighbouring lines.
+                    *last = concat(vec![
+                        std::mem::replace(last, Doc::BreakParent),
+                        text(COMMENT_MARKER.to_string()),
+                        doc,
+                    ]);
+                }
+                previous_end = Some(comment.span.end);
+            }
+        }
+        for comment in self.comments_before(end) {
+            let doc = self.comment_doc(comment);
+            push(&mut parts, previous_end, comment.span.start, doc);
+            previous_end = Some(comment.span.end);
+        }
+        concat(parts)
+    }
+
+    /// A comment right after the `{` at or after `position`, on its line:
+    /// it stays there.
+    fn opening_comment(&self, position: usize) -> Option<Doc> {
+        let open = position + self.text[position..].find('{')? + 1;
+        let comment = self.trailing_comment(open)?;
+        if !self.text[open..comment.span.start].trim().is_empty() {
+            return None;
+        }
+        Some(self.comment_doc(comment))
+    }
+
+    /// Whether a comment starts inside `span`.
+    fn has_comments(&self, span: Span) -> bool {
+        self.comments.iter().any(|comment| {
+            !comment.used.get() && span.start < comment.span.start && comment.span.start < span.end
+        })
+    }
+
+    /// `{ ... }` around lines. It stays on one line when the source has it
+    /// on one line, it has a single line, and it fits.
+    fn body(&self, span: Span, count: usize, opening: Option<Doc>, lines: Doc) -> Doc {
+        if count == 0
+            && opening.is_none()
+            && matches!(&lines, Doc::Concat(parts) if parts.is_empty())
+        {
+            return text("{}");
+        }
+        let keep_flat = count <= 1 && !self.is_multiline(span);
+        let open = match opening {
+            Some(comment) => concat(vec![text("{ "), comment]),
+            None => text("{"),
+        };
+        group(concat(vec![
+            open,
+            nest(concat(vec![Doc::Line, lines])),
+            Doc::Line,
+            text("}"),
+            if keep_flat {
+                concat(Vec::new())
+            } else {
+                Doc::BreakParent
+            },
+        ]))
+    }
+
+    // ----- Declarations ----------------------------------------------------
+
+    fn program(&self, program: &Program) -> Doc {
+        // An enum is followed by the classes of its variants and the
+        // functions of its methods: print them inside it.
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut index = 0;
+        while index < program.items.len() {
+            let item = &program.items[index];
+            index += 1;
+            if let Item::Enum(enumeration) = item {
+                let prefix = format!("{}.", enumeration.name.name);
+                let mut members = Vec::new();
+                while let Some(next) = program.items.get(index) {
+                    let name = match next {
+                        Item::Class(class) => &class.name.name,
+                        Item::Function(function) => &function.name.name,
+                        _ => break,
+                    };
+                    if !name.starts_with(&prefix) {
+                        break;
+                    }
+                    members.push(next);
+                    index += 1;
+                }
+                entries.push(Entry::Enum(enumeration, members));
+            } else {
+                entries.push(Entry::Item(item));
+            }
+        }
+        self.lines(
+            &entries,
+            |entry| match entry {
+                Entry::Enum(enumeration, _) => enumeration.span,
+                Entry::Item(item) => item_span(item),
+            },
+            |entry| match entry {
+                Entry::Enum(enumeration, members) => self.enumeration(enumeration, members),
+                Entry::Item(item) => self.item(item),
+            },
+            self.text.len(),
+        )
+    }
+
+    fn private(&self, name: &Identifier) -> Doc {
+        if self.private.contains(&name.span) {
+            text("private ")
+        } else {
+            concat(Vec::new())
+        }
+    }
+
+    fn item(&self, item: &Item) -> Doc {
+        match item {
+            Item::Function(function) => concat(vec![
+                self.private(&function.name),
+                self.function(function, 0),
+            ]),
+            Item::Class(class) => concat(vec![self.private(&class.name), self.class(class)]),
+            Item::TypeDeclaration(declaration) => concat(vec![
+                self.private(&declaration.name),
+                text(format!("type {} = ", declaration.name.name)),
+                self.type_expression(&declaration.value),
+            ]),
+            Item::Statement(statement) => self.statement(statement),
+            Item::Import(import) => {
+                let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
+                group(concat(vec![
+                    text(format!(
+                        "from {}{} import ",
+                        ".".repeat(import.level),
+                        path.join(".")
+                    )),
+                    nest(join(
+                        import.names.iter().map(|name| text(&name.name)).collect(),
+                        vec![text(","), Doc::Line],
+                    )),
+                ]))
+            }
+            Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
+        }
+    }
+
+    /// `fun name<T>(parameters) -> Type { body }`. `skip_type_parameters`
+    /// leaves out an enum's own type parameters, which the parser copies
+    /// onto its methods.
+    fn function(&self, function: &Function, skip_type_parameters: usize) -> Doc {
+        let name = function
+            .name
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or(&function.name.name);
+        concat(vec![
+            text(format!("fun {name}")),
+            self.type_parameters(
+                &function.type_parameters
+                    [skip_type_parameters.min(function.type_parameters.len())..],
+            ),
+            self.parameters(&function.parameters),
+            self.return_type(&function.return_type),
+            text(" "),
+            self.block(&function.body),
+        ])
+    }
+
+    fn type_parameters(&self, parameters: &[TypeParameterDeclaration]) -> Doc {
+        if parameters.is_empty() {
+            return concat(Vec::new());
+        }
+        let mut parts = vec![text("<")];
+        for (index, parameter) in parameters.iter().enumerate() {
+            if index > 0 {
+                parts.push(text(", "));
+            }
+            parts.push(text(&parameter.name.name));
+            if let Some(bound) = &parameter.bound {
+                parts.push(text(": "));
+                parts.push(self.type_expression(bound));
+            }
+        }
+        parts.push(text(">"));
+        concat(parts)
+    }
+
+    fn parameters(&self, parameters: &[Parameter]) -> Doc {
+        let items = parameters
+            .iter()
+            .filter_map(|parameter| match parameter {
+                Parameter::SelfParameter(_) => None,
+                // An enum method's `self: Shape`, added by the parser.
+                Parameter::Named { name, .. } if name.name == "self" => None,
+                Parameter::Named {
+                    name,
+                    type_expression,
+                } => Some(concat(vec![
+                    text(format!("{}: ", name.name)),
+                    self.type_expression(type_expression),
+                ])),
+            })
+            .collect();
+        bracketed("(", items, ")")
+    }
+
+    fn return_type(&self, return_type: &Option<TypeExpression>) -> Doc {
+        match return_type {
+            Some(return_type) => concat(vec![text(" -> "), self.type_expression(return_type)]),
+            None => concat(Vec::new()),
+        }
+    }
+
+    fn class(&self, class: &Class) -> Doc {
+        concat(vec![
+            text(format!("class {}", class.name.name)),
+            self.type_parameters(&class.type_parameters),
+            text(" "),
+            self.class_body(class, class.span, 0),
+        ])
+    }
+
+    /// The fields and methods of a class or a variant, one per line, in
+    /// source order.
+    fn class_body(&self, class: &Class, span: Span, skip_type_parameters: usize) -> Doc {
+        let mut members: Vec<Member> = class
+            .fields
+            .iter()
+            .map(Member::Field)
+            .chain(class.methods.iter().map(Member::Method))
+            .collect();
+        members.sort_by_key(|member| member.span().start);
+        let count = members.len();
+        let only_fields = class.methods.is_empty();
+        let opening = self.opening_comment(class.name.span.end);
+        let lines = self.lines(
+            &members,
+            Member::span,
+            |member| match member {
+                Member::Field(field) => self.field(field),
+                Member::Method(method) => self.function(method, skip_type_parameters),
+            },
+            span.end,
+        );
+        // Several fields fit on one line only in a variant, where commas
+        // may separate them.
+        if only_fields && count <= 1 {
+            self.body(span, count, opening, lines)
+        } else {
+            self.body(span, 2, opening, lines)
+        }
+    }
+
+    fn field(&self, field: &Field) -> Doc {
+        concat(vec![
+            text(if field.exposed { "expose " } else { "" }),
+            text(format!("{}: ", field.name.name)),
+            self.type_expression(&field.type_expression),
+        ])
+    }
+
+    fn enumeration(&self, enumeration: &Enum, members: &[&Item]) -> Doc {
+        let mut members: Vec<&Item> = members.to_vec();
+        members.sort_by_key(|item| item_span(item).start);
+        let skip = enumeration.type_parameters.len();
+        let header = concat(vec![
+            self.private(&enumeration.name),
+            text(format!("enum {}", enumeration.name.name)),
+            self.type_parameters(&enumeration.type_parameters),
+            text(" "),
+        ]);
+        let simple = members.iter().all(|item| {
+            matches!(item, Item::Class(class) if class.fields.is_empty() && class.methods.is_empty())
+        });
+        if simple
+            && !members.is_empty()
+            && !self.is_multiline(enumeration.span)
+            && !self.has_comments(enumeration.span)
+        {
+            let names = members
+                .iter()
+                .map(|item| match item {
+                    Item::Class(class) => text(variant_name(&class.name.name)),
+                    _ => unreachable!("checked above"),
+                })
+                .collect();
+            return concat(vec![
+                header,
+                group(concat(vec![
+                    text("{"),
+                    nest(concat(vec![
+                        Doc::Line,
+                        join(names, vec![Doc::IfBreak("", ","), Doc::Line]),
+                    ])),
+                    Doc::Line,
+                    text("}"),
+                ])),
+            ]);
+        }
+        let opening = self.opening_comment(enumeration.name.span.end);
+        let lines = self.lines(
+            &members,
+            |item| item_span(item),
+            |item| match item {
+                Item::Class(class) => self.variant(class, skip),
+                Item::Function(function) => self.function(function, skip),
+                _ => unreachable!("an enum holds classes and functions"),
+            },
+            enumeration.span.end,
+        );
+        concat(vec![header, self.body(enumeration.span, 2, opening, lines)])
+    }
+
+    fn variant(&self, class: &Class, skip: usize) -> Doc {
+        let name = text(variant_name(&class.name.name));
+        if class.fields.is_empty() && class.methods.is_empty() {
+            return name;
+        }
+        if class.methods.is_empty()
+            && !self.is_multiline(class.span)
+            && !self.has_comments(class.span)
+        {
+            // `Rectangle { width: Float, height: Float }`
+            let fields = class.fields.iter().map(|field| self.field(field)).collect();
+            return concat(vec![
+                name,
+                text(" "),
+                group(concat(vec![
+                    text("{"),
+                    nest(concat(vec![
+                        Doc::Line,
+                        join(fields, vec![Doc::IfBreak("", ","), Doc::Line]),
+                    ])),
+                    Doc::Line,
+                    text("}"),
+                ])),
+            ]);
+        }
+        concat(vec![
+            name,
+            text(" "),
+            self.class_body(class, class.span, skip),
+        ])
+    }
+
+    // ----- Types -----------------------------------------------------------
+
+    fn type_expression(&self, type_expression: &TypeExpression) -> Doc {
+        self.type_at(type_expression, 0)
+    }
+
+    /// A type where at least `minimum` binds: 0 any type, 1 no `!`, 2 no
+    /// `&`, 3 a single type (`T?` included). A function type, whose return
+    /// type runs to the right, is in parentheses anywhere but at 0.
+    fn type_at(&self, type_expression: &TypeExpression, minimum: u8) -> Doc {
+        let own = match &type_expression.kind {
+            TypeKind::Fallible { .. } => 0,
+            TypeKind::Intersection(..) => 1,
+            TypeKind::Optional(_) => 2,
+            TypeKind::Function { .. } => 0,
+            TypeKind::Named { .. } | TypeKind::Unit | TypeKind::Shape(_) => 3,
+        };
+        let doc = match &type_expression.kind {
+            TypeKind::Named { name, arguments } => {
+                if arguments.is_empty() {
+                    text(&name.name)
+                } else {
+                    concat(vec![
+                        text(&name.name),
+                        text("<"),
+                        join(
+                            arguments
+                                .iter()
+                                .map(|argument| self.type_at(argument, 0))
+                                .collect(),
+                            vec![text(", ")],
+                        ),
+                        text(">"),
+                    ])
+                }
+            }
+            TypeKind::Unit => text("()"),
+            TypeKind::Shape(members) => self.shape(type_expression.span, members),
+            TypeKind::Intersection(left, right) => concat(vec![
+                self.type_at(left, 1),
+                text(" & "),
+                self.type_at(right, 2),
+            ]),
+            TypeKind::Optional(inner) => concat(vec![self.type_at(inner, 2), text("?")]),
+            TypeKind::Fallible { success, error } => concat(vec![
+                self.type_at(success, 1),
+                text(" ! "),
+                self.type_at(error, 1),
+            ]),
+            TypeKind::Function {
+                parameters,
+                return_type,
+            } => {
+                let parameters = parameters
+                    .iter()
+                    .map(|parameter| match &parameter.name {
+                        Some(name) => concat(vec![
+                            text(format!("{}: ", name.name)),
+                            self.type_at(&parameter.type_expression, 0),
+                        ]),
+                        None => self.type_at(&parameter.type_expression, 0),
+                    })
+                    .collect();
+                concat(vec![
+                    bracketed("(", parameters, ")"),
+                    text(" -> "),
+                    self.type_at(return_type, 0),
+                ])
+            }
+        };
+        let needs_parentheses = own < minimum
+            || (minimum > 0 && matches!(type_expression.kind, TypeKind::Function { .. }));
+        if needs_parentheses {
+            concat(vec![text("("), doc, text(")")])
+        } else {
+            doc
+        }
+    }
+
+    /// `{ name: String, fun greeting() -> String }`
+    fn shape(&self, span: Span, members: &[ShapeMember]) -> Doc {
+        if members.is_empty() {
+            return text("{}");
+        }
+        let docs: Vec<Doc> = members
+            .iter()
+            .map(|member| match member {
+                ShapeMember::Field(field) => self.field(field),
+                ShapeMember::Method(method) => concat(vec![
+                    text(format!("fun {}", method.name.name)),
+                    self.parameters(&method.parameters),
+                    self.return_type(&method.return_type),
+                ]),
+            })
+            .collect();
+        let keep_flat = !self.is_multiline(span);
+        group(concat(vec![
+            text("{"),
+            nest(concat(vec![
+                Doc::Line,
+                join(docs, vec![Doc::IfBreak("", ","), Doc::Line]),
+            ])),
+            Doc::Line,
+            text("}"),
+            if keep_flat {
+                concat(Vec::new())
+            } else {
+                Doc::BreakParent
+            },
+        ]))
+    }
+
+    // ----- Statements ------------------------------------------------------
+
+    fn block(&self, block: &Block) -> Doc {
+        self.block_in(block, false)
+    }
+
+    /// A block; `broken` puts its statements on their own lines even when
+    /// it could stay on one line.
+    fn block_in(&self, block: &Block, broken: bool) -> Doc {
+        let opening = self.opening_comment(block.span.start);
+        let lines = self.lines(
+            &block.statements,
+            statement_span,
+            |statement| self.statement(statement),
+            block.span.end,
+        );
+        let count = if broken { 2 } else { block.statements.len() };
+        self.body(block.span, count, opening, lines)
+    }
+
+    fn statement(&self, statement: &Statement) -> Doc {
+        match statement {
+            Statement::Binding {
+                name,
+                type_expression,
+                value,
+                ..
+            } => {
+                let mut parts = vec![text(&name.name)];
+                if let Some(type_expression) = type_expression {
+                    parts.push(text(": "));
+                    parts.push(self.type_expression(type_expression));
+                }
+                parts.push(text(" = "));
+                parts.push(self.expression(value));
+                concat(parts)
+            }
+            Statement::Expression(expression) => self.expression(expression),
+            Statement::Function(function) => self.function(function, 0),
+        }
+    }
+
+    // ----- Expressions -----------------------------------------------------
+
+    fn expression(&self, expression: &Expression) -> Doc {
+        self.expression_at(expression, level::STATEMENT)
+    }
+
+    /// The expression, in parentheses when it binds looser than `minimum`.
+    fn expression_at(&self, expression: &Expression, minimum: u8) -> Doc {
+        let doc = self.expression_doc(expression);
+        if expression_level(expression) < minimum {
+            concat(vec![text("("), doc, text(")")])
+        } else {
+            doc
+        }
+    }
+
+    fn expression_doc(&self, expression: &Expression) -> Doc {
+        match &expression.kind {
+            ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
+            | ExpressionKind::Float(_) => text(self.slice(expression.span)),
+            ExpressionKind::Bool(value) => text(value.to_string()),
+            ExpressionKind::None => text("none"),
+            ExpressionKind::Unit => text("()"),
+            ExpressionKind::String(parts) => self.string(expression.span, parts),
+            ExpressionKind::Name(name) => text(name),
+            ExpressionKind::SelfValue => text("self"),
+            ExpressionKind::List(items) => bracketed(
+                "[",
+                items.iter().map(|item| self.expression(item)).collect(),
+                "]",
+            ),
+            ExpressionKind::Unary { operator, operand } => concat(vec![
+                text(operator.symbol()),
+                // `-(-x)`, not `--x`.
+                self.expression_at(
+                    operand,
+                    if matches!(operand.kind, ExpressionKind::Unary { .. }) {
+                        level::POSTFIX
+                    } else {
+                        level::UNARY
+                    },
+                ),
+            ]),
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => self.binary(*operator, left, right),
+            ExpressionKind::Call { .. } | ExpressionKind::Field { .. } => self.chain(expression),
+            ExpressionKind::Index { object, index } => concat(vec![
+                self.expression_at(object, level::POSTFIX),
+                text("["),
+                self.expression(index),
+                text("]"),
+            ]),
+            ExpressionKind::PassUp(inner) => {
+                concat(vec![self.expression_at(inner, level::POSTFIX), text("?")])
+            }
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                let broken = else_block.is_some() && self.is_multiline(expression.span);
+                let mut parts = vec![
+                    self.expression_at(subject, level::POSTFIX),
+                    text("? "),
+                    self.block_in(then_block, broken),
+                ];
+                if let Some(block) = else_block {
+                    parts.push(text(" else "));
+                    parts.push(self.block_in(block, broken));
+                }
+                concat(parts)
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => group(concat(vec![
+                self.expression_at(subject, level::OR),
+                nest(concat(vec![
+                    Doc::Line,
+                    text("? "),
+                    self.expression_at(when_present, level::OR),
+                    Doc::Line,
+                    text(": "),
+                    self.right_operand(when_absent, level::CHOOSE),
+                ])),
+            ])),
+            ExpressionKind::Is { value, pattern } => concat(vec![
+                self.expression_at(value, level::COMPARISON + 1),
+                text(" is "),
+                self.pattern(pattern),
+            ]),
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                // When the whole `if ... else ...` spans several lines, so
+                // does each of its blocks.
+                let broken = else_branch.is_some() && self.is_multiline(expression.span);
+                self.if_chain(condition, then_block, else_branch.as_deref(), broken)
+            }
+            ExpressionKind::Match { subject, arms } => {
+                let opening = self.opening_comment(subject.span.end);
+                let lines = self.lines(
+                    arms,
+                    |arm| arm.span,
+                    |arm| self.arm(arm),
+                    expression.span.end,
+                );
+                concat(vec![
+                    text("match "),
+                    self.head(subject),
+                    text(" "),
+                    if arms.is_empty() {
+                        text("{}")
+                    } else {
+                        self.body(expression.span, 2, opening, lines)
+                    },
+                ])
+            }
+            ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } => concat(vec![
+                text(format!("for {} in ", variable.name)),
+                self.head(iterable),
+                text(" "),
+                self.block(body),
+            ]),
+            ExpressionKind::Block(block) => self.block(block),
+            ExpressionKind::Atomic(block) => concat(vec![text("atomic "), self.block(block)]),
+            ExpressionKind::Return(value) => match value {
+                Some(value) => concat(vec![text("return "), self.expression(value)]),
+                None => text("return"),
+            },
+            ExpressionKind::Fail(value) => concat(vec![text("fail "), self.expression(value)]),
+            ExpressionKind::Partial { function, .. } => text(function),
+        }
+    }
+
+    /// `if condition { ... } else if ... { ... } else { ... }`
+    fn if_chain(
+        &self,
+        condition: &Expression,
+        then_block: &Block,
+        else_branch: Option<&Expression>,
+        broken: bool,
+    ) -> Doc {
+        let mut parts = vec![
+            text("if "),
+            self.head(condition),
+            text(" "),
+            self.block_in(then_block, broken),
+        ];
+        if let Some(branch) = else_branch {
+            parts.push(text(" else "));
+            parts.push(match &branch.kind {
+                ExpressionKind::Block(block) => self.block_in(block, broken),
+                ExpressionKind::If {
+                    condition,
+                    then_block,
+                    else_branch,
+                } => self.if_chain(condition, then_block, else_branch.as_deref(), broken),
+                _ => self.expression(branch),
+            });
+        }
+        concat(parts)
+    }
+
+    /// The last operand: `fail` and `return` reach to the end of the
+    /// expression, so they need no parentheses there (`x ?? fail "no"`).
+    fn right_operand(&self, expression: &Expression, minimum: u8) -> Doc {
+        if matches!(
+            expression.kind,
+            ExpressionKind::Fail(_) | ExpressionKind::Return(_)
+        ) {
+            self.expression(expression)
+        } else {
+            self.expression_at(expression, minimum)
+        }
+    }
+
+    /// The condition of `if`, the subject of `match` or the iterable of
+    /// `for`: an `if`, `match` or `for` there keeps its parentheses.
+    fn head(&self, expression: &Expression) -> Doc {
+        self.expression_at(expression, level::CHOOSE)
+    }
+
+    fn arm(&self, arm: &MatchArm) -> Doc {
+        let mut parts = vec![self.pattern(&arm.pattern)];
+        if let Some(guard) = &arm.guard {
+            parts.push(text(" if "));
+            parts.push(self.expression(guard));
+        }
+        parts.push(text(" => "));
+        parts.push(self.expression(&arm.body));
+        concat(parts)
+    }
+
+    /// `left op right`, breaking after the operator when too long.
+    fn binary(&self, operator: BinaryOperator, left: &Expression, right: &Expression) -> Doc {
+        let own = binary_level(operator);
+        let (left_minimum, right_minimum) = match operator {
+            // Right-grouping.
+            BinaryOperator::Default => (own + 1, own),
+            // Not chainable.
+            BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessOrEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterOrEqual
+            | BinaryOperator::RangeExclusive
+            | BinaryOperator::RangeInclusive => (own + 1, own + 1),
+            _ => (own, own + 1),
+        };
+        // `(n - 1)..n`: arithmetic inside a range keeps parentheses, for
+        // the reader.
+        let (left_minimum, right_minimum) = match operator {
+            BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive => {
+                (level::UNARY, level::UNARY)
+            }
+            _ => (left_minimum, right_minimum),
+        };
+        if matches!(
+            operator,
+            BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive
+        ) {
+            return concat(vec![
+                self.expression_at(left, left_minimum),
+                text(operator.symbol()),
+                self.expression_at(right, right_minimum),
+            ]);
+        }
+        // `a + b - c`: one group, so that a long chain breaks after every
+        // operator.
+        let mut operands = vec![(operator, right)];
+        let mut first = left;
+        if left_minimum == own {
+            while let ExpressionKind::Binary {
+                operator: inner,
+                left: inner_left,
+                right: inner_right,
+            } = &first.kind
+            {
+                if binary_level(*inner) != own {
+                    break;
+                }
+                operands.push((*inner, inner_right));
+                first = inner_left;
+            }
+        }
+        operands.reverse();
+        let mut rest = Vec::new();
+        let count = operands.len();
+        for (index, (operator, operand)) in operands.into_iter().enumerate() {
+            rest.push(text(format!(" {}", operator.symbol())));
+            rest.push(Doc::Line);
+            rest.push(if index + 1 == count {
+                self.right_operand(operand, right_minimum)
+            } else {
+                self.expression_at(operand, right_minimum)
+            });
+        }
+        group(concat(vec![
+            self.expression_at(first, left_minimum),
+            nest(concat(rest)),
+        ]))
+    }
+
+    /// Calls and fields. A chain of two or more method calls puts each
+    /// `.method(...)` on its own line when it does not fit.
+    fn chain(&self, expression: &Expression) -> Doc {
+        // Unwind `a.b(x).c(y)` into the base `a` and its links.
+        let mut links: Vec<&Expression> = Vec::new();
+        let mut current = expression;
+        loop {
+            match &current.kind {
+                ExpressionKind::Call { callee, .. } => {
+                    links.push(current);
+                    current = callee;
+                }
+                ExpressionKind::Field { object, .. } => {
+                    links.push(current);
+                    current = object;
+                }
+                _ => break,
+            }
+        }
+        links.reverse();
+        let base = self.expression_at(current, level::POSTFIX);
+        let calls = links
+            .windows(2)
+            .filter(|pair| {
+                matches!(pair[0].kind, ExpressionKind::Field { .. })
+                    && matches!(pair[1].kind, ExpressionKind::Call { .. })
+            })
+            .count();
+        let breakable = calls >= 2;
+        let mut parts = vec![base];
+        let mut rest = Vec::new();
+        for link in links {
+            match &link.kind {
+                ExpressionKind::Call { arguments, .. } => {
+                    let doc = self.arguments(arguments);
+                    if breakable && !rest.is_empty() {
+                        rest.push(doc);
+                    } else {
+                        parts.push(doc);
+                    }
+                }
+                ExpressionKind::Field { field, .. } => {
+                    let doc = text(format!(".{}", field.name));
+                    if breakable {
+                        rest.push(Doc::SoftLine);
+                        rest.push(doc);
+                    } else {
+                        parts.push(doc);
+                    }
+                }
+                _ => unreachable!("links are calls and fields"),
+            }
+        }
+        if rest.is_empty() {
+            return concat(parts);
+        }
+        group(concat(vec![concat(parts), nest(concat(rest))]))
+    }
+
+    fn arguments(&self, arguments: &[Argument]) -> Doc {
+        // A lone `match`, `if` or `for` argument hugs the parentheses:
+        // `print(match x {` ... `})`.
+        if let [argument] = arguments
+            && argument.name.is_none()
+            && matches!(
+                argument.value.kind,
+                ExpressionKind::Match { .. }
+                    | ExpressionKind::If { .. }
+                    | ExpressionKind::For { .. }
+            )
+        {
+            return concat(vec![text("("), self.expression(&argument.value), text(")")]);
+        }
+        bracketed(
+            "(",
+            arguments
+                .iter()
+                .map(|argument| match &argument.name {
+                    Some(name) => concat(vec![
+                        text(format!("{} = ", name.name)),
+                        self.expression(&argument.value),
+                    ]),
+                    None => self.expression(&argument.value),
+                })
+                .collect(),
+            ")",
+        )
+    }
+
+    /// A string literal: as written when it has no interpolation, else its
+    /// text re-escaped around the formatted expressions.
+    fn string(&self, span: Span, parts: &[StringPart]) -> Doc {
+        if parts.iter().all(|part| matches!(part, StringPart::Text(_))) {
+            return text(self.slice(span));
+        }
+        let mut out = vec![text("\"")];
+        for part in parts {
+            match part {
+                StringPart::Text(value) => {
+                    let mut escaped = String::new();
+                    for character in value.chars() {
+                        match character {
+                            '\n' => escaped.push_str("\\n"),
+                            '\t' => escaped.push_str("\\t"),
+                            '"' => escaped.push_str("\\\""),
+                            '\\' => escaped.push_str("\\\\"),
+                            '{' => escaped.push_str("\\{"),
+                            other => escaped.push(other),
+                        }
+                    }
+                    out.push(text(escaped));
+                }
+                StringPart::Interpolation(inner) => {
+                    // Never broken: a string cannot span lines.
+                    let inner = render_flat(&self.expression(inner));
+                    out.push(text(format!("{{{inner}}}")));
+                }
+            }
+        }
+        out.push(text("\""));
+        concat(out)
+    }
+
+    fn pattern(&self, pattern: &Pattern) -> Doc {
+        match &pattern.kind {
+            PatternKind::Wildcard => text("_"),
+            PatternKind::Binding(name) => text(name),
+            PatternKind::Integer(_)
+            | PatternKind::Float(_)
+            | PatternKind::String(_)
+            | PatternKind::Range { .. } => text(self.slice(pattern.span)),
+            PatternKind::Bool(value) => text(value.to_string()),
+            PatternKind::None => text("none"),
+            PatternKind::Failure(inner) => {
+                concat(vec![text("Failure("), self.pattern(inner), text(")")])
+            }
+            PatternKind::Destructure {
+                class,
+                fields,
+                has_rest,
+            } => {
+                let mut items: Vec<Doc> = fields
+                    .iter()
+                    .map(|field| match &field.pattern {
+                        Some(inner) => concat(vec![
+                            text(format!("{}: ", field.name.name)),
+                            self.pattern(inner),
+                        ]),
+                        None => text(&field.name.name),
+                    })
+                    .collect();
+                if *has_rest {
+                    items.push(text(".."));
+                }
+                if fields.is_empty() && *has_rest {
+                    // `Shape.Empty` is `Shape.Empty { .. }`.
+                    return text(&class.name);
+                }
+                if items.is_empty() {
+                    return text(format!("{} {{}}", class.name));
+                }
+                concat(vec![
+                    text(format!("{} {{ ", class.name)),
+                    join(items, vec![text(", ")]),
+                    text(" }"),
+                ])
+            }
+        }
+    }
+}
+
+/// A document laid out on one line.
+fn render_flat(doc: &Doc) -> String {
+    let mut out = String::new();
+    let mut stack = vec![doc];
+    while let Some(doc) = stack.pop() {
+        match doc {
+            Doc::Text(value) => out.push_str(value),
+            Doc::Line => out.push(' '),
+            Doc::SoftLine | Doc::BreakParent => {}
+            Doc::HardLine => out.push(' '),
+            Doc::Concat(parts) => stack.extend(parts.iter().rev()),
+            Doc::Nest(inner) | Doc::Group(inner, _) => stack.push(inner),
+            Doc::IfBreak(_, flat) => out.push_str(flat),
+        }
+    }
+    out
+}
+
+enum Entry<'a> {
+    Item(&'a Item),
+    /// An enum with the classes of its variants and the functions of its
+    /// methods.
+    Enum(&'a Enum, Vec<&'a Item>),
+}
+
+enum Member<'a> {
+    Field(&'a Field),
+    Method(&'a Function),
+}
+
+impl Member<'_> {
+    fn span(&self) -> Span {
+        match self {
+            Member::Field(field) => field.name.span.to(field.type_expression.span),
+            Member::Method(method) => method.span,
+        }
+    }
+}
+
+fn variant_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn item_span(item: &Item) -> Span {
+    match item {
+        Item::Function(function) => function.span,
+        Item::Class(class) => class.span,
+        Item::Enum(enumeration) => enumeration.span,
+        Item::TypeDeclaration(declaration) => declaration.span,
+        Item::Statement(statement) => statement_span(statement),
+        Item::Import(import) => import.span,
+    }
+}
+
+fn statement_span(statement: &Statement) -> Span {
+    match statement {
+        Statement::Binding { span, .. } => *span,
+        Statement::Expression(expression) => expression.span,
+        Statement::Function(function) => function.span,
+    }
+}

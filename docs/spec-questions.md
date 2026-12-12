@@ -297,3 +297,13 @@ Build step 5 (the thread pool) needed these.
     - An enum's variants and functions come with the enum: `from shapes import Shape`, then `Shape.Circle(...)`. Variant classes cannot be imported on their own.
     - The loader merges every file into one program and renames each declaration of an imported file to its full name (`geometry.shapes.Circle`); messages, `mur check` and `mur graph` show those names. The entry script's names stay as written.
     - `mur parse` and `mur tokens` look at the one file given; the other commands load its imports too. Errors point into whichever file they are in.
+
+62. **Formatter (decided).** Decided by Maxime on 2026-12-12: one fixed style with no options, like gofmt (rejected: a few options in a `murmur.toml`). `mur format [--check] <files or folders>`.
+
+    How the formatter reads the rest:
+    - Four spaces, 100 columns. Argument, parameter and list brackets that do not fit put one item per line with a trailing comma. A long `a + b + c` breaks after each operator; a chain of two or more method calls breaks before each `.call()`. A lone `match`, `if` or `for` argument hugs the parentheses: `print(match x {` ... `})`.
+    - A block, class, enum or shape body written on one line stays on one line if it holds a single statement or member (an enum without fields or methods may hold several, `enum Light { Red, Green }`) and fits; otherwise every statement or member goes on its own line, as do `match` arms. When an `if ... else` spans several lines, each of its blocks does. Class fields are never put on one line together, since a class body has no commas.
+    - Blank lines are kept, at most one in a row; none are added. Declarations are not reordered.
+    - Comments are kept: on their own line, after code (lined up with the comments of neighbouring lines, as gofmt does), or after an opening `{`. A comment inside an expression moves to its own line before the statement.
+    - Parentheses are written only where precedence needs them, with two exceptions for the reader: arithmetic inside a range (`(n - 1)..n`), and an `if`, `match` or `for` used as the condition, subject or iterable of another one. `-(-x)` keeps its parentheses. `x ?? fail "..."` needs none.
+    - Number literals keep their spelling; strings without interpolation are kept as written, others are re-escaped.

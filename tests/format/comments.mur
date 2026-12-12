@@ -1,0 +1,26 @@
+/* A block comment
+   over two lines. */
+fun add(a: Int, b: Int) -> Int {   // adds
+    a + b   /* inline */
+}
+
+total = add(1, // the first
+    2)
+
+
+// Before an enum.
+enum Mood {   // how it feels
+    Happy   // smiling
+    // between variants
+    Sad
+}
+
+match total {
+    3 => print("three")   // expected
+    // anything else
+    _ => print("other")
+}
+x = 1
+y = 22 // short
+zzz = 333 // aligned with the line above
+// at the end

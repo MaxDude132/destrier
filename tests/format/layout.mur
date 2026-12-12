@@ -1,0 +1,52 @@
+// Spacing, blank lines and comments.
+from   geometry.shapes   import Circle,area
+from .numbers import double,
+      triple
+
+
+
+private   fun helper( radius:Float )->Float{1.5*radius*radius}
+type Named={name:String,fun greeting()->String}
+type Callback = ((Int) -> Int)?
+type Both = Named & { age: Int } ! String
+class User{
+    name:String   // the full name
+    expose address: Address
+    fun greeting()->String{"Hi {self.name}"}
+
+
+    fun shout() -> String {
+        // louder
+        "{self.greeting()}!"
+    }
+}
+class Point { x: Int }
+enum   Light{Red,Green,Blue}
+enum Shape<T> {
+    Circle{radius:Float}
+    Square { side: Float, label: T }
+    Empty
+    fun area()->Float{
+        match self{
+            Shape.Circle{radius}=>3.14*radius*radius
+            Shape.Square{side,..}=>side*side
+            Shape.Empty=>0.0
+        }
+    }
+}
+fun main() {
+    total=(1+2)*3-(4-5)
+    name = user?.name ?? "nobody"
+    shown = age ? "age {age}" : "unknown"
+    parsed=text.to_int() ?? fail "not a number: {text}"
+    if total>3&&!done{print("big")}else if total==3 {print("three")} else {
+        print("small")
+    }
+    user? { print(user.name) } else { print("none") }
+    for n in (1+1)..=10 { print(n) }
+    atomic { write_file("a.txt","one")? }
+    value = list[0]?
+    escaped = "tab\there \"quoted\" {name} and \{braces}"
+    fun local(x: Int) -> Int { x + total }
+    return -(-total)
+}

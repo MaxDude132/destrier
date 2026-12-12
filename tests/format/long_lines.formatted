@@ -1,0 +1,35 @@
+fun build_report(
+    customer_name: String,
+    account_number: Int,
+    billing_address: String,
+    notes: String,
+) -> String {
+    summary = describe_customer(
+        customer_name,
+        account_number,
+        billing_address,
+        notes,
+        include_history = true,
+    )
+    items = [
+        first_item_with_a_long_name,
+        second_item_with_a_long_name,
+        third_item_with_a_long_name,
+        fourth,
+    ]
+    total = first_amount_with_long_name +
+        second_amount_with_long_name +
+        third_amount_with_long_name +
+        fourth_amount
+    numbers
+        .filter(is_even)
+        .map(square)
+        .map(add_one_to_each_value)
+        .filter(is_small_enough_to_keep)
+        .to_list()
+    print(match report_status(customer_name) {
+        Failure(error) => "failed: {error}"
+        status => "status {status}"
+    })
+    squares = (for n in 1..=10 { n * n }).to_list()
+}
