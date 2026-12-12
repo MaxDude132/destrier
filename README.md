@@ -147,6 +147,39 @@ private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
 - An imported name must not clash with a declaration or another import in the same file. Local bindings may reuse it.
 - Messages name imported declarations by their full name, such as `geometry.shapes.Circle`.
 
+## Editor support
+
+`mur lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods), and an outline of each file. Module paths are found from the workspace folder the editor opens.
+
+- **VS Code:** the extension in [editors/vscode](editors/vscode) adds syntax colors and starts `mur lsp`; its README says how to build and install it.
+- **Neovim** (0.11 or later), in `init.lua`:
+
+  ```lua
+  vim.filetype.add({ extension = { mur = "murmur" } })
+  vim.lsp.config("murmur", { cmd = { "mur", "lsp" }, filetypes = { "murmur" }, root_markers = { ".git" } })
+  vim.lsp.enable("murmur")
+  ```
+
+- **Helix**, in `languages.toml`:
+
+  ```toml
+  [[language]]
+  name = "murmur"
+  scope = "source.murmur"
+  file-types = ["mur"]
+  roots = [".git"]
+  comment-token = "//"
+  indent = { tab-width = 4, unit = "    " }
+  language-servers = ["murmur"]
+  auto-format = true
+
+  [language-server.murmur]
+  command = "mur"
+  args = ["lsp"]
+  ```
+
+- **Zed** adds languages only through extensions, so it needs a small Zed extension that is not written yet.
+
 ## Building
 
 You need:
@@ -173,6 +206,7 @@ mur build program.mur    # compile to a native program named `program`
 mur llvm program.mur     # print the generated LLVM IR
 mur format program.mur   # rewrite files (or every .mur file in a folder) in the Murmur style
 mur format --check src   # list the files that are not formatted; exit code 1 if any
+mur lsp                  # the language server, for editors (see Editor support)
 ```
 
 `mur format` has no options: every Murmur file is laid out the same way. Four spaces of indentation and lines up to 100 columns; brackets that do not fit put one item per line with a trailing comma; a long chain of method calls puts each call on its own line; a body written on one line stays on one line when it holds a single statement and fits. Blank lines (at most one in a row) and comments are kept, and comments after code on neighbouring lines are lined up. Parentheses are only kept where the meaning needs them, or around arithmetic inside a range. The formatter never changes what a program means: the tests check that the syntax tree and the comments of every case file survive formatting, and that formatting twice changes nothing.
@@ -303,10 +337,13 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/format.rs` | `mur format`: prints the syntax tree back in the one Murmur style, with the comments |
+| `src/server.rs` | `mur lsp`: the language server (diagnostics, formatting, hover, go to definition, outline) |
+| `editors/vscode` | The VS Code extension: syntax colors and the language client |
 | `src/modules.rs` | Reads the files a program imports and merges them into one program under full names |
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup; each file of a program has its own range of positions |
 | `src/main.rs` | The `mur` command line tool |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
 | `tests/format.rs`, `tests/format` | The formatter on every case file (same tree, same comments, stable), and its own cases with their `.formatted` output |
+| `tests/lsp.rs` | The language server driven as an editor would, over an in-memory connection |
 | `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

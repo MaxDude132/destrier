@@ -9,6 +9,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Usage: mur <command> <file.mur>
        mur format [--check] <file.mur or folder>...
+       mur lsp
 
 Commands:
   check    Check the file's types and print what was inferred
@@ -21,10 +22,21 @@ Commands:
   format   Rewrite files in the Murmur style; with --check, only list the
            files that would change (exit code 1 if any). A folder means
            every .mur file in it.
+  lsp      Run the language server on standard input and output, for
+           editors (see editors/vscode)
 ";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|command| command == "lsp") {
+        return match murmur::server::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: language server: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);
     }

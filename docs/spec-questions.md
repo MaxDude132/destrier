@@ -307,3 +307,13 @@ Build step 5 (the thread pool) needed these.
     - Comments are kept: on their own line, after code (lined up with the comments of neighbouring lines, as gofmt does), or after an opening `{`. A comment inside an expression moves to its own line before the statement.
     - Parentheses are written only where precedence needs them, with two exceptions for the reader: arithmetic inside a range (`(n - 1)..n`), and an `if`, `match` or `for` used as the condition, subject or iterable of another one. `-(-x)` keeps its parentheses. `x ?? fail "..."` needs none.
     - Number literals keep their spelling; strings without interpolation are kept as written, others are re-escaped.
+
+63. **Language server (decided).** Decided by Maxime on 2026-12-12: the server (`mur lsp`) plus a small VS Code extension in the repository (`editors/vscode`: syntax colors, starts the server), with setup notes for other editors in the README (rejected: the server only, and packages for several editors).
+
+    How the server reads the rest:
+    - It offers errors as you type, formatting, hover, go to definition and a document outline. Completion, rename and find references are left for later.
+    - Each change re-checks the edited file as an entry script, with its imports, using the text of files open in the editor. Module paths are found from the workspace folder when the file is in it, else from the file's folder. A file below the workspace folder is checked under its module name (`geometry.shapes`), so its relative imports resolve and a file importing it back is not an error; its declarations show under their full names, as in messages.
+    - Errors in an imported file are published on that file. An error in the entry script's top-level statements cannot come from an imported file, since imported files are checked as entries only when opened.
+    - Hover shows the inferred type of a binding (on its name) or of the innermost expression; on a declaration's name, its signature as written.
+    - Go to definition finds a top-level declaration in any file, the nearest earlier local binding, parameter, `for` variable or pattern binding in the same declaration, and a field or method of the class of the object before the dot. It does not follow shapes or enums yet.
+    - A compiler panic while checking is caught: the server stays up and that change publishes nothing.
