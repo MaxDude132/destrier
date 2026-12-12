@@ -847,7 +847,6 @@ const TOP_LEVEL: Span = Span {
     end: usize::MAX,
 };
 
-
 /// `geometry.shapes.area` -> `area`
 fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
