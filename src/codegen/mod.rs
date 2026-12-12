@@ -1386,6 +1386,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
         }
+        // An instance with these exact fields may already exist, made by a
+        // constructor before the default was asked for. Use it, so that the
+        // class has one copy for these fields. The reserved id is new, so
+        // no existing key can refer to it.
+        if let Some(&existing) = self.instance_keys.get(&(class, fields.clone())) {
+            self.default_instances.insert(class, Some(existing));
+            self.finish_instance(id, fields);
+            return Some(existing);
+        }
         self.finish_instance(id, fields);
         Some(id)
     }

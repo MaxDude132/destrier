@@ -260,6 +260,7 @@ impl Checker {
                         fields: Vec::new(),
                         methods: Vec::new(),
                         static_methods: Vec::new(),
+                        exposed: Vec::new(),
                     });
                     self.class_spans.push(class.name.span);
                     (
@@ -318,6 +319,7 @@ impl Checker {
                 return_type: Type::String,
             }],
             static_methods: Vec::new(),
+            exposed: Vec::new(),
         });
         self.declarations.insert(
             "FileError".to_string(),
@@ -361,6 +363,127 @@ impl Checker {
                 _ => {}
             }
         }
+        self.check_exposures(program);
+    }
+
+    /// Exposed fields may not lead back to their own class, and two of them
+    /// may not offer the same member unless the class defines it itself.
+    fn check_exposures(&mut self, program: &Program) {
+        let classes: Vec<&Class> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Class(class) => Some(class),
+                _ => None,
+            })
+            .collect();
+        let field_span = |class: &Class, name: &str| {
+            class
+                .fields
+                .iter()
+                .find(|field| field.name.name == name)
+                .map_or(class.name.span, |field| field.type_expression.span)
+        };
+        // Cycles: `class A { expose b: B }` with `class B { expose a: A }`.
+        for (id, class) in classes.iter().enumerate() {
+            let mut stack: Vec<ClassId> = vec![id];
+            let mut seen = vec![id];
+            let mut cyclic = false;
+            while let Some(current) = stack.pop() {
+                let info = &self.types.classes[current];
+                for &index in &info.exposed {
+                    if let Type::Class(next) = info.fields[index].1 {
+                        if next == id {
+                            cyclic = true;
+                        } else if !seen.contains(&next) {
+                            seen.push(next);
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+            if cyclic {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{}` exposes itself", class.name.name),
+                        class.name.span,
+                    )
+                    .with_label("its exposed fields lead back to this class")
+                    .with_help("remove `expose` from one of the fields on the way"),
+                );
+            }
+        }
+        // Clear cyclic exposures before anything asks for members, so that
+        // looking members up always ends.
+        let cyclic: Vec<ClassId> = (0..classes.len())
+            .filter(|&id| self.exposes_class(id, id, &mut Vec::new()))
+            .collect();
+        for id in cyclic {
+            self.types.classes[id].exposed.clear();
+        }
+        // Conflicts between exposed fields.
+        for (id, class) in classes.iter().enumerate() {
+            let info = self.types.classes[id].clone();
+            let mut offered: Vec<(String, String)> = Vec::new();
+            let mut reported: Vec<String> = Vec::new();
+            for &index in &info.exposed {
+                let (field, ty) = &info.fields[index];
+                let Some(members) = self.types.members(ty) else {
+                    continue;
+                };
+                let names = members
+                    .fields
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .chain(members.methods.iter().map(|method| method.name.clone()));
+                for name in names {
+                    if info.fields.iter().any(|(own, _)| *own == name)
+                        || info.methods.iter().any(|method| method.name == name)
+                    {
+                        continue;
+                    }
+                    if let Some((_, first)) = offered.iter().find(|(other, _)| *other == name) {
+                        if !reported.contains(&name) {
+                            reported.push(name.clone());
+                            self.error(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{name}` is exposed by both `{first}` and `{field}`"
+                                    ),
+                                    field_span(class, field),
+                                )
+                                .with_label(format!("also offers `{name}`"))
+                                .with_related(field_span(class, first), format!("offers `{name}`"))
+                                .with_help(format!(
+                                    "define `{name}` in `{}` itself to choose, or reach it through the field: `value.{first}.{name}`",
+                                    class.name.name
+                                )),
+                            );
+                        }
+                    } else {
+                        offered.push((name, field.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `class`'s exposed fields lead to `target`.
+    fn exposes_class(&self, class: ClassId, target: ClassId, seen: &mut Vec<ClassId>) -> bool {
+        for &index in &self.types.classes[class].exposed {
+            if let Type::Class(next) = self.types.classes[class].fields[index].1 {
+                if next == target {
+                    return true;
+                }
+                if !seen.contains(&next) {
+                    seen.push(next);
+                    if self.exposes_class(next, target, seen) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn resolve_type_declaration(
@@ -404,12 +527,30 @@ impl Checker {
 
     fn resolve_class(&mut self, id: ClassId, class: &Class, declarations: &[&TypeDeclaration]) {
         let mut fields: Vec<(String, Type)> = Vec::new();
+        let mut exposed = Vec::new();
         let mut names: HashMap<String, Span> = HashMap::new();
         for field in &class.fields {
             let ty = self.resolve_type(&field.type_expression, declarations);
             if let Some(previous) = names.insert(field.name.name.clone(), field.name.span) {
                 self.duplicate_member(&field.name, previous, &class.name.name);
                 continue;
+            }
+            if field.exposed {
+                match &ty {
+                    Type::Class(_) | Type::Shape(_) | Type::Error => exposed.push(fields.len()),
+                    _ => self.error(
+                        Diagnostic::error(
+                            format!("`{}` cannot be exposed", field.name.name),
+                            field.type_expression.span,
+                        )
+                        .with_label(format!("`{}` is not a class or a shape", self.display(&ty)))
+                        .with_help(if matches!(ty, Type::Optional(_) | Type::Fallible(..)) {
+                            "an exposed field must always hold a value: remove `expose` and reach its members through the field"
+                        } else {
+                            "only fields whose type is a class or a shape can be exposed"
+                        }),
+                    ),
+                }
             }
             fields.push((field.name.name.clone(), ty));
         }
@@ -437,6 +578,7 @@ impl Checker {
         }
         let info = &mut self.types.classes[id];
         info.fields = fields;
+        info.exposed = exposed;
         info.methods = methods;
         info.static_methods = static_methods;
     }
@@ -2592,19 +2734,51 @@ impl Checker {
                     self.skip_arguments(arguments);
                     return Some(object_type.clone());
                 }
+                let mut paths: Vec<(Vec<usize>, &Identifier)> = Vec::new();
                 for argument in arguments {
                     let ty = self.expression(&argument.value, true);
                     let name = argument.name.as_ref().expect("checked above");
-                    match info.fields.iter().find(|(field, _)| *field == name.name) {
-                        Some((_, expected)) => {
-                            if !self.types.fits(&ty, expected) {
+                    match self.types.field_path(*class, &name.name) {
+                        Some((path, expected)) => {
+                            if !self.types.fits(&ty, &expected) {
                                 self.mismatch(
                                     &ty,
-                                    expected,
+                                    &expected,
                                     argument.value.span,
                                     &format!("field `{}`", name.name),
                                 );
                             }
+                            // `owner = ...` and `name = ...` (through `owner`)
+                            // in one copy would change the same field twice.
+                            if let Some((_, other)) = paths.iter().find(|(other, _)| {
+                                other.starts_with(&path) || path.starts_with(other)
+                            }) {
+                                self.error(
+                                    Diagnostic::error(
+                                        format!("`{}` is changed twice", info.fields[path[0]].0),
+                                        name.span,
+                                    )
+                                    .with_label(format!("changes `{}`", info.fields[path[0]].0))
+                                    .with_related(other.span, "also changes it")
+                                    .with_help("change it once, in one argument"),
+                                );
+                            }
+                            paths.push((path, name));
+                        }
+                        None if self.types.exposed_via(*class, &name.name).is_some()
+                            && self
+                                .types
+                                .members(&Type::Class(*class))
+                                .is_some_and(|members| members.field(&name.name).is_some()) =>
+                        {
+                            self.error(
+                                Diagnostic::error(
+                                    format!("`with` cannot change `{}` here", name.name),
+                                    name.span,
+                                )
+                                .with_label("it comes through an exposed field whose type is a shape")
+                                .with_help("only fields reached through fields of a class type can be changed with `with`"),
+                            );
                         }
                         None => {
                             let candidates = info.fields.iter().map(|(name, _)| name.as_str());
@@ -3005,11 +3179,28 @@ impl Checker {
         let info = self.types.classes[id].clone();
         let mut all_irrefutable = true;
         for field in fields {
-            let Some((_, field_type)) = info
-                .fields
-                .iter()
-                .find(|(name, _)| *name == field.name.name)
-            else {
+            let found = self.types.field_path(id, &field.name.name);
+            if found.is_none()
+                && self.types.exposed_via(id, &field.name.name).is_some()
+                && self
+                    .types
+                    .members(&Type::Class(id))
+                    .is_some_and(|members| members.field(&field.name.name).is_some())
+            {
+                self.error(
+                    Diagnostic::error(
+                        format!("a pattern cannot read `{}` here", field.name.name),
+                        field.name.span,
+                    )
+                    .with_label("it comes through an exposed field whose type is a shape")
+                    .with_help("match on the exposed field instead"),
+                );
+                if field.pattern.is_none() {
+                    bindings.push((field.name.name.clone(), Type::Error, field.name.span));
+                }
+                continue;
+            }
+            let Some((_, field_type)) = &found else {
                 let candidates = info.fields.iter().map(|(name, _)| name.as_str());
                 let mut diagnostic = Diagnostic::error(
                     format!("`{}` has no field `{}`", info.name, field.name.name),

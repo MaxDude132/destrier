@@ -111,6 +111,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if receiver.ty == CType::Never {
                 return Ok(receiver);
             }
+            let (receiver, owned) = self.reach_member(receiver, owned, &field.name)?;
             if let Some(value) = self.built_in_method(&receiver, owned, field, arguments, span)? {
                 return Ok(value);
             }
@@ -238,6 +239,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         arguments: &[Argument],
         span: Span,
     ) -> Result<Value<'ctx>> {
+        if self.has_exposed(&callee.ty, "call") {
+            let (inner, _) = self.reach_member(callee, false, "call")?;
+            let result = self.call_value(inner.clone(), declared, arguments, span)?;
+            self.release(inner.value, &inner.ty)?;
+            return Ok(result);
+        }
         match callee.ty.clone() {
             CType::Function(function_type) => {
                 // Parameter names, for named arguments, come from the
@@ -436,6 +443,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return self.lower_function_value(&expression, None);
         }
         let (value, owned) = self.lower_operand(object)?;
+        let (value, owned) = self.reach_member(value, owned, &field.name)?;
         match value.ty.clone() {
             CType::Class(instance) => {
                 if let Some(index) = self.field_index(instance, &field.name) {
@@ -549,6 +557,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (&expression.kind, parameters)
         {
             let (value, owned) = self.lower_operand(object)?;
+            let (value, owned) = self.reach_member(value, owned, &field.name)?;
             if let CType::Class(instance) = value.ty
                 && self.field_index(instance, &field.name).is_none()
                 && let Some(callable) = self.method(self.class_of(instance), &field.name)
@@ -614,6 +623,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(start, &CType::String)?;
                 self.release(value.value, &value.ty)?;
                 text
+            }
+            CType::Class(_) if self.has_exposed(&value.ty, "to_string") => {
+                let (inner, _) = self.reach_member(value, true, "to_string")?;
+                return self.text_of(inner, span);
             }
             CType::Class(instance) => {
                 let class = self.class_of(instance);
@@ -1109,16 +1122,52 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .map(|(name, _)| name.clone())
             .collect();
         let mut replaced: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
+        // Fields reached through an exposed field are changed in a copy of
+        // that field: `account.with(name = n)` is
+        // `account.with(owner = account.owner.with(name = n))`.
+        let mut through: Vec<(usize, Vec<Argument>)> = Vec::new();
         for argument in arguments {
             let name = argument
                 .name
                 .as_ref()
                 .expect("checked: `with` takes named arguments");
-            let index = names
-                .iter()
-                .position(|field| *field == name.name)
-                .expect("checked field");
+            let index = match names.iter().position(|field| *field == name.name) {
+                Some(index) => index,
+                None => {
+                    let (path, _) = self
+                        .checked
+                        .types
+                        .field_path(class, &name.name)
+                        .expect("checked field");
+                    match through.iter_mut().find(|(exposed, _)| *exposed == path[0]) {
+                        Some((_, group)) => group.push(argument.clone()),
+                        None => through.push((path[0], vec![argument.clone()])),
+                    }
+                    continue;
+                }
+            };
             let value = self.lower_with_hint(&argument.value, Some(&field_types[index]))?;
+            if value.ty == CType::Never {
+                return Ok(self.never());
+            }
+            replaced[index] = Some(value);
+        }
+        for (index, group) in through {
+            let CType::Class(inner_instance) = field_types[index] else {
+                return Err(CodegenError::new(
+                    "internal error: `with` through a field that is not a class",
+                    span,
+                ));
+            };
+            let inner = Value {
+                value: self.load_field(
+                    layout,
+                    receiver.value.into_pointer_value(),
+                    index as u32 + 2,
+                )?,
+                ty: field_types[index].clone(),
+            };
+            let value = self.with_copy(&inner, inner_instance, &group, span)?;
             if value.ty == CType::Never {
                 return Ok(self.never());
             }

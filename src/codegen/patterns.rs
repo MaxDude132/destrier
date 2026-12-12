@@ -202,20 +202,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.start_dead_block();
                     return Ok(());
                 }
-                let layout = self.instances[instance].llvm;
                 for field in fields {
-                    let Some(index) = self.field_index(instance, &field.name.name) else {
+                    let Some((path, _)) = self
+                        .checked
+                        .types
+                        .field_path(self.class_of(instance), &field.name.name)
+                    else {
                         return Err(CodegenError::new(
                             "internal error: unknown field in pattern",
                             field.name.span,
                         ));
                     };
-                    let field_type = self.instances[instance].fields[index].clone();
-                    let field_value = self.load_field(
-                        layout,
-                        value.value.into_pointer_value(),
-                        index as u32 + 2,
-                    )?;
+                    // Follow exposed fields (borrowed, as the object is).
+                    let mut object = value.value;
+                    let mut current = instance;
+                    let mut field_type = CType::Never;
+                    for &index in &path {
+                        let layout = self.instances[current].llvm;
+                        field_type = self.instances[current].fields[index].clone();
+                        object =
+                            self.load_field(layout, object.into_pointer_value(), index as u32 + 2)?;
+                        if let CType::Class(next) = field_type {
+                            current = next;
+                        }
+                    }
+                    let field_value = object;
                     match &field.pattern {
                         None => bindings.push((
                             field.name.name.clone(),

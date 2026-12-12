@@ -68,6 +68,8 @@ pub struct ClassInfo {
     pub methods: Vec<Signature>,
     /// Methods without `self`, called as `Class.method()`.
     pub static_methods: Vec<Signature>,
+    /// Indices into `fields` of the fields declared with `expose`, in order.
+    pub exposed: Vec<usize>,
 }
 
 /// The members a type offers: what a shape can ask of it.
@@ -87,6 +89,10 @@ impl Members {
 
     pub fn method(&self, name: &str) -> Option<&Signature> {
         self.methods.iter().find(|method| method.name == name)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.field(name).is_some() || self.method(name).is_some()
     }
 }
 
@@ -165,10 +171,30 @@ impl Types {
             ],
             Type::Class(id) => {
                 let class = &self.classes[*id];
-                return Some(Members {
+                let mut members = Members {
                     fields: class.fields.clone(),
                     methods: class.methods.clone(),
-                });
+                };
+                // Members of exposed fields, in the order the fields are
+                // declared. The class's own members win; a member offered
+                // by two exposed fields is an error reported where the
+                // class is declared, and the first one is kept here.
+                for &index in &class.exposed {
+                    let Some(inner) = self.members(&class.fields[index].1) else {
+                        continue;
+                    };
+                    for (name, ty) in inner.fields {
+                        if !members.has(&name) {
+                            members.fields.push((name, ty));
+                        }
+                    }
+                    for method in inner.methods {
+                        if !members.has(&method.name) {
+                            members.methods.push(method);
+                        }
+                    }
+                }
+                return Some(members);
             }
             Type::Shape(shape) => {
                 return Some(Members {
@@ -187,6 +213,38 @@ impl Types {
             fields: Vec::new(),
             methods,
         })
+    }
+
+    /// When `name` is not a member of the class itself but reaches it
+    /// through an exposed field, the index of that field in `fields`.
+    pub fn exposed_via(&self, class: ClassId, name: &str) -> Option<usize> {
+        let info = &self.classes[class];
+        if info.fields.iter().any(|(field, _)| field == name)
+            || info.methods.iter().any(|method| method.name == name)
+        {
+            return None;
+        }
+        info.exposed.iter().copied().find(|&index| {
+            self.members(&info.fields[index].1)
+                .is_some_and(|members| members.has(name))
+        })
+    }
+
+    /// How to reach field `name` of a class, through exposed fields whose
+    /// types are classes: the field indices on the way, ending with the
+    /// field itself, and its type. Used by `with` and by patterns.
+    pub fn field_path(&self, class: ClassId, name: &str) -> Option<(Vec<usize>, Type)> {
+        let info = &self.classes[class];
+        if let Some(index) = info.fields.iter().position(|(field, _)| field == name) {
+            return Some((vec![index], info.fields[index].1.clone()));
+        }
+        let index = self.exposed_via(class, name)?;
+        let Type::Class(next) = info.fields[index].1 else {
+            return None;
+        };
+        let (mut path, ty) = self.field_path(next, name)?;
+        path.insert(0, index);
+        Some((path, ty))
     }
 
     /// The members a type requires of the values that fit it.
@@ -546,6 +604,7 @@ mod tests {
             ],
             methods: Vec::new(),
             static_methods: Vec::new(),
+            exposed: Vec::new(),
         });
         let named = shape(&[("name", Type::String)]);
         assert!(types.fits(&Type::Class(0), &named));

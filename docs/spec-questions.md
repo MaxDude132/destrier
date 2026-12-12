@@ -167,3 +167,20 @@ Build step 5 (the thread pool) needed these.
 51. **Drop after last use (how the compiler reads the spec's Memory section).** A binding's value is released right after the last statement of its block that reads it, rather than when the block ends. In a block run on the thread pool, a small extra task releases it once every statement reading it has finished. The unit is the statement: a value read in the middle of a long statement lives until that statement ends. Values the compiler makes for itself (a loop's source, a function's arguments) still live until their scope ends. Nothing a program prints changes; `MURMUR_STATS` reports the most objects alive at once (`peak objects`) to test it.
 
 52. **Values of several classes (runtime dispatch, decided).** Decided by Maxime on 2026-12-12: the type is inferred, with no annotation needed. When the branches of an `if`, `match`, `??` or presence block, or the items of a list, are different classes, the value's type is the shape they share: the fields both have (with types that fit one another) and the methods both have with the same parameters. `if flag { user } else { dog }` has type `{ name: String }` when both have a `name`. Such a value can be passed to functions, its fields read and its methods called, and `match` can test its class (`User { age, .. } => ...`). Values of one class keep compiling to one copy of the code per class, as before; only values that really can be of several classes pay for a lookup in a small table. Not supported yet: `==` and implicit `to_string` on them (unless the shape has a `to_string` method), using one of their methods as a function value, and joining lists of different classes (`if flag { users } else { dogs }`).
+
+## Language features after V1
+
+53. **Exposed fields (`expose`, decided).** `expose owner: User` in a class makes the members of `owner` members of the class: `account.greeting()` runs `account.owner.greeting()`, and `Account` fits every shape its own and exposed members make up. Decided by Maxime on 2026-12-12:
+    - Exposure chains: when `User` exposes `address`, a class exposing a `User` also gets `city`.
+    - `equals`, `to_string` and `to_bool` pass through like any other method, so `print(account)` prints the owner and two accounts with equal owners are `==` unless `Account` defines its own.
+    - `with` and patterns reach exposed fields: `account.with(name = "Bo")` copies the owner with the new name (`account.with(owner = account.owner.with(name = "Bo"))`), and `Account { name, .. }` reads `account.owner.name`.
+
+    How the compiler reads the rest:
+    - `expose` is not a reserved word: it marks a field only when another name follows it, so a field or binding may still be called `expose`.
+    - Only a field whose type is a class or a shape can be exposed. An optional or fallible field is an error, since the members would not always be there.
+    - The class's own fields and methods win over exposed ones. Two exposed fields offering the same member the class does not define is an error at the class, as the spec says; it names both fields.
+    - Exposed fields may not lead back to their own class (`A` exposes `B`, which exposes `A`): an error, since looking members up would never end.
+    - The constructor takes the exposed field itself (`Account(owner = user, balance = 0)`), not its members.
+    - `with` and patterns reach fields through exposed fields whose type is a class. A field reached through an exposed field typed as a shape cannot be changed by `with` or read by a pattern, since the class behind it is not known; reading it and calling methods on it work.
+    - One `with` may not change an exposed field and a member reached through it (`with(owner = u, name = "B")`): the field would change twice.
+    - A pattern without `..` must list the class's own fields only, not exposed ones.

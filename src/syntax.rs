@@ -64,6 +64,9 @@ pub struct Class {
 pub struct Field {
     pub name: Identifier,
     pub type_expression: TypeExpression,
+    /// `expose name: Type` in a class: the field's members become members
+    /// of the class. Always false in shapes.
+    pub exposed: bool,
 }
 
 /// `type Name = TypeExpression`

@@ -357,6 +357,15 @@ impl Parser {
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let member = match self.peek_kind() {
                 TokenKind::Fun => self.function().map(|method| methods.push(method)),
+                TokenKind::Identifier(word)
+                    if word == "expose" && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                {
+                    self.advance();
+                    self.field().map(|mut field| {
+                        field.exposed = true;
+                        fields.push(field)
+                    })
+                }
                 TokenKind::Identifier(_) => self.field().map(|field| fields.push(field)),
                 _ => Err(self.expected("a field (`name: Type`) or a method (`fun`)")),
             };
@@ -390,6 +399,7 @@ impl Parser {
         Ok(Field {
             name,
             type_expression,
+            exposed: false,
         })
     }
 

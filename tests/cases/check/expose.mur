@@ -1,0 +1,35 @@
+// Exposed fields: their members become members of the outer class.
+type Named = { name: String }
+type Located = { city: String }
+
+class Address {
+    city: String
+    fun label(self) -> String { "in {self.city}" }
+}
+
+class User {
+    name: String
+    expose address: Address
+    fun greeting(self) -> String { "Hello, {self.name}" }
+}
+
+class Account {
+    expose owner: User
+    balance: Int
+    fun summary(self) -> String { "{self.name} has {self.balance} {self.label()}" }
+}
+
+fun describe(thing: Named) -> String { thing.name }
+fun where_is(thing: Located) -> String { thing.city }
+
+account = Account(owner = User(name = "Max", address = Address(city = "Montreal")), balance = 10)
+name = account.name
+city = account.city
+greeting = account.greeting()
+bound = account.greeting
+described = describe(account)
+located = where_is(account)
+moved = account.with(city = "Paris", balance = 5)
+found = match moved {
+    Account { city: new_city, .. } => new_city
+}

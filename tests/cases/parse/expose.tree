@@ -1,0 +1,4 @@
+Class Account
+  Exposed field owner: User
+  Field balance: Int
+  Field expose: Bool

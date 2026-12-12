@@ -1,0 +1,84 @@
+// Exposed fields: members of the field become members of the class.
+type Named = { name: String }
+type Located = { city: String }
+
+class Address {
+    city: String
+    fun label(self) -> String { "in {self.city}" }
+}
+
+class User {
+    name: String
+    expose address: Address
+    fun greeting(self) -> String { "Hello, {self.name}" }
+    fun to_string(self) -> String { "user {self.name}" }
+    fun equals(self, other: User) -> Bool { self.name == other.name }
+}
+
+class Account {
+    expose owner: User
+    balance: Int
+    fun summary(self) -> String { "{self.name} has {self.balance} {self.label()}" }
+}
+
+class Flag {
+    on: Bool
+    fun to_bool(self) -> Bool { self.on }
+}
+
+class Feature {
+    expose flag: Flag
+    title: String
+}
+
+fun describe(thing: Named) -> String { "named {thing.name}" }
+fun where_is(thing: Located) -> String { thing.city }
+
+home = Address(city = "Montreal")
+max = User(name = "Max", address = home)
+account = Account(owner = max, balance = 10)
+
+// Fields and methods, also through two levels.
+print(account.greeting())
+print(account.name)
+print(account.city)
+print(account.summary())
+
+// The outer class fits shapes made of exposed members.
+print(describe(account))
+print(where_is(account))
+print(where_is(max))
+
+// to_string, equals and to_bool pass through.
+print(account)
+print("{account}")
+other = Account(owner = User(name = "Max", address = Address(city = "Paris")), balance = 3)
+print(account == other)
+feature = Feature(flag = Flag(on = true), title = "dark mode")
+if feature { print("{feature.title} is on") }
+
+// Bound methods and function values.
+greet = account.greeting
+print(greet())
+for line in [account, other].map(describe) { print(line) }
+
+// `with` changes fields through exposed fields, keeping the original.
+moved = account.with(city = "Paris", name = "Bo", balance = 5)
+print("{moved.name} {moved.city} {moved.balance}")
+print("{account.name} {account.city} {account.balance}")
+
+// Patterns read exposed fields.
+label = match moved {
+    Account { name: "Bo", city, .. } => "Bo in {city}"
+    _ => "someone else"
+}
+print(label)
+
+// Values of several classes: dispatch reaches exposed members too.
+fun pick(flag: Bool, account: Account, user: User) -> String {
+    thing = if flag { account } else { user }
+    "{thing.name}: {thing.greeting()}"
+}
+print(pick(true, account, max))
+print(pick(false, other, max))
+for item in [account, User(name = "Ann", address = home)] { print(item.greeting()) }

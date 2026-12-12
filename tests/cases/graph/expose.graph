@@ -1,0 +1,37 @@
+fun Logger.log
+  effects: file <computed>
+  4: write_file(self.path, text)
+     effects: file <computed>
+
+fun Logger.shout
+  effects: console
+  5: print(text)
+     effects: console
+
+fun announce
+  effects: effects of <thing>.shout
+  15: thing.shout(thing.name)
+      effects: effects of <thing>.shout
+
+fun run
+  effects: effects of <service>.log, effects of <service>.shout
+  18: service.log("a")?
+      effects: effects of <service>.log
+      may leave early
+  19: service.shout("b")
+      effects: effects of <service>.shout
+      after: 18 (maybe effects of <service>.shout)
+  20: announce(service)
+      effects: effects of <service>.shout
+      after: 18 (maybe effects of <service>.shout), 19 (maybe effects of <service>.shout)
+
+top level
+  effects: console, file <computed>
+  23: service = Service(logger = Logger(path = "service.log"), name = "svc")
+  24: run(service)?
+      effects: console, file <computed>
+      after: 23 (service)
+      may leave early
+  25: announce(service)
+      effects: console
+      after: 23 (service), 24 (console)
