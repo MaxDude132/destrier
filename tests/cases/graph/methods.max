@@ -42,7 +42,7 @@ class Point {
 }
 
 fun label(thing: Describable) -> String {
-    thing.describe()                        // any class that fits: Noisy prints
+    thing.describe()                        // decided by the class the caller passes
 }
 
 quiet = Quiet("q")
@@ -54,4 +54,4 @@ origin = Point(0)
 if origin {                                 // calls Point.to_bool, which is pure
     print("not the origin")
 }
-labelled = label(quiet)
+labelled = label(quiet)                     // Quiet.describe: pure

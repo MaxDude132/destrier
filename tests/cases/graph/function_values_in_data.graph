@@ -1,0 +1,56 @@
+fun Button.click
+  effects: effects of <self.on_click>
+  7: self.on_click(self.label)
+     effects: effects of <self.on_click>
+
+fun shout
+  effects: console
+  12: print(message)
+      effects: console
+
+fun quiet
+  effects: none
+  16: ()
+
+fun press
+  effects: effects of <button>.click
+  20: button.click()
+      effects: effects of <button>.click
+
+fun call_first
+  effects: effects of <actions[]>
+  24: actions[0]("first")
+      effects: effects of <actions[]>
+
+top level
+  effects: console
+  27: loud = Button("loud", shout)
+  28: silent = Button("silent", quiet)
+  29: loud.click()
+      effects: console
+      after: 27 (loud)
+  30: silent.click()
+      after: 28 (silent)
+  31: press(silent)
+      after: 28 (silent)
+  32: press(loud)
+      effects: console
+      after: 27 (loud), 29 (console)
+  33: renamed = silent.with(label = "renamed")
+      after: 28 (silent)
+  34: renamed.click()
+      after: 33 (renamed)
+  35: handler = loud.on_click
+      when called or consumed: console
+      after: 27 (loud)
+  36: handler("direct")
+      effects: console
+      after: 32 (console), 35 (handler)
+  37: quiet_handlers = [quiet, quiet]
+  38: for action in quiet_handlers { …
+      after: 37 (quiet_handlers)
+  41: call_first(quiet_handlers)
+      after: 37 (quiet_handlers)
+  42: call_first([quiet, shout])
+      effects: console
+      after: 36 (console)

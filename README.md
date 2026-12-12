@@ -145,7 +145,7 @@ fun save_all
       after: 10 (console), 13 (settings)
 ```
 
-A statement waits for the statements that made the bindings it reads, and for the previous statement acting on the same target. A target known only at run time (`file <path>` for a parameter, `file <computed>`, `effects of <action>` for a function passed in) gives `maybe` edges, which the runtime drops once both targets are known and differ. Statements holding a block (`if`, `match`, `for`) list the graph of each block below them. How the compiler decides which code a call reaches, and the choices it made where the spec is not explicit, and the early exit rule, are items 36 to 43 of [docs/spec-questions.md](docs/spec-questions.md).
+A statement waits for the statements that made the bindings it reads, and for the previous statement acting on the same target. A target known only at run time (`file <path>` for a parameter, `file <computed>`, `effects of <action>` for a function passed in, `effects of <thing>.describe` for a method of an argument) gives `maybe` edges, which the runtime drops once both targets are known and differ. Statements holding a block (`if`, `match`, `for`) list the graph of each block below them. Each copy of a function knows the classes it was given, so method calls are exact, and functions stored in fields and lists keep their effects. How the compiler decides which code a call reaches, the choices it made where the spec is not explicit, and the early exit rule are items 36 to 43 of [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Layout
 

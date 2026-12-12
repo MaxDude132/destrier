@@ -29,9 +29,9 @@ fun Point.to_bool
   40: self.x != 0
 
 fun label
-  effects: console
+  effects: effects of <thing>.describe
   45: thing.describe()
-      effects: console
+      effects: effects of <thing>.describe
 
 top level
   effects: console
@@ -53,5 +53,4 @@ top level
         55: print("not the origin")
             effects: console
   57: labelled = label(quiet)
-      effects: console
-      after: 48 (quiet), 54 (console)
+      after: 48 (quiet)

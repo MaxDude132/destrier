@@ -1,9 +1,13 @@
 //! Effect inference and the dependency graph (build step 4 of the spec).
 //!
 //! Every function gets a summary of the **targets** its effects act on: the
-//! console, a file, or something only known at the call site. A function that
-//! touches no target is pure. Summaries are found by iterating over all
-//! functions until nothing changes, so recursion is handled.
+//! console, a file, or something only known at the call site, such as what an
+//! argument does when called. A function that touches no target is pure.
+//! Like code generation, the analysis makes one copy of a function per set
+//! of argument classes, so a method call reaches exactly one method. Values
+//! are followed into fields and lists, so a function stored in an object
+//! keeps its effects. Summaries are found by iterating until nothing changes,
+//! so recursion is handled.
 //!
 //! Inside each block, every statement is a node. A node waits for:
 //!
@@ -22,15 +26,16 @@
 //! the block has its own graph, built the same way.
 //!
 //! The analysis is conservative: when it cannot tell which code a call
-//! reaches, it assumes any target ([`Target::Any`]), which orders the call
-//! after every earlier effect. Code generation does not use the graph yet; the
+//! reaches, it assumes every method that fits, or any target
+//! ([`Target::Any`]), which orders the call after every earlier effect. Code generation does not use the graph yet; the
 //! parallel runtime (build step 5) will.
 
 use crate::checker::Checked;
 use crate::source::{SourceFile, Span};
 use crate::syntax::*;
 use crate::types::{ClassId, Type};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// What an effect acts on. Two effects on the same target run in source
@@ -41,11 +46,24 @@ pub enum Target {
     Console,
     /// One file, named by its path.
     File(FilePath),
-    /// Whatever calling or consuming the function's parameter at this index
-    /// does. Known only at each call site, where the argument replaces it.
-    Argument(usize),
+    /// Whatever calling or consuming a parameter (or a field of it, or a
+    /// method called on it) does. Known only at each call site, where the
+    /// argument replaces it.
+    Argument(Access),
     /// Could be any target: the analysis cannot tell which code runs.
     Any,
+}
+
+/// A parameter, or part of it, as seen from inside the function.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Access {
+    /// The parameter's index, counting `self` first in methods.
+    pub parameter: usize,
+    /// Fields followed from it; `[]` stands for an element of a list.
+    pub path: Vec<String>,
+    /// A method called on it; `None` when the value itself is called or
+    /// consumed.
+    pub method: Option<String>,
 }
 
 /// How the path of a file target is known.
@@ -144,8 +162,8 @@ pub struct ProgramGraph {
 pub struct FunctionGraph {
     /// `name`, `Class.name`, or `top level`.
     pub name: String,
-    /// Parameter names without `self`, for [`Target::Argument`] and
-    /// [`FilePath::Parameter`].
+    /// Parameter names, `self` first in methods, for [`Target::Argument`]
+    /// and [`FilePath::Parameter`].
     pub parameters: Vec<String>,
     /// Every target the function's effects can act on.
     pub effects: Targets,
@@ -225,21 +243,45 @@ pub enum Label {
 /// the top-level statements. The program must have type checked.
 pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     let mut analyzer = Analyzer::new(program, checked);
-    // Find the summaries: they only grow, and there are finitely many
-    // targets, so this stops.
+    let mut instances: Vec<Instance> = analyzer
+        .keys()
+        .into_iter()
+        .map(|key| analyzer.generic_instance(key))
+        .collect();
+    // Find the summaries. Effects only grow and there are finitely many
+    // targets and copies, so this settles. What a call returns is not
+    // guaranteed to settle; if it has not after many rounds, returned values
+    // are treated as unknown, which is always safe, and the rest settles.
+    let mut rounds = 0;
     loop {
+        rounds += 1;
         let before = analyzer.summaries.clone();
-        for key in analyzer.keys() {
-            let (summary, _) = analyzer.analyze(&key);
-            analyzer.summaries.insert(key, summary);
+        for instance in instances.clone() {
+            let (summary, _) = analyzer.analyze(&instance);
+            analyzer.summaries.insert(instance, summary);
         }
-        if analyzer.summaries == before {
+        analyzer.analyze_script();
+        let wanted: Vec<Instance> = analyzer.wanted.borrow_mut().drain().collect();
+        let mut added = false;
+        for instance in wanted {
+            if !instances.contains(&instance) {
+                instances.push(instance);
+                added = true;
+            }
+        }
+        if !added && analyzer.summaries == before {
             break;
         }
+        if rounds == 50 {
+            analyzer.forget_returns = true;
+        }
+        assert!(rounds < 500, "effect inference did not settle");
     }
+
     let mut functions = Vec::new();
     for key in analyzer.keys() {
-        let (summary, body) = analyzer.analyze(&key);
+        let instance = analyzer.generic_instance(key.clone());
+        let (summary, body) = analyzer.analyze(&instance);
         let (name, parameters) = analyzer.describe(&key);
         functions.push(FunctionGraph {
             name,
@@ -262,34 +304,223 @@ pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     ProgramGraph { functions }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Key {
     Function(usize),
     Method(ClassId, String),
 }
 
+/// One copy of a function, for the classes its parameters are known to have,
+/// like the copies code generation makes. The generic copy knows nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Instance {
+    key: Key,
+    /// Per parameter (`self` first in methods).
+    parameters: Vec<Skeleton>,
+}
+
+/// The classes known in a value: its own, and its fields', to a small depth.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Skeleton {
+    class: Option<ClassId>,
+    fields: BTreeMap<String, Skeleton>,
+}
+
+/// How deep classes and values are followed into fields and list elements.
+const DEPTH: usize = 3;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Summary {
     /// Targets acted on by a call.
     effects: Targets,
-    /// Targets acted on later by the returned value (a generator or a
-    /// function value).
-    returns: Targets,
+    /// What is known of the returned value, in terms of the parameters.
+    returns: Abstract,
 }
 
-/// What evaluating an expression does now, and what its value does later
-/// when called or consumed.
+/// What the analysis knows about a value.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Abstract {
+    /// The value's class, when it is known exactly.
+    class: Option<ClassId>,
+    /// What calling or consuming it does: a function value or a generator.
+    deferred: Targets,
+    /// Known values of its fields.
+    fields: BTreeMap<String, Abstract>,
+    /// What is known of every element, for a list.
+    element: Option<Box<Abstract>>,
+    /// The parameter (and fields) it comes from, for values the caller knows.
+    origin: Option<Access>,
+}
+
+impl Abstract {
+    fn any() -> Abstract {
+        Abstract {
+            deferred: Targets::from([Target::Any]),
+            ..Abstract::default()
+        }
+    }
+
+    fn deferred(targets: Targets) -> Abstract {
+        Abstract {
+            deferred: targets,
+            ..Abstract::default()
+        }
+    }
+
+    /// What is true of both values.
+    fn join(&self, other: &Abstract) -> Abstract {
+        Abstract {
+            class: if self.class == other.class {
+                self.class
+            } else {
+                None
+            },
+            deferred: self.deferred.union(&other.deferred).cloned().collect(),
+            fields: self
+                .fields
+                .iter()
+                .filter_map(|(name, field)| {
+                    other
+                        .fields
+                        .get(name)
+                        .map(|other| (name.clone(), field.join(other)))
+                })
+                .collect(),
+            element: match (&self.element, &other.element) {
+                (Some(first), Some(second)) => Some(Box::new(first.join(second))),
+                _ => None,
+            },
+            origin: if self.origin == other.origin {
+                self.origin.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Forgets what lies deeper than `depth` fields or elements, so that
+    /// summaries stay finite.
+    fn truncate(mut self, depth: usize) -> Abstract {
+        if depth == 0 {
+            self.fields.clear();
+            self.element = None;
+        } else {
+            self.fields = self
+                .fields
+                .into_iter()
+                .map(|(name, field)| (name, field.truncate(depth - 1)))
+                .collect();
+            self.element = self
+                .element
+                .map(|element| Box::new(element.truncate(depth - 1)));
+        }
+        self
+    }
+
+    fn skeleton(&self, depth: usize) -> Skeleton {
+        Skeleton {
+            class: self.class,
+            fields: if depth == 0 || self.class.is_none() {
+                BTreeMap::new()
+            } else {
+                self.fields
+                    .iter()
+                    .filter(|(_, field)| field.class.is_some())
+                    .map(|(name, field)| (name.clone(), field.skeleton(depth - 1)))
+                    .collect()
+            },
+        }
+    }
+
+    /// Applies `map` to every target it holds.
+    fn map_targets(&self, map: &impl Fn(&Targets) -> Targets) -> Abstract {
+        Abstract {
+            class: self.class,
+            deferred: map(&self.deferred),
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.map_targets(map)))
+                .collect(),
+            element: self
+                .element
+                .as_ref()
+                .map(|element| Box::new(element.map_targets(map))),
+            origin: self.origin.clone(),
+        }
+    }
+
+    /// The value of field `name`, without type information: unknown fields
+    /// of a parameter stay tied to it, other unknown ones may be anything.
+    fn field(&self, name: &str) -> Abstract {
+        if let Some(field) = self.fields.get(name) {
+            return field.clone();
+        }
+        match &self.origin {
+            Some(origin) => Abstract {
+                origin: Some(origin.child(name)),
+                ..Abstract::default()
+            },
+            None => Abstract::any(),
+        }
+    }
+
+    fn element(&self) -> Abstract {
+        if let Some(element) = &self.element {
+            return (**element).clone();
+        }
+        match &self.origin {
+            Some(origin) => Abstract {
+                origin: Some(origin.child(ELEMENT)),
+                ..Abstract::default()
+            },
+            None => Abstract::any(),
+        }
+    }
+}
+
+/// The path step for "an element of this list".
+const ELEMENT: &str = "[]";
+
+impl Access {
+    fn child(&self, step: &str) -> Access {
+        let mut path = self.path.clone();
+        path.push(step.to_string());
+        Access {
+            parameter: self.parameter,
+            path,
+            method: None,
+        }
+    }
+
+    fn with_method(&self, method: &str) -> Access {
+        Access {
+            method: Some(method.to_string()),
+            ..self.clone()
+        }
+    }
+}
+
+/// What evaluating an expression does now, and what its value is.
 #[derive(Clone, Debug, Default)]
 struct Value {
     effects: Targets,
-    deferred: Targets,
+    value: Abstract,
+}
+
+impl Value {
+    fn of(value: Abstract) -> Value {
+        Value {
+            effects: Targets::new(),
+            value,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Local {
     parameter: Option<usize>,
-    /// `None` when unknown: calling or consuming the value may do anything.
-    deferred: Option<Targets>,
+    value: Abstract,
     /// The string the binding holds, when it is a literal.
     literal: Option<String>,
 }
@@ -300,6 +531,30 @@ struct StatementState {
     children: Vec<(Label, BlockGraph)>,
 }
 
+/// The arguments of a call, one slot per parameter of the callee (`self`
+/// first for methods).
+struct CallSite<'s> {
+    slots: Vec<Option<Slot<'s>>>,
+}
+
+struct Slot<'s> {
+    value: Abstract,
+    /// The argument as written, to find a file path in it.
+    expression: Option<&'s Expression>,
+}
+
+impl CallSite<'_> {
+    fn skeletons(&self) -> Vec<Skeleton> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map_or_else(Skeleton::default, |slot| slot.value.skeleton(DEPTH))
+            })
+            .collect()
+    }
+}
+
 struct Analyzer<'a> {
     checked: &'a Checked,
     functions: Vec<&'a Function>,
@@ -307,11 +562,14 @@ struct Analyzer<'a> {
     classes: Vec<&'a Class>,
     class_names: HashMap<&'a str, ClassId>,
     script: Vec<&'a Statement>,
-    summaries: HashMap<Key, Summary>,
+    summaries: HashMap<Instance, Summary>,
+    /// Copies asked for that have no summary yet.
+    wanted: RefCell<HashSet<Instance>>,
+    /// Set when returned values did not settle: they are then unknown.
+    forget_returns: bool,
     // State of the body being analyzed.
     scopes: Vec<HashMap<String, Local>>,
-    self_class: Option<ClassId>,
-    returns: Targets,
+    returns: Option<Abstract>,
     statements: Vec<StatementState>,
 }
 
@@ -325,9 +583,10 @@ impl<'a> Analyzer<'a> {
             class_names: HashMap::new(),
             script: Vec::new(),
             summaries: HashMap::new(),
+            wanted: RefCell::new(HashSet::new()),
+            forget_returns: false,
             scopes: Vec::new(),
-            self_class: None,
-            returns: Targets::new(),
+            returns: None,
             statements: Vec::new(),
         };
         for item in &program.items {
@@ -366,12 +625,27 @@ impl<'a> Analyzer<'a> {
     fn function(&self, key: &Key) -> &'a Function {
         match key {
             Key::Function(index) => self.functions[*index],
-            Key::Method(class, name) => self.classes[*class]
-                .methods
-                .iter()
-                .find(|method| method.name.name == *name)
-                .expect("method exists"),
+            Key::Method(class, name) => self.method(*class, name).expect("method exists"),
         }
+    }
+
+    fn method(&self, class: ClassId, name: &str) -> Option<&'a Function> {
+        self.classes
+            .get(class)
+            .and_then(|class| class.methods.iter().find(|method| method.name.name == name))
+    }
+
+    /// The copy that knows nothing of its arguments, except that `self` in a
+    /// method is an object of its class.
+    fn generic_instance(&self, key: Key) -> Instance {
+        let function = self.function(&key);
+        let mut parameters = vec![Skeleton::default(); parameter_names(function).len()];
+        if let Key::Method(class, _) = &key
+            && has_self(function)
+        {
+            parameters[0].class = Some(*class);
+        }
+        Instance { key, parameters }
     }
 
     fn describe(&self, key: &Key) -> (String, Vec<String>) {
@@ -383,44 +657,56 @@ impl<'a> Analyzer<'a> {
         (name, parameter_names(function))
     }
 
-    fn summary(&self, key: &Key) -> Summary {
-        self.summaries.get(key).cloned().unwrap_or_default()
+    /// The summary of a copy. A copy not analyzed yet acts on nothing for
+    /// now, and is analyzed in the next round.
+    fn summary(&self, instance: Instance) -> Summary {
+        match self.summaries.get(&instance) {
+            Some(summary) => summary.clone(),
+            None => {
+                self.wanted.borrow_mut().insert(instance);
+                Summary::default()
+            }
+        }
     }
 
-    fn analyze(&mut self, key: &Key) -> (Summary, BlockGraph) {
-        let function = self.function(key);
-        self.self_class = match key {
-            Key::Method(class, _) => Some(*class),
-            Key::Function(_) => None,
-        };
+    fn analyze(&mut self, instance: &Instance) -> (Summary, BlockGraph) {
+        let function = self.function(&instance.key);
         let mut parameters = HashMap::new();
         for (index, name) in parameter_names(function).into_iter().enumerate() {
+            let skeleton = instance.parameters.get(index).cloned().unwrap_or_default();
+            let origin = Access {
+                parameter: index,
+                path: Vec::new(),
+                method: None,
+            };
             parameters.insert(
                 name,
                 Local {
                     parameter: Some(index),
-                    ..Local::default()
+                    value: from_skeleton(&skeleton, origin),
+                    literal: None,
                 },
             );
         }
         self.scopes = vec![parameters];
-        self.returns = Targets::new();
+        self.returns = None;
         let statements: Vec<&Statement> = function.body.statements.iter().collect();
         let (graph, value) = self.block_statements(&statements, true);
         self.scopes.clear();
-        let mut returns = std::mem::take(&mut self.returns);
-        returns.extend(value.deferred);
+        let returned = match self.returns.take() {
+            Some(returned) => returned.join(&value.value),
+            None => value.value,
+        };
         let summary = Summary {
             effects: forget_locals(&value.effects),
-            returns: forget_locals(&returns),
+            returns: returned.map_targets(&forget_locals).truncate(DEPTH),
         };
         (summary, graph)
     }
 
     fn analyze_script(&mut self) -> BlockGraph {
-        self.self_class = None;
         self.scopes = vec![HashMap::new()];
-        self.returns = Targets::new();
+        self.returns = None;
         let statements = self.script.clone();
         let (graph, _) = self.block_statements(&statements, false);
         self.scopes.clear();
@@ -493,16 +779,16 @@ impl<'a> Analyzer<'a> {
             }
             value.effects.extend(result.effects.iter().cloned());
             if last {
-                value.deferred = if matches!(statement, Statement::Expression(_)) {
-                    result.deferred.clone()
+                value.value = if matches!(statement, Statement::Expression(_)) {
+                    result.value.clone()
                 } else {
-                    Targets::new()
+                    Abstract::default()
                 };
             }
             nodes.push(Node {
                 span: statement_span(statement),
                 deferred: if binds.is_some() {
-                    result.deferred
+                    result.value.deferred
                 } else {
                     Targets::new()
                 },
@@ -524,25 +810,23 @@ impl<'a> Analyzer<'a> {
             Statement::Binding { name, value, .. } => {
                 let result = self.expression(value, true);
                 let literal = self.literal(value);
-                self.declare(
-                    &name.name,
-                    Local {
-                        parameter: None,
-                        deferred: Some(result.deferred.clone()),
-                        literal,
-                    },
-                );
+                self.declare(&name.name, result.value.clone()).literal = literal;
                 (Some(name.name.clone()), result)
             }
             Statement::Expression(expression) => (None, self.expression(expression, used)),
         }
     }
 
-    fn declare(&mut self, name: &str, local: Local) {
-        self.scopes
-            .last_mut()
-            .expect("a scope")
-            .insert(name.to_string(), local);
+    fn declare(&mut self, name: &str, value: Abstract) -> &mut Local {
+        let scope = self.scopes.last_mut().expect("a scope");
+        scope.insert(
+            name.to_string(),
+            Local {
+                value,
+                ..Local::default()
+            },
+        );
+        scope.get_mut(name).expect("just inserted")
     }
 
     fn lookup(&self, name: &str) -> Option<&Local> {
@@ -568,29 +852,52 @@ impl<'a> Analyzer<'a> {
     }
 
     fn expression(&mut self, expression: &Expression, used: bool) -> Value {
+        let mut result = self.expression_value(expression, used);
+        // Only functions, generators and objects can run code later.
+        if let Some(ty) = self.type_of(expression)
+            && !carries_effects(ty)
+            && !is_object(ty)
+        {
+            result.value.deferred.clear();
+        }
+        result
+    }
+
+    fn expression_value(&mut self, expression: &Expression, used: bool) -> Value {
         let mut value = Value::default();
         match &expression.kind {
             ExpressionKind::Integer(_)
             | ExpressionKind::Float(_)
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
-            | ExpressionKind::Unit
-            | ExpressionKind::SelfValue => {}
+            | ExpressionKind::Unit => {}
+            ExpressionKind::SelfValue => {
+                if let Some(local) = self.lookup("self") {
+                    value.value = local.value.clone();
+                }
+            }
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {
                         let result = self.expression(inner, true);
+                        let implicit = self.implicit_method(inner, &result.value, "to_string", &[]);
                         value.effects.extend(result.effects);
-                        let implicit = self.implicit_method(inner, "to_string", &[]);
                         value.effects.extend(implicit);
                     }
                 }
             }
-            ExpressionKind::Name(name) => value.deferred = self.name_deferred(name, expression),
+            ExpressionKind::Name(name) => value.value = self.name_value(name, expression),
             ExpressionKind::List(items) => {
+                let mut element: Option<Abstract> = None;
                 for item in items {
-                    value.effects.extend(self.expression(item, true).effects);
+                    let result = self.expression(item, true);
+                    value.effects.extend(result.effects);
+                    element = Some(match element {
+                        Some(element) => element.join(&result.value),
+                        None => result.value,
+                    });
                 }
+                value.value.element = element.map(Box::new);
             }
             ExpressionKind::Unary { operand, .. } => {
                 value.effects = self.expression(operand, true).effects;
@@ -606,16 +913,16 @@ impl<'a> Analyzer<'a> {
                 value.effects.extend(right_value.effects);
                 match operator {
                     BinaryOperator::Equal | BinaryOperator::NotEqual => {
-                        let arguments = [Argument {
-                            name: None,
-                            value: (**right).clone(),
-                        }];
-                        let implicit = self.implicit_method(left, "equals", &arguments);
+                        let implicit = self.implicit_method(
+                            left,
+                            &left_value.value,
+                            "equals",
+                            &[(right_value.value, right)],
+                        );
                         value.effects.extend(implicit);
                     }
                     BinaryOperator::Default => {
-                        value.deferred.extend(left_value.deferred);
-                        value.deferred.extend(right_value.deferred);
+                        value.value = left_value.value.join(&right_value.value);
                     }
                     _ => {}
                 }
@@ -627,9 +934,10 @@ impl<'a> Analyzer<'a> {
                 value = self.field(object, field, expression);
             }
             ExpressionKind::Index { object, index } => {
-                value.effects.extend(self.expression(object, true).effects);
+                let list = self.expression(object, true);
+                value.effects = list.effects;
                 value.effects.extend(self.expression(index, true).effects);
-                value.deferred = self.unknown_deferred(expression);
+                value.value = self.with_type(list.value.element(), expression);
             }
             ExpressionKind::PassUp(inner) => {
                 value = self.expression(inner, true);
@@ -644,12 +952,12 @@ impl<'a> Analyzer<'a> {
                 let (graph, then_value) = self.block(then_block, used);
                 self.add_child(Label::WhenPresent, graph);
                 value.effects.extend(then_value.effects);
-                value.deferred.extend(then_value.deferred);
+                value.value = then_value.value;
                 if let Some(else_block) = else_block {
                     let (graph, else_value) = self.block(else_block, used);
                     self.add_child(Label::Otherwise, graph);
                     value.effects.extend(else_value.effects);
-                    value.deferred.extend(else_value.deferred);
+                    value.value = value.value.join(&else_value.value);
                 }
             }
             ExpressionKind::Choose {
@@ -658,19 +966,20 @@ impl<'a> Analyzer<'a> {
                 when_absent,
             } => {
                 value.effects = self.expression(subject, true).effects;
-                for branch in [when_present, when_absent] {
-                    let result = self.expression(branch, used);
-                    value.effects.extend(result.effects);
-                    value.deferred.extend(result.deferred);
-                }
+                let present = self.expression(when_present, used);
+                let absent = self.expression(when_absent, used);
+                value.effects.extend(present.effects);
+                value.effects.extend(absent.effects);
+                value.value = present.value.join(&absent.value);
             }
             ExpressionKind::Is {
                 value: subject,
                 pattern,
             } => {
-                value.effects = self.expression(subject, true).effects;
+                let result = self.expression(subject, true);
+                value.effects = result.effects;
                 // `if result is Failure(message) { ... }` binds `message`.
-                self.declare_pattern(pattern);
+                self.declare_pattern(pattern, &result.value);
             }
             ExpressionKind::If {
                 condition,
@@ -686,15 +995,17 @@ impl<'a> Analyzer<'a> {
                 );
             }
             ExpressionKind::Match { subject, arms } => {
-                value.effects = self.expression(subject, true).effects;
+                let matched = self.expression(subject, true);
+                value.effects = matched.effects;
+                let mut joined: Option<Abstract> = None;
                 for arm in arms {
                     self.scopes.push(HashMap::new());
-                    self.declare_pattern(&arm.pattern);
+                    self.declare_pattern(&arm.pattern, &matched.value);
                     if let Some(guard) = &arm.guard {
-                        value.effects.extend(self.expression(guard, true).effects);
-                        value
-                            .effects
-                            .extend(self.implicit_method(guard, "to_bool", &[]));
+                        let result = self.expression(guard, true);
+                        let implicit = self.implicit_method(guard, &result.value, "to_bool", &[]);
+                        value.effects.extend(result.effects);
+                        value.effects.extend(implicit);
                     }
                     let result = if let ExpressionKind::Block(block) = &arm.body.kind {
                         let (graph, result) = self.block(block, used);
@@ -706,8 +1017,12 @@ impl<'a> Analyzer<'a> {
                     let scope = self.scopes.pop().expect("arm scope");
                     let result = forget_scope(result, &scope);
                     value.effects.extend(result.effects);
-                    value.deferred.extend(result.deferred);
+                    joined = Some(match joined {
+                        Some(joined) => joined.join(&result.value),
+                        None => result.value,
+                    });
                 }
+                value.value = joined.unwrap_or_default();
             }
             ExpressionKind::For {
                 variable,
@@ -717,7 +1032,11 @@ impl<'a> Analyzer<'a> {
                 let iterated = self.expression(iterable, true);
                 value.effects = iterated.effects;
                 self.scopes.push(HashMap::new());
-                self.declare(&variable.name, Local::default());
+                let element = match self.type_of(iterable) {
+                    Some(Type::List(_)) => iterated.value.element(),
+                    _ => Abstract::any(),
+                };
+                self.declare(&variable.name, element);
                 let (graph, body_value) = self.block(body, used);
                 let scope = self.scopes.pop().expect("loop scope");
                 let body_value = forget_scope(body_value, &scope);
@@ -725,12 +1044,12 @@ impl<'a> Analyzer<'a> {
                     // A `for` expression is a lazy generator: the loop, and
                     // the generator it goes through, run when it is consumed.
                     self.add_child(Label::LazyBody, graph);
-                    value.deferred.extend(body_value.effects);
-                    value.deferred.extend(iterated.deferred);
+                    value.value.deferred.extend(body_value.effects);
+                    value.value.deferred.extend(iterated.value.deferred);
                 } else {
                     // A `for` statement consumes its generator at once.
                     self.add_child(Label::Body, graph);
-                    value.effects.extend(iterated.deferred);
+                    value.effects.extend(iterated.value.deferred);
                     value.effects.extend(body_value.effects);
                 }
             }
@@ -743,7 +1062,10 @@ impl<'a> Analyzer<'a> {
                 if let Some(returned) = returned {
                     let result = self.expression(returned, true);
                     value.effects = result.effects;
-                    self.returns.extend(result.deferred);
+                    self.returns = Some(match self.returns.take() {
+                        Some(previous) => previous.join(&result.value),
+                        None => result.value,
+                    });
                 }
                 self.mark_exit();
             }
@@ -766,58 +1088,59 @@ impl<'a> Analyzer<'a> {
         let mut value = Value::default();
         // The scope holds names bound by `if value is Failure(message)`.
         self.scopes.push(HashMap::new());
-        value.effects = self.expression(condition, true).effects;
+        let tested = self.expression(condition, true);
+        value.effects = tested.effects;
         value
             .effects
-            .extend(self.implicit_method(condition, "to_bool", &[]));
+            .extend(self.implicit_method(condition, &tested.value, "to_bool", &[]));
         let (graph, then_value) = self.block(then_block, used);
         let scope = self.scopes.pop().expect("condition scope");
         let then_value = forget_scope(then_value, &scope);
         self.add_child(then_label, graph);
         value.effects.extend(then_value.effects);
-        value.deferred.extend(then_value.deferred);
-        match else_branch.map(|branch| &branch.kind) {
+        value.value = then_value.value;
+        let other = match else_branch.map(|branch| &branch.kind) {
             Some(ExpressionKind::Block(block)) => {
                 let (graph, else_value) = self.block(block, used);
                 self.add_child(Label::Else, graph);
-                value.effects.extend(else_value.effects);
-                value.deferred.extend(else_value.deferred);
+                Some(else_value)
             }
             Some(ExpressionKind::If {
                 condition,
                 then_block,
                 else_branch,
-            }) => {
-                let result = self.if_expression(
-                    condition,
-                    then_block,
-                    else_branch.as_deref(),
-                    used,
-                    Label::ElseIfThen,
-                );
-                value.effects.extend(result.effects);
-                value.deferred.extend(result.deferred);
-            }
-            Some(_) => {
-                let branch = else_branch.expect("matched above");
-                let result = self.expression(branch, used);
-                value.effects.extend(result.effects);
-                value.deferred.extend(result.deferred);
-            }
-            None => {}
+            }) => Some(self.if_expression(
+                condition,
+                then_block,
+                else_branch.as_deref(),
+                used,
+                Label::ElseIfThen,
+            )),
+            Some(_) => Some(self.expression(else_branch.expect("matched above"), used)),
+            None => None,
+        };
+        if let Some(other) = other {
+            value.effects.extend(other.effects);
+            value.value = value.value.join(&other.value);
         }
         value
     }
 
-    fn declare_pattern(&mut self, pattern: &Pattern) {
+    fn declare_pattern(&mut self, pattern: &Pattern, matched: &Abstract) {
         match &pattern.kind {
-            PatternKind::Binding(name) => self.declare(name, Local::default()),
-            PatternKind::Failure(inner) => self.declare_pattern(inner),
+            PatternKind::Binding(name) => {
+                self.declare(name, matched.clone());
+            }
+            // The error of a failure: not tracked.
+            PatternKind::Failure(inner) => self.declare_pattern(inner, &Abstract::any()),
             PatternKind::Destructure { fields, .. } => {
                 for field in fields {
+                    let value = matched.field(&field.name.name);
                     match &field.pattern {
-                        Some(pattern) => self.declare_pattern(pattern),
-                        None => self.declare(&field.name.name, Local::default()),
+                        Some(pattern) => self.declare_pattern(pattern, &value),
+                        None => {
+                            self.declare(&field.name.name, value);
+                        }
                     }
                 }
             }
@@ -825,35 +1148,30 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// What a value named `name` does when called or consumed.
-    fn name_deferred(&self, name: &str, expression: &Expression) -> Targets {
-        if let Some(local) = self.lookup(name) {
-            if let Some(index) = local.parameter {
-                return if self.may_be_called(expression) {
-                    Targets::from([Target::Argument(index)])
-                } else {
-                    Targets::new()
-                };
-            }
-            return match &local.deferred {
-                Some(deferred) => deferred.clone(),
-                None => self.unknown_deferred(expression),
-            };
+    /// Completes what is known of a value with what its type says: a value
+    /// tied to a parameter that can be called does what the argument does.
+    fn with_type(&self, mut value: Abstract, expression: &Expression) -> Abstract {
+        if let Some(origin) = &value.origin
+            && value.class.is_none()
+            && value.deferred.is_empty()
+            && self.may_be_called(expression)
+        {
+            value.deferred.insert(Target::Argument(origin.clone()));
         }
-        if let Some(&index) = self.function_names.get(name) {
-            return generalize(&self.summary(&Key::Function(index)).effects);
-        }
-        Targets::new()
+        value
     }
 
-    /// For a value whose origin is not tracked: any target if it could be a
-    /// function or a generator.
-    fn unknown_deferred(&self, expression: &Expression) -> Targets {
-        if self.type_of(expression).is_none_or(carries_effects) {
-            Targets::from([Target::Any])
-        } else {
-            Targets::new()
+    fn name_value(&self, name: &str, expression: &Expression) -> Abstract {
+        if let Some(local) = self.lookup(name) {
+            return self.with_type(local.value.clone(), expression);
         }
+        if let Some(&index) = self.function_names.get(name) {
+            // A named function used as a value: called later with arguments
+            // not known here.
+            let instance = self.generic_instance(Key::Function(index));
+            return Abstract::deferred(generalize(&self.summary(instance).effects));
+        }
+        Abstract::default()
     }
 
     /// Whether calling or consuming this value can run code: functions,
@@ -865,45 +1183,45 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// What calling or consuming a value does.
-    fn callable(&self, value: &Value, expression: &Expression) -> Targets {
-        let mut targets = value.deferred.clone();
-        if let Some(ty @ Type::Class(_)) = self.type_of(expression) {
-            targets.extend(generalize(
-                &self.method_union("call", ty, None, None).effects,
-            ));
-        }
-        targets
-    }
-
     fn field(&mut self, object: &Expression, field: &Identifier, expression: &Expression) -> Value {
-        let mut value = Value::default();
         if let Some(class) = self.class_named(object) {
             // `User.guest`: a static method used as a value.
-            let key = Key::Method(class, field.name.clone());
-            value.deferred = generalize(&self.summary(&key).effects);
-            return value;
+            let instance = self.generic_instance(Key::Method(class, field.name.clone()));
+            return Value::of(Abstract::deferred(generalize(
+                &self.summary(instance).effects,
+            )));
         }
         let object_value = self.expression(object, true);
-        value.effects = object_value.effects;
         let object_type = self.type_of(object);
         let is_method = object_type
             .and_then(|ty| self.checked.types.members(ty))
             .is_some_and(|members| {
                 members.field(&field.name).is_none() && members.method(&field.name).is_some()
             });
-        if is_method && let Some(object_type) = object_type {
-            // A bound method: `max.greeting` runs `greeting` when called.
-            let exact = self.exact_class(object);
-            value.deferred = generalize(
-                &self
-                    .method_union(&field.name, object_type, exact, None)
-                    .effects,
+        let value = if is_method {
+            // A bound method: `max.greeting` runs `greeting` when called,
+            // with arguments not known here.
+            let call_site = CallSite {
+                slots: vec![Some(Slot {
+                    value: object_value.value.clone(),
+                    expression: Some(object),
+                })],
+            };
+            let (effects, _) = self.method_effects(
+                &object_value.value,
+                object_type,
+                &field.name,
+                call_site,
+                None,
             );
+            Abstract::deferred(effects)
         } else {
-            value.deferred = self.unknown_deferred(expression);
+            self.with_type(object_value.value.field(&field.name), expression)
+        };
+        Value {
+            effects: object_value.effects,
+            value,
         }
-        value
     }
 
     fn class_named(&self, expression: &Expression) -> Option<ClassId> {
@@ -918,24 +1236,39 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// The class of `self` in a method: the only receiver whose class is
-    /// known exactly.
-    fn exact_class(&self, object: &Expression) -> Option<ClassId> {
-        match object.kind {
-            ExpressionKind::SelfValue => self.self_class,
-            _ => None,
+    /// A value the analysis does not follow: if it could run code, it may do
+    /// anything.
+    fn unknown(&self, expression: &Expression) -> Abstract {
+        if self
+            .type_of(expression)
+            .is_none_or(|ty| carries_effects(ty) || is_object(ty))
+        {
+            Abstract::any()
+        } else {
+            Abstract::default()
         }
     }
 
     fn call(&mut self, callee: &Expression, arguments: &[Argument], call: &Expression) -> Value {
         let mut value = Value::default();
-        let argument_values: Vec<Value> = arguments
+        let argument_values: Vec<Abstract> = arguments
             .iter()
-            .map(|argument| self.expression(&argument.value, true))
+            .map(|argument| {
+                let result = self.expression(&argument.value, true);
+                value.effects.extend(result.effects);
+                result.value
+            })
             .collect();
-        for argument in &argument_values {
-            value.effects.extend(argument.effects.iter().cloned());
-        }
+        let site = |parameters: &[String], skip: usize| -> CallSite {
+            let mut slots: Vec<Option<Slot>> = (0..skip).map(|_| None).collect();
+            for slot in line_up(&parameters[skip..], arguments) {
+                slots.push(slot.map(|index| Slot {
+                    value: argument_values[index].clone(),
+                    expression: Some(&arguments[index].value),
+                }));
+            }
+            CallSite { slots }
+        };
 
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
@@ -943,8 +1276,11 @@ impl<'a> Analyzer<'a> {
             match name.as_str() {
                 "print" => {
                     value.effects.insert(Target::Console);
-                    if let Some(argument) = arguments.first() {
-                        let implicit = self.implicit_method(&argument.value, "to_string", &[]);
+                    if let (Some(argument), Some(printed)) =
+                        (arguments.first(), argument_values.first())
+                    {
+                        let implicit =
+                            self.implicit_method(&argument.value, printed, "to_string", &[]);
                         value.effects.extend(implicit);
                     }
                     return value;
@@ -955,8 +1291,7 @@ impl<'a> Analyzer<'a> {
                 }
                 "read_file" | "write_file" => {
                     let parameters = ["path".to_string(), "contents".to_string()];
-                    let slots = line_up(&parameters, arguments);
-                    let path = match slots[0] {
+                    let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
@@ -970,22 +1305,32 @@ impl<'a> Analyzer<'a> {
                 _ => {}
             }
             if let Some(&index) = self.function_names.get(name.as_str()) {
-                let key = Key::Function(index);
                 let parameters = parameter_names(self.functions[index]);
-                let summary = self.summary(&key);
-                let call_site = CallSite {
-                    parameters: &parameters,
-                    arguments,
-                    values: &argument_values,
-                };
-                value
-                    .effects
-                    .extend(self.substitute(&summary.effects, &call_site));
-                value.deferred = self.substitute(&summary.returns, &call_site);
+                let call_site = site(&parameters, 0);
+                let (effects, returned) = self.run(Key::Function(index), &call_site, Some(call));
+                value.effects.extend(effects);
+                value.value = returned;
                 return value;
             }
-            if self.class_names.contains_key(name.as_str()) {
-                // Constructors are pure.
+            if let Some(&class) = self.class_names.get(name.as_str()) {
+                // Constructors are pure; the object remembers its fields.
+                let fields: Vec<String> = self.classes[class]
+                    .fields
+                    .iter()
+                    .map(|field| field.name.name.clone())
+                    .collect();
+                let mut object = Abstract {
+                    class: Some(class),
+                    ..Abstract::default()
+                };
+                for (field, slot) in fields.iter().zip(line_up(&fields, arguments)) {
+                    if let Some(index) = slot {
+                        object
+                            .fields
+                            .insert(field.clone(), argument_values[index].clone());
+                    }
+                }
+                value.value = object.truncate(DEPTH);
                 return value;
             }
         }
@@ -993,82 +1338,94 @@ impl<'a> Analyzer<'a> {
         if let ExpressionKind::Field { object, field } = &callee.kind {
             if let Some(class) = self.class_named(object) {
                 let key = Key::Method(class, field.name.clone());
-                let parameters = self.method_parameters(class, &field.name);
-                let summary = self.summary(&key);
-                let call_site = CallSite {
-                    parameters: &parameters,
-                    arguments,
-                    values: &argument_values,
-                };
-                value
-                    .effects
-                    .extend(self.substitute(&summary.effects, &call_site));
-                value.deferred = self.substitute(&summary.returns, &call_site);
+                let parameters = parameter_names(self.function(&key));
+                let call_site = site(&parameters, 0);
+                let (effects, returned) = self.run(key, &call_site, Some(call));
+                value.effects.extend(effects);
+                value.value = returned;
                 return value;
             }
             let object_value = self.expression(object, true);
             value.effects.extend(object_value.effects.iter().cloned());
-            let Some(object_type) = self.type_of(object) else {
-                value.effects.insert(Target::Any);
-                value.deferred = self.unknown_deferred(call);
-                return value;
-            };
+            let receiver = object_value.value;
+            let object_type = self.type_of(object);
             let method = field.name.as_str();
             match (object_type, method) {
-                (Type::List(_) | Type::Generator(_), "map" | "filter" | "fold") => {
-                    let function = match (arguments.last(), argument_values.last()) {
-                        (Some(argument), Some(function_value)) => {
-                            self.callable(function_value, &argument.value)
-                        }
-                        _ => Targets::new(),
+                (Some(Type::List(_) | Type::Generator(_)), "map" | "filter" | "fold") => {
+                    let function = match argument_values.last() {
+                        Some(function) => self.callable(function, CallSite { slots: Vec::new() }),
+                        None => Targets::new(),
                     };
-                    let lazy = matches!(object_type, Type::Generator(_));
+                    let lazy = matches!(object_type, Some(Type::Generator(_)));
                     if lazy && method != "fold" {
-                        value.deferred.extend(object_value.deferred);
-                        value.deferred.extend(function);
+                        value.value.deferred.extend(receiver.deferred);
+                        value.value.deferred.extend(function);
                     } else {
                         if lazy {
-                            value.effects.extend(object_value.deferred);
+                            value.effects.extend(receiver.deferred);
                         }
                         value.effects.extend(function);
-                        value.deferred = self.unknown_deferred(call);
+                        value.value = self.unknown(call);
                     }
                 }
-                (Type::Generator(_), "to_list") => {
-                    value.effects.extend(object_value.deferred);
+                (Some(Type::Generator(_)), "to_list") => {
+                    value.effects.extend(receiver.deferred);
+                }
+                (Some(Type::List(_)), "get") => {
+                    value.value = self.with_type(receiver.element(), call);
                 }
                 (
-                    Type::Int
-                    | Type::Float
-                    | Type::Bool
-                    | Type::String
-                    | Type::List(_)
-                    | Type::Generator(_),
+                    Some(
+                        Type::Int
+                        | Type::Float
+                        | Type::Bool
+                        | Type::String
+                        | Type::List(_)
+                        | Type::Generator(_),
+                    ),
                     _,
-                )
-                | (Type::Class(_), "with") => {}
-                (_, "call") => {
-                    // Calling a function value through its `call` method.
-                    value.effects.extend(self.callable(&object_value, object));
-                    value.deferred = self.unknown_deferred(call);
+                ) => {}
+                (Some(Type::Class(_)), "with") => {
+                    let mut copy = receiver.clone();
+                    copy.origin = None;
+                    for (argument, argument_value) in arguments.iter().zip(&argument_values) {
+                        if let Some(name) = &argument.name {
+                            copy.fields
+                                .insert(name.name.clone(), argument_value.clone());
+                        }
+                    }
+                    if receiver.class.is_none() {
+                        // Fields not changed stay tied to the original.
+                        copy.fields.clear();
+                    }
+                    value.value = copy.truncate(DEPTH);
                 }
                 _ => {
-                    let members = self.checked.types.members(object_type).unwrap_or_default();
-                    if members.field(method).is_some() {
-                        // A field holding a function: its origin is unknown.
-                        value.effects.insert(Target::Any);
-                        value.deferred = self.unknown_deferred(call);
+                    let is_field = object_type
+                        .and_then(|ty| self.checked.types.members(ty))
+                        .is_some_and(|members| members.field(method).is_some());
+                    if is_field {
+                        // A field holding a function, called.
+                        let held = self.with_type(receiver.field(method), callee);
+                        let call_site = site(&["self".to_string()], 0);
+                        value.effects.extend(self.callable(&held, call_site));
+                        value.value = self.unknown(call);
                     } else {
-                        let exact = self.exact_class(object);
-                        let call_site = CallSite {
-                            parameters: &[],
-                            arguments,
-                            values: &argument_values,
-                        };
-                        let result =
-                            self.method_union(method, object_type, exact, Some(&call_site));
-                        value.effects.extend(result.effects);
-                        value.deferred = result.returns;
+                        let parameters = self.method_parameters(&receiver, object_type, method);
+                        let mut call_site = site(&parameters, 1);
+                        call_site.slots[0] = Some(Slot {
+                            value: receiver.clone(),
+                            expression: Some(object),
+                        });
+                        let (effects, returned) = self.method_effects(
+                            &receiver,
+                            object_type,
+                            method,
+                            call_site,
+                            Some(call),
+                        );
+                        value.effects.extend(effects);
+                        value.value = returned;
                     }
                 }
             }
@@ -1079,128 +1436,194 @@ impl<'a> Analyzer<'a> {
         // a `call` method.
         let callee_value = self.expression(callee, true);
         value.effects.extend(callee_value.effects.iter().cloned());
-        value.effects.extend(self.callable(&callee_value, callee));
-        value.deferred = self.unknown_deferred(call);
+        let parameters = self.method_parameters(&callee_value.value, self.type_of(callee), "call");
+        let mut call_site = site(&parameters, 1.min(parameters.len()));
+        if !call_site.slots.is_empty() {
+            call_site.slots[0] = Some(Slot {
+                value: callee_value.value.clone(),
+                expression: Some(callee),
+            });
+        }
+        value
+            .effects
+            .extend(self.callable(&callee_value.value, call_site));
+        value.value = self.unknown(call);
         value
     }
 
-    /// The methods named `method` of every class that can be the receiver,
-    /// combined. Each copy of the code works with one concrete class, so a
-    /// receiver typed by a shape can be any class that fits it.
-    fn method_union(
+    /// Parameter names of the method a call reaches, `self` first, when its
+    /// class is known; otherwise `self` and the arguments in order.
+    fn method_parameters(
         &self,
+        receiver: &Abstract,
+        receiver_type: Option<&Type>,
         method: &str,
-        receiver: &Type,
-        exact: Option<ClassId>,
-        call_site: Option<&CallSite>,
-    ) -> Summary {
-        let candidates: Vec<ClassId> = match exact {
-            Some(class) => vec![class],
-            None => (0..self.classes.len())
-                .filter(|&class| {
-                    self.classes[class]
-                        .methods
-                        .iter()
-                        .any(|candidate| candidate.name.name == method)
-                        && self.checked.types.fits(&Type::Class(class), receiver)
-                })
-                .collect(),
-        };
-        let mut union = Summary::default();
-        for class in candidates {
-            let key = Key::Method(class, method.to_string());
-            let summary = self.summary(&key);
-            match call_site {
-                Some(call_site) => {
-                    let parameters = self.method_parameters(class, method);
-                    let call_site = CallSite {
-                        parameters: &parameters,
-                        ..*call_site
-                    };
-                    union
-                        .effects
-                        .extend(self.substitute(&summary.effects, &call_site));
-                    union
-                        .returns
-                        .extend(self.substitute(&summary.returns, &call_site));
-                }
-                None => {
-                    union.effects.extend(generalize(&summary.effects));
-                    union.returns.extend(generalize(&summary.returns));
-                }
-            }
+    ) -> Vec<String> {
+        if let Some(class) = receiver.class
+            && let Some(function) = self.method(class, method)
+        {
+            return parameter_names(function);
         }
-        union
+        // Classes that fit share the method's signature, and so its
+        // parameter names; take them from the first one.
+        let fitting = self.fitting_classes(method, receiver_type);
+        if let Some(&class) = fitting.first()
+            && let Some(function) = self.method(class, method)
+        {
+            return parameter_names(function);
+        }
+        vec!["self".to_string()]
     }
 
-    fn method_parameters(&self, class: ClassId, method: &str) -> Vec<String> {
-        self.classes[class]
-            .methods
-            .iter()
-            .find(|candidate| candidate.name.name == method)
-            .map(parameter_names)
-            .unwrap_or_default()
+    /// Runs a copy of a function: its effects and returned value, in the
+    /// caller's terms.
+    fn run(
+        &self,
+        key: Key,
+        call_site: &CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let mut parameters = call_site.skeletons();
+        parameters.resize(
+            parameter_names(self.function(&key)).len(),
+            Skeleton::default(),
+        );
+        let instance = Instance { key, parameters };
+        let summary = self.summary(instance);
+        let effects = self.substitute(&summary.effects, call_site);
+        let returned = match result {
+            Some(result) if self.forget_returns => self.unknown(result),
+            _ => self.substitute_value(&summary.returns, call_site),
+        };
+        (effects, returned)
+    }
+
+    /// The effects of calling `method` on a receiver: exact when its class
+    /// is known, left to the caller when it comes from a parameter, and
+    /// otherwise every class's method of that name that fits its type.
+    fn method_effects(
+        &self,
+        receiver: &Abstract,
+        receiver_type: Option<&Type>,
+        method: &str,
+        call_site: CallSite,
+        result: Option<&Expression>,
+    ) -> (Targets, Abstract) {
+        let unknown_result = || result.map_or_else(Abstract::any, |result| self.unknown(result));
+        if let Some(class) = receiver.class {
+            if self.method(class, method).is_none() {
+                // A built-in class such as `FileError`.
+                return (Targets::new(), unknown_result());
+            }
+            return self.run(Key::Method(class, method.to_string()), &call_site, result);
+        }
+        if let Some(origin) = &receiver.origin {
+            return (
+                Targets::from([Target::Argument(origin.with_method(method))]),
+                unknown_result(),
+            );
+        }
+        let mut effects = Targets::new();
+        let mut returned: Option<Abstract> = None;
+        for class in self.fitting_classes(method, receiver_type) {
+            let mut call_site = CallSite {
+                slots: call_site
+                    .slots
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|slot| Slot {
+                            value: slot.value.clone(),
+                            expression: slot.expression,
+                        })
+                    })
+                    .collect(),
+            };
+            if let Some(Some(receiver_slot)) = call_site.slots.first_mut() {
+                receiver_slot.value.class = Some(class);
+            }
+            let (class_effects, class_returned) =
+                self.run(Key::Method(class, method.to_string()), &call_site, result);
+            effects.extend(class_effects);
+            returned = Some(match returned {
+                Some(previous) => previous.join(&class_returned),
+                None => class_returned,
+            });
+        }
+        (effects, returned.unwrap_or_else(unknown_result))
+    }
+
+    /// Program classes with an instance method `method` that fit the type.
+    fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
+        (0..self.classes.len())
+            .filter(|&class| {
+                self.method(class, method).is_some_and(has_self)
+                    && receiver_type
+                        .is_none_or(|ty| self.checked.types.fits(&Type::Class(class), ty))
+            })
+            .collect()
+    }
+
+    /// What calling or consuming a value does. `call_site` holds the value
+    /// itself in its first slot when the call's arguments are known.
+    fn callable(&self, value: &Abstract, mut call_site: CallSite) -> Targets {
+        if call_site.slots.is_empty() {
+            call_site.slots.push(Some(Slot {
+                value: value.clone(),
+                expression: None,
+            }));
+        }
+        let mut targets = value.deferred.clone();
+        if value.class.is_some() {
+            let (effects, _) = self.method_effects(value, None, "call", call_site, None);
+            targets.extend(effects);
+        } else if value.deferred.is_empty() && value.origin.is_some() {
+            let origin = value.origin.clone().expect("checked");
+            targets.insert(Target::Argument(origin));
+        }
+        targets
     }
 
     /// Methods the language calls without them being written: `to_string`
     /// in `print` and interpolation, `equals` for `==`, `to_bool` in
     /// conditions. Only objects have user-written ones.
     fn implicit_method(
-        &mut self,
+        &self,
         receiver: &Expression,
+        receiver_value: &Abstract,
         method: &str,
-        arguments: &[Argument],
+        arguments: &[(Abstract, &Expression)],
     ) -> Targets {
-        let Some(ty) = self.type_of(receiver) else {
-            return Targets::new();
-        };
-        if !is_object(ty) {
+        let ty = self.type_of(receiver);
+        if ty.is_some_and(|ty| !is_object(ty)) {
             return Targets::new();
         }
-        let values: Vec<Value> = arguments
-            .iter()
-            .map(|argument| Value {
-                effects: Targets::new(),
-                deferred: self.deferred_only(&argument.value),
-            })
-            .collect();
-        let call_site = CallSite {
-            parameters: &[],
-            arguments,
-            values: &values,
-        };
-        let exact = self.exact_class(receiver);
-        self.method_union(method, ty, exact, Some(&call_site))
-            .effects
-    }
-
-    /// What a simple argument does when called, without evaluating it again.
-    fn deferred_only(&self, expression: &Expression) -> Targets {
-        match &expression.kind {
-            ExpressionKind::Name(name) => self.name_deferred(name, expression),
-            _ => self.unknown_deferred(expression),
+        let mut slots = vec![Some(Slot {
+            value: receiver_value.clone(),
+            expression: Some(receiver),
+        })];
+        for (value, expression) in arguments {
+            slots.push(Some(Slot {
+                value: value.clone(),
+                expression: Some(*expression),
+            }));
         }
+        self.method_effects(receiver_value, ty, method, CallSite { slots }, None)
+            .0
     }
 
     /// Replaces the callee's parameters in its targets by the arguments.
     fn substitute(&self, targets: &Targets, call_site: &CallSite) -> Targets {
-        let slots = line_up(call_site.parameters, call_site.arguments);
         let mut result = Targets::new();
         for target in targets {
             match target {
-                Target::Argument(index) => match slots.get(*index).copied().flatten() {
-                    Some(argument) => result.extend(self.callable(
-                        &call_site.values[argument],
-                        &call_site.arguments[argument].value,
-                    )),
-                    None => {
-                        result.insert(Target::Any);
-                    }
-                },
+                Target::Argument(access) => result.extend(self.resolve(access, call_site)),
                 Target::File(FilePath::Parameter(index)) => {
-                    let path = match slots.get(*index).copied().flatten() {
-                        Some(argument) => self.path_of(&call_site.arguments[argument].value),
-                        None => FilePath::Computed,
+                    let path = match call_site.slots.get(*index) {
+                        Some(Some(Slot {
+                            expression: Some(expression),
+                            ..
+                        })) => self.path_of(expression),
+                        _ => FilePath::Computed,
                     };
                     result.insert(Target::File(path));
                 }
@@ -1210,6 +1633,75 @@ impl<'a> Analyzer<'a> {
             }
         }
         result
+    }
+
+    /// What `parameter.path` (or a method called on it) does, given the
+    /// arguments of a call.
+    fn resolve(&self, access: &Access, call_site: &CallSite) -> Targets {
+        let Some(Some(slot)) = call_site.slots.get(access.parameter) else {
+            return Targets::from([Target::Any]);
+        };
+        let mut value = slot.value.clone();
+        for step in &access.path {
+            value = if step == ELEMENT {
+                value.element()
+            } else {
+                value.field(step)
+            };
+        }
+        match &access.method {
+            None => {
+                let call_site = CallSite {
+                    slots: vec![Some(Slot {
+                        value: value.clone(),
+                        expression: None,
+                    })],
+                };
+                self.callable(&value, call_site)
+            }
+            Some(method) => {
+                let call_site = CallSite {
+                    slots: vec![Some(Slot {
+                        value: value.clone(),
+                        expression: None,
+                    })],
+                };
+                self.method_effects(&value, None, method, call_site, None).0
+            }
+        }
+    }
+
+    /// A value returned by a callee, in the caller's terms.
+    fn substitute_value(&self, value: &Abstract, call_site: &CallSite) -> Abstract {
+        if let Some(origin) = &value.origin
+            && origin.method.is_none()
+            && let Some(Some(slot)) = call_site.slots.get(origin.parameter)
+        {
+            // The callee returns (part of) an argument.
+            let mut found = slot.value.clone();
+            for step in &origin.path {
+                found = if step == ELEMENT {
+                    found.element()
+                } else {
+                    found.field(step)
+                };
+            }
+            return found;
+        }
+        Abstract {
+            class: value.class,
+            deferred: self.substitute(&value.deferred, call_site),
+            fields: value
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), self.substitute_value(field, call_site)))
+                .collect(),
+            element: value
+                .element
+                .as_ref()
+                .map(|element| Box::new(self.substitute_value(element, call_site))),
+            origin: None,
+        }
     }
 
     /// How a path argument is known at compile time.
@@ -1243,20 +1735,20 @@ impl<'a> Analyzer<'a> {
     }
 }
 
-struct CallSite<'s> {
-    /// The callee's parameter names, without `self`.
-    parameters: &'s [String],
-    arguments: &'s [Argument],
-    values: &'s [Value],
-}
-
-impl Clone for CallSite<'_> {
-    fn clone(&self) -> Self {
-        *self
+/// What a parameter holds in a copy that knows its classes.
+fn from_skeleton(skeleton: &Skeleton, origin: Access) -> Abstract {
+    Abstract {
+        class: skeleton.class,
+        deferred: Targets::new(),
+        fields: skeleton
+            .fields
+            .iter()
+            .map(|(name, field)| (name.clone(), from_skeleton(field, origin.child(name))))
+            .collect(),
+        element: None,
+        origin: Some(origin),
     }
 }
-
-impl Copy for CallSite<'_> {}
 
 /// For each parameter, the index of its argument: positional ones first,
 /// then named ones.
@@ -1278,13 +1770,21 @@ fn line_up(parameters: &[String], arguments: &[Argument]) -> Vec<Option<usize>> 
     slots
 }
 
+fn has_self(function: &Function) -> bool {
+    function
+        .parameters
+        .iter()
+        .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+}
+
+/// Parameter names, with `self` first for methods that take it.
 fn parameter_names(function: &Function) -> Vec<String> {
     function
         .parameters
         .iter()
-        .filter_map(|parameter| match parameter {
-            Parameter::Named { name, .. } => Some(name.name.clone()),
-            Parameter::SelfParameter(_) => None,
+        .map(|parameter| match parameter {
+            Parameter::Named { name, .. } => name.name.clone(),
+            Parameter::SelfParameter(_) => "self".to_string(),
         })
         .collect()
 }
@@ -1347,22 +1847,22 @@ fn forget_locals(targets: &Targets) -> Targets {
         .collect()
 }
 
-/// Targets seen from outside a block: the bindings made inside it are gone.
+/// A value seen from outside a block: the bindings made inside it are gone.
 fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
-    let forget = |targets: Targets| -> Targets {
+    let forget = |targets: &Targets| -> Targets {
         targets
-            .into_iter()
+            .iter()
             .map(|target| match target {
-                Target::File(FilePath::Local(name)) if scope.contains_key(&name) => {
+                Target::File(FilePath::Local(name)) if scope.contains_key(name) => {
                     Target::File(FilePath::Computed)
                 }
-                other => other,
+                other => other.clone(),
             })
             .collect()
     };
     Value {
-        effects: forget(value.effects),
-        deferred: forget(value.deferred),
+        effects: forget(&value.effects),
+        value: value.value.map_targets(&forget),
     }
 }
 
@@ -1624,7 +2124,21 @@ impl Printer<'_> {
                 FilePath::Local(name) => format!("file <{name}>"),
                 FilePath::Computed => "file <computed>".to_string(),
             },
-            Target::Argument(index) => format!("effects of <{}>", self.parameter(*index)),
+            Target::Argument(access) => {
+                let mut name = self.parameter(access.parameter).to_string();
+                for step in &access.path {
+                    if step == ELEMENT {
+                        name.push_str(ELEMENT);
+                    } else {
+                        name.push('.');
+                        name.push_str(step);
+                    }
+                }
+                match &access.method {
+                    Some(method) => format!("effects of <{name}>.{method}"),
+                    None => format!("effects of <{name}>"),
+                }
+            }
             Target::Any => "any target".to_string(),
         }
     }
@@ -1703,7 +2217,12 @@ mod tests {
             Overlap::Maybe
         );
         assert_eq!(overlap(&Target::Any, &Target::Console), Overlap::Maybe);
-        assert_eq!(overlap(&Target::Argument(0), &file("a")), Overlap::Maybe);
+        let argument = Target::Argument(Access {
+            parameter: 0,
+            path: Vec::new(),
+            method: None,
+        });
+        assert_eq!(overlap(&argument, &file("a")), Overlap::Maybe);
         let computed = Target::File(FilePath::Computed);
         assert_eq!(overlap(&computed, &computed), Overlap::Maybe);
     }
