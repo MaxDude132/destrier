@@ -1,0 +1,28 @@
+// Effects run in source order; file failures are FileError values.
+fun save(path: String, text: String) -> Unit ! FileError {
+    write_file(path, text)?
+    print("saved {path}")
+}
+
+fun load(path: String) -> String ! FileError {
+    read_file(path)
+}
+
+path = "/tmp/maxlang-files-and-effects.txt"
+print("first")
+save(path, "hello\nfile")?
+contents = load(path)?
+print("read: {contents}")
+match load("/tmp/maxlang-no-such-dir/missing.txt") {
+    Failure(error) => print("failed: {error.path} ({error.message})")
+    text => print(text)
+}
+missing = read_file("/tmp/maxlang-no-such-dir/missing.txt")
+print(missing ? "found" : "missing")
+print(match write_file("/tmp/maxlang-no-such-dir/out.txt", "x") {
+    Failure(error) => error.to_string()
+    _ => "written"
+})
+line = read_line()
+print(line ?? "end of input")
+print("last")

@@ -1,0 +1,1777 @@
+//! Statements and expressions.
+
+use super::types::CType;
+use super::{CodegenError, Generator, Result, Returns, Value};
+use crate::source::Span;
+use crate::syntax::*;
+use inkwell::basic_block::BasicBlock;
+use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
+use inkwell::{FloatPredicate, IntPredicate};
+use std::rc::Rc;
+
+/// The end of one branch of an `if`, `match`, `??` or presence test: the
+/// block it ends in (not yet terminated) and its value.
+pub(super) struct Branch<'ctx> {
+    pub block: BasicBlock<'ctx>,
+    pub value: Value<'ctx>,
+}
+
+/// A name narrowed for the rest of its block, after a branch that always
+/// exits: `if user is none { return 0 }`.
+pub(super) struct ExitNarrowing {
+    pub span: Span,
+    pub name: String,
+    pub none: bool,
+    pub failure: bool,
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    // ----- Blocks and statements ---------------------------------------------
+
+    pub(super) fn lower_block(&mut self, block: &Block, used: bool) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let value = self.lower_block_contents(block, used)?;
+        self.pop_scope()?;
+        Ok(value)
+    }
+
+    /// The statements of a block in the current scope. The value is that of
+    /// the last statement when it is an expression, Unit otherwise.
+    pub(super) fn lower_block_contents(
+        &mut self,
+        block: &Block,
+        used: bool,
+    ) -> Result<Value<'ctx>> {
+        let tail = std::mem::replace(&mut self.state().tail, false);
+        let count = block.statements.len();
+        let mut result = Value {
+            value: self.unit_value(),
+            ty: CType::Unit,
+        };
+        for (index, statement) in block.statements.iter().enumerate() {
+            let last = index + 1 == count;
+            if last {
+                self.state().tail = tail && matches!(statement, Statement::Expression(_));
+            }
+            let value = self.lower_statement(statement, last && used)?;
+            self.state().tail = false;
+            if last && matches!(statement, Statement::Expression(_)) {
+                result = value;
+            } else {
+                self.discard(value)?;
+            }
+            self.apply_exit_narrowing(statement)?;
+        }
+        if count == 0 || !matches!(block.statements.last(), Some(Statement::Expression(_))) {
+            // A block ending in a binding has no value, unless it never ends.
+            if result.ty != CType::Never {
+                result = Value {
+                    value: self.unit_value(),
+                    ty: CType::Unit,
+                };
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn apply_exit_narrowing(&mut self, statement: &Statement) -> Result<()> {
+        let Some(narrowing) = self.exit_narrowing.take() else {
+            return Ok(());
+        };
+        let Statement::Expression(expression) = statement else {
+            return Ok(());
+        };
+        if expression.span != narrowing.span {
+            return Ok(());
+        }
+        let Some(local) = self.lookup(&narrowing.name).cloned() else {
+            return Ok(());
+        };
+        let narrowed = self.strip(local.value, &local.ty, narrowing.none, narrowing.failure)?;
+        self.bind(&narrowing.name, narrowed.value, narrowed.ty, false);
+        Ok(())
+    }
+
+    pub(super) fn lower_statement(
+        &mut self,
+        statement: &Statement,
+        used: bool,
+    ) -> Result<Value<'ctx>> {
+        match statement {
+            Statement::Binding {
+                name,
+                type_expression,
+                value,
+                ..
+            } => {
+                let hint = match type_expression {
+                    Some(annotation) => self
+                        .checked
+                        .annotations
+                        .get(&annotation.span)
+                        .cloned()
+                        .and_then(|ty| self.concretize(&ty)),
+                    None => None,
+                };
+                let mut lowered = self.lower_with_hint(value, hint.as_ref())?;
+                if let Some(annotation) = type_expression
+                    && let Some(declared) = self.checked.annotations.get(&annotation.span).cloned()
+                {
+                    let target = self.adapt(&declared, &lowered.ty, value.span)?;
+                    let converted = self.convert(lowered, &target, value.span)?;
+                    lowered = Value {
+                        value: converted,
+                        ty: target,
+                    };
+                }
+                let never = lowered.ty == CType::Never;
+                self.bind(&name.name, lowered.value, lowered.ty, true);
+                Ok(Value {
+                    value: self.unit_value(),
+                    ty: if never { CType::Never } else { CType::Unit },
+                })
+            }
+            Statement::Expression(expression) => self.lower_expression(expression, used),
+        }
+    }
+
+    // ----- Expressions -------------------------------------------------------
+
+    /// Lowers an expression whose value is wanted.
+    pub(super) fn lower(&mut self, expression: &Expression) -> Result<Value<'ctx>> {
+        self.lower_expression(expression, true)
+    }
+
+    /// Lowers an expression where a type is expected. The hint picks the
+    /// type of `none`, `[]` and functions passed by name.
+    pub(super) fn lower_with_hint(
+        &mut self,
+        expression: &Expression,
+        hint: Option<&CType>,
+    ) -> Result<Value<'ctx>> {
+        match (&expression.kind, hint) {
+            (ExpressionKind::List(items), Some(CType::List(element))) if items.is_empty() => {
+                let list = self.new_list(element, 0)?;
+                Ok(Value {
+                    value: list.into(),
+                    ty: CType::List(element.clone()),
+                })
+            }
+            (_, Some(CType::Function(function))) => {
+                self.lower_function_value(expression, Some(&function.parameters))
+            }
+            _ => self.lower(expression),
+        }
+    }
+
+    /// Lowers an expression for a short use, without taking a reference when
+    /// it is a binding. Returns whether the caller owns the value (and must
+    /// release it).
+    pub(super) fn lower_operand(&mut self, expression: &Expression) -> Result<(Value<'ctx>, bool)> {
+        let name = match &expression.kind {
+            ExpressionKind::Name(name) => Some(name.as_str()),
+            ExpressionKind::SelfValue => Some("self"),
+            _ => None,
+        };
+        if let Some(name) = name
+            && let Some(local) = self.lookup(name)
+        {
+            return Ok((
+                Value {
+                    value: local.value,
+                    ty: local.ty.clone(),
+                },
+                false,
+            ));
+        }
+        Ok((self.lower(expression)?, true))
+    }
+
+    /// Makes an operand owned, taking a reference if it was borrowed.
+    pub(super) fn own(&mut self, value: Value<'ctx>, owned: bool) -> Result<Value<'ctx>> {
+        if !owned {
+            self.retain(value.value, &value.ty)?;
+        }
+        Ok(value)
+    }
+
+    /// Releases an operand if the caller owned it.
+    pub(super) fn done_with(&mut self, value: &Value<'ctx>, owned: bool) -> Result<()> {
+        if owned {
+            self.release(value.value, &value.ty)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_expression(
+        &mut self,
+        expression: &Expression,
+        used: bool,
+    ) -> Result<Value<'ctx>> {
+        let tail = std::mem::replace(&mut self.state().tail, false);
+        let span = expression.span;
+        match &expression.kind {
+            ExpressionKind::Integer(value) => Ok(Value {
+                value: self
+                    .context
+                    .i64_type()
+                    .const_int(*value as u64, true)
+                    .into(),
+                ty: CType::Int,
+            }),
+            ExpressionKind::Float(value) => Ok(Value {
+                value: self.context.f64_type().const_float(*value).into(),
+                ty: CType::Float,
+            }),
+            ExpressionKind::Bool(value) => Ok(Value {
+                value: self.bool_constant(*value),
+                ty: CType::Bool,
+            }),
+            ExpressionKind::None => Ok(Value {
+                value: self.unit_value(),
+                ty: CType::None,
+            }),
+            ExpressionKind::Unit => Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            }),
+            ExpressionKind::String(parts) => self.lower_string(parts),
+            ExpressionKind::Name(name) => self.lower_name(name, span),
+            ExpressionKind::SelfValue => self.lower_name("self", span),
+            ExpressionKind::List(items) => self.lower_list(items, span),
+            ExpressionKind::Unary { operator, operand } => {
+                let value = self.lower(operand)?;
+                let result: BasicValueEnum = match (operator, &value.ty) {
+                    (UnaryOperator::Negate, CType::Int) => {
+                        let zero = self.context.i64_type().const_zero();
+                        self.checked_arithmetic(
+                            "llvm.ssub.with.overflow.i64",
+                            zero,
+                            value.value.into_int_value(),
+                        )?
+                        .into()
+                    }
+                    (UnaryOperator::Negate, CType::Float) => self
+                        .builder
+                        .build_float_neg(value.value.into_float_value(), "")?
+                        .into(),
+                    (UnaryOperator::Not, CType::Bool) => self
+                        .builder
+                        .build_not(value.value.into_int_value(), "")?
+                        .into(),
+                    (_, CType::Never) => return Ok(value),
+                    _ => unreachable!("checked unary operand"),
+                };
+                Ok(Value {
+                    value: result,
+                    ty: value.ty,
+                })
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => self.lower_binary(*operator, left, right, span),
+            ExpressionKind::Call { callee, arguments } => {
+                self.lower_call(callee, arguments, span, tail)
+            }
+            ExpressionKind::Field { object, field } => self.lower_field(object, field, span),
+            ExpressionKind::Index { object, index } => {
+                let (list, owned) = self.lower_operand(object)?;
+                let index = self.lower(index)?;
+                let CType::List(element) = list.ty.clone() else {
+                    unreachable!("checked index on a list")
+                };
+                let index_value = index.value.into_int_value();
+                self.check_bounds(list.value.into_pointer_value(), index_value)?;
+                let item =
+                    self.load_element(list.value.into_pointer_value(), &element, index_value)?;
+                self.retain(item, &element)?;
+                self.done_with(&list, owned)?;
+                Ok(Value {
+                    value: item,
+                    ty: (*element).clone(),
+                })
+            }
+            ExpressionKind::PassUp(inner) => self.lower_pass_up(inner, span),
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => self.lower_presence(subject, then_block, else_block.as_ref(), span, used, tail),
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => self.lower_choose(subject, when_present, when_absent, span, used, tail),
+            ExpressionKind::Is { value, pattern } => {
+                let (subject, owned) = self.lower_operand(value)?;
+                let matched = self.append_block("is.match");
+                let failed = self.append_block("is.fail");
+                let merge = self.append_block("is.end");
+                let mut bindings = Vec::new();
+                self.test_pattern(
+                    subject.value,
+                    &subject.ty,
+                    pattern,
+                    (false, false),
+                    failed,
+                    &mut bindings,
+                )?;
+                self.builder.build_unconditional_branch(matched)?;
+                self.builder.position_at_end(matched);
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(failed);
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(merge);
+                let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+                phi.add_incoming(&[
+                    (&self.bool_constant(true), matched),
+                    (&self.bool_constant(false), failed),
+                ]);
+                self.done_with(&subject, owned)?;
+                Ok(Value {
+                    value: phi.as_basic_value(),
+                    ty: CType::Bool,
+                })
+            }
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => self.lower_if(
+                condition,
+                then_block,
+                else_branch.as_deref(),
+                span,
+                used,
+                tail,
+            ),
+            ExpressionKind::Match { subject, arms } => {
+                self.lower_match(subject, arms, span, used, tail)
+            }
+            ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } => {
+                if used {
+                    self.lower_lazy_for(variable, iterable, body)
+                } else {
+                    self.lower_for_statement(variable, iterable, body)
+                }
+            }
+            ExpressionKind::Block(block) => {
+                self.state().tail = tail;
+                self.lower_block(block, used)
+            }
+            ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
+            ExpressionKind::Fail(value) => self.lower_fail(value, span),
+        }
+    }
+
+    fn lower_name(&mut self, name: &str, span: Span) -> Result<Value<'ctx>> {
+        if let Some(local) = self.lookup(name).cloned() {
+            self.retain(local.value, &local.ty)?;
+            return Ok(Value {
+                value: local.value,
+                ty: local.ty,
+            });
+        }
+        if self.function_names.contains_key(name) {
+            let expression = Expression {
+                kind: ExpressionKind::Name(name.to_string()),
+                span,
+            };
+            return self.lower_function_value(&expression, None);
+        }
+        Err(CodegenError::new(
+            format!("internal error: unknown name `{name}`"),
+            span,
+        ))
+    }
+
+    // ----- Strings -----------------------------------------------------------
+
+    fn lower_string(&mut self, parts: &[StringPart]) -> Result<Value<'ctx>> {
+        let mut result: Option<PointerValue<'ctx>> = None;
+        for part in parts {
+            let piece = match part {
+                StringPart::Text(text) => self.string_literal(text),
+                StringPart::Interpolation(inner) => {
+                    let value = self.lower(inner)?;
+                    if value.ty == CType::Never {
+                        return Ok(value);
+                    }
+                    self.text_of(value, inner.span)?.value.into_pointer_value()
+                }
+            };
+            result = Some(match result {
+                None => piece,
+                Some(previous) => {
+                    let joined = self
+                        .call_runtime_value(
+                            "maxlang_string_concat",
+                            &[previous.into(), piece.into()],
+                        )?
+                        .into_pointer_value();
+                    self.release(previous.into(), &CType::String)?;
+                    self.release(piece.into(), &CType::String)?;
+                    joined
+                }
+            });
+        }
+        let value = result.unwrap_or_else(|| self.string_literal(""));
+        Ok(Value {
+            value: value.into(),
+            ty: CType::String,
+        })
+    }
+
+    // ----- Lists -------------------------------------------------------------
+
+    /// A list of `length` elements, to be filled by the caller.
+    pub(super) fn new_list(&mut self, element: &CType, length: u64) -> Result<PointerValue<'ctx>> {
+        let info = self.type_info(element)?;
+        let length = self.context.i64_type().const_int(length, false);
+        Ok(self
+            .call_runtime_value("maxlang_list_new", &[info.into(), length.into()])?
+            .into_pointer_value())
+    }
+
+    pub(super) fn list_length(&self, list: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        Ok(self
+            .load_field(self.list_struct(), list, 2)?
+            .into_int_value())
+    }
+
+    pub(super) fn element_pointer(
+        &self,
+        list: PointerValue<'ctx>,
+        element: &CType,
+        index: IntValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>> {
+        let offset = self.context.i64_type().const_int(32, false);
+        let data = unsafe {
+            self.builder
+                .build_gep(self.context.i8_type(), list, &[offset], "")?
+        };
+        Ok(unsafe {
+            self.builder
+                .build_gep(self.llvm_type(element), data, &[index], "")?
+        })
+    }
+
+    /// The element at `index`, borrowed.
+    pub(super) fn load_element(
+        &self,
+        list: PointerValue<'ctx>,
+        element: &CType,
+        index: IntValue<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let pointer = self.element_pointer(list, element, index)?;
+        Ok(self
+            .builder
+            .build_load(self.llvm_type(element), pointer, "")?)
+    }
+
+    pub(super) fn check_bounds(
+        &mut self,
+        list: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+    ) -> Result<()> {
+        let length = self.list_length(list)?;
+        // Unsigned comparison also catches negative indexes.
+        let inside = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, index, length, "")?;
+        let fine = self.append_block("index.fine");
+        let outside = self.append_block("index.outside");
+        self.builder
+            .build_conditional_branch(inside, fine, outside)?;
+        self.builder.position_at_end(outside);
+        self.call_runtime(
+            "maxlang_index_out_of_bounds",
+            &[index.into(), length.into()],
+        )?;
+        self.builder.build_unreachable()?;
+        self.builder.position_at_end(fine);
+        Ok(())
+    }
+
+    fn lower_list(&mut self, items: &[Expression], span: Span) -> Result<Value<'ctx>> {
+        let mut values = Vec::new();
+        let mut element = CType::Never;
+        for item in items {
+            let value = self.lower(item)?;
+            element = self.join(&element, &value.ty, item.span)?;
+            values.push((value, item.span));
+        }
+        if element == CType::None {
+            return Err(CodegenError::new(
+                "code generation cannot pick the type of a list holding only `none`",
+                span,
+            ));
+        }
+        let list = self.new_list(&element, values.len() as u64)?;
+        for (index, (value, item_span)) in values.into_iter().enumerate() {
+            let converted = self.convert(value, &element, item_span)?;
+            let index = self.context.i64_type().const_int(index as u64, false);
+            let pointer = self.element_pointer(list, &element, index)?;
+            self.builder.build_store(pointer, converted)?;
+        }
+        Ok(Value {
+            value: list.into(),
+            ty: CType::List(Rc::new(element)),
+        })
+    }
+
+    // ----- Operators ---------------------------------------------------------
+
+    fn lower_binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Expression,
+        right: &Expression,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        match operator {
+            BinaryOperator::Default => return self.lower_default(left, right, span),
+            BinaryOperator::And | BinaryOperator::Or => {
+                return self.lower_logic(operator, left, right);
+            }
+            _ => {}
+        }
+        let (left_value, left_owned) = self.lower_operand(left)?;
+        let (right_value, right_owned) = self.lower_operand(right)?;
+        if left_value.ty == CType::Never || right_value.ty == CType::Never {
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Never,
+            });
+        }
+        let result = match operator {
+            BinaryOperator::Add
+            | BinaryOperator::Subtract
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Remainder => self.arithmetic(operator, &left_value, &right_value)?,
+            BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                let equal = self.equal(&left_value, &right_value, left_owned, right_owned, span)?;
+                let value = if operator == BinaryOperator::NotEqual {
+                    self.builder.build_not(equal, "")?
+                } else {
+                    equal
+                };
+                // `equals` methods consume their operands.
+                return Ok(Value {
+                    value: value.into(),
+                    ty: CType::Bool,
+                });
+            }
+            BinaryOperator::Less
+            | BinaryOperator::LessOrEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterOrEqual => {
+                self.compare(operator, &left_value, &right_value)?
+            }
+            BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive => {
+                let inclusive = self
+                    .context
+                    .i64_type()
+                    .const_int((operator == BinaryOperator::RangeInclusive) as u64, false);
+                let generator = self.call_runtime_value(
+                    "maxlang_range",
+                    &[left_value.value, right_value.value, inclusive.into()],
+                )?;
+                Value {
+                    value: generator,
+                    ty: CType::Generator(Rc::new(CType::Int)),
+                }
+            }
+            _ => unreachable!("handled above"),
+        };
+        self.done_with(&left_value, left_owned)?;
+        self.done_with(&right_value, right_owned)?;
+        Ok(result)
+    }
+
+    fn arithmetic(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+    ) -> Result<Value<'ctx>> {
+        let value: BasicValueEnum = match &left.ty {
+            CType::Int => {
+                let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
+                match operator {
+                    BinaryOperator::Add => self
+                        .checked_arithmetic("llvm.sadd.with.overflow.i64", a, b)?
+                        .into(),
+                    BinaryOperator::Subtract => self
+                        .checked_arithmetic("llvm.ssub.with.overflow.i64", a, b)?
+                        .into(),
+                    BinaryOperator::Multiply => self
+                        .checked_arithmetic("llvm.smul.with.overflow.i64", a, b)?
+                        .into(),
+                    _ => self.divide(operator, a, b)?.into(),
+                }
+            }
+            CType::Float => {
+                let (a, b) = (
+                    left.value.into_float_value(),
+                    right.value.into_float_value(),
+                );
+                match operator {
+                    BinaryOperator::Add => self.builder.build_float_add(a, b, "")?.into(),
+                    BinaryOperator::Subtract => self.builder.build_float_sub(a, b, "")?.into(),
+                    BinaryOperator::Multiply => self.builder.build_float_mul(a, b, "")?.into(),
+                    BinaryOperator::Divide => self.builder.build_float_div(a, b, "")?.into(),
+                    _ => self.builder.build_float_rem(a, b, "")?.into(),
+                }
+            }
+            CType::String => {
+                self.call_runtime_value("maxlang_string_concat", &[left.value, right.value])?
+            }
+            _ => unreachable!("checked arithmetic operands"),
+        };
+        Ok(Value {
+            value,
+            ty: left.ty.clone(),
+        })
+    }
+
+    /// `+`, `-` or `*` on `Int` values, panicking on overflow.
+    fn checked_arithmetic(
+        &mut self,
+        intrinsic: &str,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        let result = self.call_runtime_value(intrinsic, &[a.into(), b.into()])?;
+        let value = self.extract(result, 0)?.into_int_value();
+        let overflowed = self.extract(result, 1)?.into_int_value();
+        self.panic_if(overflowed, "integer overflow")?;
+        Ok(value)
+    }
+
+    /// Stops the program with a panic when `condition` holds.
+    fn panic_if(&mut self, condition: IntValue<'ctx>, message: &str) -> Result<()> {
+        let fine = self.append_block("check.fine");
+        let failed = self.append_block("check.panic");
+        self.builder
+            .build_conditional_branch(condition, failed, fine)?;
+        self.builder.position_at_end(failed);
+        let text = self.c_string(message)?;
+        self.call_runtime("maxlang_panic_text", &[text.into()])?;
+        self.builder.build_unreachable()?;
+        self.builder.position_at_end(fine);
+        Ok(())
+    }
+
+    /// Integer `/` and `%`: dividing by zero panics, and so does `MIN / -1`,
+    /// whose result does not fit. `MIN % -1` is 0.
+    fn divide(
+        &mut self,
+        operator: BinaryOperator,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        let i64_type = self.context.i64_type();
+        let zero =
+            self.builder
+                .build_int_compare(IntPredicate::EQ, b, i64_type.const_zero(), "")?;
+        self.panic_if(zero, "division by zero")?;
+        let minus_one =
+            self.builder
+                .build_int_compare(IntPredicate::EQ, b, i64_type.const_all_ones(), "")?;
+        if operator == BinaryOperator::Divide {
+            let minimum = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                a,
+                i64_type.const_int(i64::MIN as u64, true),
+                "",
+            )?;
+            let overflow = self.builder.build_and(minus_one, minimum, "")?;
+            self.panic_if(overflow, "integer overflow")?;
+            return Ok(self.builder.build_int_signed_div(a, b, "")?);
+        }
+        // With b == -1 the remainder is 0; use b = 1 so MIN % -1 is defined.
+        let safe = self
+            .builder
+            .build_select(minus_one, i64_type.const_int(1, false), b, "")?
+            .into_int_value();
+        Ok(self.builder.build_int_signed_rem(a, safe, "")?)
+    }
+
+    /// `==`: built in for basic types, the `equals` method otherwise. Takes
+    /// the operands as given by `lower_operand` and releases them.
+    fn equal(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        let result = match &left.ty {
+            CType::Int | CType::Bool => self.builder.build_int_compare(
+                IntPredicate::EQ,
+                left.value.into_int_value(),
+                right.value.into_int_value(),
+                "",
+            )?,
+            CType::Float => self.builder.build_float_compare(
+                FloatPredicate::OEQ,
+                left.value.into_float_value(),
+                right.value.into_float_value(),
+                "",
+            )?,
+            CType::String => self
+                .call_runtime_value("maxlang_string_equal", &[left.value, right.value])?
+                .into_int_value(),
+            CType::Unit => self.context.bool_type().const_int(1, false),
+            CType::Class(instance) => {
+                let class = self.class_of(*instance);
+                let Some(callable) = self.method(class, "equals") else {
+                    return Err(CodegenError::new(
+                        "internal error: no `equals` method",
+                        span,
+                    ));
+                };
+                let receiver = self.own(left.clone(), left_owned)?;
+                let argument = self.own(right.clone(), right_owned)?;
+                let result = self.call_method_values(callable, receiver, vec![argument], span)?;
+                return Ok(result.value.into_int_value());
+            }
+            _ => {
+                return Err(CodegenError::new(
+                    format!(
+                        "code generation cannot compare `{}` values",
+                        self.describe(&left.ty)
+                    ),
+                    span,
+                ));
+            }
+        };
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        Ok(result)
+    }
+
+    fn compare(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+    ) -> Result<Value<'ctx>> {
+        let (signed, float) = match operator {
+            BinaryOperator::Less => (IntPredicate::SLT, FloatPredicate::OLT),
+            BinaryOperator::LessOrEqual => (IntPredicate::SLE, FloatPredicate::OLE),
+            BinaryOperator::Greater => (IntPredicate::SGT, FloatPredicate::OGT),
+            _ => (IntPredicate::SGE, FloatPredicate::OGE),
+        };
+        let value = match &left.ty {
+            CType::Int => self.builder.build_int_compare(
+                signed,
+                left.value.into_int_value(),
+                right.value.into_int_value(),
+                "",
+            )?,
+            CType::Float => self.builder.build_float_compare(
+                float,
+                left.value.into_float_value(),
+                right.value.into_float_value(),
+                "",
+            )?,
+            CType::String => {
+                let order = self
+                    .call_runtime_value("maxlang_string_compare", &[left.value, right.value])?
+                    .into_int_value();
+                self.builder.build_int_compare(
+                    signed,
+                    order,
+                    self.context.i64_type().const_zero(),
+                    "",
+                )?
+            }
+            _ => unreachable!("checked ordering operands"),
+        };
+        Ok(Value {
+            value: value.into(),
+            ty: CType::Bool,
+        })
+    }
+
+    /// `&&` and `||`, which only evaluate their right side when needed.
+    fn lower_logic(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Expression,
+        right: &Expression,
+    ) -> Result<Value<'ctx>> {
+        let left_value = self.lower(left)?;
+        if left_value.ty == CType::Never {
+            return Ok(left_value);
+        }
+        let left_end = self.current_block();
+        let evaluate_right = self.append_block("logic.right");
+        let merge = self.append_block("logic.end");
+        let condition = left_value.value.into_int_value();
+        if operator == BinaryOperator::And {
+            self.builder
+                .build_conditional_branch(condition, evaluate_right, merge)?;
+        } else {
+            self.builder
+                .build_conditional_branch(condition, merge, evaluate_right)?;
+        }
+        self.builder.position_at_end(evaluate_right);
+        let right_value = self.lower(right)?;
+        let right_end = self.current_block();
+        let right_never = right_value.ty == CType::Never;
+        if !right_never {
+            self.builder.build_unconditional_branch(merge)?;
+        }
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+        let short = self.bool_constant(operator == BinaryOperator::Or);
+        phi.add_incoming(&[(&short, left_end)]);
+        if !right_never {
+            phi.add_incoming(&[(&right_value.value, right_end)]);
+        }
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty: CType::Bool,
+        })
+    }
+
+    // ----- Absence and failure -----------------------------------------------
+
+    /// True when the value is present (and not a failure).
+    pub(super) fn is_present(
+        &self,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+    ) -> Result<IntValue<'ctx>> {
+        Ok(match ty {
+            CType::Optional(_) => self.extract(value, 0)?.into_int_value(),
+            CType::Fallible(..) => {
+                let failed = self.extract(value, 0)?.into_int_value();
+                self.builder.build_not(failed, "")?
+            }
+            CType::None => self.context.bool_type().const_zero(),
+            _ => self.context.bool_type().const_int(1, false),
+        })
+    }
+
+    /// The value with absence or failure removed, assuming they cannot
+    /// happen. The result shares ownership with the input.
+    pub(super) fn strip(
+        &self,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        none: bool,
+        failure: bool,
+    ) -> Result<Value<'ctx>> {
+        Ok(match ty {
+            CType::Fallible(success, error) => {
+                let payload = self.extract(value, 1)?;
+                let inner = if none {
+                    self.strip(payload, success, true, false)?
+                } else {
+                    Value {
+                        value: payload,
+                        ty: (**success).clone(),
+                    }
+                };
+                if failure {
+                    inner
+                } else {
+                    let result_type = CType::Fallible(Rc::new(inner.ty.clone()), error.clone());
+                    let failed = self.extract(value, 0)?;
+                    let carried = self.extract(value, 2)?;
+                    Value {
+                        value: self.build_struct(&result_type, &[failed, inner.value, carried])?,
+                        ty: result_type,
+                    }
+                }
+            }
+            CType::Optional(inner) if none => Value {
+                value: self.extract(value, 1)?,
+                ty: (**inner).clone(),
+            },
+            _ => Value {
+                value,
+                ty: ty.clone(),
+            },
+        })
+    }
+
+    /// The present part of a value tested by `value? { }`, `value ? a : b`
+    /// and `??`: the inside of an optional, or the success of a failure.
+    fn present_part(&self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<Value<'ctx>> {
+        match ty {
+            CType::Optional(_) => self.strip(value, ty, true, false),
+            CType::Fallible(..) => self.strip(value, ty, false, true),
+            _ => Ok(Value {
+                value,
+                ty: ty.clone(),
+            }),
+        }
+    }
+
+    /// Joins the branches of a value and continues after them.
+    pub(super) fn finish_branches(
+        &mut self,
+        branches: Vec<Branch<'ctx>>,
+        used: bool,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let live: Vec<Branch<'ctx>> = branches
+            .into_iter()
+            .filter(|branch| branch.value.ty != CType::Never)
+            .collect();
+        if live.is_empty() {
+            self.start_dead_block();
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Never,
+            });
+        }
+        let merge = self.append_block("merge");
+        if !used {
+            for branch in live {
+                self.builder.position_at_end(branch.block);
+                self.discard(branch.value)?;
+                self.builder.build_unconditional_branch(merge)?;
+            }
+            self.builder.position_at_end(merge);
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            });
+        }
+        let mut joined = CType::Never;
+        for branch in &live {
+            joined = self.join(&joined, &branch.value.ty, span)?;
+        }
+        let mut incoming = Vec::new();
+        for branch in live {
+            self.builder.position_at_end(branch.block);
+            let converted = self.convert(branch.value, &joined, span)?;
+            let end = self.current_block();
+            self.builder.build_unconditional_branch(merge)?;
+            incoming.push((converted, end));
+        }
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&joined), "")?;
+        for (value, block) in &incoming {
+            phi.add_incoming(&[(value, *block)]);
+        }
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty: joined,
+        })
+    }
+
+    /// Evaluates a subject that branches test: a binding is borrowed, any
+    /// other value is held by a hidden binding until the scope ends.
+    pub(super) fn subject(
+        &mut self,
+        expression: &Expression,
+    ) -> Result<(Value<'ctx>, Option<String>)> {
+        let (value, owned) = self.lower_operand(expression)?;
+        let name = match &expression.kind {
+            ExpressionKind::Name(name) => Some(name.clone()),
+            _ => None,
+        };
+        if owned {
+            self.bind(" subject", value.value, value.ty.clone(), true);
+        }
+        Ok((value, name))
+    }
+
+    /// `value?`
+    fn lower_pass_up(&mut self, inner: &Expression, span: Span) -> Result<Value<'ctx>> {
+        let value = self.lower(inner)?;
+        let ty = value.ty.clone();
+        if !matches!(ty, CType::Optional(_) | CType::Fallible(..) | CType::None) {
+            return Ok(value);
+        }
+        let present = self.is_present(value.value, &ty)?;
+        let good = self.append_block("pass_up.good");
+        let bad = self.append_block("pass_up.bad");
+        self.builder.build_conditional_branch(present, good, bad)?;
+
+        self.builder.position_at_end(bad);
+        match &ty {
+            CType::Fallible(_, error) => {
+                let carried = Value {
+                    value: self.extract(value.value, 2)?,
+                    ty: (**error).clone(),
+                };
+                self.leave_with_failure(carried, span)?;
+            }
+            _ => self.leave_with_none(span)?,
+        }
+
+        self.builder.position_at_end(good);
+        match &ty {
+            CType::None => {
+                self.start_dead_block();
+                Ok(Value {
+                    value: self.unit_value(),
+                    ty: CType::Never,
+                })
+            }
+            _ => self.present_part(value.value, &ty),
+        }
+    }
+
+    /// Leaves the function with a failure carrying `error` (owned).
+    fn leave_with_failure(&mut self, error: Value<'ctx>, span: Span) -> Result<()> {
+        match self.state().returns.clone() {
+            Returns::Script => {
+                let message = self.text_of(error, span)?;
+                self.call_runtime("maxlang_script_failed", &[message.value])?;
+                self.builder.build_unreachable()?;
+            }
+            Returns::Known(return_type) => {
+                let CType::Fallible(_, expected) = &return_type else {
+                    return Err(CodegenError::new(
+                        "internal error: failure in a function that cannot fail",
+                        span,
+                    ));
+                };
+                let converted = self.convert(error, expected, span)?;
+                let result = self.failure(converted, &return_type)?;
+                self.release_all_locals()?;
+                self.builder.build_return(Some(&result))?;
+            }
+            Returns::Inferring(mut found) => {
+                found.push(CType::fallible(CType::Never, error.ty));
+                self.state().returns = Returns::Inferring(found);
+                self.builder.build_unreachable()?;
+            }
+            Returns::LazyBody => return Err(lazy_exit(span)),
+        }
+        self.start_dead_block();
+        Ok(())
+    }
+
+    /// Leaves the function returning `none`.
+    fn leave_with_none(&mut self, span: Span) -> Result<()> {
+        match self.state().returns.clone() {
+            Returns::Known(return_type) => {
+                let result = self.none_of(&return_type);
+                self.release_all_locals()?;
+                self.builder.build_return(Some(&result))?;
+            }
+            Returns::Inferring(mut found) => {
+                found.push(CType::None);
+                self.state().returns = Returns::Inferring(found);
+                self.builder.build_unreachable()?;
+            }
+            Returns::Script => {
+                return Err(CodegenError::new(
+                    "internal error: `none` passed up by the script",
+                    span,
+                ));
+            }
+            Returns::LazyBody => return Err(lazy_exit(span)),
+        }
+        self.start_dead_block();
+        Ok(())
+    }
+
+    fn lower_return(&mut self, value: Option<&Expression>, span: Span) -> Result<Value<'ctx>> {
+        let returns = self.state().returns.clone();
+        if matches!(returns, Returns::LazyBody) {
+            return Err(lazy_exit(span));
+        }
+        self.state().tail = true;
+        let result = match value {
+            Some(value) => self.lower(value)?,
+            None => Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            },
+        };
+        self.state().tail = false;
+        if result.ty != CType::Never {
+            match returns {
+                Returns::Known(return_type) => {
+                    let converted = self.convert(result, &return_type, span)?;
+                    self.release_all_locals()?;
+                    self.builder.build_return(Some(&converted))?;
+                }
+                Returns::Inferring(mut found) => {
+                    found.push(result.ty);
+                    self.state().returns = Returns::Inferring(found);
+                    self.builder.build_unreachable()?;
+                }
+                _ => {
+                    return Err(CodegenError::new(
+                        "internal error: `return` in the script",
+                        span,
+                    ));
+                }
+            }
+        }
+        self.start_dead_block();
+        Ok(Value {
+            value: self.unit_value(),
+            ty: CType::Never,
+        })
+    }
+
+    fn lower_fail(&mut self, value: &Expression, span: Span) -> Result<Value<'ctx>> {
+        let hint = match &self.state().returns {
+            Returns::Known(CType::Fallible(_, error)) => Some((**error).clone()),
+            _ => None,
+        };
+        let error = self.lower_with_hint(value, hint.as_ref())?;
+        if error.ty != CType::Never {
+            self.leave_with_failure(error, span)?;
+        }
+        Ok(Value {
+            value: self.unit_value(),
+            ty: CType::Never,
+        })
+    }
+
+    /// `value ?? fallback`
+    fn lower_default(
+        &mut self,
+        left: &Expression,
+        right: &Expression,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let value = self.lower(left)?;
+        let ty = value.ty.clone();
+        if !matches!(ty, CType::Optional(_) | CType::Fallible(..) | CType::None) {
+            return Ok(value);
+        }
+        let present = self.is_present(value.value, &ty)?;
+        let good = self.append_block("default.present");
+        let bad = self.append_block("default.absent");
+        self.builder.build_conditional_branch(present, good, bad)?;
+        let mut branches = Vec::new();
+
+        self.builder.position_at_end(good);
+        if ty != CType::None {
+            let payload = self.present_part(value.value, &ty)?;
+            branches.push(Branch {
+                block: self.current_block(),
+                value: payload,
+            });
+        }
+
+        self.builder.position_at_end(bad);
+        if let CType::Fallible(_, error) = &ty {
+            let carried = self.extract(value.value, 2)?;
+            self.release(carried, error)?;
+        }
+        let hint = match &ty {
+            CType::Optional(inner) => Some((**inner).clone()),
+            CType::Fallible(success, _) => Some((**success).clone()),
+            _ => None,
+        };
+        let fallback = self.lower_with_hint(right, hint.as_ref())?;
+        branches.push(Branch {
+            block: self.current_block(),
+            value: fallback,
+        });
+        self.finish_branches(branches, true, span)
+    }
+
+    /// `value? { ... } else { ... }`
+    fn lower_presence(
+        &mut self,
+        subject: &Expression,
+        then_block: &Block,
+        else_block: Option<&Block>,
+        span: Span,
+        used: bool,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let (value, name) = self.subject(subject)?;
+        let present = self.is_present(value.value, &value.ty)?;
+        let then_start = self.append_block("presence.then");
+        let else_start = self.append_block("presence.else");
+        self.builder
+            .build_conditional_branch(present, then_start, else_start)?;
+
+        self.builder.position_at_end(then_start);
+        self.push_scope();
+        if let Some(name) = &name {
+            let narrowed = self.present_part(value.value, &value.ty)?;
+            self.bind(name, narrowed.value, narrowed.ty, false);
+        }
+        self.state().tail = tail;
+        let then_value = self.lower_block(then_block, used)?;
+        self.pop_scope()?;
+        let mut branches = vec![Branch {
+            block: self.current_block(),
+            value: then_value,
+        }];
+
+        self.builder.position_at_end(else_start);
+        let else_value = match else_block {
+            Some(block) => {
+                self.state().tail = tail;
+                self.lower_block(block, used)?
+            }
+            None => Value {
+                value: self.unit_value(),
+                ty: if used { CType::None } else { CType::Unit },
+            },
+        };
+        if let (Some(_), Some(name)) = (else_block, &name)
+            && else_value.ty == CType::Never
+        {
+            let (none, failure) = match &value.ty {
+                CType::Optional(_) => (true, false),
+                _ => (false, true),
+            };
+            self.exit_narrowing = Some(super::lower::ExitNarrowing {
+                span,
+                name: name.clone(),
+                none,
+                failure,
+            });
+        }
+        branches.push(Branch {
+            block: self.current_block(),
+            value: else_value,
+        });
+        let result = self.finish_branches(branches, used, span)?;
+        let narrowing = self.exit_narrowing.take();
+        self.pop_scope()?;
+        self.exit_narrowing = narrowing;
+        Ok(result)
+    }
+
+    /// `value ? a : b`
+    fn lower_choose(
+        &mut self,
+        subject: &Expression,
+        when_present: &Expression,
+        when_absent: &Expression,
+        span: Span,
+        used: bool,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let (value, name) = self.subject(subject)?;
+        let present = self.is_present(value.value, &value.ty)?;
+        let then_start = self.append_block("choose.present");
+        let else_start = self.append_block("choose.absent");
+        self.builder
+            .build_conditional_branch(present, then_start, else_start)?;
+
+        self.builder.position_at_end(then_start);
+        self.push_scope();
+        if let Some(name) = &name {
+            let narrowed = self.present_part(value.value, &value.ty)?;
+            self.bind(name, narrowed.value, narrowed.ty, false);
+        }
+        self.state().tail = tail;
+        let then_value = self.lower_expression(when_present, used)?;
+        self.pop_scope()?;
+        let mut branches = vec![Branch {
+            block: self.current_block(),
+            value: then_value,
+        }];
+
+        self.builder.position_at_end(else_start);
+        self.state().tail = tail;
+        let else_value = self.lower_expression(when_absent, used)?;
+        branches.push(Branch {
+            block: self.current_block(),
+            value: else_value,
+        });
+        let result = self.finish_branches(branches, used, span)?;
+        self.pop_scope()?;
+        Ok(result)
+    }
+
+    // ----- if ----------------------------------------------------------------
+
+    /// The test of an `if`: a `Bool`, or a value with `to_bool()`.
+    fn condition(&mut self, expression: &Expression) -> Result<Option<IntValue<'ctx>>> {
+        let value = self.lower(expression)?;
+        match &value.ty {
+            CType::Bool => Ok(Some(value.value.into_int_value())),
+            CType::Never => Ok(None),
+            CType::Class(instance) => {
+                let class = self.class_of(*instance);
+                let Some(callable) = self.method(class, "to_bool") else {
+                    return Err(CodegenError::new(
+                        "internal error: no `to_bool` method",
+                        expression.span,
+                    ));
+                };
+                let result =
+                    self.call_method_values(callable, value, Vec::new(), expression.span)?;
+                Ok(Some(result.value.into_int_value()))
+            }
+            other => Err(CodegenError::new(
+                format!(
+                    "internal error: `{}` used as a condition",
+                    self.describe(other)
+                ),
+                expression.span,
+            )),
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        condition: &Expression,
+        then_block: &Block,
+        else_branch: Option<&Expression>,
+        span: Span,
+        used: bool,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let then_start = self.append_block("if.then");
+        let else_start = self.append_block("if.else");
+        let mut narrowing = None;
+        if let ExpressionKind::Is { value, pattern } = &condition.kind {
+            // `if value is Pattern { }`: the pattern's bindings are visible in
+            // the body.
+            let (subject, name) = self.subject(value)?;
+            let mut bindings = Vec::new();
+            self.test_pattern(
+                subject.value,
+                &subject.ty,
+                pattern,
+                (false, false),
+                else_start,
+                &mut bindings,
+            )?;
+            self.builder.build_unconditional_branch(then_start)?;
+            self.builder.position_at_end(then_start);
+            self.push_scope();
+            for (binding, value) in bindings {
+                self.bind(&binding, value.value, value.ty, false);
+            }
+            if let Some(name) = name {
+                narrowing = match &pattern.kind {
+                    PatternKind::None if subject.ty.can_be_none() => Some((name, true, false)),
+                    PatternKind::Failure(_) if subject.ty.can_fail() => Some((name, false, true)),
+                    _ => None,
+                };
+            }
+        } else {
+            match self.condition(condition)? {
+                Some(test) => {
+                    self.builder
+                        .build_conditional_branch(test, then_start, else_start)?;
+                }
+                None => {
+                    self.builder.build_unreachable()?;
+                }
+            }
+            self.builder.position_at_end(then_start);
+            self.push_scope();
+        }
+
+        self.state().tail = tail && else_branch.is_some();
+        let then_value = self.lower_block(then_block, used)?;
+        self.pop_scope()?;
+        let then_never = then_value.ty == CType::Never;
+        let mut branches = vec![Branch {
+            block: self.current_block(),
+            value: then_value,
+        }];
+
+        self.builder.position_at_end(else_start);
+        let else_value = match else_branch {
+            Some(branch) => {
+                self.state().tail = tail;
+                self.lower_expression(branch, used)?
+            }
+            None => Value {
+                value: self.unit_value(),
+                ty: if used { CType::None } else { CType::Unit },
+            },
+        };
+        branches.push(Branch {
+            block: self.current_block(),
+            value: else_value,
+        });
+        let mut result = self.finish_branches(branches, used, span)?;
+        if else_branch.is_none() && then_never {
+            // `if c { return x }` is a statement, not something that never ends.
+            if result.ty == CType::None || result.ty == CType::Never {
+                result = Value {
+                    value: self.unit_value(),
+                    ty: CType::Unit,
+                };
+            }
+            if let Some((name, none, failure)) = narrowing {
+                self.pop_scope()?;
+                self.exit_narrowing = Some(ExitNarrowing {
+                    span,
+                    name,
+                    none,
+                    failure,
+                });
+                return Ok(result);
+            }
+        }
+        self.pop_scope()?;
+        Ok(result)
+    }
+
+    // ----- for ---------------------------------------------------------------
+
+    /// A `for` statement: runs at once.
+    fn lower_for_statement(
+        &mut self,
+        variable: &Identifier,
+        iterable: &Expression,
+        body: &Block,
+    ) -> Result<Value<'ctx>> {
+        let (source, owned) = self.lower_operand(iterable)?;
+        self.run_for(variable, source, owned, iterable.span, body)
+    }
+
+    /// Runs a loop over an evaluated source (owned or borrowed).
+    fn run_for(
+        &mut self,
+        variable: &Identifier,
+        source: Value<'ctx>,
+        owned: bool,
+        source_span: Span,
+        body: &Block,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        if owned {
+            self.bind(" source", source.value, source.ty.clone(), true);
+        }
+        let i64_type = self.context.i64_type();
+        match source.ty.clone() {
+            CType::List(element) => {
+                let list = source.value.into_pointer_value();
+                let length = self.list_length(list)?;
+                let before = self.current_block();
+                let header = self.append_block("for.header");
+                let body_start = self.append_block("for.body");
+                let exit = self.append_block("for.exit");
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(header);
+                let index = self.builder.build_phi(i64_type, "index")?;
+                index.add_incoming(&[(&i64_type.const_zero(), before)]);
+                let index_value = index.as_basic_value().into_int_value();
+                let more =
+                    self.builder
+                        .build_int_compare(IntPredicate::SLT, index_value, length, "")?;
+                self.builder
+                    .build_conditional_branch(more, body_start, exit)?;
+                self.builder.position_at_end(body_start);
+                let item = self.load_element(list, &element, index_value)?;
+                self.retain(item, &element)?;
+                self.push_scope();
+                self.bind(&variable.name, item, (*element).clone(), true);
+                let value = self.lower_block(body, false)?;
+                self.discard(value)?;
+                self.pop_scope()?;
+                let next =
+                    self.builder
+                        .build_int_add(index_value, i64_type.const_int(1, false), "")?;
+                let end = self.current_block();
+                self.builder.build_unconditional_branch(header)?;
+                index.add_incoming(&[(&next, end)]);
+                self.builder.position_at_end(exit);
+            }
+            CType::Generator(element) => {
+                let iterator =
+                    self.call_runtime_value("maxlang_generator_start", &[source.value])?;
+                self.bind(" iterator", iterator, source.ty.clone(), true);
+                let slot = self.entry_alloca(&element)?;
+                let header = self.append_block("for.header");
+                let body_start = self.append_block("for.body");
+                let exit = self.append_block("for.exit");
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(header);
+                let more = self
+                    .call_runtime_value("maxlang_iterator_next", &[iterator, slot.into()])?
+                    .into_int_value();
+                self.builder
+                    .build_conditional_branch(more, body_start, exit)?;
+                self.builder.position_at_end(body_start);
+                let item = self
+                    .builder
+                    .build_load(self.llvm_type(&element), slot, "")?;
+                self.push_scope();
+                self.bind(&variable.name, item, (*element).clone(), true);
+                let value = self.lower_block(body, false)?;
+                self.discard(value)?;
+                self.pop_scope()?;
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(exit);
+            }
+            CType::Never => {}
+            other => {
+                return Err(CodegenError::new(
+                    format!("internal error: `for` over `{}`", self.describe(&other)),
+                    source_span,
+                ));
+            }
+        }
+        self.pop_scope()?;
+        Ok(Value {
+            value: self.unit_value(),
+            ty: CType::Unit,
+        })
+    }
+
+    /// Stack memory for one value, allocated once in the function's entry.
+    pub(super) fn entry_alloca(&self, ty: &CType) -> Result<PointerValue<'ctx>> {
+        let function = self.current_function();
+        let entry = function.get_first_basic_block().expect("entry block");
+        let saved = self.current_block();
+        match entry.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(entry),
+        }
+        let slot = self.builder.build_alloca(self.llvm_type(ty), "slot")?;
+        self.builder.position_at_end(saved);
+        Ok(slot)
+    }
+
+    /// A `for` expression used as a value: a lazy generator that maps its
+    /// body over the source when consumed. The body becomes a function that
+    /// reads the values it uses from a closure.
+    fn lower_lazy_for(
+        &mut self,
+        variable: &Identifier,
+        iterable: &Expression,
+        body: &Block,
+    ) -> Result<Value<'ctx>> {
+        let (source, owned) = self.lower_operand(iterable)?;
+        let element = match &source.ty {
+            CType::List(element) | CType::Generator(element) => (**element).clone(),
+            CType::Never => return Ok(source),
+            other => {
+                return Err(CodegenError::new(
+                    format!("internal error: `for` over `{}`", self.describe(other)),
+                    iterable.span,
+                ));
+            }
+        };
+
+        // The bindings the body uses from around it.
+        let mut names = Vec::new();
+        collect_names_in_block(body, &mut names);
+        let mut captured: Vec<(String, BasicValueEnum<'ctx>, CType)> = Vec::new();
+        for name in names {
+            if captured.iter().any(|(other, _, _)| *other == name) {
+                continue;
+            }
+            if let Some(local) = self.lookup(&name) {
+                captured.push((name, local.value, local.ty.clone()));
+            }
+        }
+        let captured_types: Vec<CType> = captured.iter().map(|(_, _, ty)| ty.clone()).collect();
+        let layout = self.closure_struct(&captured_types);
+
+        // void body(closure, item slot, result slot), the shape of an adapter.
+        let pointer = self.pointer_type();
+        let body_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("for.body");
+        let function =
+            self.module
+                .add_function(&name, body_type, Some(inkwell::module::Linkage::Private));
+        let names_and_types: Vec<(String, CType)> = captured
+            .iter()
+            .map(|(name, _, ty)| (name.clone(), ty.clone()))
+            .collect();
+        let element_for_body = element.clone();
+        let variable_name = variable.name.clone();
+        let (result_type, _) = self.with_function(function, Returns::LazyBody, |this| {
+            this.push_scope();
+            let closure = function
+                .get_nth_param(0)
+                .expect("closure")
+                .into_pointer_value();
+            for (index, (name, ty)) in names_and_types.iter().enumerate() {
+                let value = this.load_field(layout, closure, index as u32 + 3)?;
+                this.bind(name, value, ty.clone(), false);
+            }
+            let item_slot = function
+                .get_nth_param(1)
+                .expect("item")
+                .into_pointer_value();
+            let item = this
+                .builder
+                .build_load(this.llvm_type(&element_for_body), item_slot, "")?;
+            this.bind(&variable_name, item, element_for_body.clone(), true);
+            let value = this.lower_block(body, true)?;
+            let result_type = value.ty.clone();
+            if result_type != CType::Never {
+                let out = function
+                    .get_nth_param(2)
+                    .expect("result")
+                    .into_pointer_value();
+                this.builder.build_store(out, value.value)?;
+            }
+            this.pop_scope()?;
+            this.builder.build_return(None)?;
+            Ok(result_type)
+        })?;
+
+        if matches!(result_type, CType::Unit | CType::Never | CType::None) {
+            // A body without a value: the loop runs at once, as a statement.
+            unsafe { function.delete() };
+            return self.run_for(variable, source, owned, iterable.span, body);
+        }
+
+        let generator = match &source.ty {
+            CType::List(_) => self.call_runtime_value("maxlang_list_generator", &[source.value])?,
+            _ => {
+                self.retain(source.value, &source.ty)?;
+                source.value
+            }
+        };
+        self.done_with(&source, owned)?;
+        let drop = self.closure_drop(&captured_types, layout)?;
+        let closure = self.allocate(layout, drop)?;
+        self.store_field(layout, closure, 2, self.null().into())?;
+        for (index, (_, value, ty)) in captured.iter().enumerate() {
+            self.retain(*value, ty)?;
+            self.store_field(layout, closure, index as u32 + 3, *value)?;
+        }
+        let info = self.type_info(&result_type)?;
+        let mapped = self.call_runtime_value(
+            "maxlang_generator_map",
+            &[
+                generator,
+                closure.into(),
+                function.as_global_value().as_pointer_value().into(),
+                info.into(),
+            ],
+        )?;
+        self.release(generator, &CType::Generator(Rc::new(element)))?;
+        self.call_runtime("maxlang_release", &[closure.into()])?;
+        Ok(Value {
+            value: mapped,
+            ty: CType::Generator(Rc::new(result_type)),
+        })
+    }
+}
+
+fn lazy_exit(span: Span) -> CodegenError {
+    CodegenError::new(
+        "code generation cannot leave a function from inside a lazy `for` expression",
+        span,
+    )
+    .with_help("the body runs later, when the generator is consumed; use a `for` statement, or handle absence and failure inside the body")
+}
+
+/// Every name used in a block, for working out what a closure captures.
+fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
+    for statement in &block.statements {
+        match statement {
+            Statement::Binding { value, .. } => collect_names(value, names),
+            Statement::Expression(expression) => collect_names(expression, names),
+        }
+    }
+}
+
+fn collect_names(expression: &Expression, names: &mut Vec<String>) {
+    match &expression.kind {
+        ExpressionKind::Name(name) => names.push(name.clone()),
+        ExpressionKind::SelfValue => names.push("self".to_string()),
+        ExpressionKind::String(parts) => {
+            for part in parts {
+                if let StringPart::Interpolation(inner) = part {
+                    collect_names(inner, names);
+                }
+            }
+        }
+        ExpressionKind::List(items) => items.iter().for_each(|item| collect_names(item, names)),
+        ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
+        ExpressionKind::Binary { left, right, .. } => {
+            collect_names(left, names);
+            collect_names(right, names);
+        }
+        ExpressionKind::Call { callee, arguments } => {
+            collect_names(callee, names);
+            for argument in arguments {
+                collect_names(&argument.value, names);
+            }
+        }
+        ExpressionKind::Field { object, .. } => collect_names(object, names),
+        ExpressionKind::Index { object, index } => {
+            collect_names(object, names);
+            collect_names(index, names);
+        }
+        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => collect_names(inner, names),
+        ExpressionKind::Presence {
+            subject,
+            then_block,
+            else_block,
+        } => {
+            collect_names(subject, names);
+            collect_names_in_block(then_block, names);
+            if let Some(block) = else_block {
+                collect_names_in_block(block, names);
+            }
+        }
+        ExpressionKind::Choose {
+            subject,
+            when_present,
+            when_absent,
+        } => {
+            collect_names(subject, names);
+            collect_names(when_present, names);
+            collect_names(when_absent, names);
+        }
+        ExpressionKind::Is { value, .. } => collect_names(value, names),
+        ExpressionKind::If {
+            condition,
+            then_block,
+            else_branch,
+        } => {
+            collect_names(condition, names);
+            collect_names_in_block(then_block, names);
+            if let Some(branch) = else_branch {
+                collect_names(branch, names);
+            }
+        }
+        ExpressionKind::Match { subject, arms } => {
+            collect_names(subject, names);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_names(guard, names);
+                }
+                collect_names(&arm.body, names);
+            }
+        }
+        ExpressionKind::For { iterable, body, .. } => {
+            collect_names(iterable, names);
+            collect_names_in_block(body, names);
+        }
+        ExpressionKind::Block(block) => collect_names_in_block(block, names),
+        ExpressionKind::Return(value) => {
+            if let Some(value) = value {
+                collect_names(value, names);
+            }
+        }
+        ExpressionKind::Integer(_)
+        | ExpressionKind::Float(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None
+        | ExpressionKind::Unit => {}
+    }
+}

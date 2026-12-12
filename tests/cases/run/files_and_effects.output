@@ -1,0 +1,9 @@
+first
+saved /tmp/maxlang-files-and-effects.txt
+read: hello
+file
+failed: /tmp/maxlang-no-such-dir/missing.txt (No such file or directory)
+missing
+/tmp/maxlang-no-such-dir/out.txt: No such file or directory
+end of input
+last

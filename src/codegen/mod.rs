@@ -1,0 +1,1788 @@
+//! Code generation: from a checked program to LLVM IR, run sequentially.
+//!
+//! This is build step 3 of the spec. The program runs on a single thread, in
+//! source order, which satisfies the per-target effect ordering rules
+//! trivially. The dependency graph and the thread pool come in later steps.
+//!
+//! How values are represented (the runtime in `runtime/runtime.c` shares the
+//! heap layouts):
+//!
+//! | Type | LLVM value |
+//! | --- | --- |
+//! | `Int`, `Float`, `Bool` | `i64`, `double`, `i1` |
+//! | `Unit` | `{}` |
+//! | `String`, `List`, `Generator`, classes, functions | pointer to a counted heap object |
+//! | `T?` | `{ i1 present, T }` |
+//! | `T ! E` | `{ i1 failed, T, E }` |
+//!
+//! The part of an optional or a failure that is not in use is always zero,
+//! so counting can retain and release every pointer in it without looking at
+//! the tag (the runtime ignores null).
+//!
+//! Ownership: every expression produces an owned value. Functions take their
+//! arguments owned and return an owned value. Bindings own their value and
+//! release it when their scope ends; narrowed names borrow.
+//!
+//! Each function is compiled once per combination of concrete argument
+//! types ([`types::CType`]), so field access and method calls are direct.
+
+mod calls;
+mod lower;
+mod patterns;
+pub mod types;
+
+use crate::checker::Checked;
+use crate::source::Span;
+use crate::syntax::*;
+use crate::types::{ClassId, Signature, Type};
+use inkwell::AddressSpace;
+use inkwell::basic_block::BasicBlock;
+use inkwell::builder::{Builder, BuilderError};
+use inkwell::context::Context;
+use inkwell::module::{Linkage, Module};
+use inkwell::types::{
+    BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType as LlvmFunctionType, StructType,
+};
+use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue};
+use std::collections::HashMap;
+use std::rc::Rc;
+use types::{CType, FunctionType, InstanceId};
+
+/// LLVM's `fastcc`, used for every MaxLang function so that tail calls can be
+/// guaranteed.
+const FAST_CALL: u32 = 8;
+
+/// A reason the program cannot be compiled yet, pointing at the source.
+#[derive(Debug)]
+pub struct CodegenError {
+    pub message: String,
+    pub span: Span,
+    pub help: Option<String>,
+}
+
+impl CodegenError {
+    pub fn new(message: impl Into<String>, span: Span) -> Self {
+        CodegenError {
+            message: message.into(),
+            span,
+            help: None,
+        }
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+}
+
+impl From<BuilderError> for CodegenError {
+    fn from(error: BuilderError) -> Self {
+        CodegenError::new(
+            format!("internal error while building LLVM IR: {error}"),
+            Span::default(),
+        )
+    }
+}
+
+pub type Result<T> = std::result::Result<T, CodegenError>;
+
+/// A value and its concrete type. Values handed around during lowering are
+/// owned unless said otherwise.
+#[derive(Clone, Debug)]
+pub struct Value<'ctx> {
+    pub value: BasicValueEnum<'ctx>,
+    pub ty: CType,
+}
+
+/// Compiles a checked program to an LLVM module.
+pub fn generate<'ctx>(
+    context: &'ctx Context,
+    program: &Program,
+    checked: &Checked,
+) -> Result<Module<'ctx>> {
+    let mut generator = Generator::new(context, program, checked);
+    generator.generate_program()?;
+    if let Err(message) = generator.module.verify() {
+        return Err(CodegenError::new(
+            format!(
+                "internal error: the generated LLVM IR is invalid:\n{}",
+                message.to_string()
+            ),
+            Span::default(),
+        ));
+    }
+    Ok(generator.module)
+}
+
+/// What can be called directly: a top-level function or a class method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Callable {
+    Function(usize),
+    /// A method, by its index in the class body. `has_self` methods take the
+    /// object as their first parameter.
+    Method {
+        class: ClassId,
+        index: usize,
+        has_self: bool,
+    },
+}
+
+/// One compiled copy of a function, for one set of parameter types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FunctionKey {
+    callable: Callable,
+    /// For methods with `self`, the first entry is the object's type.
+    parameters: Vec<CType>,
+}
+
+#[derive(Clone)]
+struct FunctionInstance<'ctx> {
+    function: FunctionValue<'ctx>,
+    return_type: CType,
+}
+
+/// A class with concrete field types.
+pub struct ClassInstance<'ctx> {
+    pub class: ClassId,
+    pub fields: Vec<CType>,
+    pub llvm: StructType<'ctx>,
+    drop: Option<FunctionValue<'ctx>>,
+}
+
+/// A binding visible in the function being compiled.
+#[derive(Clone)]
+struct Local<'ctx> {
+    name: String,
+    value: BasicValueEnum<'ctx>,
+    ty: CType,
+    /// Owned bindings are released when their scope ends. Narrowed names and
+    /// captured values borrow.
+    owned: bool,
+}
+
+/// How the function being compiled ends.
+#[derive(Clone)]
+enum Returns {
+    /// A normal function with a known return type.
+    Known(CType),
+    /// The script: failures passed up print and exit.
+    Script,
+    /// Working out the return type of a function declared with a shape:
+    /// the body is compiled into a scratch function, collecting what it
+    /// returns.
+    Inferring(Vec<CType>),
+    /// The body of a lazy `for` expression, which cannot leave the
+    /// enclosing function.
+    LazyBody,
+}
+
+struct FunctionState<'ctx> {
+    function: FunctionValue<'ctx>,
+    scopes: Vec<Vec<Local<'ctx>>>,
+    returns: Returns,
+    /// Set while lowering an expression whose value the function returns,
+    /// so that a call there can be a guaranteed tail call.
+    tail: bool,
+    /// The declared parameter types, for named arguments to function values.
+    declared: Vec<(String, Type)>,
+}
+
+pub struct Generator<'ctx, 'program> {
+    context: &'ctx Context,
+    module: Module<'ctx>,
+    builder: Builder<'ctx>,
+    program: &'program Program,
+    checked: &'program Checked,
+
+    function_items: Vec<&'program Function>,
+    function_names: HashMap<String, usize>,
+    /// `None` for the built-in `FileError`.
+    class_items: Vec<Option<&'program Class>>,
+    class_names: HashMap<String, ClassId>,
+    file_error: ClassId,
+
+    instances: Vec<ClassInstance<'ctx>>,
+    instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
+    default_instances: HashMap<ClassId, Option<InstanceId>>,
+
+    function_instances: HashMap<FunctionKey, FunctionInstance<'ctx>>,
+    /// Functions declared but whose bodies are not compiled yet.
+    pending: Vec<FunctionKey>,
+    /// Functions whose return type is being inferred, to catch recursion.
+    inferring: Vec<FunctionKey>,
+
+    type_infos: HashMap<CType, GlobalValue<'ctx>>,
+    adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
+    static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
+    bound_methods: HashMap<FunctionKey, FunctionValue<'ctx>>,
+    strings: HashMap<String, PointerValue<'ctx>>,
+
+    states: Vec<FunctionState<'ctx>>,
+    counter: usize,
+    exit_narrowing: Option<lower::ExitNarrowing>,
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    fn new(context: &'ctx Context, program: &'program Program, checked: &'program Checked) -> Self {
+        let mut function_items = Vec::new();
+        let mut function_names = HashMap::new();
+        let mut class_items = Vec::new();
+        let mut class_names = HashMap::new();
+        for item in &program.items {
+            match item {
+                Item::Function(function) => {
+                    function_names.insert(function.name.name.clone(), function_items.len());
+                    function_items.push(function);
+                }
+                Item::Class(class) => {
+                    class_names.insert(class.name.name.clone(), class_items.len());
+                    class_items.push(Some(class));
+                }
+                _ => {}
+            }
+        }
+        // The checker appends the built-in classes after the program's own.
+        let file_error = class_items.len();
+        class_names.insert("FileError".to_string(), file_error);
+        class_items.push(None);
+
+        let module = context.create_module("program");
+        Generator {
+            context,
+            module,
+            builder: context.create_builder(),
+            program,
+            checked,
+            function_items,
+            function_names,
+            class_items,
+            class_names,
+            file_error,
+            instances: Vec::new(),
+            instance_keys: HashMap::new(),
+            default_instances: HashMap::new(),
+            function_instances: HashMap::new(),
+            pending: Vec::new(),
+            inferring: Vec::new(),
+            type_infos: HashMap::new(),
+            adapters: HashMap::new(),
+            static_closures: HashMap::new(),
+            bound_methods: HashMap::new(),
+            strings: HashMap::new(),
+            states: Vec::new(),
+            counter: 0,
+            exit_narrowing: None,
+        }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}.{}", self.counter)
+    }
+
+    // ----- The program -------------------------------------------------------
+
+    fn generate_program(&mut self) -> Result<()> {
+        // The script becomes `maxlang_script`, called by `main`.
+        let unit = self.unit_type();
+        let script_type = unit.fn_type(&[], false);
+        let script =
+            self.module
+                .add_function("maxlang.script", script_type, Some(Linkage::Internal));
+        let statements: Vec<&Statement> = self
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Statement(statement) => Some(statement),
+                _ => None,
+            })
+            .collect();
+        self.begin_function(script, Returns::Script);
+        self.push_scope();
+        for statement in statements {
+            let value = self.lower_statement(statement, false)?;
+            self.discard(value)?;
+            self.apply_exit_narrowing(statement)?;
+        }
+        self.pop_scope()?;
+        let unit_value = self.unit_value();
+        self.builder.build_return(Some(&unit_value))?;
+        self.end_function();
+
+        // Every function the script reaches, and every function they reach.
+        while let Some(key) = self.pending.pop() {
+            self.lower_function_body(&key)?;
+        }
+
+        let i32_type = self.context.i32_type();
+        let main = self
+            .module
+            .add_function("main", i32_type.fn_type(&[], false), None);
+        let entry = self.context.append_basic_block(main, "entry");
+        self.builder.position_at_end(entry);
+        self.builder.build_call(script, &[], "")?;
+        let code = self.call_runtime_value("maxlang_finish", &[])?;
+        self.builder.build_return(Some(&code))?;
+        Ok(())
+    }
+
+    // ----- Function states ---------------------------------------------------
+
+    fn begin_function(&mut self, function: FunctionValue<'ctx>, returns: Returns) {
+        let entry = self.context.append_basic_block(function, "entry");
+        self.builder.position_at_end(entry);
+        self.states.push(FunctionState {
+            function,
+            scopes: Vec::new(),
+            returns,
+            tail: false,
+            declared: Vec::new(),
+        });
+    }
+
+    /// Finishes the current function and puts the builder back where the
+    /// enclosing one was.
+    fn end_function(&mut self) -> FunctionState<'ctx> {
+        let state = self.states.pop().expect("a function is being compiled");
+        // Blocks left open after a `return` or a call that never returns.
+        for block in state.function.get_basic_blocks() {
+            if block.get_terminator().is_none() {
+                self.builder.position_at_end(block);
+                self.builder
+                    .build_unreachable()
+                    .expect("builder is positioned");
+            }
+        }
+        state
+    }
+
+    fn state(&mut self) -> &mut FunctionState<'ctx> {
+        self.states
+            .last_mut()
+            .expect("a function is being compiled")
+    }
+
+    fn current_function(&self) -> FunctionValue<'ctx> {
+        self.states
+            .last()
+            .expect("a function is being compiled")
+            .function
+    }
+
+    fn append_block(&self, name: &str) -> BasicBlock<'ctx> {
+        self.context
+            .append_basic_block(self.current_function(), name)
+    }
+
+    fn current_block(&self) -> BasicBlock<'ctx> {
+        self.builder
+            .get_insert_block()
+            .expect("builder is positioned")
+    }
+
+    /// After `return`, `fail` or a call that never returns, code that
+    /// follows goes into a block nothing jumps to.
+    fn start_dead_block(&mut self) {
+        let block = self.append_block("dead");
+        self.builder.position_at_end(block);
+    }
+
+    fn push_scope(&mut self) {
+        self.state().scopes.push(Vec::new());
+    }
+
+    /// Ends a scope, releasing the values its bindings own.
+    fn pop_scope(&mut self) -> Result<()> {
+        let scope = self.state().scopes.pop().expect("a scope is open");
+        for local in scope.iter().rev() {
+            if local.owned {
+                self.release(local.value, &local.ty)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, name: &str, value: BasicValueEnum<'ctx>, ty: CType, owned: bool) {
+        let scope = self.state().scopes.last_mut().expect("a scope is open");
+        scope.push(Local {
+            name: name.to_string(),
+            value,
+            ty,
+            owned,
+        });
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Local<'ctx>> {
+        let state = self.states.last()?;
+        state
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|local| local.name == name)
+    }
+
+    /// Releases every binding of the function, before leaving it early.
+    fn release_all_locals(&mut self) -> Result<()> {
+        let locals: Vec<Local<'ctx>> = self
+            .states
+            .last()
+            .expect("a function is being compiled")
+            .scopes
+            .iter()
+            .flatten()
+            .filter(|local| local.owned)
+            .cloned()
+            .collect();
+        for local in locals.iter().rev() {
+            self.release(local.value, &local.ty)?;
+        }
+        Ok(())
+    }
+
+    // ----- LLVM types --------------------------------------------------------
+
+    fn unit_type(&self) -> StructType<'ctx> {
+        self.context.struct_type(&[], false)
+    }
+
+    fn unit_value(&self) -> BasicValueEnum<'ctx> {
+        self.unit_type().const_zero().into()
+    }
+
+    fn pointer_type(&self) -> inkwell::types::PointerType<'ctx> {
+        self.context.ptr_type(AddressSpace::default())
+    }
+
+    fn null(&self) -> PointerValue<'ctx> {
+        self.pointer_type().const_null()
+    }
+
+    pub fn llvm_type(&self, ty: &CType) -> BasicTypeEnum<'ctx> {
+        match ty {
+            CType::Int => self.context.i64_type().into(),
+            CType::Float => self.context.f64_type().into(),
+            CType::Bool => self.context.bool_type().into(),
+            CType::Unit | CType::None | CType::Never => self.unit_type().into(),
+            CType::String
+            | CType::List(_)
+            | CType::Generator(_)
+            | CType::Class(_)
+            | CType::Function(_) => self.pointer_type().into(),
+            CType::Optional(inner) => self
+                .context
+                .struct_type(
+                    &[self.context.bool_type().into(), self.llvm_type(inner)],
+                    false,
+                )
+                .into(),
+            CType::Fallible(success, error) => self
+                .context
+                .struct_type(
+                    &[
+                        self.context.bool_type().into(),
+                        self.llvm_type(success),
+                        self.llvm_type(error),
+                    ],
+                    false,
+                )
+                .into(),
+        }
+    }
+
+    fn zero(&self, ty: &CType) -> BasicValueEnum<'ctx> {
+        self.llvm_type(ty).const_zero()
+    }
+
+    fn function_llvm_type(
+        &self,
+        parameters: &[CType],
+        return_type: &CType,
+        closure: bool,
+    ) -> LlvmFunctionType<'ctx> {
+        let mut llvm_parameters: Vec<BasicMetadataTypeEnum<'ctx>> = Vec::new();
+        if closure {
+            llvm_parameters.push(self.pointer_type().into());
+        }
+        llvm_parameters.extend(
+            parameters
+                .iter()
+                .map(|ty| BasicMetadataTypeEnum::from(self.llvm_type(ty))),
+        );
+        self.llvm_type(return_type).fn_type(&llvm_parameters, false)
+    }
+
+    /// `{ i64 count, ptr drop }`, the start of every heap value.
+    fn header_types(&self) -> [BasicTypeEnum<'ctx>; 2] {
+        [self.context.i64_type().into(), self.pointer_type().into()]
+    }
+
+    fn string_struct(&self) -> StructType<'ctx> {
+        let [count, drop] = self.header_types();
+        self.context
+            .struct_type(&[count, drop, self.context.i64_type().into()], false)
+    }
+
+    fn list_struct(&self) -> StructType<'ctx> {
+        let [count, drop] = self.header_types();
+        self.context.struct_type(
+            &[
+                count,
+                drop,
+                self.context.i64_type().into(),
+                self.pointer_type().into(),
+            ],
+            false,
+        )
+    }
+
+    /// `{ header, ptr code, captured values... }`
+    fn closure_struct(&self, captured: &[CType]) -> StructType<'ctx> {
+        let [count, drop] = self.header_types();
+        let mut fields = vec![count, drop, self.pointer_type().into()];
+        fields.extend(captured.iter().map(|ty| self.llvm_type(ty)));
+        self.context.struct_type(&fields, false)
+    }
+
+    // ----- Building values ---------------------------------------------------
+
+    fn extract(&self, value: BasicValueEnum<'ctx>, index: u32) -> Result<BasicValueEnum<'ctx>> {
+        Ok(self
+            .builder
+            .build_extract_value(value.into_struct_value(), index, "")?)
+    }
+
+    fn build_struct(
+        &self,
+        ty: &CType,
+        fields: &[BasicValueEnum<'ctx>],
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let struct_type = self.llvm_type(ty).into_struct_type();
+        let mut value: StructValue<'ctx> = struct_type.const_zero();
+        for (index, field) in fields.iter().enumerate() {
+            value = self
+                .builder
+                .build_insert_value(value, *field, index as u32, "")?
+                .into_struct_value();
+        }
+        Ok(value.into())
+    }
+
+    fn bool_constant(&self, value: bool) -> BasicValueEnum<'ctx> {
+        self.context
+            .bool_type()
+            .const_int(value as u64, false)
+            .into()
+    }
+
+    /// A present optional: `{ true, value }`.
+    fn some(&self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<BasicValueEnum<'ctx>> {
+        self.build_struct(ty, &[self.bool_constant(true), value])
+    }
+
+    /// A successful `T ! E`: `{ false, value, zero }`.
+    fn success(&self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<BasicValueEnum<'ctx>> {
+        let CType::Fallible(_, error) = ty else {
+            unreachable!("success of a type that cannot fail")
+        };
+        self.build_struct(ty, &[self.bool_constant(false), value, self.zero(error)])
+    }
+
+    /// A failed `T ! E`: `{ true, zero, error }`.
+    fn failure(&self, error: BasicValueEnum<'ctx>, ty: &CType) -> Result<BasicValueEnum<'ctx>> {
+        let CType::Fallible(success, _) = ty else {
+            unreachable!("failure of a type that cannot fail")
+        };
+        self.build_struct(ty, &[self.bool_constant(true), self.zero(success), error])
+    }
+
+    /// `none` as a value of an optional type (or `T? ! E`).
+    fn none_of(&self, ty: &CType) -> BasicValueEnum<'ctx> {
+        // All zero: absent, and not failed.
+        self.zero(ty)
+    }
+
+    /// Converts an owned value to another representation of the same value:
+    /// `Int` to `Int?`, `none` to `User?`, `Int` to `Int ! String`, ...
+    fn convert(
+        &mut self,
+        value: Value<'ctx>,
+        target: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        if value.ty == *target {
+            return Ok(value.value);
+        }
+        if value.ty == CType::Never {
+            return Ok(self.zero(target));
+        }
+        match (target, &value.ty) {
+            (CType::Optional(_), CType::None) => Ok(self.none_of(target)),
+            (CType::Optional(inner), CType::Optional(actual)) => {
+                let present = self.extract(value.value, 0)?;
+                let payload = self.extract(value.value, 1)?;
+                let converted = self.convert(
+                    Value {
+                        value: payload,
+                        ty: (**actual).clone(),
+                    },
+                    inner,
+                    span,
+                )?;
+                self.build_struct(target, &[present, converted])
+            }
+            (CType::Optional(inner), _) => {
+                let converted = self.convert(value, inner, span)?;
+                self.some(converted, target)
+            }
+            (CType::Fallible(success, error), CType::Fallible(actual_success, actual_error)) => {
+                let failed = self.extract(value.value, 0)?;
+                let payload = self.extract(value.value, 1)?;
+                let carried = self.extract(value.value, 2)?;
+                let payload = self.convert(
+                    Value {
+                        value: payload,
+                        ty: (**actual_success).clone(),
+                    },
+                    success,
+                    span,
+                )?;
+                let carried = self.convert(
+                    Value {
+                        value: carried,
+                        ty: (**actual_error).clone(),
+                    },
+                    error,
+                    span,
+                )?;
+                self.build_struct(target, &[failed, payload, carried])
+            }
+            (CType::Fallible(success, _), _) => {
+                let converted = self.convert(value, success, span)?;
+                self.success(converted, target)
+            }
+            (CType::Unit, _) => {
+                // A value thrown away where Unit is expected.
+                self.release(value.value, &value.ty)?;
+                Ok(self.unit_value())
+            }
+            _ => Err(self.unsupported_conversion(&value.ty, target, span)),
+        }
+    }
+
+    fn unsupported_conversion(&self, from: &CType, to: &CType, span: Span) -> CodegenError {
+        let both_classes = matches!((from, to), (CType::Class(_), CType::Class(_)));
+        let error = CodegenError::new(
+            format!(
+                "code generation cannot use a `{}` where a `{}` is expected",
+                self.describe(from),
+                self.describe(to)
+            ),
+            span,
+        );
+        if both_classes {
+            error.with_help(
+                "V1 compiles one copy of the code per concrete class, so one value cannot hold different classes; runtime dispatch is planned after V1",
+            )
+        } else {
+            error
+        }
+    }
+
+    /// A type as the programmer would write it, for messages.
+    pub fn describe(&self, ty: &CType) -> String {
+        match ty {
+            CType::Class(id) => self.checked.types.classes[self.instances[*id].class]
+                .name
+                .clone(),
+            CType::List(element) => format!("List<{}>", self.describe(element)),
+            CType::Generator(element) => format!("Generator<{}>", self.describe(element)),
+            CType::Optional(inner) => format!("{}?", self.describe(inner)),
+            CType::Fallible(success, error) => {
+                format!("{} ! {}", self.describe(success), self.describe(error))
+            }
+            CType::Function(function) => {
+                let parameters: Vec<String> = function
+                    .parameters
+                    .iter()
+                    .map(|ty| self.describe(ty))
+                    .collect();
+                format!(
+                    "({}) -> {}",
+                    parameters.join(", "),
+                    self.describe(&function.return_type)
+                )
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// The common type of two branches.
+    fn join(&self, first: &CType, second: &CType, span: Span) -> Result<CType> {
+        Ok(match (first, second) {
+            (CType::Never, other) | (other, CType::Never) => other.clone(),
+            _ if first == second => first.clone(),
+            (CType::None, other) | (other, CType::None) => match other {
+                CType::Fallible(success, error) => CType::Fallible(
+                    Rc::new(CType::optional((**success).clone())),
+                    error.clone(),
+                ),
+                _ => CType::optional(other.clone()),
+            },
+            (CType::Fallible(success, error), CType::Fallible(other_success, other_error)) => {
+                let success = self.join(success, other_success, span)?;
+                let error = self.join(error, other_error, span)?;
+                CType::Fallible(Rc::new(success), Rc::new(error))
+            }
+            (CType::Fallible(success, error), other) | (other, CType::Fallible(success, error)) => {
+                CType::Fallible(Rc::new(self.join(success, other, span)?), error.clone())
+            }
+            (CType::Optional(inner), other) | (other, CType::Optional(inner)) => {
+                CType::optional(self.join(inner, other, span)?)
+            }
+            _ => {
+                return Err(CodegenError::new(
+                    format!(
+                        "code generation cannot join a `{}` and a `{}` into one value",
+                        self.describe(first),
+                        self.describe(second)
+                    ),
+                    span,
+                )
+                .with_help(
+                    "V1 compiles one copy of the code per concrete class, so one value cannot hold different classes; runtime dispatch is planned after V1",
+                ))
+            }
+        })
+    }
+
+    // ----- Reference counting ------------------------------------------------
+
+    fn counted_pointers(
+        &self,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        out: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<()> {
+        match ty {
+            CType::String
+            | CType::List(_)
+            | CType::Generator(_)
+            | CType::Class(_)
+            | CType::Function(_) => out.push(value.into_pointer_value()),
+            CType::Optional(inner) if inner.is_counted() => {
+                let payload = self.extract(value, 1)?;
+                self.counted_pointers(payload, inner, out)?;
+            }
+            CType::Fallible(success, error) => {
+                if success.is_counted() {
+                    let payload = self.extract(value, 1)?;
+                    self.counted_pointers(payload, success, out)?;
+                }
+                if error.is_counted() {
+                    let carried = self.extract(value, 2)?;
+                    self.counted_pointers(carried, error, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
+        let mut pointers = Vec::new();
+        self.counted_pointers(value, ty, &mut pointers)?;
+        let retain = self.runtime("maxlang_retain");
+        for pointer in pointers {
+            self.builder.build_call(retain, &[pointer.into()], "")?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
+        let mut pointers = Vec::new();
+        self.counted_pointers(value, ty, &mut pointers)?;
+        let release = self.runtime("maxlang_release");
+        for pointer in pointers {
+            self.builder.build_call(release, &[pointer.into()], "")?;
+        }
+        Ok(())
+    }
+
+    /// Throws away a value nobody uses.
+    fn discard(&mut self, value: Value<'ctx>) -> Result<()> {
+        self.release(value.value, &value.ty)
+    }
+
+    // ----- The runtime -------------------------------------------------------
+
+    /// Declares (once) and returns a function of `runtime/runtime.c`.
+    fn runtime(&self, name: &str) -> FunctionValue<'ctx> {
+        if let Some(function) = self.module.get_function(name) {
+            return function;
+        }
+        let i64_type: BasicMetadataTypeEnum = self.context.i64_type().into();
+        let f64_type: BasicMetadataTypeEnum = self.context.f64_type().into();
+        let pointer: BasicMetadataTypeEnum = self.pointer_type().into();
+        let void = self.context.void_type();
+        let bool_type = self.context.bool_type();
+        let pointer_return = self.pointer_type();
+        let function_type = match name {
+            "maxlang_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
+            "maxlang_retain"
+            | "maxlang_release"
+            | "maxlang_print"
+            | "maxlang_panic"
+            | "maxlang_panic_text"
+            | "maxlang_script_failed" => void.fn_type(&[pointer], false),
+            "maxlang_index_out_of_bounds" => void.fn_type(&[i64_type, i64_type], false),
+            "maxlang_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "maxlang_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
+            "maxlang_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
+            "maxlang_string_compare" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "maxlang_string_length" => self.context.i64_type().fn_type(&[pointer], false),
+            "maxlang_int_to_string" | "maxlang_bool_to_string" => {
+                pointer_return.fn_type(&[i64_type], false)
+            }
+            "maxlang_float_to_string" => pointer_return.fn_type(&[f64_type], false),
+            "maxlang_string_to_int" | "maxlang_string_to_float" => {
+                bool_type.fn_type(&[pointer, pointer], false)
+            }
+            "maxlang_read_line" => pointer_return.fn_type(&[], false),
+            "maxlang_finish" => self.context.i32_type().fn_type(&[], false),
+            "maxlang_read_file" | "maxlang_write_file" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "maxlang_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "maxlang_list_map" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
+            }
+            "maxlang_list_filter" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "maxlang_list_fold" | "maxlang_generator_fold" => {
+                void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            }
+            "maxlang_generator_start" | "maxlang_list_generator" | "maxlang_generator_to_list" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
+            "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
+            "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
+            "maxlang_generator_map" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
+            }
+            "maxlang_generator_filter" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer], false)
+            }
+            "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
+            "llvm.sadd.with.overflow.i64"
+            | "llvm.ssub.with.overflow.i64"
+            | "llvm.smul.with.overflow.i64" => self
+                .context
+                .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
+                .fn_type(&[i64_type, i64_type], false),
+            other => panic!("unknown runtime function `{other}`"),
+        };
+        let function = self.module.add_function(name, function_type, None);
+        if matches!(
+            name,
+            "maxlang_panic"
+                | "maxlang_panic_text"
+                | "maxlang_script_failed"
+                | "maxlang_index_out_of_bounds"
+        ) {
+            let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
+            function.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context.create_enum_attribute(noreturn, 0),
+            );
+        }
+        function
+    }
+
+    fn call_runtime(
+        &self,
+        name: &str,
+        arguments: &[BasicValueEnum<'ctx>],
+    ) -> Result<Option<BasicValueEnum<'ctx>>> {
+        let function = self.runtime(name);
+        let arguments: Vec<_> = arguments
+            .iter()
+            .map(|argument| (*argument).into())
+            .collect();
+        let call = self.builder.build_call(function, &arguments, "")?;
+        Ok(call.try_as_basic_value().basic())
+    }
+
+    fn call_runtime_value(
+        &self,
+        name: &str,
+        arguments: &[BasicValueEnum<'ctx>],
+    ) -> Result<BasicValueEnum<'ctx>> {
+        Ok(self
+            .call_runtime(name, arguments)?
+            .expect("runtime function returns a value"))
+    }
+
+    fn c_string(&self, text: &str) -> Result<PointerValue<'ctx>> {
+        Ok(self
+            .builder
+            .build_global_string_ptr(text, "message")?
+            .as_pointer_value())
+    }
+
+    /// A string literal: a constant `String` object that is never freed.
+    fn string_literal(&mut self, text: &str) -> PointerValue<'ctx> {
+        if let Some(pointer) = self.strings.get(text) {
+            return *pointer;
+        }
+        let i64_type = self.context.i64_type();
+        let bytes = self.context.const_string(text.as_bytes(), true);
+        let value = self.context.const_struct(
+            &[
+                i64_type.const_int(-1i64 as u64, true).into(),
+                self.null().into(),
+                i64_type.const_int(text.len() as u64, false).into(),
+                bytes.into(),
+            ],
+            false,
+        );
+        let name = self.fresh("string");
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        let pointer = global.as_pointer_value();
+        self.strings.insert(text.to_string(), pointer);
+        pointer
+    }
+
+    /// Allocates a heap object of the given layout, with its count at one.
+    fn allocate(
+        &mut self,
+        layout: StructType<'ctx>,
+        drop: Option<FunctionValue<'ctx>>,
+    ) -> Result<PointerValue<'ctx>> {
+        let size = layout.size_of().expect("sized struct");
+        let drop = match drop {
+            Some(function) => function.as_global_value().as_pointer_value(),
+            None => self.null(),
+        };
+        Ok(self
+            .call_runtime_value("maxlang_allocate", &[size.into(), drop.into()])?
+            .into_pointer_value())
+    }
+
+    fn load_field(
+        &self,
+        layout: StructType<'ctx>,
+        object: PointerValue<'ctx>,
+        index: u32,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let field_type = layout.get_field_type_at_index(index).expect("field exists");
+        let pointer = self.builder.build_struct_gep(layout, object, index, "")?;
+        Ok(self.builder.build_load(field_type, pointer, "")?)
+    }
+
+    fn store_field(
+        &self,
+        layout: StructType<'ctx>,
+        object: PointerValue<'ctx>,
+        index: u32,
+        value: BasicValueEnum<'ctx>,
+    ) -> Result<()> {
+        let pointer = self.builder.build_struct_gep(layout, object, index, "")?;
+        self.builder.build_store(pointer, value)?;
+        Ok(())
+    }
+
+    // ----- Type information for the runtime ---------------------------------
+
+    /// `{ i64 size, ptr retain, ptr release }` for one type, used by lists
+    /// and generators.
+    fn type_info(&mut self, ty: &CType) -> Result<PointerValue<'ctx>> {
+        if let Some(global) = self.type_infos.get(ty) {
+            return Ok(global.as_pointer_value());
+        }
+        let llvm = self.llvm_type(ty);
+        let size = llvm.size_of().expect("sized type");
+        let (retain, release) = if ty.is_counted() {
+            let retain = self.value_helper(ty, true)?;
+            let release = self.value_helper(ty, false)?;
+            (
+                retain.as_global_value().as_pointer_value(),
+                release.as_global_value().as_pointer_value(),
+            )
+        } else {
+            (self.null(), self.null())
+        };
+        let value = self
+            .context
+            .const_struct(&[size.into(), retain.into(), release.into()], false);
+        let name = self.fresh("type");
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.type_infos.insert(ty.clone(), global);
+        Ok(global.as_pointer_value())
+    }
+
+    /// `void retain(ptr value)` or `release`, for a value stored in memory.
+    fn value_helper(&mut self, ty: &CType, retain: bool) -> Result<FunctionValue<'ctx>> {
+        let name = self.fresh(if retain { "retain" } else { "release" });
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[self.pointer_type().into()], false);
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(function, "entry");
+        self.builder.position_at_end(entry);
+        let pointer = function
+            .get_nth_param(0)
+            .expect("parameter")
+            .into_pointer_value();
+        let value = self.builder.build_load(self.llvm_type(ty), pointer, "")?;
+        if retain {
+            self.retain(value, ty)?;
+        } else {
+            self.release(value, ty)?;
+        }
+        self.builder.build_return(None)?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        Ok(function)
+    }
+
+    /// The adapter through which the runtime calls a function value: it moves
+    /// the arguments out of the given slots and stores the result.
+    fn adapter(&mut self, function_type: &Rc<FunctionType>) -> Result<FunctionValue<'ctx>> {
+        if let Some(adapter) = self.adapters.get(function_type) {
+            return Ok(*adapter);
+        }
+        let count = function_type.parameters.len();
+        let pointer = self.pointer_type();
+        let parameters: Vec<BasicMetadataTypeEnum> = vec![pointer.into(); count + 2];
+        let adapter_type = self.context.void_type().fn_type(&parameters, false);
+        let name = self.fresh("adapter");
+        let adapter = self
+            .module
+            .add_function(&name, adapter_type, Some(Linkage::Private));
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(adapter, "entry");
+        self.builder.position_at_end(entry);
+        let closure = adapter
+            .get_nth_param(0)
+            .expect("closure")
+            .into_pointer_value();
+        let mut arguments: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        for (index, ty) in function_type.parameters.iter().enumerate() {
+            let slot = adapter
+                .get_nth_param(index as u32 + 1)
+                .expect("argument")
+                .into_pointer_value();
+            arguments.push(self.builder.build_load(self.llvm_type(ty), slot, "")?);
+        }
+        let result = self.call_closure(closure, function_type, &arguments)?;
+        let out = adapter
+            .get_nth_param(count as u32 + 1)
+            .expect("result")
+            .into_pointer_value();
+        self.builder.build_store(out, result)?;
+        self.builder.build_return(None)?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        self.adapters.insert(function_type.clone(), adapter);
+        Ok(adapter)
+    }
+
+    /// Calls a function value. The closure is borrowed; the arguments are
+    /// moved in.
+    fn call_closure(
+        &mut self,
+        closure: PointerValue<'ctx>,
+        function_type: &FunctionType,
+        arguments: &[BasicValueEnum<'ctx>],
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let layout = self.closure_struct(&[]);
+        let code = self.load_field(layout, closure, 2)?.into_pointer_value();
+        let llvm_type =
+            self.function_llvm_type(&function_type.parameters, &function_type.return_type, true);
+        let mut llvm_arguments: Vec<inkwell::values::BasicMetadataValueEnum> = vec![closure.into()];
+        llvm_arguments.extend(
+            arguments
+                .iter()
+                .map(|argument| inkwell::values::BasicMetadataValueEnum::from(*argument)),
+        );
+        let call = self
+            .builder
+            .build_indirect_call(llvm_type, code, &llvm_arguments, "")?;
+        call.set_call_convention(FAST_CALL);
+        Ok(call
+            .try_as_basic_value()
+            .basic()
+            .expect("functions return a value"))
+    }
+
+    /// A function with its own entry block, compiled while another function
+    /// is in progress. Returns the builder to where it was afterwards.
+    fn with_function<T>(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        returns: Returns,
+        body: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, FunctionState<'ctx>)> {
+        let saved = self.builder.get_insert_block();
+        self.begin_function(function, returns);
+        let result = body(self);
+        let state = self.end_function();
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        Ok((result?, state))
+    }
+
+    // ----- Concrete types from declared types --------------------------------
+
+    /// The concrete type of a declared type, when it does not depend on what
+    /// is passed (no shapes in it).
+    fn concretize(&mut self, ty: &Type) -> Option<CType> {
+        Some(match ty {
+            Type::Int => CType::Int,
+            Type::Float => CType::Float,
+            Type::Bool => CType::Bool,
+            Type::String => CType::String,
+            Type::Unit => CType::Unit,
+            Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
+            Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),
+            Type::Optional(inner) => CType::optional(self.concretize(inner)?),
+            Type::Fallible(success, error) => {
+                CType::fallible(self.concretize(success)?, self.concretize(error)?)
+            }
+            Type::Class(id) => CType::Class(self.default_instance(*id)?),
+            Type::Shape(shape) => {
+                // A function type is a shape with only `call`.
+                if !shape.fields.is_empty()
+                    || shape.methods.len() != 1
+                    || shape.methods[0].name != "call"
+                {
+                    return None;
+                }
+                CType::Function(Rc::new(self.concretize_signature(&shape.methods[0])?))
+            }
+            Type::Function(signature) => {
+                CType::Function(Rc::new(self.concretize_signature(signature)?))
+            }
+            Type::None => CType::None,
+            Type::Never => CType::Never,
+            Type::Error => return None,
+        })
+    }
+
+    fn concretize_signature(&mut self, signature: &Signature) -> Option<FunctionType> {
+        let mut parameters = Vec::new();
+        for (_, ty) in &signature.parameters {
+            parameters.push(self.concretize(ty)?);
+        }
+        Some(FunctionType {
+            parameters,
+            return_type: self.concretize(&signature.return_type)?,
+        })
+    }
+
+    /// The concrete type for a value of type `actual` stored where `declared`
+    /// is expected: the declared structure (optional, failure) around the
+    /// actual class.
+    fn adapt(&mut self, declared: &Type, actual: &CType, span: Span) -> Result<CType> {
+        let missing = |this: &Self| {
+            CodegenError::new(
+                format!(
+                    "code generation cannot pick a concrete type for `{}` from a `{}`",
+                    this.checked.types.display(declared),
+                    this.describe(actual)
+                ),
+                span,
+            )
+            .with_help("give the value a concrete type, such as a class, where it is created")
+        };
+        Ok(match declared {
+            Type::Optional(inner) => match actual {
+                CType::None | CType::Never => match self.concretize(inner) {
+                    Some(inner) => CType::optional(inner),
+                    None => return Err(missing(self)),
+                },
+                CType::Optional(actual_inner) => {
+                    CType::optional(self.adapt(inner, actual_inner, span)?)
+                }
+                _ => CType::optional(self.adapt(inner, actual, span)?),
+            },
+            Type::Fallible(success, error) => match actual {
+                CType::Fallible(actual_success, actual_error) => CType::fallible(
+                    self.adapt(success, actual_success, span)?,
+                    self.adapt(error, actual_error, span)?,
+                ),
+                _ => {
+                    let error = match self.concretize(error) {
+                        Some(error) => error,
+                        None => return Err(missing(self)),
+                    };
+                    CType::fallible(self.adapt(success, actual, span)?, error)
+                }
+            },
+            Type::List(element) => match actual {
+                CType::List(actual_element) if **actual_element != CType::Never => {
+                    let adapted = self.adapt(element, actual_element, span)?;
+                    if adapted != **actual_element {
+                        return Err(self.unsupported_conversion(
+                            actual,
+                            &CType::List(Rc::new(adapted)),
+                            span,
+                        ));
+                    }
+                    actual.clone()
+                }
+                _ => match self.concretize(declared) {
+                    Some(ty) => ty,
+                    None => return Err(missing(self)),
+                },
+            },
+            Type::Generator(_) => match actual {
+                CType::Generator(actual_element) if **actual_element != CType::Never => {
+                    actual.clone()
+                }
+                _ => match self.concretize(declared) {
+                    Some(ty) => ty,
+                    None => return Err(missing(self)),
+                },
+            },
+            Type::Class(_) | Type::Shape(_) | Type::Function(_) => match actual {
+                CType::Never | CType::None => match self.concretize(declared) {
+                    Some(ty) => ty,
+                    None => return Err(missing(self)),
+                },
+                _ => actual.clone(),
+            },
+            _ => match actual {
+                CType::Never => self.concretize(declared).ok_or_else(|| missing(self))?,
+                _ => actual.clone(),
+            },
+        })
+    }
+
+    // ----- Classes -----------------------------------------------------------
+
+    /// The instance of a class whose declared field types are all concrete.
+    fn default_instance(&mut self, class: ClassId) -> Option<InstanceId> {
+        if let Some(instance) = self.default_instances.get(&class) {
+            return *instance;
+        }
+        // Reserve the instance first, so recursive classes refer to it.
+        let id = self.instances.len();
+        let name = format!("class.{}", self.checked.types.classes[class].name);
+        let llvm = self.context.opaque_struct_type(&name);
+        self.instances.push(ClassInstance {
+            class,
+            fields: Vec::new(),
+            llvm,
+            drop: None,
+        });
+        self.default_instances.insert(class, Some(id));
+        let declared: Vec<Type> = self.checked.types.classes[class]
+            .fields
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect();
+        let mut fields = Vec::new();
+        for ty in &declared {
+            match self.concretize(ty) {
+                Some(field) => fields.push(field),
+                None => {
+                    self.default_instances.insert(class, None);
+                    return None;
+                }
+            }
+        }
+        self.finish_instance(id, fields);
+        Some(id)
+    }
+
+    /// The instance of a class for the given concrete field types.
+    fn instance(&mut self, class: ClassId, fields: Vec<CType>) -> InstanceId {
+        if let Some(Some(default)) = self.default_instances.get(&class)
+            && self.instances[*default].fields == fields
+        {
+            return *default;
+        }
+        if let Some(id) = self.instance_keys.get(&(class, fields.clone())) {
+            return *id;
+        }
+        let id = self.instances.len();
+        let name = format!("class.{}", self.checked.types.classes[class].name);
+        let llvm = self.context.opaque_struct_type(&name);
+        self.instances.push(ClassInstance {
+            class,
+            fields: Vec::new(),
+            llvm,
+            drop: None,
+        });
+        self.instance_keys.insert((class, fields.clone()), id);
+        self.finish_instance(id, fields);
+        id
+    }
+
+    fn finish_instance(&mut self, id: InstanceId, fields: Vec<CType>) {
+        let [count, drop] = self.header_types();
+        let mut body = vec![count, drop];
+        body.extend(fields.iter().map(|ty| self.llvm_type(ty)));
+        self.instances[id].llvm.set_body(&body, false);
+        self.instances[id].fields = fields.clone();
+        if let Some(class) = self
+            .default_instances
+            .get(&self.instances[id].class)
+            .copied()
+            .flatten()
+            && class == id
+        {
+            self.instance_keys
+                .insert((self.instances[id].class, fields.clone()), id);
+        }
+        if fields.iter().any(CType::is_counted) {
+            let name = format!(
+                "drop.{}",
+                self.checked.types.classes[self.instances[id].class].name
+            );
+            let function_type = self
+                .context
+                .void_type()
+                .fn_type(&[self.pointer_type().into()], false);
+            let function = self
+                .module
+                .add_function(&name, function_type, Some(Linkage::Private));
+            self.instances[id].drop = Some(function);
+            let saved = self.builder.get_insert_block();
+            let entry = self.context.append_basic_block(function, "entry");
+            self.builder.position_at_end(entry);
+            let object = function
+                .get_nth_param(0)
+                .expect("object")
+                .into_pointer_value();
+            let layout = self.instances[id].llvm;
+            for (index, ty) in fields.iter().enumerate() {
+                if ty.is_counted() {
+                    let value = self
+                        .load_field(layout, object, index as u32 + 2)
+                        .expect("field");
+                    self.release(value, ty).expect("release");
+                }
+            }
+            self.builder.build_return(None).expect("return");
+            if let Some(block) = saved {
+                self.builder.position_at_end(block);
+            }
+        }
+    }
+
+    fn class_of(&self, instance: InstanceId) -> ClassId {
+        self.instances[instance].class
+    }
+
+    fn field_index(&self, instance: InstanceId, name: &str) -> Option<usize> {
+        let class = self.class_of(instance);
+        self.checked.types.classes[class]
+            .fields
+            .iter()
+            .position(|(field, _)| field == name)
+    }
+
+    /// The method of a class by name, as a callable.
+    fn method(&self, class: ClassId, name: &str) -> Option<Callable> {
+        let item = self.class_items[class]?;
+        item.methods
+            .iter()
+            .position(|method| method.name.name == name)
+            .map(|index| {
+                let has_self = item.methods[index]
+                    .parameters
+                    .iter()
+                    .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)));
+                Callable::Method {
+                    class,
+                    index,
+                    has_self,
+                }
+            })
+    }
+
+    // ----- Functions ---------------------------------------------------------
+
+    fn callable_item(&self, callable: Callable) -> &'program Function {
+        match callable {
+            Callable::Function(index) => self.function_items[index],
+            Callable::Method { class, index, .. } => {
+                &self.class_items[class].expect("program class").methods[index]
+            }
+        }
+    }
+
+    /// The checker's signature of a callable (without `self`).
+    fn callable_signature(&self, callable: Callable) -> Signature {
+        match callable {
+            Callable::Function(index) => (*self.checked.functions[index]).clone(),
+            Callable::Method { class, index, .. } => {
+                let info = &self.checked.types.classes[class];
+                let name = &self.callable_item(callable).name.name;
+                let _ = index;
+                info.methods
+                    .iter()
+                    .chain(&info.static_methods)
+                    .find(|signature| &signature.name == name)
+                    .cloned()
+                    .expect("method has a signature")
+            }
+        }
+    }
+
+    fn callable_name(&self, callable: Callable) -> String {
+        match callable {
+            Callable::Function(index) => self.function_items[index].name.name.clone(),
+            Callable::Method { class, .. } => format!(
+                "{}.{}",
+                self.checked.types.classes[class].name,
+                self.callable_item(callable).name.name
+            ),
+        }
+    }
+
+    /// The compiled copy of a function for these parameter types, declaring
+    /// it (and queueing its body) the first time.
+    fn function_instance(
+        &mut self,
+        callable: Callable,
+        parameters: Vec<CType>,
+        span: Span,
+    ) -> Result<FunctionInstance<'ctx>> {
+        let key = FunctionKey {
+            callable,
+            parameters,
+        };
+        if let Some(instance) = self.function_instances.get(&key) {
+            return Ok(instance.clone());
+        }
+        let signature = self.callable_signature(callable);
+        let return_type = match self.concretize(&signature.return_type) {
+            Some(ty) => ty,
+            None => self.infer_return_type(&key, &signature, span)?,
+        };
+        let name = self.callable_name(callable);
+        let function_type = self.function_llvm_type(&key.parameters, &return_type, false);
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Internal));
+        function.set_call_conventions(FAST_CALL);
+        let instance = FunctionInstance {
+            function,
+            return_type,
+        };
+        self.function_instances
+            .insert(key.clone(), instance.clone());
+        self.pending.push(key);
+        Ok(instance)
+    }
+
+    /// For a function declared to return a shape: compiles the body into a
+    /// scratch function to see which concrete type it returns.
+    fn infer_return_type(
+        &mut self,
+        key: &FunctionKey,
+        signature: &Signature,
+        span: Span,
+    ) -> Result<CType> {
+        if self.inferring.contains(key) {
+            return Err(CodegenError::new(
+                format!(
+                    "code generation cannot work out what `{}` returns: it is recursive and declared to return the shape `{}`",
+                    self.callable_name(key.callable),
+                    self.checked.types.display(&signature.return_type)
+                ),
+                span,
+            )
+            .with_help("declare a concrete return type, such as a class"));
+        }
+        self.inferring.push(key.clone());
+        let scratch_type = self.context.void_type().fn_type(&[], false);
+        let scratch =
+            self.module
+                .add_function("maxlang.scratch", scratch_type, Some(Linkage::Private));
+        let item = self.callable_item(key.callable);
+        let parameters = key.parameters.clone();
+        let result = self.with_function(scratch, Returns::Inferring(Vec::new()), |this| {
+            this.push_scope();
+            // Placeholder parameter values: the scratch body is never run.
+            let names = parameter_names(item);
+            for (name, ty) in names.iter().zip(&parameters) {
+                let placeholder = this.zero(ty);
+                this.bind(name, placeholder, ty.clone(), false);
+            }
+            let value = this.lower_block_contents(&item.body, true)?;
+            if let Returns::Inferring(found) = &mut this.state().returns {
+                found.push(value.ty);
+            }
+            Ok(())
+        });
+        self.inferring.retain(|other| other != key);
+        let (_, state) = result?;
+        unsafe { scratch.delete() };
+        let Returns::Inferring(found) = state.returns else {
+            unreachable!("scratch state")
+        };
+        let mut joined = CType::Never;
+        for ty in &found {
+            joined = self.join(&joined, ty, span)?;
+        }
+        self.adapt(&signature.return_type, &joined, span)
+    }
+
+    /// Compiles the body of a declared function instance.
+    fn lower_function_body(&mut self, key: &FunctionKey) -> Result<()> {
+        let instance = self.function_instances[key].clone();
+        let item = self.callable_item(key.callable);
+        let return_type = instance.return_type.clone();
+        self.begin_function(instance.function, Returns::Known(return_type.clone()));
+        self.state().declared = self.callable_signature(key.callable).parameters;
+        self.push_scope();
+        for (index, (name, ty)) in parameter_names(item)
+            .iter()
+            .zip(&key.parameters)
+            .enumerate()
+        {
+            let value = instance
+                .function
+                .get_nth_param(index as u32)
+                .expect("parameter");
+            self.bind(name, value, ty.clone(), true);
+        }
+        // A Unit function throws away the value of its last statement, unless
+        // it is a failure the function passes on.
+        let unit_success = match &return_type {
+            CType::Unit => true,
+            CType::Fallible(success, _) => **success == CType::Unit,
+            _ => false,
+        };
+        self.state().tail = !unit_success;
+        let value = self.lower_block_contents(&item.body, !unit_success)?;
+        self.state().tail = false;
+        let span = item.body.span;
+        let result = if unit_success {
+            match (&value.ty, &return_type) {
+                (CType::Fallible(..), CType::Fallible(..)) => {
+                    self.convert(value, &return_type, span)?
+                }
+                (CType::Never, _) => self.zero(&return_type),
+                _ => {
+                    self.discard(value)?;
+                    match &return_type {
+                        CType::Unit => self.unit_value(),
+                        _ => self.success(self.unit_value(), &return_type)?,
+                    }
+                }
+            }
+        } else {
+            self.convert(value, &return_type, span)?
+        };
+        self.release_all_locals()?;
+        self.builder.build_return(Some(&result))?;
+        self.end_function();
+        Ok(())
+    }
+
+    /// A function value for a compiled function: a closure that is never
+    /// freed and captures nothing.
+    fn static_closure(
+        &mut self,
+        callable: Callable,
+        parameters: Vec<CType>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self.function_instance(callable, parameters.clone(), span)?;
+        let key = FunctionKey {
+            callable,
+            parameters: parameters.clone(),
+        };
+        let function_type = Rc::new(FunctionType {
+            parameters: parameters.clone(),
+            return_type: instance.return_type.clone(),
+        });
+        if let Some(global) = self.static_closures.get(&key) {
+            return Ok(Value {
+                value: global.as_pointer_value().into(),
+                ty: CType::Function(function_type),
+            });
+        }
+        // The code takes the closure first, then the arguments.
+        let name = self.fresh(&format!("{}.value", self.callable_name(callable)));
+        let llvm_type = self.function_llvm_type(&parameters, &instance.return_type, true);
+        let code = self
+            .module
+            .add_function(&name, llvm_type, Some(Linkage::Private));
+        code.set_call_conventions(FAST_CALL);
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(code, "entry");
+        self.builder.position_at_end(entry);
+        let arguments: Vec<inkwell::values::BasicMetadataValueEnum> = (0..parameters.len())
+            .map(|index| {
+                code.get_nth_param(index as u32 + 1)
+                    .expect("argument")
+                    .into()
+            })
+            .collect();
+        let call = self.builder.build_call(instance.function, &arguments, "")?;
+        call.set_call_convention(FAST_CALL);
+        call.set_tail_call(true);
+        let result = call.try_as_basic_value().basic().expect("value");
+        self.builder.build_return(Some(&result))?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        let i64_type = self.context.i64_type();
+        let value = self.context.const_struct(
+            &[
+                i64_type.const_int(-1i64 as u64, true).into(),
+                self.null().into(),
+                code.as_global_value().as_pointer_value().into(),
+            ],
+            false,
+        );
+        let global_name = self.fresh("closure");
+        let global = self.module.add_global(value.get_type(), None, &global_name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.static_closures.insert(key, global);
+        Ok(Value {
+            value: global.as_pointer_value().into(),
+            ty: CType::Function(function_type),
+        })
+    }
+
+    /// `object.method` as a value: a closure that holds the object.
+    fn bound_method(
+        &mut self,
+        object: Value<'ctx>,
+        callable: Callable,
+        parameters: Vec<CType>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let mut all = vec![object.ty.clone()];
+        all.extend(parameters.iter().cloned());
+        let instance = self.function_instance(callable, all.clone(), span)?;
+        let key = FunctionKey {
+            callable,
+            parameters: all,
+        };
+        let function_type = Rc::new(FunctionType {
+            parameters: parameters.clone(),
+            return_type: instance.return_type.clone(),
+        });
+        let layout = self.closure_struct(std::slice::from_ref(&object.ty));
+        let code = match self.bound_methods.get(&key) {
+            Some(code) => *code,
+            None => {
+                let name = self.fresh(&format!("{}.bound", self.callable_name(callable)));
+                let llvm_type = self.function_llvm_type(&parameters, &instance.return_type, true);
+                let code = self
+                    .module
+                    .add_function(&name, llvm_type, Some(Linkage::Private));
+                code.set_call_conventions(FAST_CALL);
+                let saved = self.builder.get_insert_block();
+                let entry = self.context.append_basic_block(code, "entry");
+                self.builder.position_at_end(entry);
+                let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
+                let receiver = self.load_field(layout, closure, 3)?;
+                self.retain(receiver, &object.ty)?;
+                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
+                    vec![receiver.into()];
+                arguments.extend((0..parameters.len()).map(|index| {
+                    inkwell::values::BasicMetadataValueEnum::from(
+                        code.get_nth_param(index as u32 + 1).expect("argument"),
+                    )
+                }));
+                let call = self.builder.build_call(instance.function, &arguments, "")?;
+                call.set_call_convention(FAST_CALL);
+                call.set_tail_call(true);
+                let result = call.try_as_basic_value().basic().expect("value");
+                self.builder.build_return(Some(&result))?;
+                if let Some(block) = saved {
+                    self.builder.position_at_end(block);
+                }
+                self.bound_methods.insert(key, code);
+                code
+            }
+        };
+        let drop = self.closure_drop(std::slice::from_ref(&object.ty), layout)?;
+        let closure = self.allocate(layout, drop)?;
+        self.store_field(
+            layout,
+            closure,
+            2,
+            code.as_global_value().as_pointer_value().into(),
+        )?;
+        self.store_field(layout, closure, 3, object.value)?;
+        Ok(Value {
+            value: closure.into(),
+            ty: CType::Function(function_type),
+        })
+    }
+
+    /// The drop function of a closure: releases what it captured.
+    fn closure_drop(
+        &mut self,
+        captured: &[CType],
+        layout: StructType<'ctx>,
+    ) -> Result<Option<FunctionValue<'ctx>>> {
+        if !captured.iter().any(CType::is_counted) {
+            return Ok(None);
+        }
+        let name = self.fresh("drop.closure");
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[self.pointer_type().into()], false);
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(function, "entry");
+        self.builder.position_at_end(entry);
+        let closure = function
+            .get_nth_param(0)
+            .expect("closure")
+            .into_pointer_value();
+        for (index, ty) in captured.iter().enumerate() {
+            if ty.is_counted() {
+                let value = self.load_field(layout, closure, index as u32 + 3)?;
+                self.release(value, ty)?;
+            }
+        }
+        self.builder.build_return(None)?;
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        Ok(Some(function))
+    }
+}
+
+/// The names a function binds for its parameters, `self` first.
+fn parameter_names(function: &Function) -> Vec<String> {
+    function
+        .parameters
+        .iter()
+        .map(|parameter| match parameter {
+            Parameter::SelfParameter(_) => "self".to_string(),
+            Parameter::Named { name, .. } => name.name.clone(),
+        })
+        .collect()
+}

@@ -98,3 +98,21 @@ The type checker raised these. Items marked "decided" were Maxime's choice; the 
 27. **`match` on shapes.** A `User { .. }` pattern on a value typed by a shape (not the class itself) is allowed when `User` fits the shape, but it does not count toward exhaustiveness.
 
 28. **Mixed classes in a list (decided).** Because V1 compiles one copy of the code per concrete class, a list literal mixing classes (`[user, dog]`) is a type error until runtime dispatch arrives after V1. Two parameters typed by the same shape can still hold different classes; code generation will report that case.
+
+## Answered: code generation questions
+
+Code generation (build step 3) needed these. All were decided by Maxime on 2026-12-12.
+
+29. **`return`, `fail` and `?` inside a lazy `for` expression (decided).** They are type errors. The body of `values = for n in numbers { ... }` runs later, when the generator is consumed, possibly after the function has returned, so leaving the function from it has no meaning. The error suggests a `for` statement, where they work because the loop runs at once, or handling absence and failure inside the body with `??`.
+
+30. **How values print (decided).** `print` adds a line break. `Int` prints in decimal, `Bool` as `true` or `false`. A `Float` prints as the shortest text that reads back as the same number, always with a decimal point or an exponent so it still looks like a `Float`: `3.0`, `0.1`, `0.30000000000000004`, `1.5e+21`.
+
+31. **How the program stops (decided).** A failure passed up at the top level prints `error: ` and the error's `to_string()` on standard error, and exits with code 1. A panic (index out of bounds, division by zero, `panic(message)`) prints `panic: ` and the message on standard error and exits with code 101, like Rust.
+
+32. **Arithmetic limits (decided).** `Int` overflow is a bug: `+`, `-`, `*`, negation and `-9223372036854775808 / -1` panic with `integer overflow` instead of wrapping around. Dividing an `Int` by zero panics. `MIN % -1` is 0. `Float` division by zero follows IEEE (infinity or NaN). `Float.to_int()` truncates toward zero and saturates at the `Int` limits, with NaN giving 0. `%` keeps the sign of the left side, as in C and Rust (`-7 % 3` is `-1`).
+
+33. **Text details (decided).** `String.length()` counts characters (Unicode code points), not bytes. `<` on strings compares code point by code point. `to_int()` accepts an optional sign and digits only, with no spaces; `to_float()` accepts what C's `strtod` reads, without leading spaces. `read_line()` removes the line break (`\n` or `\r\n`) and is `none` at the end of input.
+
+34. **`FileError.to_string()` (decided)** gives `path: message`, where the message is the operating system's text, such as `notes.txt: No such file or directory`.
+
+35. **Values that cannot have one concrete class (decided).** Because each copy of the code works with concrete classes (item 28), code generation reports an error when one value could hold different classes: `if flag { user } else { dog }` where the result is typed by a shape, a function declared to return a shape that is recursive, or `none` stored where only a shape gives the type. Runtime dispatch, planned after V1, would remove these limits.

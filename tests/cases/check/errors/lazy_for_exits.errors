@@ -1,0 +1,22 @@
+error: `return` cannot leave the function from inside a lazy `for` expression
+ --> check/errors/lazy_for_exits.max:2:41
+  |
+2 |     big = for n in numbers { if n > 2 { return n } else { n } }
+  |                                         ^^^^^^^^ the body runs later, when the generator is consumed
+  = help: use a `for` statement, or handle absence and failure inside the body, for example with `??`
+
+error: `fail` cannot leave the function from inside a lazy `for` expression
+ --> check/errors/lazy_for_exits.max:7:42
+  |
+7 |     for text in texts { text.to_int() ?? fail "bad {text}" }
+  |                                          ^^^^^^^^^^^^^^^^^ the body runs later, when the generator is consumed
+  = help: use a `for` statement, or handle absence and failure inside the body, for example with `??`
+
+error: `?` cannot leave the function from inside a lazy `for` expression
+  --> check/errors/lazy_for_exits.max:11:25
+   |
+11 |     for text in texts { text?.length() }
+   |                         ^^^^^ the body runs later, when the generator is consumed
+   = help: use a `for` statement, or handle absence and failure inside the body, for example with `??`
+
+3 errors found in check/errors/lazy_for_exits.max

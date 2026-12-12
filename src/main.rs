@@ -1,6 +1,7 @@
 //! The `maxlang` command line tool.
 
 use maxlang::diagnostic::render_all;
+use maxlang::driver::{self, BuildError};
 use maxlang::source::SourceFile;
 use maxlang::{checker, lexer, parser, tree};
 use std::process::ExitCode;
@@ -12,8 +13,9 @@ Commands:
   check    Check the file's types and print what was inferred
   parse    Parse the file and print its syntax tree
   tokens   Print the tokens of the file
-  build    Compile the file to a native program (not implemented yet)
-  run      Compile and run the file (not implemented yet)
+  build    Compile the file to a native program, named after the file
+  run      Compile the file and run it
+  llvm     Print the LLVM IR generated for the file
 ";
 
 fn main() -> ExitCode {
@@ -29,7 +31,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !matches!(command, "check" | "parse" | "tokens" | "build" | "run") {
+    if !matches!(
+        command,
+        "check" | "parse" | "tokens" | "build" | "run" | "llvm"
+    ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
         return ExitCode::from(2);
@@ -71,16 +76,56 @@ fn main() -> ExitCode {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;
     }
+    let report = |error: BuildError| {
+        match error {
+            BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], &source)),
+            BuildError::Tool(message) => eprintln!("error: {message}"),
+        }
+        ExitCode::FAILURE
+    };
     match command {
         "check" => {
             print!("{}", checked.summary);
             ExitCode::SUCCESS
         }
+        "llvm" => match driver::llvm_ir(&program, &checked) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => report(error),
+        },
+        "build" => {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .map_or_else(|| "program".into(), |stem| stem.to_owned());
+            match driver::build(&program, &checked, std::path::Path::new(&stem)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => report(error),
+            }
+        }
         _ => {
-            eprintln!(
-                "error: `maxlang {command}` is not implemented yet: the compiler currently stops after type checking"
-            );
-            ExitCode::from(3)
+            let work = match driver::WorkDirectory::new() {
+                Ok(work) => work,
+                Err(error) => return report(error),
+            };
+            let executable = work.path.join("program");
+            if let Err(error) = driver::build(&program, &checked, &executable) {
+                return report(error);
+            }
+            match std::process::Command::new(&executable).status() {
+                Ok(status) => match status.code() {
+                    Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
+                    None => {
+                        eprintln!("error: the program was stopped by a signal");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(error) => {
+                    eprintln!("error: cannot run the compiled program: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

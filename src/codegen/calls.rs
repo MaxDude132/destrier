@@ -1,0 +1,1087 @@
+//! Calls, fields, constructors, function values and built-in functions.
+
+use super::types::CType;
+use super::{Callable, CodegenError, FAST_CALL, Generator, Result, Returns, Value};
+use crate::source::Span;
+use crate::syntax::*;
+use crate::types::Type;
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
+use std::rc::Rc;
+
+/// The arguments of a call in the order they are written, each with the
+/// parameter it goes to: positional ones first, then named ones.
+fn order_arguments<'a>(
+    names: &[String],
+    arguments: &'a [Argument],
+    span: Span,
+) -> Result<Vec<(usize, &'a Expression)>> {
+    let mut ordered = Vec::new();
+    for (position, argument) in arguments.iter().enumerate() {
+        let slot = match &argument.name {
+            None => position,
+            Some(name) => names
+                .iter()
+                .position(|parameter| *parameter == name.name)
+                .ok_or_else(|| {
+                    CodegenError::new(
+                        format!("internal error: no parameter `{}`", name.name),
+                        span,
+                    )
+                })?,
+        };
+        ordered.push((slot, &argument.value));
+    }
+    Ok(ordered)
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// Evaluates arguments in the order written and returns them in
+    /// parameter order.
+    fn evaluate_arguments(
+        &mut self,
+        names: &[String],
+        hints: &[Option<CType>],
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Vec<Value<'ctx>>>> {
+        let ordered = order_arguments(names, arguments, span)?;
+        let mut values: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
+        let mut never = false;
+        for (slot, expression) in ordered {
+            let value =
+                self.lower_with_hint(expression, hints.get(slot).and_then(|hint| hint.as_ref()))?;
+            never |= value.ty == CType::Never;
+            values[slot] = Some(value);
+        }
+        if never {
+            return Ok(None);
+        }
+        Ok(Some(
+            values
+                .into_iter()
+                .map(|value| value.expect("the checker made sure every parameter has an argument"))
+                .collect(),
+        ))
+    }
+
+    fn never(&mut self) -> Value<'ctx> {
+        Value {
+            value: self.unit_value(),
+            ty: CType::Never,
+        }
+    }
+
+    pub(super) fn lower_call(
+        &mut self,
+        callee: &Expression,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        if let ExpressionKind::Name(name) = &callee.kind
+            && self.lookup(name).is_none()
+        {
+            if let Some(value) = self.built_in_call(name, arguments, span)? {
+                return Ok(value);
+            }
+            if let Some(index) = self.function_names.get(name).copied() {
+                return self.call_function(Callable::Function(index), None, arguments, span, tail);
+            }
+            if let Some(class) = self.class_names.get(name).copied() {
+                return self.construct(class, arguments, span);
+            }
+        }
+
+        if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Class.static_method(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && self.lookup(name).is_none()
+                && let Some(class) = self.class_names.get(name).copied()
+            {
+                let Some(callable) = self.method(class, &field.name) else {
+                    return Err(CodegenError::new(
+                        "internal error: unknown static method",
+                        field.span,
+                    ));
+                };
+                return self.call_function(callable, None, arguments, span, tail);
+            }
+
+            let (receiver, owned) = self.lower_operand(object)?;
+            if receiver.ty == CType::Never {
+                return Ok(receiver);
+            }
+            if let Some(value) = self.built_in_method(&receiver, owned, field, arguments, span)? {
+                return Ok(value);
+            }
+            match receiver.ty.clone() {
+                CType::Class(instance) => {
+                    let class = self.class_of(instance);
+                    if let Some(callable) = self.method(class, &field.name) {
+                        let receiver = self.own(receiver, owned)?;
+                        return self.call_function(callable, Some(receiver), arguments, span, tail);
+                    }
+                    if let Some(index) = self.field_index(instance, &field.name) {
+                        // A field holding a function value.
+                        let layout = self.instances[instance].llvm;
+                        let field_type = self.instances[instance].fields[index].clone();
+                        let function = self.load_field(
+                            layout,
+                            receiver.value.into_pointer_value(),
+                            index as u32 + 2,
+                        )?;
+                        let result = self.call_value(
+                            Value {
+                                value: function,
+                                ty: field_type,
+                            },
+                            None,
+                            arguments,
+                            span,
+                        )?;
+                        self.done_with(&receiver, owned)?;
+                        return Ok(result);
+                    }
+                    Err(CodegenError::new(
+                        format!("internal error: no member `{}`", field.name),
+                        field.span,
+                    ))
+                }
+                CType::Function(_) if field.name == "call" => {
+                    let result = self.call_value(receiver.clone(), None, arguments, span)?;
+                    self.done_with(&receiver, owned)?;
+                    Ok(result)
+                }
+                other => Err(CodegenError::new(
+                    format!(
+                        "code generation does not support `.{}` on `{}` yet",
+                        field.name,
+                        self.describe(&other)
+                    ),
+                    field.span,
+                )),
+            }
+        } else {
+            let (function, owned) = self.lower_operand(callee)?;
+            if function.ty == CType::Never {
+                return Ok(function);
+            }
+            let declared = match &callee.kind {
+                ExpressionKind::Name(name) => self.declared_parameter(name),
+                _ => None,
+            };
+            let result = self.call_value(function.clone(), declared, arguments, span)?;
+            self.done_with(&function, owned)?;
+            Ok(result)
+        }
+    }
+
+    /// The declared type of a parameter of the function being compiled.
+    fn declared_parameter(&self, name: &str) -> Option<Type> {
+        let state = self.states.last()?;
+        state
+            .declared
+            .iter()
+            .find(|(parameter, _)| parameter == name)
+            .map(|(_, ty)| ty.clone())
+    }
+
+    /// Calls a value: a function value (borrowed during the call), or an
+    /// object with a `call` method.
+    fn call_value(
+        &mut self,
+        callee: Value<'ctx>,
+        declared: Option<Type>,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        match callee.ty.clone() {
+            CType::Function(function_type) => {
+                // Parameter names, for named arguments, come from the
+                // declared function type when there is one.
+                let names: Vec<String> = match declared.as_ref() {
+                    Some(Type::Shape(shape)) if shape.methods.len() == 1 => shape.methods[0]
+                        .parameters
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                    Some(Type::Function(signature)) => signature
+                        .parameters
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                    _ => default_parameter_names(function_type.parameters.len()),
+                };
+                let hints: Vec<Option<CType>> =
+                    function_type.parameters.iter().cloned().map(Some).collect();
+                let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+                    return Ok(self.never());
+                };
+                let mut converted = Vec::new();
+                for (value, ty) in values.into_iter().zip(&function_type.parameters) {
+                    converted.push(self.convert(value, ty, span)?);
+                }
+                let result = self.call_closure(
+                    callee.value.into_pointer_value(),
+                    &function_type,
+                    &converted,
+                )?;
+                Ok(Value {
+                    value: result,
+                    ty: function_type.return_type.clone(),
+                })
+            }
+            CType::Class(instance) => {
+                let class = self.class_of(instance);
+                let Some(callable) = self.method(class, "call") else {
+                    return Err(CodegenError::new("internal error: no `call` method", span));
+                };
+                self.retain(callee.value, &callee.ty)?;
+                self.call_function(callable, Some(callee), arguments, span, false)
+            }
+            other => Err(CodegenError::new(
+                format!("internal error: calling a `{}`", self.describe(&other)),
+                span,
+            )),
+        }
+    }
+
+    /// A direct call of a function or method. The receiver is owned.
+    pub(super) fn call_function(
+        &mut self,
+        callable: Callable,
+        receiver: Option<Value<'ctx>>,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        let signature = self.callable_signature(callable);
+        let names: Vec<String> = signature
+            .parameters
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let hints: Vec<Option<CType>> = signature
+            .parameters
+            .iter()
+            .map(|(_, ty)| self.concretize(ty))
+            .collect();
+        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+            return Ok(self.never());
+        };
+        self.call_with_values(callable, receiver, values, span, tail)
+    }
+
+    /// Calls a method with arguments already evaluated, in parameter order.
+    pub(super) fn call_method_values(
+        &mut self,
+        callable: Callable,
+        receiver: Value<'ctx>,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        self.call_with_values(callable, Some(receiver), arguments, span, false)
+    }
+
+    fn call_with_values(
+        &mut self,
+        callable: Callable,
+        receiver: Option<Value<'ctx>>,
+        values: Vec<Value<'ctx>>,
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        let signature = self.callable_signature(callable);
+        let mut parameter_types = Vec::new();
+        let mut converted: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        if let Some(receiver) = &receiver {
+            parameter_types.push(receiver.ty.clone());
+            converted.push(receiver.value);
+        }
+        for (value, (_, declared)) in values.into_iter().zip(&signature.parameters) {
+            let ty = self.adapt(declared, &value.ty, span)?;
+            parameter_types.push(ty.clone());
+            converted.push(self.convert(value, &ty, span)?);
+        }
+        let instance = self.function_instance(callable, parameter_types, span)?;
+        let arguments: Vec<BasicMetadataValueEnum<'ctx>> =
+            converted.iter().map(|value| (*value).into()).collect();
+        let tail_call = tail
+            && matches!(&self.state().returns, Returns::Known(ty) if *ty == instance.return_type);
+        if tail_call {
+            // Everything the caller holds is released first, so the call can
+            // replace the caller's frame.
+            self.release_all_locals()?;
+        }
+        let call = self.builder.build_call(instance.function, &arguments, "")?;
+        call.set_call_convention(FAST_CALL);
+        let result = call
+            .try_as_basic_value()
+            .basic()
+            .expect("functions return a value");
+        if tail_call {
+            call.set_tail_call(true);
+            self.builder.build_return(Some(&result))?;
+            self.start_dead_block();
+            return Ok(self.never());
+        }
+        Ok(Value {
+            value: result,
+            ty: instance.return_type,
+        })
+    }
+
+    /// `Class(fields...)`
+    fn construct(
+        &mut self,
+        class: usize,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let declared: Vec<(String, Type)> = self.checked.types.classes[class].fields.clone();
+        let names: Vec<String> = declared.iter().map(|(name, _)| name.clone()).collect();
+        let hints: Vec<Option<CType>> =
+            declared.iter().map(|(_, ty)| self.concretize(ty)).collect();
+        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+            return Ok(self.never());
+        };
+        let mut field_types = Vec::new();
+        for (value, (_, ty)) in values.iter().zip(&declared) {
+            field_types.push(self.adapt(ty, &value.ty, span)?);
+        }
+        let instance = self.instance(class, field_types.clone());
+        self.build_object(instance, values, span)
+    }
+
+    fn build_object(
+        &mut self,
+        instance: usize,
+        values: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let layout = self.instances[instance].llvm;
+        let drop = self.instances[instance].drop;
+        let field_types = self.instances[instance].fields.clone();
+        let object = self.allocate(layout, drop)?;
+        for (index, (value, ty)) in values.into_iter().zip(&field_types).enumerate() {
+            let converted = self.convert(value, ty, span)?;
+            self.store_field(layout, object, index as u32 + 2, converted)?;
+        }
+        Ok(Value {
+            value: object.into(),
+            ty: CType::Class(instance),
+        })
+    }
+
+    /// `object.field` as a value.
+    pub(super) fn lower_field(
+        &mut self,
+        object: &Expression,
+        field: &Identifier,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let static_method = matches!(&object.kind, ExpressionKind::Name(name)
+            if self.lookup(name).is_none() && self.class_names.contains_key(name));
+        if static_method {
+            let expression = Expression {
+                kind: ExpressionKind::Field {
+                    object: Box::new(object.clone()),
+                    field: field.clone(),
+                },
+                span,
+            };
+            return self.lower_function_value(&expression, None);
+        }
+        let (value, owned) = self.lower_operand(object)?;
+        match value.ty.clone() {
+            CType::Class(instance) => {
+                if let Some(index) = self.field_index(instance, &field.name) {
+                    let layout = self.instances[instance].llvm;
+                    let ty = self.instances[instance].fields[index].clone();
+                    let loaded = self.load_field(
+                        layout,
+                        value.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?;
+                    self.retain(loaded, &ty)?;
+                    self.done_with(&value, owned)?;
+                    return Ok(Value { value: loaded, ty });
+                }
+                let class = self.class_of(instance);
+                let Some(callable) = self.method(class, &field.name) else {
+                    return Err(CodegenError::new(
+                        format!(
+                            "code generation does not support `.{}` as a value here",
+                            field.name
+                        ),
+                        field.span,
+                    ));
+                };
+                let parameters = self.declared_parameters(callable, span)?;
+                let receiver = self.own(value, owned)?;
+                self.bound_method(receiver, callable, parameters, span)
+            }
+            CType::Function(_) if field.name == "call" => self.own(value, owned),
+            CType::Never => Ok(value),
+            other => Err(CodegenError::new(
+                format!(
+                    "code generation does not support `.{}` on `{}` as a value yet",
+                    field.name,
+                    self.describe(&other)
+                ),
+                field.span,
+            )),
+        }
+    }
+
+    /// The concrete parameter types of a function used as a value without
+    /// a type to go by.
+    fn declared_parameters(&mut self, callable: Callable, span: Span) -> Result<Vec<CType>> {
+        let signature = self.callable_signature(callable);
+        let mut parameters = Vec::new();
+        for (name, ty) in &signature.parameters {
+            match self.concretize(ty) {
+                Some(ty) => parameters.push(ty),
+                None => {
+                    return Err(CodegenError::new(
+                        format!(
+                            "code generation cannot pick a concrete type for parameter `{name}` of `{}` used as a value",
+                            self.callable_name(callable)
+                        ),
+                        span,
+                    )
+                    .with_help("pass it where a function type with concrete parameters is expected"))
+                }
+            }
+        }
+        Ok(parameters)
+    }
+
+    /// An expression used as a function value. `parameters` are the types
+    /// it will be called with, when known: they pick the copy of a named
+    /// function that is used.
+    pub(super) fn lower_function_value(
+        &mut self,
+        expression: &Expression,
+        parameters: Option<&[CType]>,
+    ) -> Result<Value<'ctx>> {
+        let span = expression.span;
+        let named = match &expression.kind {
+            ExpressionKind::Name(name) if self.lookup(name).is_none() => self
+                .function_names
+                .get(name)
+                .map(|index| Callable::Function(*index)),
+            ExpressionKind::Field { object, field } => match &object.kind {
+                ExpressionKind::Name(name) if self.lookup(name).is_none() => self
+                    .class_names
+                    .get(name)
+                    .copied()
+                    .and_then(|class| self.method(class, &field.name)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(callable) = named {
+            let parameters = match parameters {
+                Some(parameters) => parameters.to_vec(),
+                None => self.declared_parameters(callable, span)?,
+            };
+            return self.static_closure(callable, parameters, span);
+        }
+        // `object.method` with known parameter types.
+        if let (ExpressionKind::Field { object, field }, Some(parameters)) =
+            (&expression.kind, parameters)
+        {
+            let (value, owned) = self.lower_operand(object)?;
+            if let CType::Class(instance) = value.ty
+                && self.field_index(instance, &field.name).is_none()
+                && let Some(callable) = self.method(self.class_of(instance), &field.name)
+            {
+                let receiver = self.own(value, owned)?;
+                return self.bound_method(receiver, callable, parameters.to_vec(), span);
+            }
+            self.done_with(&value, owned)?;
+        }
+        let value = self.lower(expression)?;
+        self.as_function(value, parameters, span)
+    }
+
+    /// Turns an object with a `call` method into a function value.
+    fn as_function(
+        &mut self,
+        value: Value<'ctx>,
+        parameters: Option<&[CType]>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        match value.ty.clone() {
+            CType::Class(instance) => {
+                let class = self.class_of(instance);
+                let Some(callable) = self.method(class, "call") else {
+                    return Ok(value);
+                };
+                let parameters = match parameters {
+                    Some(parameters) => parameters.to_vec(),
+                    None => self.declared_parameters(callable, span)?,
+                };
+                self.bound_method(value, callable, parameters, span)
+            }
+            _ => Ok(value),
+        }
+    }
+
+    // ----- Text --------------------------------------------------------------
+
+    /// `value.to_string()`, consuming the value.
+    pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
+        let text = match value.ty.clone() {
+            CType::String => return Ok(value),
+            CType::Int => self.call_runtime_value("maxlang_int_to_string", &[value.value])?,
+            CType::Float => self.call_runtime_value("maxlang_float_to_string", &[value.value])?,
+            CType::Bool => {
+                let wide = self.builder.build_int_z_extend(
+                    value.value.into_int_value(),
+                    self.context.i64_type(),
+                    "",
+                )?;
+                self.call_runtime_value("maxlang_bool_to_string", &[wide.into()])?
+            }
+            CType::Class(instance) if self.class_of(instance) == self.file_error => {
+                // `FileError.to_string()`: "path: message".
+                let layout = self.instances[instance].llvm;
+                let object = value.value.into_pointer_value();
+                let path = self.load_field(layout, object, 2)?;
+                let message = self.load_field(layout, object, 3)?;
+                let separator = self.string_literal(": ");
+                let start =
+                    self.call_runtime_value("maxlang_string_concat", &[path, separator.into()])?;
+                let text = self.call_runtime_value("maxlang_string_concat", &[start, message])?;
+                self.release(start, &CType::String)?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
+            CType::Class(instance) => {
+                let class = self.class_of(instance);
+                let Some(callable) = self.method(class, "to_string") else {
+                    return Err(CodegenError::new(
+                        "internal error: no `to_string` method",
+                        span,
+                    ));
+                };
+                return self.call_method_values(callable, value, Vec::new(), span);
+            }
+            other => {
+                return Err(CodegenError::new(
+                    format!(
+                        "internal error: `{}` has no `to_string`",
+                        self.describe(&other)
+                    ),
+                    span,
+                ));
+            }
+        };
+        Ok(Value {
+            value: text,
+            ty: CType::String,
+        })
+    }
+
+    // ----- Built-in functions ------------------------------------------------
+
+    fn built_in_call(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let names: Vec<String> = match name {
+            "print" => vec!["value".into()],
+            "read_line" => Vec::new(),
+            "read_file" => vec!["path".into()],
+            "write_file" => vec!["path".into(), "contents".into()],
+            "panic" => vec!["message".into()],
+            _ => return Ok(None),
+        };
+        let hints = vec![None; names.len()];
+        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+            return Ok(Some(self.never()));
+        };
+        let unit = Value {
+            value: self.unit_value(),
+            ty: CType::Unit,
+        };
+        Ok(Some(match name {
+            "print" => {
+                let value = values.into_iter().next().expect("one argument");
+                let text = self.text_of(value, span)?;
+                self.call_runtime("maxlang_print", &[text.value])?;
+                self.release(text.value, &CType::String)?;
+                unit
+            }
+            "read_line" => {
+                let line = self
+                    .call_runtime_value("maxlang_read_line", &[])?
+                    .into_pointer_value();
+                let present = self.builder.build_is_not_null(line, "")?;
+                let ty = CType::Optional(Rc::new(CType::String));
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), line.into()])?,
+                    ty,
+                }
+            }
+            "read_file" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let contents = self
+                    .call_runtime_value("maxlang_read_file", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(contents, "")?;
+                self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "write_file" => {
+                let path = values[0].clone();
+                let contents = values[1].clone();
+                let message = self
+                    .call_runtime_value("maxlang_write_file", &[path.value, contents.value])?
+                    .into_pointer_value();
+                self.release(contents.value, &CType::String)?;
+                let failed = self.builder.build_is_not_null(message, "")?;
+                let slot = self.entry_alloca(&CType::String)?;
+                self.builder.build_store(slot, message)?;
+                self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            _ => {
+                let message = values.into_iter().next().expect("one argument");
+                self.call_runtime("maxlang_panic", &[message.value])?;
+                self.builder.build_unreachable()?;
+                self.start_dead_block();
+                self.never()
+            }
+        }))
+    }
+
+    /// The `T ! FileError` result of a file operation. On failure, `slot`
+    /// holds the error message. Takes ownership of `path`.
+    fn file_result(
+        &mut self,
+        path: Value<'ctx>,
+        success_type: CType,
+        success: BasicValueEnum<'ctx>,
+        failed: inkwell::values::IntValue<'ctx>,
+        slot: inkwell::values::PointerValue<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.file_error)
+            .expect("FileError has concrete fields");
+        let ty = CType::fallible(success_type, CType::Class(instance));
+        let good = self.append_block("file.success");
+        let bad = self.append_block("file.failure");
+        self.builder.build_conditional_branch(failed, bad, good)?;
+        self.builder.position_at_end(good);
+        self.release(path.value, &CType::String)?;
+        let good_value = self.success(success, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let message = self.builder.build_load(self.pointer_type(), slot, "")?;
+        let error = self.build_object(
+            instance,
+            vec![
+                path,
+                Value {
+                    value: message,
+                    ty: CType::String,
+                },
+            ],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("file.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
+    // ----- Built-in methods --------------------------------------------------
+
+    /// Methods of built-in types, and `with` on classes. The receiver is as
+    /// given by `lower_operand`.
+    fn built_in_method(
+        &mut self,
+        receiver: &Value<'ctx>,
+        owned: bool,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let name = field.name.as_str();
+        let i64_type = self.context.i64_type();
+        let result: Value<'ctx> = match (&receiver.ty, name) {
+            (CType::Int | CType::Float | CType::Bool | CType::String, "to_string") => {
+                let value = self.own(receiver.clone(), owned)?;
+                return Ok(Some(self.text_of(value, span)?));
+            }
+            (CType::Class(instance), "to_string")
+                if self.class_of(*instance) == self.file_error =>
+            {
+                let value = self.own(receiver.clone(), owned)?;
+                return Ok(Some(self.text_of(value, span)?));
+            }
+            (CType::Int, "to_float") => Value {
+                value: self
+                    .builder
+                    .build_signed_int_to_float(
+                        receiver.value.into_int_value(),
+                        self.context.f64_type(),
+                        "",
+                    )?
+                    .into(),
+                ty: CType::Float,
+            },
+            (CType::Float, "to_int") => Value {
+                value: self.call_runtime_value("llvm.fptosi.sat.i64.f64", &[receiver.value])?,
+                ty: CType::Int,
+            },
+            (CType::String, "length") => Value {
+                value: self.call_runtime_value("maxlang_string_length", &[receiver.value])?,
+                ty: CType::Int,
+            },
+            (CType::String, "is_empty") => {
+                let length =
+                    self.load_field(self.string_struct(), receiver.value.into_pointer_value(), 2)?;
+                Value {
+                    value: self
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            length.into_int_value(),
+                            i64_type.const_zero(),
+                            "",
+                        )?
+                        .into(),
+                    ty: CType::Bool,
+                }
+            }
+            (CType::String, "to_int" | "to_float") => {
+                let (inner, function) = if name == "to_int" {
+                    (CType::Int, "maxlang_string_to_int")
+                } else {
+                    (CType::Float, "maxlang_string_to_float")
+                };
+                let slot = self.entry_alloca(&inner)?;
+                let present = self.call_runtime_value(function, &[receiver.value, slot.into()])?;
+                let parsed = self.builder.build_load(self.llvm_type(&inner), slot, "")?;
+                // Absent values must be zero.
+                let zero = self.zero(&inner);
+                let parsed =
+                    self.builder
+                        .build_select(present.into_int_value(), parsed, zero, "")?;
+                let ty = CType::Optional(Rc::new(inner));
+                Value {
+                    value: self.build_struct(&ty, &[present, parsed])?,
+                    ty,
+                }
+            }
+            (CType::List(_), "length") => Value {
+                value: self
+                    .list_length(receiver.value.into_pointer_value())?
+                    .into(),
+                ty: CType::Int,
+            },
+            (CType::List(_), "is_empty") => {
+                let length = self.list_length(receiver.value.into_pointer_value())?;
+                Value {
+                    value: self
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            length,
+                            i64_type.const_zero(),
+                            "",
+                        )?
+                        .into(),
+                    ty: CType::Bool,
+                }
+            }
+            (CType::List(element), "get") => {
+                let element = (**element).clone();
+                let names = vec!["index".to_string()];
+                let Some(values) =
+                    self.evaluate_arguments(&names, &[Some(CType::Int)], arguments, span)?
+                else {
+                    return Ok(Some(self.never()));
+                };
+                let index = values[0].value.into_int_value();
+                let list = receiver.value.into_pointer_value();
+                let length = self.list_length(list)?;
+                let inside = self.builder.build_int_compare(
+                    inkwell::IntPredicate::ULT,
+                    index,
+                    length,
+                    "",
+                )?;
+                let ty = CType::optional(element.clone());
+                let present_block = self.append_block("get.present");
+                let absent_block = self.append_block("get.absent");
+                let merge = self.append_block("get.end");
+                self.builder
+                    .build_conditional_branch(inside, present_block, absent_block)?;
+                self.builder.position_at_end(present_block);
+                let item = self.load_element(list, &element, index)?;
+                self.retain(item, &element)?;
+                let present_value = self.convert(
+                    Value {
+                        value: item,
+                        ty: element.clone(),
+                    },
+                    &ty,
+                    span,
+                )?;
+                let present_end = self.current_block();
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(absent_block);
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(merge);
+                let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+                let absent_value = self.none_of(&ty);
+                phi.add_incoming(&[(&present_value, present_end), (&absent_value, absent_block)]);
+                Value {
+                    value: phi.as_basic_value(),
+                    ty,
+                }
+            }
+            (CType::List(element) | CType::Generator(element), "map" | "filter" | "fold") => {
+                let element = (**element).clone();
+                let lazy = matches!(receiver.ty, CType::Generator(_));
+                let value =
+                    self.sequence_method(receiver.value, &element, lazy, name, arguments, span)?;
+                let Some(value) = value else {
+                    return Ok(Some(self.never()));
+                };
+                value
+            }
+            (CType::Generator(element), "to_list") => Value {
+                value: self.call_runtime_value("maxlang_generator_to_list", &[receiver.value])?,
+                ty: CType::List(element.clone()),
+            },
+            (CType::Class(instance), "with") => {
+                let instance = *instance;
+                let value = self.with_copy(receiver, instance, arguments, span)?;
+                self.done_with(receiver, owned)?;
+                return Ok(Some(value));
+            }
+            _ => return Ok(None),
+        };
+        self.done_with(receiver, owned)?;
+        Ok(Some(result))
+    }
+
+    /// `map`, `filter` and `fold` on lists (eager) and generators (lazy,
+    /// except `fold`).
+    fn sequence_method(
+        &mut self,
+        sequence: BasicValueEnum<'ctx>,
+        element: &CType,
+        lazy: bool,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        if name == "fold" {
+            let names = vec!["initial".to_string(), "combine".to_string()];
+            let ordered = order_arguments(&names, arguments, span)?;
+            // The starting value comes first, so that its type can pick the
+            // function's copy.
+            let initial_expression = ordered
+                .iter()
+                .find(|(slot, _)| *slot == 0)
+                .map(|(_, e)| *e)
+                .expect("initial");
+            let function_expression = ordered
+                .iter()
+                .find(|(slot, _)| *slot == 1)
+                .map(|(_, e)| *e)
+                .expect("combine");
+            let initial = self.lower(initial_expression)?;
+            if initial.ty == CType::Never {
+                return Ok(None);
+            }
+            let function = self.lower_function_value(
+                function_expression,
+                Some(&[initial.ty.clone(), element.clone()]),
+            )?;
+            let CType::Function(function_type) = function.ty.clone() else {
+                return Err(CodegenError::new(
+                    "internal error: `fold` needs a function",
+                    span,
+                ));
+            };
+            let total_type = function_type.parameters[0].clone();
+            if function_type.return_type != total_type {
+                return Err(CodegenError::new(
+                    format!(
+                        "code generation needs the function given to `fold` to return the type it takes first, `{}`",
+                        self.describe(&total_type)
+                    ),
+                    function_expression.span,
+                ));
+            }
+            let initial = self.convert(initial, &total_type, span)?;
+            let slot = self.entry_alloca(&total_type)?;
+            self.builder.build_store(slot, initial)?;
+            let adapter = self.adapter(&function_type)?;
+            let info = self.type_info(&total_type)?;
+            let runtime = if lazy {
+                "maxlang_generator_fold"
+            } else {
+                "maxlang_list_fold"
+            };
+            self.call_runtime(
+                runtime,
+                &[
+                    sequence,
+                    slot.into(),
+                    function.value,
+                    adapter.as_global_value().as_pointer_value().into(),
+                    info.into(),
+                ],
+            )?;
+            self.release(function.value, &function.ty)?;
+            let total = self
+                .builder
+                .build_load(self.llvm_type(&total_type), slot, "")?;
+            return Ok(Some(Value {
+                value: total,
+                ty: total_type,
+            }));
+        }
+
+        let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
+        let ordered = order_arguments(&names, arguments, span)?;
+        let function_expression = ordered[0].1;
+        let function =
+            self.lower_function_value(function_expression, Some(std::slice::from_ref(element)))?;
+        if function.ty == CType::Never {
+            return Ok(None);
+        }
+        let CType::Function(function_type) = function.ty.clone() else {
+            return Err(CodegenError::new(
+                "internal error: `map` needs a function",
+                span,
+            ));
+        };
+        let adapter = self
+            .adapter(&function_type)?
+            .as_global_value()
+            .as_pointer_value();
+        let value = if name == "map" {
+            let result = function_type.return_type.clone();
+            let info = self.type_info(&result)?;
+            let runtime = if lazy {
+                "maxlang_generator_map"
+            } else {
+                "maxlang_list_map"
+            };
+            let value = self.call_runtime_value(
+                runtime,
+                &[sequence, function.value, adapter.into(), info.into()],
+            )?;
+            Value {
+                value,
+                ty: if lazy {
+                    CType::Generator(Rc::new(result))
+                } else {
+                    CType::List(Rc::new(result))
+                },
+            }
+        } else {
+            let runtime = if lazy {
+                "maxlang_generator_filter"
+            } else {
+                "maxlang_list_filter"
+            };
+            let value =
+                self.call_runtime_value(runtime, &[sequence, function.value, adapter.into()])?;
+            Value {
+                value,
+                ty: if lazy {
+                    CType::Generator(Rc::new(element.clone()))
+                } else {
+                    CType::List(Rc::new(element.clone()))
+                },
+            }
+        };
+        self.release(function.value, &function.ty)?;
+        Ok(Some(value))
+    }
+
+    /// `object.with(field = value, ...)`: a copy with some fields replaced.
+    fn with_copy(
+        &mut self,
+        receiver: &Value<'ctx>,
+        instance: usize,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let layout = self.instances[instance].llvm;
+        let field_types = self.instances[instance].fields.clone();
+        let class = self.class_of(instance);
+        let names: Vec<String> = self.checked.types.classes[class]
+            .fields
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut replaced: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
+        for argument in arguments {
+            let name = argument
+                .name
+                .as_ref()
+                .expect("checked: `with` takes named arguments");
+            let index = names
+                .iter()
+                .position(|field| *field == name.name)
+                .expect("checked field");
+            let value = self.lower_with_hint(&argument.value, Some(&field_types[index]))?;
+            if value.ty == CType::Never {
+                return Ok(self.never());
+            }
+            replaced[index] = Some(value);
+        }
+        let mut values = Vec::new();
+        for (index, ty) in field_types.iter().enumerate() {
+            match replaced[index].take() {
+                Some(value) => values.push(value),
+                None => {
+                    let value = self.load_field(
+                        layout,
+                        receiver.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?;
+                    self.retain(value, ty)?;
+                    values.push(Value {
+                        value,
+                        ty: ty.clone(),
+                    });
+                }
+            }
+        }
+        self.build_object(instance, values, span)
+    }
+}
+
+/// Names of the parameters of a function type written without names:
+/// `value`, or `value1`, `value2`, ...
+fn default_parameter_names(count: usize) -> Vec<String> {
+    if count == 1 {
+        return vec!["value".to_string()];
+    }
+    (1..=count).map(|index| format!("value{index}")).collect()
+}

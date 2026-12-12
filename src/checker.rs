@@ -28,6 +28,14 @@ use std::rc::Rc;
 /// the inferred type of every binding, printed by `maxlang check`.
 pub struct Checked {
     pub summary: String,
+    /// The class table: program classes in declaration order, then the
+    /// built-in `FileError`.
+    pub types: Types,
+    /// Signatures of the top-level functions, in declaration order.
+    pub functions: Vec<Rc<Signature>>,
+    /// The resolved type of every binding annotation (`name: Type = value`),
+    /// keyed by the annotation's span.
+    pub annotations: HashMap<Span, Type>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -39,7 +47,13 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.span.start);
     let summary = checker.summary(program);
-    (Checked { summary }, checker.diagnostics)
+    let checked = Checked {
+        summary,
+        types: std::mem::take(&mut checker.types),
+        functions: std::mem::take(&mut checker.functions),
+        annotations: std::mem::take(&mut checker.annotations),
+    };
+    (checked, checker.diagnostics)
 }
 
 /// Binding names and their inferred types, in order.
@@ -195,6 +209,11 @@ struct Checker {
     /// Set by an `if` or presence block whose absent or failing branch always
     /// exits: after that statement, the name keeps its narrowed type.
     exit_narrowing: Option<(Span, String, Type)>,
+    annotations: HashMap<Span, Type>,
+    /// For each `for` expression being checked whose value is used: the
+    /// `return`, `fail` and `?` found in its body. They are errors if the
+    /// `for` turns out to be a lazy generator.
+    lazy_exits: Vec<Vec<(Span, &'static str)>>,
 }
 
 impl Checker {
@@ -1077,6 +1096,7 @@ impl Checker {
                 let ty = match type_expression {
                     Some(annotation) => {
                         let annotated = self.resolve_type(annotation, &[]);
+                        self.annotations.insert(annotation.span, annotated.clone());
                         if !self.types.fits(&value_type, &annotated) {
                             self.mismatch(
                                 &value_type,
@@ -1447,8 +1467,29 @@ impl Checker {
                 };
                 self.push_scope();
                 self.bind(&variable.name, element, variable.span);
+                if used {
+                    self.lazy_exits.push(Vec::new());
+                }
                 let body_type = self.block(body, used);
                 self.pop_scope();
+                if used {
+                    let exits = self.lazy_exits.pop().unwrap_or_default();
+                    let lazy = !matches!(body_type, Type::Unit | Type::Never);
+                    if lazy {
+                        for (exit_span, construct) in exits {
+                            self.error(
+                                Diagnostic::error(
+                                    format!("{construct} cannot leave the function from inside a lazy `for` expression"),
+                                    exit_span,
+                                )
+                                .with_label("the body runs later, when the generator is consumed")
+                                .with_help("use a `for` statement, or handle absence and failure inside the body, for example with `??`"),
+                            );
+                        }
+                    } else if let Some(outer) = self.lazy_exits.last_mut() {
+                        outer.extend(exits);
+                    }
+                }
                 // A `for` expression is a lazy generator: nothing runs until it
                 // is consumed. A `for` statement consumes it at once.
                 match body_type {
@@ -1458,6 +1499,7 @@ impl Checker {
             }
             ExpressionKind::Block(block) => self.block(block, used),
             ExpressionKind::Return(value) => {
+                self.note_lazy_exit(span, "`return`");
                 let return_type = self.context().return_type.clone();
                 if self.context().is_script {
                     self.error(
@@ -1493,6 +1535,7 @@ impl Checker {
                 Type::Never
             }
             ExpressionKind::Fail(value) => {
+                self.note_lazy_exit(span, "`fail`");
                 let ty = self.expression(value, true);
                 match self.context().return_type.clone() {
                     Type::Fallible(_, error) => {
@@ -1802,8 +1845,19 @@ impl Checker {
     }
 
     /// `value?`
+    /// Records a way out of the function, in case it is inside the body of
+    /// a lazy `for` expression.
+    fn note_lazy_exit(&mut self, span: Span, construct: &'static str) {
+        if let Some(exits) = self.lazy_exits.last_mut() {
+            exits.push((span, construct));
+        }
+    }
+
     fn pass_up(&mut self, inner: &Expression, span: Span) -> Type {
         let ty = self.expression(inner, true);
+        if matches!(ty, Type::Optional(_) | Type::Fallible(..)) {
+            self.note_lazy_exit(span, "`?`");
+        }
         let return_type = self.context().return_type.clone();
         let is_script = self.context().is_script;
         match &ty {

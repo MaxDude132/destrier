@@ -1,0 +1,103 @@
+// Classes, shapes, methods, `with` copies, equality and monomorphization.
+type Named = {
+    name: String
+}
+
+type Pet = Named & {
+    species: String
+    fun speak(self) -> String
+}
+
+class Address {
+    city: String
+    country: String
+}
+
+class User {
+    name: String
+    age: Int
+    home: Address
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+
+    fun is_adult(self) -> Bool {
+        self.age >= 18
+    }
+
+    fun to_string(self) -> String {
+        "User({self.name}, {self.age})"
+    }
+
+    fun guest() -> User {
+        User("Guest", 0, Address("Nowhere", "None"))
+    }
+}
+
+class Dog {
+    name: String
+    species: String
+
+    fun speak(self) -> String {
+        "Woof, I am {self.name}"
+    }
+}
+
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(self, other: Point) -> Bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+
+class Box {
+    item: Named
+}
+
+class Switch {
+    on: Bool
+
+    fun to_bool(self) -> Bool {
+        self.on
+    }
+}
+
+fun describe(thing: Named) -> String {
+    "This is " + thing.name
+}
+
+fun introduce(pet: Pet) -> String {
+    "{pet.name} the {pet.species} says {pet.speak()}"
+}
+
+fun show(value: Printable) -> String {
+    value.to_string()
+}
+
+type Printable = {
+    fun to_string(self) -> String
+}
+
+max = User(name = "Max", age = 30, home = Address(city = "Montreal", country = "Canada"))
+print(max.greeting())
+print(max.home.city)
+print(max.is_adult())
+older = max.with(age = 31)
+print("{max.age} then {older.age}, still in {older.home.city}")
+print(max)
+print(User.guest().name)
+rex = Dog(name = "Rex", species = "dog")
+print(describe(max))
+print(describe(rex))
+print(introduce(rex))
+print(show(42))
+print(show(max))
+print(Point(1, 2) == Point(x = 1, y = 2))
+print(Point(1, 2) != Point(1, y = 3))
+print("a" == "b")
+print(Box(item = rex).item.name)
+print(Box(item = max).item.name)
+print(if Switch(true) { "on" } else { "off" })
