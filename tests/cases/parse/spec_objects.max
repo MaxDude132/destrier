@@ -1,0 +1,28 @@
+class Address {
+    city: String
+    country: String
+}
+
+class User {
+    name: String
+    age: Int
+    home: Address           // composition
+
+    fun greeting(self) -> String {
+        "Hello, " + self.name
+    }
+
+    fun is_adult(self) -> Bool {
+        self.age >= 18
+    }
+
+    fun guest() -> User {
+        User(name = "Guest", age = 0, home = Address(city = "", country = ""))
+    }
+}
+
+max = User(name = "Max", age = 30, home = Address(city = "Montreal", country = "Canada"))
+print(max.greeting())
+print(max.home.city)
+older = max.with(age = 31)
+guest = User.guest()

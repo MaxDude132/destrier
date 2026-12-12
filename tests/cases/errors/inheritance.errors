@@ -1,0 +1,8 @@
+error: expected `{` to start the class body, found `(`
+ --> errors/inheritance.max:1:10
+  |
+1 | class Dog(Animal) {
+  |          ^ expected `{` to start the class body
+  = help: MaxLang has no inheritance: reuse behavior by storing another object in a field
+
+1 error found in errors/inheritance.max

@@ -1,0 +1,36 @@
+label = match score {
+    0 => "zero"
+    1..=9 => "low"
+    n if n > 100 => "off the charts"
+    _ => "high"
+}
+
+match total_age() {
+    Failure(message) => print("failed: {message}")
+    total => print("total: {total}")      // total is an Int: the failure was handled above
+}
+
+greeting = match find_user(1) {
+    none => "nobody here"
+    user => "hello {user.name}"            // user is a User: none was handled above
+}
+
+match user {
+    User { name, age } if age >= 18 => print("{name} is an adult")
+    User { name, .. } => print("{name} is a minor")
+}
+
+match reading {
+    -1 => "unset"
+    -10..0 => "below zero"
+    3.5 => "exact"
+    "text" => "string"
+    true => "yes"
+    Point { x: 0, y } => {
+        print("on the axis")
+        y
+    }
+    Failure(Error { code: 404, .. }) =>
+        "not found"
+    _ => "other"
+}

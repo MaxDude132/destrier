@@ -1,0 +1,8 @@
+error: expected `=>` after the pattern, found `:`
+ --> errors/match_arm_colon.max:2:6
+  |
+2 |     0: "zero"
+  |      ^ expected `=>` after the pattern
+  = help: match arms are written `pattern => value`
+
+1 error found in errors/match_arm_colon.max

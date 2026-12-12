@@ -1,0 +1,27 @@
+// A statement continues past a new line when a bracket is open,
+// after a trailing binary operator, or when the next line starts with `.`.
+fun continuation(numbers: List<Int>) -> Int {
+    total = 1 +
+        2 *
+        3
+    both = total > 3 &&
+        total < 10
+    picked = find_user(1) ?? find_user(2) ??
+        guest
+    chosen = find_user(1) ?
+        "found" :
+        "missing"
+    call = add(
+        a = 1,
+        b = 2,
+    )
+    doubled = numbers
+        .map(double)
+        .filter(is_even)
+    result = if both { total }
+
+    else { 0 }
+    quoted = "{numbers.map(double).fold(0, add)} and \{braces} and \"quotes\" \t\\"
+    nested = "outer {describe("inner {total}")}"
+    result
+}

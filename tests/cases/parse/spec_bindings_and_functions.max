@@ -1,0 +1,27 @@
+// Examples from the spec's Syntax section.
+name = "Max"            // new binding, type inferred
+age: Int = 30           // new binding, explicit type
+
+fun add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fun greet(name: String) {
+    print("Hello, " + name)
+}
+
+fun square(n: Int) -> Int { n * n }
+
+fun uses_named_arguments() -> Int {
+    add(a = 1, b = 2)
+}
+
+fun takes_a_function(numbers: List<Int>, transform: fun(Int) -> Int) -> List<Int> {
+    numbers.map(transform)
+}
+
+/* Block comments /* nest */ too. */
+fun early(n: Int) -> Int {
+    if n < 0 { return 0 }
+    n
+}

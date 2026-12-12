@@ -1,0 +1,4 @@
+label = match score {
+    0: "zero"
+    _ => "other"
+}

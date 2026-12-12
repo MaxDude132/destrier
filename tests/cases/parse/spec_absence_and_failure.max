@@ -1,0 +1,39 @@
+fun find_user(id: Int) -> User? {
+    if id == 1 { User(name = "Max", age = 30) }     // no else: none otherwise
+}
+
+user = find_user(1)
+
+user? {
+    print(user.name)                     // runs only if present; user is a User here
+} else {
+    print("nobody")
+}
+
+name = user ? user.name : "nobody"       // inline form
+fallback = find_user(2) ?? guest         // short for: value ? value : guest
+
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun total_age() -> Int ! String {
+    first = parse_age("42")?              // on failure, total_age() fails with it
+    second = parse_age("7")?
+    first + second                        // a plain value is a success
+}
+
+age = parse_age(input)
+shown = age ? age.to_string() : "invalid"
+
+match age {
+    Failure(message) => print(message)
+    value => print("age " + value.to_string())
+}
+
+fun first_name(id: Int) -> String? {
+    user = find_user(id)?                 // passes none up
+    user.name
+}
+
+checked = if age is Failure(message) { message } else { "fine" }

@@ -1,0 +1,4 @@
+fun main() {
+    if true {
+        print("never closed")
+}

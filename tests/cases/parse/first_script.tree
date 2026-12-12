@@ -1,0 +1,92 @@
+Type Named = { name: String }
+Class User
+  Field name: String
+  Field age: Int
+  Function greeting(self) -> String
+    String
+      Text "Hello, "
+      Interpolation
+        Field .name
+          Self
+Function describe(thing: Named) -> String
+  String
+    Text "This is "
+    Interpolation
+      Field .name
+        Name thing
+Function fibonacci(n: Int) -> Int
+  If
+    Condition
+      Binary <
+        Name n
+        Integer 2
+    Then
+      Name n
+    Else
+      Binary +
+        Call
+          Name fibonacci
+          Argument
+            Binary -
+              Name n
+              Integer 1
+        Call
+          Name fibonacci
+          Argument
+            Binary -
+              Name n
+              Integer 2
+Function parse_age(text: String) -> (Int ! String)
+  Binary ??
+    Call
+      Field .to_int
+        Name text
+    Fail
+      String
+        Text "not a number: "
+        Interpolation
+          Name text
+Function main() -> (Unit ! String)
+  Binding a
+    Call
+      Name fibonacci
+      Argument
+        Integer 30
+  Binding b
+    Call
+      Name fibonacci
+      Argument
+        Integer 31
+  Binding max
+    Call
+      Name User
+      Argument name
+        String "Max"
+      Argument age
+        PassUp ?
+          Call
+            Name parse_age
+            Argument
+              String "30"
+  Call
+    Name print
+    Argument
+      Call
+        Field .greeting
+          Name max
+  Call
+    Name print
+    Argument
+      Call
+        Name describe
+        Argument
+          Name max
+  Call
+    Name print
+    Argument
+      String
+        Text "fibonacci sum: "
+        Interpolation
+          Binary +
+            Name a
+            Name b

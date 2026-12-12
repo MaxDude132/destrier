@@ -1,0 +1,22 @@
+[package]
+name = "maxlang"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Compiler for MaxLang, a language with implicit dataflow concurrency and structural types"
+publish = false
+
+[lib]
+name = "maxlang"
+path = "src/lib.rs"
+
+[[bin]]
+name = "maxlang"
+path = "src/main.rs"
+
+[dependencies]
+
+[[test]]
+name = "cases"
+path = "tests/cases.rs"
+harness = false

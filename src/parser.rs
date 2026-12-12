@@ -1,0 +1,1398 @@
+//! Turns tokens into a syntax tree.
+//!
+//! A hand-written recursive descent parser. Errors are collected rather than
+//! returned at the first problem: when a statement fails to parse, the parser
+//! records the error, skips to the end of that statement, and carries on.
+//!
+//! Operator precedence, from loosest to tightest:
+//!
+//! | Level          | Operators                          | Grouping        |
+//! |----------------|------------------------------------|-----------------|
+//! | choose         | `value ? a : b`                    | right           |
+//! | default        | `??`                               | right           |
+//! | or             | `||`                               | left            |
+//! | and            | `&&`                               | left            |
+//! | comparison     | `== != < <= > >=`, `is Pattern`    | not chainable   |
+//! | range          | `..`, `..=`                        | not chainable   |
+//! | additive       | `+ -`                              | left            |
+//! | multiplicative | `* / %`                            | left            |
+//! | unary          | `-x`, `!x`                         | prefix          |
+//! | postfix        | calls, `.field`, `[index]`, `x?`   | left            |
+
+use crate::diagnostic::Diagnostic;
+use crate::lexer::{self, StringPiece, Token, TokenKind};
+use crate::source::Span;
+use crate::syntax::*;
+
+/// Stop after this many errors: past this point they are mostly noise.
+const MAXIMUM_ERRORS: usize = 50;
+
+/// Lexes and parses a whole program.
+pub fn parse_program(text: &str) -> (Program, Vec<Diagnostic>) {
+    let (tokens, mut diagnostics) = lexer::lex(text);
+    let mut parser = Parser::new(tokens);
+    let program = parser.program();
+    diagnostics.append(&mut parser.diagnostics);
+    diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+    diagnostics.truncate(MAXIMUM_ERRORS);
+    (program, diagnostics)
+}
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+struct Parser {
+    tokens: Vec<Token>,
+    position: usize,
+    diagnostics: Vec<Diagnostic>,
+    /// True while parsing the condition of `if`, the subject of `match`, or
+    /// the iterable of `for`. There a `{` belongs to the construct, so
+    /// `value? {` is read as `value?` followed by the body, and `Name {` is
+    /// not read as a destructuring pattern.
+    no_block: bool,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Parser {
+            tokens,
+            position: 0,
+            diagnostics: Vec::new(),
+            no_block: false,
+        }
+    }
+
+    // ----- Token helpers -------------------------------------------------
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.position.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.peek().kind
+    }
+
+    fn nth_kind(&self, offset: usize) -> &TokenKind {
+        &self.tokens[(self.position + offset).min(self.tokens.len() - 1)].kind
+    }
+
+    fn at(&self, kind: &TokenKind) -> bool {
+        self.peek_kind() == kind
+    }
+
+    fn at_end(&self) -> bool {
+        self.at(&TokenKind::EndOfFile)
+    }
+
+    fn advance(&mut self) -> Token {
+        let token = self.peek().clone();
+        if !self.at_end() {
+            self.position += 1;
+        }
+        token
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        if self.at(kind) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn previous_end(&self) -> usize {
+        if self.position == 0 {
+            0
+        } else {
+            self.tokens[self.position - 1].span.end
+        }
+    }
+
+    fn span_from(&self, start: usize) -> Span {
+        Span::new(start, self.previous_end().max(start))
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.at(&TokenKind::Newline) {
+            self.advance();
+        }
+    }
+
+    /// True if the next token after any newlines is `kind`.
+    fn next_after_newlines_is(&self, kind: &TokenKind) -> bool {
+        let mut index = self.position;
+        while self.tokens[index].kind == TokenKind::Newline {
+            index += 1;
+        }
+        &self.tokens[index].kind == kind
+    }
+
+    /// An error pointing at the current token: "expected X, found Y".
+    fn expected(&self, what: &str) -> Diagnostic {
+        let token = self.peek();
+        let span = if token.kind == TokenKind::Newline {
+            // Point at the end of the line rather than the start of the next.
+            Span::at(token.span.start)
+        } else {
+            token.span
+        };
+        Diagnostic::error(
+            format!("expected {what}, found {}", token.kind.describe()),
+            span,
+        )
+        .with_label(format!("expected {what}"))
+    }
+
+    fn expect(&mut self, kind: &TokenKind, what: &str) -> Result<Token> {
+        if self.at(kind) {
+            Ok(self.advance())
+        } else {
+            Err(self.expected(what))
+        }
+    }
+
+    fn expect_closing(&mut self, kind: &TokenKind, opening: Span, what: &str) -> Result<Token> {
+        if self.at(kind) {
+            Ok(self.advance())
+        } else {
+            Err(self.expected(what).with_related(opening, "opened here"))
+        }
+    }
+
+    fn identifier(&mut self, what: &str) -> Result<Identifier> {
+        match self.peek_kind().clone() {
+            TokenKind::Identifier(name) => {
+                let token = self.advance();
+                Ok(Identifier {
+                    name,
+                    span: token.span,
+                })
+            }
+            kind if !kind.symbol().is_empty() && kind.symbol().chars().all(char::is_alphabetic) => {
+                Err(self.expected(what).with_help(format!(
+                    "`{}` is a keyword and can't be used as a name",
+                    kind.symbol()
+                )))
+            }
+            _ => Err(self.expected(what)),
+        }
+    }
+
+    fn with_no_block<T>(&mut self, no_block: bool, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.no_block;
+        self.no_block = no_block;
+        let result = parse(self);
+        self.no_block = saved;
+        result
+    }
+
+    /// Records an error and skips to the end of the current statement: the
+    /// next new line or `}` that is not nested inside braces opened after the error.
+    fn recover(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+        let mut depth = 0usize;
+        loop {
+            match self.peek_kind() {
+                TokenKind::EndOfFile => return,
+                TokenKind::LeftBrace => depth += 1,
+                TokenKind::RightBrace => {
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Newline if depth == 0 => {
+                    self.advance();
+                    return;
+                }
+                _ => {}
+            }
+            self.advance();
+        }
+    }
+
+    /// After a statement or declaration: requires a new line, or the `}` or
+    /// end of file that closes the enclosing list.
+    fn end_of_statement(&mut self, what: &str) -> Result<()> {
+        match self.peek_kind() {
+            TokenKind::Newline => {
+                self.skip_newlines();
+                Ok(())
+            }
+            TokenKind::RightBrace | TokenKind::EndOfFile => Ok(()),
+            _ => Err(self
+                .expected("a new line")
+                .with_help(format!("put each {what} on its own line"))),
+        }
+    }
+
+    // ----- Declarations --------------------------------------------------
+
+    fn program(&mut self) -> Program {
+        let mut items = Vec::new();
+        self.skip_newlines();
+        while !self.at_end() && self.diagnostics.len() < MAXIMUM_ERRORS {
+            if self.at(&TokenKind::RightBrace) {
+                let token = self.advance();
+                self.diagnostics.push(
+                    Diagnostic::error("unexpected `}`", token.span)
+                        .with_label("there is no open `{` for this to close"),
+                );
+                continue;
+            }
+            match self.item() {
+                Ok(item) => {
+                    items.push(item);
+                    if let Err(diagnostic) = self.end_of_statement("declaration") {
+                        self.recover(diagnostic);
+                    }
+                }
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        Program { items }
+    }
+
+    fn item(&mut self) -> Result<Item> {
+        match self.peek_kind() {
+            TokenKind::Fun => Ok(Item::Function(self.function()?)),
+            TokenKind::Class => Ok(Item::Class(self.class()?)),
+            TokenKind::Type => Ok(Item::TypeDeclaration(self.type_declaration()?)),
+            _ => Ok(Item::Statement(self.statement()?)),
+        }
+    }
+
+    fn function(&mut self) -> Result<Function> {
+        let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
+        let name = self.identifier("a function name")?;
+        let parameters = self.parameters()?;
+        let return_type = self.return_type()?;
+        if !self.at(&TokenKind::LeftBrace) {
+            return Err(self
+                .expected("`{` to start the function body")
+                .with_help("a function body is a block: `fun name() -> Type { ... }`"));
+        }
+        let body = self.block()?;
+        Ok(Function {
+            name,
+            parameters,
+            return_type,
+            body,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parameters(&mut self) -> Result<Vec<Parameter>> {
+        let open = self
+            .expect(
+                &TokenKind::LeftParenthesis,
+                "`(` to start the parameter list",
+            )?
+            .span;
+        let mut parameters = Vec::new();
+        while !self.at(&TokenKind::RightParenthesis) {
+            if self.at(&TokenKind::SelfValue) {
+                parameters.push(Parameter::SelfParameter(self.advance().span));
+            } else {
+                let name = self.identifier("a parameter name")?;
+                if !self.eat(&TokenKind::Colon) {
+                    return Err(Diagnostic::error(
+                        format!("parameter `{}` needs a type", name.name),
+                        name.span,
+                    )
+                    .with_label("missing type")
+                    .with_help(format!(
+                        "parameter types are always required: write `{}: Type`",
+                        name.name
+                    )));
+                }
+                let type_expression = self.type_expression()?;
+                parameters.push(Parameter::Named {
+                    name,
+                    type_expression,
+                });
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_closing(
+            &TokenKind::RightParenthesis,
+            open,
+            "`,` or `)` in the parameter list",
+        )?;
+        Ok(parameters)
+    }
+
+    fn return_type(&mut self) -> Result<Option<TypeExpression>> {
+        if self.eat(&TokenKind::Arrow) {
+            self.skip_newlines();
+            Ok(Some(self.type_expression()?))
+        } else if self.at(&TokenKind::Colon) {
+            Err(self
+                .expected("`->` or `{`")
+                .with_help("a return type is written with an arrow: `fun name() -> Int { ... }`"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn class(&mut self) -> Result<Class> {
+        let start = self.expect(&TokenKind::Class, "`class`")?.span.start;
+        let name = self.identifier("a class name")?;
+        if self.at(&TokenKind::LeftParenthesis) || self.at(&TokenKind::Colon) {
+            return Err(self.expected("`{` to start the class body").with_help(
+                "MaxLang has no inheritance: reuse behavior by storing another object in a field",
+            ));
+        }
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the class body")?
+            .span;
+        self.skip_newlines();
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let member = match self.peek_kind() {
+                TokenKind::Fun => self.function().map(|method| methods.push(method)),
+                TokenKind::Identifier(_) => self.field().map(|field| fields.push(field)),
+                _ => Err(self.expected("a field (`name: Type`) or a method (`fun`)")),
+            };
+            match member.and_then(|()| self.end_of_statement("field and method")) {
+                Ok(()) => {}
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the class")?;
+        Ok(Class {
+            name,
+            fields,
+            methods,
+            span: self.span_from(start),
+        })
+    }
+
+    fn field(&mut self) -> Result<Field> {
+        let name = self.identifier("a field name")?;
+        if self.at(&TokenKind::Equal) {
+            return Err(self
+                .expected("`:` and a type")
+                .with_help("fields have no default values in V1: write `name: Type`"));
+        }
+        if !self.eat(&TokenKind::Colon) {
+            return Err(self
+                .expected("`:` and a type")
+                .with_help(format!("declare a field as `{}: Type`", name.name)));
+        }
+        let type_expression = self.type_expression()?;
+        Ok(Field {
+            name,
+            type_expression,
+        })
+    }
+
+    fn type_declaration(&mut self) -> Result<TypeDeclaration> {
+        let start = self.expect(&TokenKind::Type, "`type`")?.span.start;
+        let name = self.identifier("a type name")?;
+        self.expect(&TokenKind::Equal, "`=`")?;
+        self.skip_newlines();
+        let value = self.type_expression()?;
+        Ok(TypeDeclaration {
+            name,
+            value,
+            span: self.span_from(start),
+        })
+    }
+
+    // ----- Types ---------------------------------------------------------
+
+    /// `T ! E` is the loosest type operator, then `A & B`, then `T?`.
+    fn type_expression(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let success = self.intersection_type()?;
+        if self.eat(&TokenKind::Bang) {
+            self.skip_newlines();
+            let error = self.intersection_type()?;
+            if self.at(&TokenKind::Bang) {
+                return Err(self
+                    .expected("the end of the type")
+                    .with_help("a type can have only one error type: `T ! E`"));
+            }
+            return Ok(TypeExpression {
+                kind: TypeKind::Fallible {
+                    success: Box::new(success),
+                    error: Box::new(error),
+                },
+                span: self.span_from(start),
+            });
+        }
+        Ok(success)
+    }
+
+    fn intersection_type(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let mut left = self.optional_type()?;
+        while self.eat(&TokenKind::Ampersand) {
+            self.skip_newlines();
+            let right = self.optional_type()?;
+            left = TypeExpression {
+                kind: TypeKind::Intersection(Box::new(left), Box::new(right)),
+                span: self.span_from(start),
+            };
+        }
+        Ok(left)
+    }
+
+    fn optional_type(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let mut inner = self.primary_type()?;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Question => {
+                    let question = self.advance().span;
+                    if matches!(inner.kind, TypeKind::Optional(_)) {
+                        return Err(double_optional(question));
+                    }
+                    inner = TypeExpression {
+                        kind: TypeKind::Optional(Box::new(inner)),
+                        span: self.span_from(start),
+                    };
+                }
+                TokenKind::QuestionQuestion => return Err(double_optional(self.peek().span)),
+                _ => return Ok(inner),
+            }
+        }
+    }
+
+    fn primary_type(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let kind = match self.peek_kind().clone() {
+            TokenKind::Identifier(_) => {
+                let name = self.identifier("a type")?;
+                let mut arguments = Vec::new();
+                if self.at(&TokenKind::Less) {
+                    let open = self.advance().span;
+                    loop {
+                        arguments.push(self.type_expression()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_closing(
+                        &TokenKind::Greater,
+                        open,
+                        "`>` to close the type arguments",
+                    )?;
+                }
+                TypeKind::Named { name, arguments }
+            }
+            TokenKind::LeftParenthesis => {
+                let open = self.advance().span;
+                if self.eat(&TokenKind::RightParenthesis) {
+                    TypeKind::Unit
+                } else {
+                    let inner = self.type_expression()?;
+                    self.expect_closing(&TokenKind::RightParenthesis, open, "`)`")?;
+                    return Ok(inner);
+                }
+            }
+            TokenKind::LeftBrace => TypeKind::Shape(self.shape()?),
+            TokenKind::Fun => {
+                self.advance();
+                let open = self
+                    .expect(
+                        &TokenKind::LeftParenthesis,
+                        "`(` after `fun` in a function type",
+                    )?
+                    .span;
+                let mut parameters = Vec::new();
+                while !self.at(&TokenKind::RightParenthesis) {
+                    parameters.push(self.type_expression()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_closing(&TokenKind::RightParenthesis, open, "`,` or `)`")?;
+                let return_type = if self.eat(&TokenKind::Arrow) {
+                    Some(Box::new(self.type_expression()?))
+                } else {
+                    None
+                };
+                TypeKind::Function {
+                    parameters,
+                    return_type,
+                }
+            }
+            _ => return Err(self.expected("a type")),
+        };
+        Ok(TypeExpression {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `{ field: Type  fun method(self) -> Type }`, members separated by new lines or commas.
+    fn shape(&mut self) -> Result<Vec<ShapeMember>> {
+        let open = self.expect(&TokenKind::LeftBrace, "`{`")?.span;
+        let mut members = Vec::new();
+        self.skip_newlines();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            if self.at(&TokenKind::Fun) {
+                members.push(ShapeMember::Method(self.method_signature()?));
+            } else if let TokenKind::Identifier(_) = self.peek_kind() {
+                members.push(ShapeMember::Field(self.field()?));
+            } else {
+                return Err(self.expected("a field (`name: Type`) or a method signature (`fun`)"));
+            }
+            if !self.eat(&TokenKind::Comma)
+                && !self.at(&TokenKind::Newline)
+                && !self.at(&TokenKind::RightBrace)
+            {
+                return Err(self.expected("a new line, `,` or `}`"));
+            }
+            self.skip_newlines();
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the shape")?;
+        Ok(members)
+    }
+
+    fn method_signature(&mut self) -> Result<MethodSignature> {
+        let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
+        let name = self.identifier("a method name")?;
+        let parameters = self.parameters()?;
+        let return_type = self.return_type()?;
+        if self.at(&TokenKind::LeftBrace) {
+            return Err(self
+                .expected("the end of the method signature")
+                .with_help("a shape lists method signatures only; write the body in a class"));
+        }
+        Ok(MethodSignature {
+            name,
+            parameters,
+            return_type,
+            span: self.span_from(start),
+        })
+    }
+
+    // ----- Blocks and statements -----------------------------------------
+
+    fn block(&mut self) -> Result<Block> {
+        let open = self.expect(&TokenKind::LeftBrace, "`{`")?.span;
+        let mut statements = Vec::new();
+        self.with_no_block(false, |parser| {
+            parser.skip_newlines();
+            while !parser.at(&TokenKind::RightBrace) && !parser.at_end() {
+                if parser.diagnostics.len() >= MAXIMUM_ERRORS {
+                    break;
+                }
+                match parser
+                    .statement()
+                    .and_then(|statement| parser.end_of_statement("statement").map(|()| statement))
+                {
+                    Ok(statement) => statements.push(statement),
+                    Err(diagnostic) => parser.recover(diagnostic),
+                }
+            }
+        });
+        if !self.at(&TokenKind::RightBrace) {
+            return Err(Diagnostic::error("unclosed block", open)
+                .with_label("this `{` is never closed")
+                .with_help("add a `}` to close it"));
+        }
+        self.advance();
+        Ok(Block {
+            statements,
+            span: self.span_from(open.start),
+        })
+    }
+
+    fn statement(&mut self) -> Result<Statement> {
+        if let TokenKind::Identifier(_) = self.peek_kind() {
+            match self.nth_kind(1) {
+                TokenKind::Equal => return self.binding(false),
+                TokenKind::Colon => return self.binding(true),
+                _ => {}
+            }
+        }
+        if matches!(
+            self.peek_kind(),
+            TokenKind::Fun | TokenKind::Class | TokenKind::Type
+        ) {
+            let keyword = self.peek_kind().symbol();
+            return Err(Diagnostic::error(
+                format!("`{keyword}` declarations must be at the top level"),
+                self.peek().span,
+            )
+            .with_label("not allowed inside a block")
+            .with_help("nested declarations and closures are not part of MaxLang V1"));
+        }
+        let expression = self.expression()?;
+        if self.at(&TokenKind::Equal) {
+            return Err(Diagnostic::error("cannot assign to this", expression.span)
+                .with_label("only a plain name can be bound with `=`")
+                .with_help("values never change; to update an object, make a copy: `older = person.with(age = 31)`"));
+        }
+        Ok(Statement::Expression(expression))
+    }
+
+    fn binding(&mut self, has_type: bool) -> Result<Statement> {
+        let name = self.identifier("a name")?;
+        let type_expression = if has_type {
+            self.advance(); // `:`
+            Some(self.type_expression()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Equal, "`=`")?;
+        self.skip_newlines();
+        let value = self.expression()?;
+        Ok(Statement::Binding {
+            span: name.span.to(value.span),
+            name,
+            type_expression,
+            value,
+        })
+    }
+
+    // ----- Expressions ---------------------------------------------------
+
+    fn expression(&mut self) -> Result<Expression> {
+        self.choose()
+    }
+
+    /// `value ? a : b`. The `?` must have a space before it; a `?` touching the
+    /// value is the postfix pass-up operator.
+    fn choose(&mut self) -> Result<Expression> {
+        let subject = self.default()?;
+        if self.at(&TokenKind::Question) && self.peek().space_before {
+            self.advance();
+            self.skip_newlines();
+            let when_present = self.with_no_block(false, |parser| parser.expression())?;
+            if self.next_after_newlines_is(&TokenKind::Colon) {
+                self.skip_newlines();
+            }
+            if !self.eat(&TokenKind::Colon) {
+                return Err(self
+                    .expected("`:`")
+                    .with_help("`value ? a : b` needs both values; to pass absence or failure up, write `value?` with no space"));
+            }
+            self.skip_newlines();
+            let when_absent = self.expression()?;
+            let span = subject.span.to(when_absent.span);
+            return Ok(Expression {
+                kind: ExpressionKind::Choose {
+                    subject: Box::new(subject),
+                    when_present: Box::new(when_present),
+                    when_absent: Box::new(when_absent),
+                },
+                span,
+            });
+        }
+        Ok(subject)
+    }
+
+    fn default(&mut self) -> Result<Expression> {
+        let left = self.or()?;
+        if self.eat(&TokenKind::QuestionQuestion) {
+            self.skip_newlines();
+            let right = self.default()?;
+            return Ok(binary(BinaryOperator::Default, left, right));
+        }
+        Ok(left)
+    }
+
+    fn or(&mut self) -> Result<Expression> {
+        let mut left = self.and()?;
+        while self.eat(&TokenKind::OrOr) {
+            self.skip_newlines();
+            let right = self.and()?;
+            left = binary(BinaryOperator::Or, left, right);
+        }
+        Ok(left)
+    }
+
+    fn and(&mut self) -> Result<Expression> {
+        let mut left = self.comparison()?;
+        while self.eat(&TokenKind::AndAnd) {
+            self.skip_newlines();
+            let right = self.comparison()?;
+            left = binary(BinaryOperator::And, left, right);
+        }
+        Ok(left)
+    }
+
+    fn comparison(&mut self) -> Result<Expression> {
+        let left = self.range()?;
+        let result = if self.eat(&TokenKind::Is) {
+            self.skip_newlines();
+            let pattern = self.pattern()?;
+            let span = left.span.to(pattern.span);
+            Expression {
+                kind: ExpressionKind::Is {
+                    value: Box::new(left),
+                    pattern,
+                },
+                span,
+            }
+        } else if let Some(operator) = comparison_operator(self.peek_kind()) {
+            self.advance();
+            self.skip_newlines();
+            let right = self.range()?;
+            binary(operator, left, right)
+        } else {
+            return Ok(left);
+        };
+        if comparison_operator(self.peek_kind()).is_some() || self.at(&TokenKind::Is) {
+            return Err(
+                Diagnostic::error("comparisons cannot be chained", self.peek().span)
+                    .with_label("second comparison")
+                    .with_help("combine them with `&&`, for example `a < b && b < c`"),
+            );
+        }
+        Ok(result)
+    }
+
+    fn range(&mut self) -> Result<Expression> {
+        let left = self.additive()?;
+        let operator = match self.peek_kind() {
+            TokenKind::DotDot => BinaryOperator::RangeExclusive,
+            TokenKind::DotDotEqual => BinaryOperator::RangeInclusive,
+            _ => return Ok(left),
+        };
+        self.advance();
+        let right = self.additive()?;
+        Ok(binary(operator, left, right))
+    }
+
+    fn additive(&mut self) -> Result<Expression> {
+        let mut left = self.multiplicative()?;
+        loop {
+            let operator = match self.peek_kind() {
+                TokenKind::Plus => BinaryOperator::Add,
+                TokenKind::Minus => BinaryOperator::Subtract,
+                _ => return Ok(left),
+            };
+            self.advance();
+            self.skip_newlines();
+            let right = self.multiplicative()?;
+            left = binary(operator, left, right);
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Expression> {
+        let mut left = self.unary()?;
+        loop {
+            let operator = match self.peek_kind() {
+                TokenKind::Star => BinaryOperator::Multiply,
+                TokenKind::Slash => BinaryOperator::Divide,
+                TokenKind::Percent => BinaryOperator::Remainder,
+                _ => return Ok(left),
+            };
+            self.advance();
+            self.skip_newlines();
+            let right = self.unary()?;
+            left = binary(operator, left, right);
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expression> {
+        let operator = match self.peek_kind() {
+            TokenKind::Minus => UnaryOperator::Negate,
+            TokenKind::Bang => UnaryOperator::Not,
+            _ => return self.postfix(),
+        };
+        let start = self.advance().span;
+        let operand = self.unary()?;
+        let span = start.to(operand.span);
+        Ok(Expression {
+            kind: ExpressionKind::Unary {
+                operator,
+                operand: Box::new(operand),
+            },
+            span,
+        })
+    }
+
+    fn postfix(&mut self) -> Result<Expression> {
+        let mut expression = self.primary()?;
+        loop {
+            // A line starting with `.` continues the previous line: method chains.
+            if self.at(&TokenKind::Newline) && self.nth_kind(1) == &TokenKind::Dot {
+                self.skip_newlines();
+            }
+            match self.peek_kind() {
+                TokenKind::LeftParenthesis => {
+                    let arguments = self.arguments()?;
+                    let span = self.span_from(expression.span.start);
+                    expression = Expression {
+                        kind: ExpressionKind::Call {
+                            callee: Box::new(expression),
+                            arguments,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Dot => {
+                    self.advance();
+                    let field = self.identifier("a field or method name after `.`")?;
+                    let span = expression.span.to(field.span);
+                    expression = Expression {
+                        kind: ExpressionKind::Field {
+                            object: Box::new(expression),
+                            field,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LeftBracket => {
+                    let open = self.advance().span;
+                    let index = self.with_no_block(false, |parser| parser.expression())?;
+                    self.expect_closing(&TokenKind::RightBracket, open, "`]`")?;
+                    let span = self.span_from(expression.span.start);
+                    expression = Expression {
+                        kind: ExpressionKind::Index {
+                            object: Box::new(expression),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Question if !self.peek().space_before => {
+                    let question = self.advance().span;
+                    if matches!(
+                        self.peek_kind(),
+                        TokenKind::Identifier(_)
+                            | TokenKind::Integer(_)
+                            | TokenKind::Float(_)
+                            | TokenKind::String(_)
+                            | TokenKind::True
+                            | TokenKind::False
+                            | TokenKind::None
+                            | TokenKind::SelfValue
+                    ) {
+                        return Err(Diagnostic::error("unexpected value after `?`", self.peek().span)
+                            .with_label("expected a new line or an operator")
+                            .with_related(question, "this `?` touches the value before it, so it passes absence or failure up")
+                            .with_help("to choose between two values, put spaces around `?`: `value ? a : b`"));
+                    }
+                    if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                        expression = self.presence_block(expression)?;
+                    } else {
+                        let span = self.span_from(expression.span.start);
+                        expression = Expression {
+                            kind: ExpressionKind::PassUp(Box::new(expression)),
+                            span,
+                        };
+                    }
+                }
+                _ => return Ok(expression),
+            }
+        }
+    }
+
+    fn presence_block(&mut self, subject: Expression) -> Result<Expression> {
+        let then_block = self.block()?;
+        let else_block = if self.next_after_newlines_is(&TokenKind::Else) {
+            self.skip_newlines();
+            self.advance();
+            if self.at(&TokenKind::If) {
+                return Err(self
+                    .expected("`{`")
+                    .with_help("a presence block takes a plain `else { ... }`"));
+            }
+            Some(self.block()?)
+        } else {
+            None
+        };
+        let span = self.span_from(subject.span.start);
+        Ok(Expression {
+            kind: ExpressionKind::Presence {
+                subject: Box::new(subject),
+                then_block,
+                else_block,
+            },
+            span,
+        })
+    }
+
+    fn arguments(&mut self) -> Result<Vec<Argument>> {
+        let open = self.expect(&TokenKind::LeftParenthesis, "`(`")?.span;
+        let mut arguments = Vec::new();
+        self.with_no_block(false, |parser| {
+            while !parser.at(&TokenKind::RightParenthesis) {
+                let name = match (parser.peek_kind(), parser.nth_kind(1)) {
+                    (TokenKind::Identifier(_), TokenKind::Equal) => {
+                        let name = parser.identifier("an argument name")?;
+                        parser.advance(); // `=`
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let value = parser.expression()?;
+                arguments.push(Argument { name, value });
+                if !parser.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+        self.expect_closing(
+            &TokenKind::RightParenthesis,
+            open,
+            "`,` or `)` in the argument list",
+        )?;
+        Ok(arguments)
+    }
+
+    fn primary(&mut self) -> Result<Expression> {
+        let token = self.peek().clone();
+        let start = token.span.start;
+        let kind = match token.kind {
+            TokenKind::Integer(value) => {
+                self.advance();
+                ExpressionKind::Integer(value)
+            }
+            TokenKind::Float(value) => {
+                self.advance();
+                ExpressionKind::Float(value)
+            }
+            TokenKind::True => {
+                self.advance();
+                ExpressionKind::Bool(true)
+            }
+            TokenKind::False => {
+                self.advance();
+                ExpressionKind::Bool(false)
+            }
+            TokenKind::None => {
+                self.advance();
+                ExpressionKind::None
+            }
+            TokenKind::SelfValue => {
+                self.advance();
+                ExpressionKind::SelfValue
+            }
+            TokenKind::Identifier(name) => {
+                self.advance();
+                ExpressionKind::Name(name)
+            }
+            TokenKind::String(pieces) => {
+                self.advance();
+                ExpressionKind::String(self.string_parts(pieces)?)
+            }
+            TokenKind::LeftParenthesis => {
+                let open = self.advance().span;
+                if self.eat(&TokenKind::RightParenthesis) {
+                    ExpressionKind::Unit
+                } else {
+                    let inner = self.with_no_block(false, |parser| parser.expression())?;
+                    if self.at(&TokenKind::Comma) {
+                        return Err(Diagnostic::error(
+                            "tuples are not part of MaxLang",
+                            self.peek().span,
+                        )
+                        .with_label("unexpected `,`")
+                        .with_related(open, "inside these parentheses")
+                        .with_help("group related values in a class instead"));
+                    }
+                    self.expect_closing(&TokenKind::RightParenthesis, open, "`)`")?;
+                    // Parentheses only group: keep the inner expression, widened to include them.
+                    return Ok(Expression {
+                        kind: inner.kind,
+                        span: self.span_from(start),
+                    });
+                }
+            }
+            TokenKind::LeftBracket => {
+                let open = self.advance().span;
+                let mut elements = Vec::new();
+                self.with_no_block(false, |parser| {
+                    while !parser.at(&TokenKind::RightBracket) {
+                        elements.push(parser.expression()?);
+                        if !parser.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })?;
+                self.expect_closing(&TokenKind::RightBracket, open, "`,` or `]` in the list")?;
+                ExpressionKind::List(elements)
+            }
+            TokenKind::LeftBrace => ExpressionKind::Block(self.block()?),
+            TokenKind::If => return self.if_expression(),
+            TokenKind::Match => return self.match_expression(),
+            TokenKind::For => return self.for_expression(),
+            TokenKind::Return => {
+                self.advance();
+                let value = if matches!(
+                    self.peek_kind(),
+                    TokenKind::Newline
+                        | TokenKind::RightBrace
+                        | TokenKind::RightParenthesis
+                        | TokenKind::EndOfFile
+                ) {
+                    None
+                } else {
+                    Some(Box::new(self.expression()?))
+                };
+                ExpressionKind::Return(value)
+            }
+            TokenKind::Fail => {
+                self.advance();
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::Newline | TokenKind::RightBrace | TokenKind::EndOfFile
+                ) {
+                    return Err(self.expected("the error value after `fail`").with_help(
+                        "`fail` needs a value describing the error, such as `fail \"not found\"`",
+                    ));
+                }
+                ExpressionKind::Fail(Box::new(self.expression()?))
+            }
+            TokenKind::Fun => {
+                return Err(Diagnostic::error("lambdas are not part of MaxLang V1", token.span)
+                    .with_label("`fun` can't be used inside an expression")
+                    .with_help("declare a named function at the top level and pass it by name, as in `numbers.map(square)`"));
+            }
+            TokenKind::Else => {
+                return Err(Diagnostic::error("`else` without `if`", token.span)
+                    .with_label("there is no `if` or presence block before this"));
+            }
+            _ => return Err(self.expected("an expression")),
+        };
+        Ok(Expression {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn string_parts(&mut self, pieces: Vec<StringPiece>) -> Result<Vec<StringPart>> {
+        let mut parts = Vec::new();
+        for piece in pieces {
+            match piece {
+                StringPiece::Text(text) => parts.push(StringPart::Text(text)),
+                StringPiece::Interpolation { tokens, span } => {
+                    if tokens.len() == 1 {
+                        return Err(Diagnostic::error("empty interpolation", span)
+                            .with_label("expected an expression between the braces")
+                            .with_help("write `\\{` for a literal brace"));
+                    }
+                    let mut inner = Parser::new(tokens);
+                    let result = inner.expression().and_then(|expression| {
+                        if inner.at_end() {
+                            Ok(expression)
+                        } else {
+                            Err(inner.expected("`}` to end the interpolation"))
+                        }
+                    });
+                    self.diagnostics.append(&mut inner.diagnostics);
+                    parts.push(StringPart::Interpolation(result?));
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    fn condition(&mut self) -> Result<Expression> {
+        self.with_no_block(true, |parser| parser.expression())
+    }
+
+    fn if_expression(&mut self) -> Result<Expression> {
+        let start = self.expect(&TokenKind::If, "`if`")?.span.start;
+        let condition = self.condition()?;
+        if !self.at(&TokenKind::LeftBrace) {
+            return Err(self
+                .expected("`{` after the condition")
+                .with_help("the body of `if` is always a block: `if condition { ... }`"));
+        }
+        let then_block = self.block()?;
+        let else_branch = if self.next_after_newlines_is(&TokenKind::Else) {
+            self.skip_newlines();
+            self.advance();
+            if self.at(&TokenKind::If) {
+                Some(Box::new(self.if_expression()?))
+            } else if self.at(&TokenKind::LeftBrace) {
+                let block = self.block()?;
+                let span = block.span;
+                Some(Box::new(Expression {
+                    kind: ExpressionKind::Block(block),
+                    span,
+                }))
+            } else {
+                return Err(self.expected("`{` or `if` after `else`"));
+            }
+        } else {
+            None
+        };
+        Ok(Expression {
+            kind: ExpressionKind::If {
+                condition: Box::new(condition),
+                then_block,
+                else_branch,
+            },
+            span: self.span_from(start),
+        })
+    }
+
+    fn match_expression(&mut self) -> Result<Expression> {
+        let start = self.expect(&TokenKind::Match, "`match`")?.span.start;
+        let subject = self.condition()?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the match arms")?
+            .span;
+        self.skip_newlines();
+        let mut arms = Vec::new();
+        self.with_no_block(false, |parser| {
+            while !parser.at(&TokenKind::RightBrace) && !parser.at_end() {
+                match parser
+                    .match_arm()
+                    .and_then(|arm| parser.end_of_statement("match arm").map(|()| arm))
+                {
+                    Ok(arm) => arms.push(arm),
+                    Err(diagnostic) => parser.recover(diagnostic),
+                }
+            }
+        });
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the match")?;
+        if arms.is_empty() {
+            return Err(
+                Diagnostic::error("match has no arms", self.span_from(start))
+                    .with_label("expected at least one `pattern => value` arm"),
+            );
+        }
+        Ok(Expression {
+            kind: ExpressionKind::Match {
+                subject: Box::new(subject),
+                arms,
+            },
+            span: self.span_from(start),
+        })
+    }
+
+    fn match_arm(&mut self) -> Result<MatchArm> {
+        let pattern = self.pattern()?;
+        let guard = if self.eat(&TokenKind::If) {
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        if !self.eat(&TokenKind::FatArrow) {
+            let mut diagnostic = self.expected("`=>` after the pattern");
+            if self.at(&TokenKind::Colon) || self.at(&TokenKind::Arrow) {
+                diagnostic = diagnostic.with_help("match arms are written `pattern => value`");
+            }
+            return Err(diagnostic);
+        }
+        self.skip_newlines();
+        let body = self.expression()?;
+        Ok(MatchArm {
+            span: pattern.span.to(body.span),
+            pattern,
+            guard,
+            body,
+        })
+    }
+
+    fn for_expression(&mut self) -> Result<Expression> {
+        let start = self.expect(&TokenKind::For, "`for`")?.span.start;
+        let variable = self.identifier("a name for each item")?;
+        self.expect(&TokenKind::In, "`in`")?;
+        let iterable = self.condition()?;
+        if !self.at(&TokenKind::LeftBrace) {
+            return Err(self.expected("`{` to start the loop body"));
+        }
+        let body = self.block()?;
+        Ok(Expression {
+            kind: ExpressionKind::For {
+                variable,
+                iterable: Box::new(iterable),
+                body,
+            },
+            span: self.span_from(start),
+        })
+    }
+
+    // ----- Patterns ------------------------------------------------------
+
+    fn pattern(&mut self) -> Result<Pattern> {
+        let token = self.peek().clone();
+        let start = token.span.start;
+        let kind = match token.kind {
+            TokenKind::Identifier(name) if name == "_" => {
+                self.advance();
+                PatternKind::Wildcard
+            }
+            TokenKind::Identifier(name) => {
+                let identifier = self.identifier("a pattern")?;
+                if self.at(&TokenKind::LeftParenthesis) {
+                    if name != "Failure" {
+                        return Err(Diagnostic::error(
+                            format!("`{name}(...)` is not a pattern"),
+                            identifier.span,
+                        )
+                        .with_label("only `Failure(...)` can be matched this way")
+                        .with_help(format!(
+                            "to match a class by its fields, write `{name} {{ field, .. }}`"
+                        )));
+                    }
+                    let open = self.advance().span;
+                    let inner = self.pattern()?;
+                    self.expect_closing(&TokenKind::RightParenthesis, open, "`)`")?;
+                    PatternKind::Failure(Box::new(inner))
+                } else if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                    self.destructure(identifier)?
+                } else {
+                    PatternKind::Binding(name)
+                }
+            }
+            TokenKind::Integer(_) | TokenKind::Float(_) | TokenKind::Minus => {
+                self.number_pattern()?
+            }
+            TokenKind::String(pieces) => {
+                self.advance();
+                match pieces.as_slice() {
+                    [StringPiece::Text(text)] => PatternKind::String(text.clone()),
+                    _ => {
+                        return Err(Diagnostic::error("a string pattern can't contain interpolation", token.span)
+                            .with_label("pattern must be a plain string")
+                            .with_help("bind the value and compare it in a guard: `text if text == \"...\" => ...`"));
+                    }
+                }
+            }
+            TokenKind::True => {
+                self.advance();
+                PatternKind::Bool(true)
+            }
+            TokenKind::False => {
+                self.advance();
+                PatternKind::Bool(false)
+            }
+            TokenKind::None => {
+                self.advance();
+                PatternKind::None
+            }
+            _ => return Err(self.expected("a pattern")),
+        };
+        Ok(Pattern {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn signed_number(&mut self) -> Result<(TokenKind, Span)> {
+        let start = self.peek().span.start;
+        let negative = self.eat(&TokenKind::Minus);
+        let token = self.advance();
+        let kind = match token.kind {
+            TokenKind::Integer(value) if negative => TokenKind::Integer(-value),
+            TokenKind::Float(value) if negative => TokenKind::Float(-value),
+            kind @ (TokenKind::Integer(_) | TokenKind::Float(_)) => kind,
+            _ => {
+                self.position -= 1;
+                return Err(self.expected("a number"));
+            }
+        };
+        Ok((kind, self.span_from(start)))
+    }
+
+    fn number_pattern(&mut self) -> Result<PatternKind> {
+        let (first, first_span) = self.signed_number()?;
+        let inclusive = match self.peek_kind() {
+            TokenKind::DotDot => false,
+            TokenKind::DotDotEqual => true,
+            _ => {
+                return Ok(match first {
+                    TokenKind::Integer(value) => PatternKind::Integer(value),
+                    TokenKind::Float(value) => PatternKind::Float(value),
+                    _ => unreachable!(),
+                });
+            }
+        };
+        self.advance();
+        let (last, last_span) = self.signed_number()?;
+        match (first, last) {
+            (TokenKind::Integer(start), TokenKind::Integer(end)) => Ok(PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            }),
+            _ => Err(Diagnostic::error(
+                "range patterns need whole numbers",
+                first_span.to(last_span),
+            )
+            .with_label("use Int bounds here")),
+        }
+    }
+
+    fn destructure(&mut self, class: Identifier) -> Result<PatternKind> {
+        let open = self.expect(&TokenKind::LeftBrace, "`{`")?.span;
+        let mut fields = Vec::new();
+        let mut has_rest = false;
+        self.skip_newlines();
+        while !self.at(&TokenKind::RightBrace) {
+            if self.at(&TokenKind::DotDot) {
+                self.advance();
+                has_rest = true;
+                self.skip_newlines();
+                if !self.at(&TokenKind::RightBrace) {
+                    return Err(self
+                        .expected("`}`")
+                        .with_help("`..` must come last in a field pattern"));
+                }
+                break;
+            }
+            let name = self.identifier("a field name or `..`")?;
+            let pattern = if self.eat(&TokenKind::Colon) {
+                self.skip_newlines();
+                Some(self.pattern()?)
+            } else {
+                None
+            };
+            fields.push(FieldPattern { name, pattern });
+            self.skip_newlines();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect_closing(
+            &TokenKind::RightBrace,
+            open,
+            "`,` or `}` in the field pattern",
+        )?;
+        Ok(PatternKind::Destructure {
+            class,
+            fields,
+            has_rest,
+        })
+    }
+}
+
+fn binary(operator: BinaryOperator, left: Expression, right: Expression) -> Expression {
+    let span = left.span.to(right.span);
+    Expression {
+        kind: ExpressionKind::Binary {
+            operator,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    }
+}
+
+fn comparison_operator(kind: &TokenKind) -> Option<BinaryOperator> {
+    Some(match kind {
+        TokenKind::EqualEqual => BinaryOperator::Equal,
+        TokenKind::BangEqual => BinaryOperator::NotEqual,
+        TokenKind::Less => BinaryOperator::Less,
+        TokenKind::LessEqual => BinaryOperator::LessOrEqual,
+        TokenKind::Greater => BinaryOperator::Greater,
+        TokenKind::GreaterEqual => BinaryOperator::GreaterOrEqual,
+        _ => return None,
+    })
+}
+
+fn double_optional(span: Span) -> Diagnostic {
+    Diagnostic::error("an optional type can't be optional again", span)
+        .with_label("`T??` is not allowed")
+        .with_help("when \"absent\" needs a reason, return a failure instead: `T ! E`")
+}

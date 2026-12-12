@@ -1,0 +1,46 @@
+Function main() -> (Unit ! String)
+  Binding a
+    Call
+      Name fibonacci
+      Argument
+        Integer 35
+  Binding b
+    Call
+      Name fibonacci
+      Argument
+        Integer 36
+  Call
+    Name print
+    Argument
+      String "computing..."
+  PassUp ?
+    Call
+      Name write_file
+      Argument
+        String "a.txt"
+      Argument
+        String
+          Interpolation
+            Name a
+  PassUp ?
+    Call
+      Name write_file
+      Argument
+        String "b.txt"
+      Argument
+        String
+          Interpolation
+            Name b
+  Binding settings
+    PassUp ?
+      Call
+        Name read_file
+        Argument
+          String "settings.txt"
+  Call
+    Name print
+    Argument
+      String
+        Text "settings: "
+        Interpolation
+          Name settings
