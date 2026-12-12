@@ -816,7 +816,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(self.builder.build_is_not_null(pointer, "")?)
     }
 
-    /// `Map.of(key -> value, ...)` and `Set.of(item, ...)`.
+    /// `Map(key -> value, ...)` and `Set(item, ...)`.
     pub(super) fn lower_collection_of(
         &mut self,
         name: &str,

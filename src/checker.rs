@@ -509,26 +509,8 @@ impl Checker {
         }
     }
 
-    /// `Map.of(key -> value, ...)` and `Set.of(item, ...)`.
-    fn collection_of(
-        &mut self,
-        name: &str,
-        field: &Identifier,
-        arguments: &[Argument],
-        span: Span,
-    ) -> Type {
-        if field.name != "of" {
-            self.error(
-                Diagnostic::error(format!("`{name}` has no `{}`", field.name), field.span)
-                    .with_label("not found")
-                    .with_help(format!(
-                        "make a {} with `{name}.of(...)`",
-                        name.to_lowercase()
-                    )),
-            );
-            self.skip_arguments(arguments);
-            return Type::Error;
-        }
+    /// `Map(key -> value, ...)` and `Set(item, ...)`.
+    fn collection_of(&mut self, name: &str, arguments: &[Argument], span: Span) -> Type {
         let pair = match self.declarations.get("Pair").copied() {
             Some(Declaration::Class(id)) => Some(id),
             _ => None,
@@ -539,7 +521,7 @@ impl Checker {
             if let Some(argument_name) = &argument.name {
                 self.error(
                     Diagnostic::error(
-                        format!("`{name}.of` takes no named arguments"),
+                        format!("`{name}` takes no named arguments"),
                         argument_name.span,
                     )
                     .with_label("named argument"),
@@ -561,7 +543,7 @@ impl Checker {
                 let Some(parts) = parts else {
                     self.error(
                         Diagnostic::error(
-                            format!("`Map.of` takes pairs, but this is `{}`", self.display(&ty)),
+                            format!("`Map` takes pairs, but this is `{}`", self.display(&ty)),
                             argument.value.span,
                         )
                         .with_label("not a pair")
@@ -1995,9 +1977,9 @@ impl Checker {
                             }
                             Type::Map(key, _) | Type::Set(key) if **key == Type::Never => {
                                 let example = if matches!(value_type, Type::Map(..)) {
-                                    "Map<String, Int> = Map.of()"
+                                    "Map<String, Int> = Map()"
                                 } else {
-                                    "Set<Int> = Set.of()"
+                                    "Set<Int> = Set()"
                                 };
                                 self.error(
                                 Diagnostic::error(
@@ -3355,6 +3337,9 @@ impl Checker {
                     return self.call_signature(&signature, arguments, span, &format!("`{name}`"));
                 }
                 Some(Declaration::Class(id)) => return self.construct(id, arguments, span),
+                None if matches!(name.as_str(), "Map" | "Set") => {
+                    return self.collection_of(name, arguments, span);
+                }
                 _ => {}
             }
         }
@@ -3363,8 +3348,18 @@ impl Checker {
             && let ExpressionKind::Name(name) = &object.kind
             && matches!(name.as_str(), "Map" | "Set")
             && self.lookup(name).is_none()
+            && !self.declarations.contains_key(name.as_str())
         {
-            return self.collection_of(name, field, arguments, span);
+            self.error(
+                Diagnostic::error(format!("`{name}` has no `{}`", field.name), field.span)
+                    .with_label("not found")
+                    .with_help(format!(
+                        "make a {} by passing its contents to `{name}(...)`",
+                        name.to_lowercase()
+                    )),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {

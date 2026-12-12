@@ -1562,6 +1562,12 @@ impl<'a> Analyzer<'a> {
                 value.value = returned;
                 return value;
             }
+            if matches!(name.as_str(), "Map" | "Set")
+                && !self.class_names.contains_key(name.as_str())
+            {
+                // `Map(...)` and `Set(...)` are pure.
+                return value;
+            }
             if let Some(&class) = self.class_names.get(name.as_str()) {
                 // Constructors are pure; the object remembers its fields.
                 let fields: Vec<String> = self.classes[class]

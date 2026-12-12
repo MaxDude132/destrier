@@ -1,43 +1,43 @@
 error: map keys must be `Int`, `Float`, `String` or `Bool`, not `Point`
  --> check/errors/maps.mur:5:15
   |
-5 | by_point: Map<Point, Int> = Map.of()
+5 | by_point: Map<Point, Int> = Map()
   |               ^^^^^ cannot be a key
   = help: use a field of it as the key, such as an id or a name
 
 error: set items must be `Int`, `Float`, `String` or `Bool`, not `Point`
  --> check/errors/maps.mur:6:10
   |
-6 | points = Set.of(Point(x = 1))
-  |          ^^^^^^^^^^^^^^^^^^^^ cannot be a key
+6 | points = Set(Point(x = 1))
+  |          ^^^^^^^^^^^^^^^^^ cannot be a key
   = help: use a field of it as the key, such as an id or a name
 
 error: keys must have one type, but this one is `Int` and the ones before are `String`
- --> check/errors/maps.mur:7:26
+ --> check/errors/maps.mur:7:23
   |
-7 | mixed = Map.of("a" -> 1, 2 -> 3)
-  |                          ^^^^^^ different type
+7 | mixed = Map("a" -> 1, 2 -> 3)
+  |                       ^^^^^^ different type
 
-error: `Map.of` takes pairs, but this is `String`
- --> check/errors/maps.mur:8:20
+error: `Map` takes pairs, but this is `String`
+ --> check/errors/maps.mur:8:17
   |
-8 | not_pairs = Map.of("a", "b")
-  |                    ^^^ not a pair
+8 | not_pairs = Map("a", "b")
+  |                 ^^^ not a pair
   = help: write each entry as `key -> value`
 
-error: `Map.of` takes pairs, but this is `String`
- --> check/errors/maps.mur:8:25
+error: `Map` takes pairs, but this is `String`
+ --> check/errors/maps.mur:8:22
   |
-8 | not_pairs = Map.of("a", "b")
-  |                         ^^^ not a pair
+8 | not_pairs = Map("a", "b")
+  |                      ^^^ not a pair
   = help: write each entry as `key -> value`
 
 error: the type of `nothing` cannot be worked out from an empty collection
  --> check/errors/maps.mur:9:11
   |
-9 | nothing = Map.of()
-  |           ^^^^^^^^ of what?
-  = help: write the type: `nothing: Map<String, Int> = Map.of()`
+9 | nothing = Map()
+  |           ^^^^^ of what?
+  = help: write the type: `nothing: Map<String, Int> = Map()`
 
 error: expected `String`, found `Int`
   --> check/errors/maps.mur:11:12
@@ -64,6 +64,13 @@ error: `Map` has no `make`
    |
 14 | print(Map.make())
    |           ^^^^ not found
-   = help: make a map with `Map.of(...)`
+   = help: make a map by passing its contents to `Map(...)`
 
-10 errors found in check/errors/maps.mur
+error: `Map` has no `of`
+  --> check/errors/maps.mur:17:11
+   |
+17 | old = Map.of("a" -> 1)
+   |           ^^ not found
+   = help: make a map by passing its contents to `Map(...)`
+
+11 errors found in check/errors/maps.mur

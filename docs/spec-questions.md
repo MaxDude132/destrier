@@ -332,21 +332,21 @@ Build step 5 (the thread pool) needed these.
     - `find`, `any`, `all`, `count` and `sorted_by` take a function like `map` does, run it on the items in order, and stop early where they can (`find`, `any`, `all`). Their function's effects count as the call's effects; `contains` and `index_of` count the effects of `equals`.
     - Not added yet: `Int.power` (a negative exponent has no `Int` answer), list `+`, tuples (`zip`, `enumerate`), and methods on generators other than `map`, `filter`, `fold` and `to_list`.
 
-65. **Maps, sets and pairs (decided in part).** Decided by Maxime on 2026-12-12: maps are built with `Map.of(key -> value, ...)` (rejected: a Swift-style literal `["a": 1]` and a brace literal `{"a": 1}`), and `a -> b` is a general pair, usable anywhere (rejected: Kotlin's `a to b`, `a => b`, `(a, b)` and `a: b`).
+65. **Maps, sets and pairs (decided in part).** Decided by Maxime on 2026-12-12: maps are built by passing their entries to the constructor, `Map(key -> value, ...)`, and sets the same way, `Set(item, ...)` (first written `Map.of(...)`, then the `of` dropped the same day) (rejected: a Swift-style literal `["a": 1]` and a brace literal `{"a": 1}`), and `a -> b` is a general pair, usable anywhere (rejected: Kotlin's `a to b`, `a => b`, `(a, b)` and `a: b`).
 
     ```murmur
-    ages = Map.of("Ada" -> 36, "Max" -> 12)
+    ages = Map("Ada" -> 36, "Max" -> 12)
     print(ages["Ada"]?)              // Int ! KeyError
     print(ages.get("Bob") ?? 0)      // Int?
     older = ages.with("Max", 13)
-    colors = Set.of("red", "green")
+    colors = Set("red", "green")
     ```
 
     How the compiler reads the rest:
     - `Pair<A, B>` is a built-in generic class with fields `first` and `second`, declared in Murmur and added to every program; `Pair("a", 1)` also builds one, and declaring another `Pair` is an error. `a -> b` binds looser than `??` and arithmetic and tighter than comparisons, so `"a" -> 1 + 2` is `"a" -> 3`; it does not chain (`a -> b -> c` is an error; parenthesize).
     - `map[key]` gives `V ! KeyError`, following list indexing (item 59's rule: getting an item from a container gives the item or a failure). `KeyError` is a built-in class with the key's text in `key`; its `to_string` is `key not found: <key>`. `map.get(key)` gives `V?`.
     - Map keys and set items must be `Int`, `Float`, `String` or `Bool`, checked where the type is written or worked out. Maps and sets are ordered by key: `keys()`, `values()`, `entries()` and `to_list()` come out sorted, so output never depends on insertion order or hashing.
-    - `Map<K, V>`: `length`, `is_empty`, `get`, `contains_key`, `with(key, value)`, `without(key)`, `with_all(other)` (the other map's values win), `keys`, `values`, `entries` (a `List<Pair<K, V>>`). `Set<T>`: `length`, `is_empty`, `contains`, `with`, `without`, `union`, `intersection`, `difference`, `to_list`. Lists gain `to_set()` (key items) and `to_map()` (a list of pairs; a later pair with the same key wins, as in `Map.of`).
-    - `Map.of()` and `Set.of()` with nothing in them need a written type, like `[]`: `scores: Map<String, Int> = Map.of()`.
+    - `Map<K, V>`: `length`, `is_empty`, `get`, `contains_key`, `with(key, value)`, `without(key)`, `with_all(other)` (the other map's values win), `keys`, `values`, `entries` (a `List<Pair<K, V>>`). `Set<T>`: `length`, `is_empty`, `contains`, `with`, `without`, `union`, `intersection`, `difference`, `to_list`. Lists gain `to_set()` (key items) and `to_map()` (a list of pairs; a later pair with the same key wins, as in `Map`).
+    - `Map()` and `Set()` with nothing in them need a written type, like `[]`: `scores: Map<String, Int> = Map()`.
     - Maps and sets are persistent balanced trees: `with` and `without` copy one path (log n nodes) and share the rest, so building a map one entry at a time is not quadratic.
     - Not yet: `for` directly over a map or set (use `entries()` or `to_list()`), `==` on maps, sets and lists, printing them directly, and map keys of other types (a class would need an ordering).

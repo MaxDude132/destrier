@@ -199,13 +199,13 @@ print(words.sorted().join(" "))          // apple fig pear
 print(words.any(is_short))               // true, with fun is_short(word: String) -> Bool
 ```
 
-Maps and sets are built with `Map.of` and `Set.of`, and `a -> b` makes a `Pair` (fields `first` and `second`). Keys are `Int`, `Float`, `String` or `Bool`, and come out in sorted order:
+Maps and sets are built by passing their contents to `Map(...)` and `Set(...)`, and `a -> b` makes a `Pair` (fields `first` and `second`). Keys are `Int`, `Float`, `String` or `Bool`, and come out in sorted order:
 
 ```murmur
-ages = Map.of("Zoé" -> 30, "Ada" -> 36)
+ages = Map("Zoé" -> 30, "Ada" -> 36)
 print(ages.get("Ada") ?? 0)               // 36
 print(ages.with("Max", 12).keys().join(", "))   // Ada, Max, Zoé
-colors = Set.of("red", "green", "red")
+colors = Set("red", "green", "red")
 print(colors.length())                    // 2
 ```
 

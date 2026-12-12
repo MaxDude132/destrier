@@ -90,15 +90,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if let Some(class) = self.class_names.get(name).copied() {
                 return self.construct(class, arguments, span);
             }
-        }
-
-        if let ExpressionKind::Field { object, field } = &callee.kind
-            && let ExpressionKind::Name(name) = &object.kind
-            && matches!(name.as_str(), "Map" | "Set")
-            && field.name == "of"
-            && self.lookup(name).is_none()
-        {
-            return self.lower_collection_of(name, arguments, span);
+            if matches!(name.as_str(), "Map" | "Set") {
+                return self.lower_collection_of(name, arguments, span);
+            }
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
