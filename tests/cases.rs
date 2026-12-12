@@ -15,6 +15,9 @@
 //!   A `name.errors` file next to a `run/` case is what the program must print
 //!   on standard error, and the program must then exit with a failure.
 //!
+//! Files in a folder named `modules` are not cases: they are imported by the
+//! cases next to that folder.
+//!
 //! A case needs at least one expectation file. To create or update `.tree`,
 //! `.types`, `.graph` and `.errors` files from the current compiler output, run
 //!
@@ -76,7 +79,10 @@ fn collect(directory: &Path, cases: &mut Vec<PathBuf>) {
     for entry in entries {
         let path = entry.expect("directory entry is readable").path();
         if path.is_dir() {
-            collect(&path, cases);
+            // A `modules` folder holds files that cases import, not cases.
+            if path.file_name().is_some_and(|name| name != "modules") {
+                collect(&path, cases);
+            }
         } else if path.extension().is_some_and(|extension| extension == "mur") {
             cases.push(path);
         }

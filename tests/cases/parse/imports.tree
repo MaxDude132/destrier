@@ -1,0 +1,16 @@
+Import Circle, area from geometry.shapes
+Import double from .numbers
+Import first, second from ..parent.module
+Function helper() -> Int
+  Integer 1
+Class Hidden
+  Field value: Int
+Enum Choice
+  Variants Yes, No
+Class Choice.Yes
+Class Choice.No
+Type Named = { name: String }
+Function visible() -> Int
+  Call
+    Name helper
+Private helper, Hidden, Choice, Named

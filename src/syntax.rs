@@ -9,6 +9,8 @@ use crate::source::Span;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// The names declared `private`: other files cannot import them.
+    pub private: Vec<Identifier>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,8 +23,27 @@ pub enum Item {
     TypeDeclaration(TypeDeclaration),
     /// A statement written outside any function. Allowed in the entry script,
     /// where top-level statements run as the program; files that are imported
-    /// (once modules exist) may only declare things.
+    /// may only declare things.
     Statement(Statement),
+    /// `from geometry.shapes import Circle, area`. The module loader
+    /// resolves these and removes them before checking.
+    Import(Import),
+}
+
+/// `from path.to.module import a, b`: brings the declarations `a` and `b`
+/// of the file `path/to/module.mur` in as plain names. `from .module` is
+/// relative to the importing file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Import {
+    /// The dots before the path: 0 looks from the entry script's folder, 1
+    /// (`from .shapes`) from the importing file's folder, and each further
+    /// dot one folder up.
+    pub level: usize,
+    /// The parts of the module path: `geometry`, `shapes`.
+    pub path: Vec<Identifier>,
+    /// The imported names, in order.
+    pub names: Vec<Identifier>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,0 +1,8 @@
+error: the entry script cannot be imported
+ --> check/errors/modules/library/back.mur:1:6
+  |
+1 | from import_entry import anything
+  |      ^^^^^^^^^^^^ this is the script being run
+  = help: move what other files need into a file of its own, and import it from both
+
+1 error found in check/errors/modules/library/back.mur

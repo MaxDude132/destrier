@@ -11,6 +11,14 @@ pub fn print_program(program: &Program) -> String {
     for item in &program.items {
         printer.item(item);
     }
+    if !program.private.is_empty() {
+        let names: Vec<&str> = program
+            .private
+            .iter()
+            .map(|name| name.name.as_str())
+            .collect();
+        printer.line(format!("Private {}", names.join(", ")));
+    }
     printer.out
 }
 
@@ -89,6 +97,16 @@ impl Printer {
                 ));
             }
             Item::Statement(statement) => self.statement(statement),
+            Item::Import(import) => {
+                let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
+                let names: Vec<&str> = import.names.iter().map(|name| name.name.as_str()).collect();
+                self.line(format!(
+                    "Import {} from {}{}",
+                    names.join(", "),
+                    ".".repeat(import.level),
+                    path.join(".")
+                ));
+            }
         }
     }
 

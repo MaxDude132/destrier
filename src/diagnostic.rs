@@ -1,6 +1,6 @@
 //! Compiler diagnostics and their rendering.
 
-use crate::source::{SourceFile, Span};
+use crate::source::{SourceFile, SourceMap, Span};
 use std::fmt::Write;
 
 /// An error found in a Murmur program.
@@ -39,6 +39,14 @@ impl Diagnostic {
         self
     }
 
+    /// Moves every span `offset` bytes forward.
+    pub fn shift(&mut self, offset: usize) {
+        self.span = Span::new(self.span.start + offset, self.span.end + offset);
+        for (span, _) in &mut self.related {
+            *span = Span::new(span.start + offset, span.end + offset);
+        }
+    }
+
     pub fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
         self.related.push((span, label.into()));
         self
@@ -53,14 +61,24 @@ impl Diagnostic {
     /// 3 |     add(1, 2
     ///   |             ^ expected `)`
     /// ```
-    pub fn render(&self, source: &SourceFile) -> String {
+    ///
+    /// A related place in another file gets its own `-->` line.
+    pub fn render(&self, sources: &SourceMap) -> String {
         let mut out = String::new();
+        let source = sources.file(self.span.start);
         let (line, column) = source.line_column(self.span.start);
         let mut lines = vec![self.span.start];
         lines.extend(self.related.iter().map(|(span, _)| span.start));
         let width = lines
             .iter()
-            .map(|&position| source.line_column(position).0.to_string().len())
+            .map(|&position| {
+                sources
+                    .file(position)
+                    .line_column(position)
+                    .0
+                    .to_string()
+                    .len()
+            })
             .max()
             .unwrap_or(1);
         let pad = " ".repeat(width);
@@ -68,20 +86,26 @@ impl Diagnostic {
         writeln!(out, "error: {}", self.message).unwrap();
         writeln!(out, "{pad}--> {}:{line}:{column}", source.name).unwrap();
         writeln!(out, "{pad} |").unwrap();
-        let mut previous_line = None;
+        let mut previous = None;
         for (span, label) in std::iter::once((&self.span, &self.label))
             .chain(self.related.iter().map(|(span, label)| (span, label)))
         {
-            let line = source.line_index(span.start);
+            let file = sources.file(span.start);
+            let line = file.line_index(span.start);
+            if previous.is_some_and(|(name, _)| name != file.name.as_str()) {
+                let (line, column) = file.line_column(span.start);
+                writeln!(out, "{pad}--> {}:{line}:{column}", file.name).unwrap();
+                writeln!(out, "{pad} |").unwrap();
+            }
             render_snippet(
                 &mut out,
-                source,
+                file,
                 *span,
                 label,
                 width,
-                previous_line != Some(line),
+                previous != Some((file.name.as_str(), line)),
             );
-            previous_line = Some(line);
+            previous = Some((file.name.as_str(), line));
         }
         for help in &self.help {
             writeln!(out, "{pad} = help: {help}").unwrap();
@@ -127,14 +151,24 @@ fn render_snippet(
 }
 
 /// Renders every diagnostic, separated by blank lines, followed by a summary line.
-pub fn render_all(diagnostics: &[Diagnostic], source: &SourceFile) -> String {
+pub fn render_all(diagnostics: &[Diagnostic], sources: &SourceMap) -> String {
     let mut out = String::new();
     for diagnostic in diagnostics {
-        out.push_str(&diagnostic.render(source));
+        out.push_str(&diagnostic.render(sources));
         out.push('\n');
     }
     let count = diagnostics.len();
     let noun = if count == 1 { "error" } else { "errors" };
-    writeln!(out, "{count} {noun} found in {}", source.name).unwrap();
+    let mut names: Vec<&str> = Vec::new();
+    for diagnostic in diagnostics {
+        let name = sources.file(diagnostic.span.start).name.as_str();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        names.push(&sources.entry().name);
+    }
+    writeln!(out, "{count} {noun} found in {}", names.join(", ")).unwrap();
     out
 }

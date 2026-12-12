@@ -1,0 +1,4 @@
+// Imported by the import_* cases.
+fun visible() -> Int { 1 }
+private fun hidden() -> Int { 2 }
+private class Secret { value: Int }

@@ -283,3 +283,17 @@ Build step 5 (the thread pool) needed these.
     - The compiler's reading: a function that does not use `self` can also be called on a value (`counter.zero()`, the value is evaluated and dropped) and counts as a method for shapes, so `class Square { fun corners() -> Int { 4 } }` still fits `{ fun corners() -> Int }`. Without this, a method returning a constant would stop fitting its shape.
     - Shape members never write `self` either: `type Named = { name: String, fun greeting() -> String }`. Signatures in messages and in `mur check` are shown without `self`.
     - Enums follow the same rule for their own functions: one that uses `self` is an enum method (`shape.area()`); one that does not is called on the enum (`Shape.unit()`). Unlike class functions, an enum function without `self` cannot be called on a value yet.
+
+61. **Modules and imports (decided).** Asked for in the tooling stage, 2026-12-12; each choice below is Maxime's.
+    - Imports name what they bring in, like Python's from-import: `from geometry.shapes import Circle, area`. There is no whole-module import (`import geometry.shapes`, then `shapes.area`). Rejected: qualified access only, and both forms.
+    - Everything at the top level of a file (function, class, enum, type) can be imported unless it is declared `private`: `private fun helper()`. Rejected: everything public with no keyword, and an `export` keyword.
+    - Module paths are found from the folder of the entry script (the file given to `mur`): `geometry.shapes` is `geometry/shapes.mur` there, whichever file imports it. A leading dot makes the path relative to the importing file, as in Python: `from .numbers import double` is next to it, and each further dot goes one folder up. Going above the entry script's folder is an error.
+
+    How the compiler reads the rest:
+    - `from`, `import` and `private` are not reserved words. `from` starts an import only at the top level of a file; a newline may follow each comma of the imported names.
+    - Imported files may only declare things: a statement at the top level of one is an error (only the entry script runs). The entry script itself cannot be imported.
+    - Imports may form cycles, since files only declare things. Each file is read once however often it is imported.
+    - An imported name may not clash with a declaration of the same file or with a different import of the same name (importing the same declaration twice is allowed). A local binding or parameter may reuse an imported name, as with any top-level name.
+    - An enum's variants and functions come with the enum: `from shapes import Shape`, then `Shape.Circle(...)`. Variant classes cannot be imported on their own.
+    - The loader merges every file into one program and renames each declaration of an imported file to its full name (`geometry.shapes.Circle`); messages, `mur check` and `mur graph` show those names. The entry script's names stay as written.
+    - `mur parse` and `mur tokens` look at the one file given; the other commands load its imports too. Errors point into whichever file they are in.

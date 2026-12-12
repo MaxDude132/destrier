@@ -359,7 +359,7 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) => continue,
+                Item::Statement(_) | Item::Import(_) => continue,
             };
             if BUILT_IN_TYPES.contains(&name.name.as_str())
                 || BUILT_IN_FUNCTIONS.contains(&name.name.as_str())
@@ -4140,7 +4140,7 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) => {}
+                Item::Statement(_) | Item::Import(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

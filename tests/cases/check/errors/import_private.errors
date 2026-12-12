@@ -1,0 +1,28 @@
+error: `hidden` is private to `modules.library.tools`
+ --> check/errors/import_private.mur:1:44
+  |
+1 | from modules.library.tools import visible, hidden, Secret, missing
+  |                                            ^^^^^^ cannot be imported
+ --> check/errors/modules/library/tools.mur:3:13
+  |
+3 | private fun hidden() -> Int { 2 }
+  |             ^^^^^^ declared `private` here
+
+error: `Secret` is private to `modules.library.tools`
+ --> check/errors/import_private.mur:1:52
+  |
+1 | from modules.library.tools import visible, hidden, Secret, missing
+  |                                                    ^^^^^^ cannot be imported
+ --> check/errors/modules/library/tools.mur:4:15
+  |
+4 | private class Secret { value: Int }
+  |               ^^^^^^ declared `private` here
+
+error: `modules.library.tools` has no `missing`
+ --> check/errors/import_private.mur:1:60
+  |
+1 | from modules.library.tools import visible, hidden, Secret, missing
+  |                                                            ^^^^^^^ not declared there
+  = help: `modules.library.tools` declares `visible`
+
+3 errors found in check/errors/import_private.mur

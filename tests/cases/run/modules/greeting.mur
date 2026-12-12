@@ -1,0 +1,9 @@
+// Generic declarations can be imported too.
+class Box<T> {
+    value: T
+    fun get() -> T { self.value }
+}
+
+fun first<T>(items: List<T>, otherwise: T) -> T { items[0] ?? otherwise }
+
+fun greet(name: String) -> String { "hello, {name}" }

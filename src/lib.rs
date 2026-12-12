@@ -16,6 +16,7 @@ pub mod enums;
 pub mod graph;
 pub mod lexer;
 pub mod lift;
+pub mod modules;
 pub mod parser;
 pub mod source;
 pub mod syntax;
