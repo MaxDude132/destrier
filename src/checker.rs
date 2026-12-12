@@ -36,6 +36,9 @@ pub struct Checked {
     /// The resolved type of every binding annotation (`name: Type = value`),
     /// keyed by the annotation's span.
     pub annotations: HashMap<Span, Type>,
+    /// The type of every expression, keyed by its span. The effect analysis
+    /// uses it to find which methods a call can reach.
+    pub expression_types: HashMap<Span, Type>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -52,6 +55,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         types: std::mem::take(&mut checker.types),
         functions: std::mem::take(&mut checker.functions),
         annotations: std::mem::take(&mut checker.annotations),
+        expression_types: std::mem::take(&mut checker.expression_types),
     };
     (checked, checker.diagnostics)
 }
@@ -210,6 +214,7 @@ struct Checker {
     /// exits: after that statement, the name keeps its narrowed type.
     exit_narrowing: Option<(Span, String, Type)>,
     annotations: HashMap<Span, Type>,
+    expression_types: HashMap<Span, Type>,
     /// For each `for` expression being checked whose value is used: the
     /// `return`, `fail` and `?` found in its body. They are errors if the
     /// `for` turns out to be a lazy generator.
@@ -1182,6 +1187,12 @@ impl Checker {
     /// value is thrown away, such as a statement in the middle of a block;
     /// branches then do not need to agree on a type.
     fn expression(&mut self, expression: &Expression, used: bool) -> Type {
+        let ty = self.expression_type(expression, used);
+        self.expression_types.insert(expression.span, ty.clone());
+        ty
+    }
+
+    fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(_) => Type::Int,

@@ -1,0 +1,82 @@
+fun save
+  effects: console, file <path>
+  3: write_file(path, text)?
+     effects: file <path>
+     may leave early
+  4: print("saved {path}")
+     effects: console
+
+fun copy
+  effects: file <from>, file <to>
+  8: text = read_file(from)?
+     effects: file <from>
+     may leave early
+  9: write_file(to, text)?
+     effects: file <to>
+     after: 8 (text, maybe file <to>)
+     may leave early
+
+fun log_twice
+  effects: file <path>
+  13: write_file(path, "one")?
+      effects: file <path>
+      may leave early
+  14: write_file(path, "two")?
+      effects: file <path>
+      after: 13 (file <path>)
+      may leave early
+
+fun log_both
+  effects: file <first>, file <second>
+  18: write_file(first, "one")?
+      effects: file <first>
+      may leave early
+  19: write_file(second, "two")?
+      effects: file <second>
+      after: 18 (maybe file <second>)
+      may leave early
+
+top level
+  effects: console, file "/tmp/maxlang-graph.txt", file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
+  22: save("out/a.txt", "a")?
+      effects: console, file "out/a.txt"
+      may leave early
+  23: save("./out/../out/a.txt", "again")?
+      effects: console, file "out/a.txt"
+      after: 22 (console, file "out/a.txt")
+      may leave early
+  24: save("b.txt", "b")?
+      effects: console, file "b.txt"
+      after: 23 (console)
+      may leave early
+  25: copy("b.txt", "c.txt")?
+      effects: file "b.txt", file "c.txt"
+      after: 24 (file "b.txt")
+      may leave early
+  26: name = "d.txt"
+  27: write_file(name, "d")?
+      effects: file "d.txt"
+      after: 26 (name)
+      may leave early
+  28: computed = "{name}.bak"
+      after: 26 (name)
+  29: write_file(computed, "e")?
+      effects: file <computed>
+      after: 22 (maybe file <computed>), 23 (maybe file <computed>), 24 (maybe file <computed>), 25 (maybe file <computed>), 27 (maybe file <computed>), 28 (computed)
+      may leave early
+  30: write_file("out/a.txt", "f")?
+      effects: file "out/a.txt"
+      after: 23 (file "out/a.txt"), 29 (maybe file "out/a.txt")
+      may leave early
+  31: write_file("/tmp/maxlang-graph.txt", "g")?
+      effects: file "/tmp/maxlang-graph.txt"
+      after: 22 (maybe file "/tmp/maxlang-graph.txt"), 23 (maybe file "/tmp/maxlang-graph.txt"), 24 (maybe file "/tmp/maxlang-graph.txt"), 25 (maybe file "/tmp/maxlang-graph.txt"), 27 (maybe file "/tmp/maxlang-graph.txt"), 29 (maybe file "/tmp/maxlang-graph.txt"), 30 (maybe file "/tmp/maxlang-graph.txt")
+      may leave early
+  32: log_twice("x.log")?
+      effects: file "x.log"
+      after: 29 (maybe file "x.log"), 31 (maybe file "x.log")
+      may leave early
+  33: log_both("y.log", "z.log")?
+      effects: file "y.log", file "z.log"
+      after: 29 (maybe file "y.log", maybe file "z.log"), 31 (maybe file "y.log", maybe file "z.log")
+      may leave early

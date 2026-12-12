@@ -1,0 +1,30 @@
+fun fibonacci
+  effects: none
+  4: if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+
+fun save_all
+  effects: console, file "a.txt", file "b.txt", file "settings.txt"
+  8: a = fibonacci(35)
+  9: b = fibonacci(36)
+  10: print("computing...")
+      effects: console
+  11: write_file("a.txt", "{a}")?
+      effects: file "a.txt"
+      after: 8 (a)
+      may leave early
+  12: write_file("b.txt", "{b}")?
+      effects: file "b.txt"
+      after: 9 (b)
+      may leave early
+  13: settings = read_file("settings.txt")?
+      effects: file "settings.txt"
+      may leave early
+  14: print("settings: {settings}")
+      effects: console
+      after: 10 (console), 13 (settings)
+
+top level
+  effects: console, file "a.txt", file "b.txt", file "settings.txt"
+  17: save_all()?
+      effects: console, file "a.txt", file "b.txt", file "settings.txt"
+      may leave early

@@ -1,0 +1,51 @@
+// Effects inside branches count for the whole statement, and the branches
+// get their own graphs. Recursion is followed to a fixed point.
+fun check(age: Int) -> Int ! String {
+    if age < 0 {
+        print("negative")
+        fail "negative age"
+    }
+    print("ok")
+    age
+}
+
+fun countdown(n: Int) -> Unit {
+    if n > 0 {
+        print("{n}")
+        countdown(n - 1)
+    }
+}
+
+fun is_even(n: Int) -> Bool {
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fun is_odd(n: Int) -> Bool {
+    if n == 0 {
+        print("odd")
+        false
+    } else {
+        is_even(n - 1)
+    }
+}
+
+fun first_word() -> String? {
+    line = read_line()?
+    trimmed = line
+    match trimmed.length() {
+        0 => {
+            print("empty line")
+            none
+        }
+        _ => trimmed
+    }
+}
+
+age = check(30)?
+countdown(3)
+even = is_even(4)
+word = first_word()
+if age > 100 {
+    panic("too old")
+}
+print("done")

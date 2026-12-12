@@ -1,0 +1,53 @@
+fun show
+  effects: console
+  3: print("{number}")
+     effects: console
+  4: number
+
+fun add
+  effects: none
+  8: total + item
+
+fun evens
+  effects: none
+  12: for n in 0..limit { show(n * 2) }
+      body, run when consumed:
+        12: show(n * 2)
+            effects: console
+
+fun sum
+  effects: effects of <values>
+  16: values.fold(0, add)
+      effects: effects of <values>
+
+fun square_of
+  effects: none
+  31: number * number
+
+top level
+  effects: console
+  19: squares = for n in 1..=3 { show(n * n) }
+      when called or consumed: console
+      body, run when consumed:
+        19: show(n * n)
+            effects: console
+  20: print("before")
+      effects: console
+  21: listed = squares.to_list()
+      effects: console
+      after: 19 (squares), 20 (console)
+  22: made = evens(3)
+      when called or consumed: console
+  23: mapped = made.map(square_of)
+      when called or consumed: console
+      after: 22 (made)
+  24: total = sum(mapped)
+      effects: console
+      after: 21 (console), 23 (mapped)
+  25: plain = sum(1..=10)
+  26: for value in squares { …
+      effects: console
+      after: 19 (squares), 24 (console)
+      body:
+        27: print("{value}")
+            effects: console

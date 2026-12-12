@@ -1,0 +1,32 @@
+// Generators run when consumed, so that is where their effects happen.
+fun show(number: Int) -> Int {
+    print("{number}")
+    number
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun evens(limit: Int) -> Generator<Int> {
+    for n in 0..limit { show(n * 2) }       // returned unconsumed: calling evens is pure
+}
+
+fun sum(values: Generator<Int>) -> Int {
+    values.fold(0, add)                     // consumes its argument
+}
+
+squares = for n in 1..=3 { show(n * n) }    // lazy: nothing printed yet
+print("before")
+listed = squares.to_list()                  // runs the loop: console
+made = evens(3)                             // pure
+mapped = made.map(square_of)                // still lazy
+total = sum(mapped)                         // consumes it: console
+plain = sum(1..=10)                         // a range does nothing: pure
+for value in squares {                      // a for statement consumes at once
+    print("{value}")
+}
+
+fun square_of(number: Int) -> Int {
+    number * number
+}

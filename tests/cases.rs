@@ -4,9 +4,11 @@
 //! - `name.tree`: the file must parse, and `maxlang parse` must print this tree.
 //! - `name.types`: the file must type check, and `maxlang check` must print
 //!   this summary of declarations and inferred binding types.
+//! - `name.graph`: `maxlang graph` must print exactly these effects and
+//!   dependency graphs (cases under `graph/`).
 //! - `name.errors`: the file must fail, and the errors printed must match.
-//!   Cases under `check/` are run with `maxlang check`, others with
-//!   `maxlang parse`.
+//!   Cases under `check/` are run with `maxlang check`, cases under
+//!   `graph/` with `maxlang graph`, others with `maxlang parse`.
 //! - `name.output`: `maxlang run` must print exactly this on standard output.
 //!   Cases under `run/` are programs: they are compiled and run, with
 //!   `MAXLANG_CHECK_LEAKS` set so that a value never freed fails the case.
@@ -14,7 +16,7 @@
 //!   on standard error, and the program must then exit with a failure.
 //!
 //! A case needs at least one expectation file. To create or update `.tree`,
-//! `.types` and `.errors` files from the current compiler output, run
+//! `.types`, `.graph` and `.errors` files from the current compiler output, run
 //!
 //! ```text
 //! MAXLANG_BLESS=1 cargo test --test cases
@@ -120,6 +122,8 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     }
     let (command, success_extension, what) = if name.starts_with("check/") {
         ("check", "types", "type summary")
+    } else if name.starts_with("graph/") {
+        ("graph", "graph", "dependency graph")
     } else {
         ("parse", "tree", "syntax tree")
     };
