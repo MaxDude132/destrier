@@ -43,7 +43,7 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. Eac
 
    `a < b < c` is an error suggesting `a < b && b < c`.
 
-4. **Statements outside functions.** Top-level statements are allowed in the entry script and run as the program. Imported files may only declare things (functions, classes, types). V1 has a single source file, so for now this means every program may use top-level statements; the rule for imported files applies once modules exist.
+4. **Statements outside functions.** There is no `main` function: the top-level statements of the entry script are the program. A failure passed up at the top level prints the error to stderr and exits with code 1. Imported files, once modules exist, may only declare things (functions, classes, types). A function named `main` is an ordinary function.
 
 5. **Strings across lines.** A string cannot contain a raw line break. The parser rejects it and suggests `\n`.
 

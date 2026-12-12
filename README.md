@@ -9,13 +9,12 @@ fun parse_age(text: String) -> Int ! String {
     text.to_int() ?? fail "not a number: {text}"
 }
 
-fun main() -> Unit ! String {
-    a = fibonacci(30)          // these two run in parallel
-    b = fibonacci(31)
-    max = User(name = "Max", age = parse_age("30")?)
-    print(max.greeting())
-    print("fibonacci sum: {a + b}")
-}
+// top-level statements are the program: there is no main function
+a = fibonacci(30)          // these two run in parallel
+b = fibonacci(31)
+max = User(name = "Max", age = parse_age("30")?)
+print(max.greeting())
+print("fibonacci sum: {a + b}")
 ```
 
 ## Status
