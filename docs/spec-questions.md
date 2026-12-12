@@ -99,11 +99,11 @@ The type checker raised these. Items marked "decided" were Maxime's choice; the 
 
 28. **Mixed classes in a list (decided).** Because V1 compiles one copy of the code per concrete class, a list literal mixing classes (`[user, dog]`) is a type error until runtime dispatch arrives after V1. Two parameters typed by the same shape can still hold different classes; code generation will report that case.
 
-## Open: code generation questions
+## Code generation questions
 
-Code generation (build step 3) needed these. The compiler does what each item says until Maxime decides otherwise.
+Code generation (build step 3) needed these. Items marked "decided" were Maxime's choice; for the others the compiler does what the item says until Maxime decides otherwise.
 
-29. **`return`, `fail` and `?` inside a lazy `for` expression.** The body of `values = for n in numbers { ... }` runs later, when the generator is consumed, possibly after the function has returned, so leaving the function from inside it has no clear meaning. The type checker accepts it; code generation rejects it with an error that suggests a `for` statement. A `for` statement (whose value is unused) runs at once, so `return`, `fail` and `?` work there.
+29. **`return`, `fail` and `?` inside a lazy `for` expression (decided).** They are type errors. The body of `values = for n in numbers { ... }` runs later, when the generator is consumed, possibly after the function has returned, so leaving the function from it has no meaning. The error suggests a `for` statement, where they work because the loop runs at once, or handling absence and failure inside the body with `??`.
 
 30. **How values print.** `print` adds a line break. `Int` prints in decimal, `Bool` as `true` or `false`. A `Float` prints as the shortest text that reads back as the same number, always with a decimal point or an exponent so it still looks like a `Float`: `3.0`, `0.1`, `0.30000000000000004`, `1.5e+21`.
 
