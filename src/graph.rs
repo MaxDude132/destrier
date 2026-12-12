@@ -1607,8 +1607,61 @@ impl<'a> Analyzer<'a> {
                 (Some(Type::Generator(_)), "to_list") => {
                     value.effects.extend(receiver.deferred);
                 }
-                (Some(Type::List(_)), "get") => {
+                (Some(Type::List(_)), "find" | "any" | "all" | "count" | "sorted_by") => {
+                    if let Some(function) = argument_values.last() {
+                        value
+                            .effects
+                            .extend(self.callable(function, CallSite { slots: Vec::new() }));
+                    }
+                    if method == "find" {
+                        value.value = self.with_type(receiver.element(), call);
+                    } else if method == "sorted_by" {
+                        value.value = list_of(receiver.element());
+                    }
+                }
+                (Some(Type::List(element)), "contains" | "index_of") => {
+                    // Items are compared with their `equals` method.
+                    if is_object(element)
+                        && let Some(item) = argument_values.first()
+                    {
+                        let slots = vec![
+                            Some(Slot {
+                                value: receiver.element(),
+                                expression: None,
+                            }),
+                            Some(Slot {
+                                value: item.clone(),
+                                expression: arguments.first().map(|argument| &argument.value),
+                            }),
+                        ];
+                        let (effects, _) = self.method_effects(
+                            &receiver.element(),
+                            Some(element),
+                            "equals",
+                            CallSite { slots },
+                            None,
+                        );
+                        value.effects.extend(effects);
+                    }
+                }
+                (Some(Type::List(_)), "get" | "first" | "last" | "minimum" | "maximum") => {
                     value.value = self.with_type(receiver.element(), call);
+                }
+                (Some(Type::List(_)), "reversed" | "slice" | "take" | "skip" | "sorted") => {
+                    value.value = list_of(receiver.element());
+                }
+                (Some(Type::List(_)), "append") => {
+                    let item = argument_values
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(Abstract::any);
+                    value.value = list_of(receiver.element().join(&item));
+                }
+                (Some(Type::List(_)), "append_all") => {
+                    let other = argument_values
+                        .first()
+                        .map_or_else(Abstract::any, Abstract::element);
+                    value.value = list_of(receiver.element().join(&other));
                 }
                 (
                     Some(
@@ -2242,6 +2295,14 @@ fn carries_effects(ty: &Type) -> bool {
 }
 
 /// Values that can have methods written in Murmur.
+/// A list whose items are like `element`.
+fn list_of(element: Abstract) -> Abstract {
+    Abstract {
+        element: Some(Box::new(element)),
+        ..Abstract::default()
+    }
+}
+
 fn is_object(ty: &Type) -> bool {
     match ty {
         Type::Class(_) | Type::Shape(_) | Type::Error => true,

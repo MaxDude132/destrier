@@ -30,6 +30,7 @@
 mod calls;
 mod dynamic;
 mod integers;
+mod library;
 mod lower;
 mod parallel;
 mod patterns;
@@ -260,6 +261,8 @@ pub struct Generator<'ctx, 'program> {
 
     type_infos: HashMap<CType, GlobalValue<'ctx>>,
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
+    /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
+    equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
     bound_methods: HashMap<FunctionKey, FunctionValue<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
@@ -358,6 +361,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             inferring: Vec::new(),
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
+            equality_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
@@ -1041,6 +1045,67 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
+            "murmur_string_contains" | "murmur_string_starts_with" | "murmur_string_ends_with" => {
+                bool_type.fn_type(&[pointer, pointer], false)
+            }
+            "murmur_string_index_of"
+            | "murmur_compare_int"
+            | "murmur_compare_float"
+            | "murmur_compare_string" => {
+                self.context.i64_type().fn_type(&[pointer, pointer], false)
+            }
+            "murmur_string_split" | "murmur_string_replace" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer], false)
+            }
+            "murmur_string_lines"
+            | "murmur_string_characters"
+            | "murmur_list_append"
+            | "murmur_list_append_all"
+            | "murmur_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_string_trim" | "murmur_string_case" | "murmur_string_repeat" => {
+                pointer_return.fn_type(&[pointer, i64_type], false)
+            }
+            "murmur_string_slice" | "murmur_list_slice" => {
+                pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
+            }
+            "murmur_int_clamp" | "murmur_int_absolute" => {
+                self.context.i64_type().fn_type(&[i64_type], false)
+            }
+            "murmur_int_pick" => self
+                .context
+                .i64_type()
+                .fn_type(&[i64_type, i64_type, i64_type], false),
+            "murmur_float_math" => self
+                .context
+                .f64_type()
+                .fn_type(&[f64_type, i64_type], false),
+            "murmur_float_power" => self
+                .context
+                .f64_type()
+                .fn_type(&[f64_type, f64_type], false),
+            "murmur_float_pick" => self
+                .context
+                .f64_type()
+                .fn_type(&[f64_type, f64_type, i64_type], false),
+            "murmur_list_reversed" => pointer_return.fn_type(&[pointer], false),
+            "murmur_list_index_of" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer], false),
+            "murmur_list_search" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer, i64_type], false),
+            "murmur_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_list_sorted_by" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            }
+            "murmur_list_extreme" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, i64_type], false),
+            "murmur_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
             other => panic!("unknown runtime function `{other}`"),
         };
         let function = self.module.add_function(name, function_type, None);

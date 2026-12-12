@@ -1,0 +1,21 @@
+class Point {
+    x: Int
+}
+
+fun x_of(point: Point) -> Int {
+    point.x
+}
+
+fun is_short(text: String) -> Bool {
+    text.length() < 3
+}
+
+points = [Point(x = 1), Point(x = 2)]
+print(points.contains(Point(x = 1)))
+print(points.sorted().length())
+print(points.sum())
+print([1, 2].join(", "))
+print(points.sorted_by(is_short).length())
+print(points.any(x_of))
+print("abc".split(1).length())
+print([1, 2].append("three").length())

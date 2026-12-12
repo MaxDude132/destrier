@@ -37,7 +37,7 @@ fn order_arguments<'a>(
 impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Evaluates arguments in the order written and returns them in
     /// parameter order.
-    fn evaluate_arguments(
+    pub(super) fn evaluate_arguments(
         &mut self,
         names: &[String],
         hints: &[Option<CType>],
@@ -1177,7 +1177,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.done_with(receiver, owned)?;
                 return Ok(Some(value));
             }
-            _ => return Ok(None),
+            _ => match self.library_method(receiver, name, arguments, span)? {
+                Some(value) if value.ty == CType::Never => return Ok(Some(value)),
+                Some(value) => value,
+                None => return Ok(None),
+            },
         };
         self.done_with(receiver, owned)?;
         Ok(Some(result))

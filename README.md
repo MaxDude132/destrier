@@ -180,6 +180,25 @@ private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
 
 - **Zed** adds languages only through extensions, so it needs a small Zed extension that is not written yet.
 
+## Library methods
+
+Strings, lists and numbers have these methods built in (no import needed). Nothing changes in place: each returns a new value.
+
+| Type | Methods |
+| --- | --- |
+| `String` | `length`, `is_empty`, `to_int`, `to_float`, `contains`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `characters`, `trim`, `trim_start`, `trim_end`, `uppercase`, `lowercase`, `replace`, `repeat`, `slice` |
+| `List<T>` | `length`, `is_empty`, `get`, `first`, `last`, `append`, `append_all`, `reversed`, `slice`, `take`, `skip`, `map`, `filter`, `fold`, `find`, `any`, `all`, `count`, `sorted_by`; for some items: `contains`, `index_of`, `sorted`, `minimum`, `maximum`, `join`, `sum` |
+| `Int` | `to_string`, `to_float`, `absolute`, `minimum`, `maximum` |
+| `Float` | `to_string`, `to_int`, `absolute`, `square_root`, `floor`, `ceiling`, `round`, `power`, `minimum`, `maximum` |
+
+```murmur
+words = "  pear,apple,fig ".trim().split(",")
+print(words.sorted().join(" "))          // apple fig pear
+print(words.any(is_short))               // true, with fun is_short(word: String) -> Bool
+```
+
+The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in item 64 of [docs/spec-questions.md](docs/spec-questions.md).
+
 ## Building
 
 You need:
