@@ -16,8 +16,9 @@ pub enum Item {
     Function(Function),
     Class(Class),
     TypeDeclaration(TypeDeclaration),
-    /// A statement written outside any function. The spec's examples use these
-    /// for illustration; whether programs may contain them is left to later phases.
+    /// A statement written outside any function. Allowed in the entry script,
+    /// where top-level statements run as the program; files that are imported
+    /// (once modules exist) may only declare things.
     Statement(Statement),
 }
 
@@ -98,11 +99,6 @@ pub enum TypeKind {
     Fallible {
         success: Box<TypeExpression>,
         error: Box<TypeExpression>,
-    },
-    /// `fun(Int, Int) -> Int`
-    Function {
-        parameters: Vec<TypeExpression>,
-        return_type: Option<Box<TypeExpression>>,
     },
 }
 

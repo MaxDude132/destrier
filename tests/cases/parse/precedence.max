@@ -1,0 +1,5 @@
+// `??` binds tighter than comparisons and looser than ranges and arithmetic.
+adult = age ?? 0 > 18
+total = first ?? 0 + 1
+either = a ?? b || c && d
+picked = maybe ? 1 + 2 : fallback ?? 3

@@ -1,37 +1,70 @@
-# Spec questions from the parser
+# Spec questions
 
-The V1 spec left these points open or ambiguous. The parser makes the choice described under each one so it can move forward. Each choice is small to change if the answer differs.
+Points the V1 spec left open or ambiguous, found while writing the compiler. Each answer below was decided by Maxime and is reflected in the compiler and the spec.
 
-## Not specified
+## Answered
 
-1. **List literals.** The spec has `List<T>` and `list[index]` but no way to write a list. The parser accepts `[1, 2, 3]`, with an optional trailing comma.
+### Syntax
 
-2. **Function types.** `numbers.map(square)` passes a function, but the spec has no syntax for the type of a parameter that takes one. The parser accepts `fun(Int, Int) -> Int`, and `fun(Int)` for a function returning Unit.
+1. **List literals.** Lists are written `[1, 2, 3]`, with an optional trailing comma.
 
-3. **Operator precedence.** The spec lists operators but not their precedence. From loosest to tightest, the parser uses: `value ? a : b`, then `??`, `||`, `&&`, comparisons and `is`, ranges, `+ -`, `* / %`, unary `- !`, and postfix (calls, `.field`, `[index]`, `value?`). `??` and `? :` group to the right. Comparisons cannot be chained (`a < b < c` is an error suggesting `a < b && b < c`), and neither can ranges.
+2. **Function types.** There is no function type syntax such as `fun(Int) -> Int`. In line with duck typing, a parameter that takes a function is a shape with a `call` method, and any value with a matching `call` method fits, including a named function:
 
-4. **Statements outside functions.** Several spec examples are written at the top level (`max = User(...)`, `describe(42)`), but V1 programs start at `main`. The parser accepts top-level statements and keeps them in the tree; a later phase has to decide whether they are allowed (script style) or rejected.
+   ```maxlang
+   type IntegerTransform = { fun call(self, number: Int) -> Int }
 
-5. **Strings across lines.** The spec does not say whether a string can contain a raw line break. The parser rejects it and suggests `\n`.
+   fun square(number: Int) -> Int {
+       number * number
+   }
 
-6. **Literal patterns.** The spec lists `0`, `"yes"` and `true`. The parser also accepts negative numbers (`-1`, `-10..0`) and floats (`3.5`). Range patterns need whole numbers.
+   fun apply_twice(transform: IntegerTransform, value: Int) -> Int {
+       transform(transform(value))          // calling a value calls its `call` method
+   }
 
-7. **Mixing named and positional arguments.** `add(1, b = 2)` parses; whether it is allowed is left to the type checker.
+   apply_twice(square, 3)                   // 81
+   ```
 
-8. **Fields with defaults.** Not mentioned; the parser rejects `name: String = "x"` in a class with a message saying defaults are not in V1.
+   The parser rejects `fun(...)` in a type position and suggests the shape.
 
-## Ambiguous
+3. **Operator precedence.** The familiar C order, except that `??` binds tighter than comparisons, so `age ?? 0 > 18` means `(age ?? 0) > 18`. From loosest to tightest:
 
-9. **`value? {` in conditions.** In `if parse_age(text)? { ... }`, the `? {` could start a presence block or pass a failure up before the `if` body. In an `if` condition, a `match` subject and a `for` iterable, the parser reads it as pass-up followed by the body. Everywhere else `value? { }` is a presence block.
+   | Level | Operators | Grouping |
+   | --- | --- | --- |
+   | choose | `value ? a : b` | right |
+   | or | `\|\|` | left |
+   | and | `&&` | left |
+   | comparison | `== != < <= > >=`, `is Pattern` | not chainable |
+   | default | `??` | right |
+   | range | `..`, `..=` | not chainable |
+   | additive | `+ -` | left |
+   | multiplicative | `* / %` | left |
+   | unary | `-x`, `!x` | prefix |
+   | postfix | calls, `.field`, `[index]`, `value?` | left |
 
-10. **Destructuring after `is` in a condition.** `if user is User { name, .. } { ... }` has the same problem: the first `{` could start the pattern or the body. In conditions, the parser does not read `Name {` as a destructuring pattern, so the `{` starts the body. Use `match` to destructure.
+   `a < b < c` is an error suggesting `a < b && b < c`.
 
-11. **Type operator grouping.** `User? ! DatabaseError` is read as `(User?) ! DatabaseError`, and `A & B ! E` as `(A & B) ! E`: `?` binds tightest, then `&`, then `!`. A type can have one `!`.
+4. **Statements outside functions.** Top-level statements are allowed in the entry script and run as the program. Imported files may only declare things (functions, classes, types). V1 has a single source file, so for now this means every program may use top-level statements; the rule for imported files applies once modules exist.
 
-12. **Line continuation.** The spec continues a statement after an open bracket or a trailing binary operator. The parser also continues when the next line starts with `.` (for method chains) and accepts `else` on the line after a closing `}`. A line starting with `?` or `:` does not continue a `value ? a : b`; put `?` and `:` at the end of the line instead.
+5. **Strings across lines.** A string cannot contain a raw line break. The parser rejects it and suggests `\n`.
 
-13. **Separators.** Match arms are separated by new lines only, as in the spec. Shape members accept new lines or commas, so a small shape fits on one line: `{ x: Int, y: Int }`.
+6. **Literal patterns.** Patterns accept whole numbers, negative numbers (`-1`, `-10..0`), floats (`3.5`), strings, `true` and `false`. Range patterns need whole numbers.
 
-## Spec text
+7. **Mixing named and positional arguments.** Allowed, positional arguments first: `add(1, b = 2)` is fine, `add(a = 1, 2)` is an error.
 
-14. The Build order section still says the compiler is planned in Rust with inkwell "(not yet confirmed)", while the Decisions table says it is confirmed.
+8. **Fields with defaults.** Not in V1. `name: String = "x"` in a class is an error saying so.
+
+### Ambiguities
+
+9. **`value? {` in conditions.** In an `if` condition, a `match` subject and a `for` iterable, the first `{` opens the body, so `if parse_age(text)? { ... }` passes a failure up and then runs the body. Everywhere else `value? { }` is a presence block.
+
+10. **Destructuring after `is` in a condition.** Not allowed: in `if user is User { ... }` the first `{` opens the body. `is` in a condition only checks the shape. Use `match` to pull fields out.
+
+11. **Type operator grouping.** `?` binds tightest, then `&`, then `!`: `User? ! DatabaseError` is `(User?) ! DatabaseError` and `A & B ! E` is `(A & B) ! E`. A type has at most one `!`.
+
+12. **Line continuation.** A statement continues after an open bracket or a trailing binary operator, and also when the next line starts with `.` (method chains) or `else` (after a closing `}`). A line starting with `?` or `:` does not continue `value ? a : b`; put `?` and `:` at the end of the line instead.
+
+13. **Separators.** Match arms are separated by new lines. Shape members accept new lines or commas, so a small shape fits on one line: `{ x: Int, y: Int }`.
+
+### Spec text
+
+14. The Build order section said the compiler host was "not yet confirmed" while the Decisions table said it was. Fixed in the spec: Rust with inkwell, confirmed.

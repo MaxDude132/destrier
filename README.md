@@ -28,7 +28,7 @@ fun main() -> Unit ! String {
 | 4 | Effect inference and the dependency graph | Not started |
 | 5 | Thread pool runtime running the graph in parallel | Not started |
 
-Today the compiler reads a `.max` file and either prints its syntax tree or reports syntax errors. It does not check types or produce a program yet. Open questions about the spec that came up while writing the parser are listed in [docs/spec-questions.md](docs/spec-questions.md).
+Today the compiler reads a `.max` file and either prints its syntax tree or reports syntax errors. It does not check types or produce a program yet. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Building
 

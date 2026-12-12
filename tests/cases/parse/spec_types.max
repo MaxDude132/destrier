@@ -13,7 +13,7 @@ type Pet = Named & {
 
 type Inline = { x: Int, y: Int }
 type Lookup = User? ! DatabaseError
-type Callback = fun(Int, String) -> Bool
+type Callback = { fun call(self, number: Int, text: String) -> Bool }
 type Nothing = ()
 
 fun describe(thing: Named) -> String {

@@ -332,16 +332,6 @@ pub fn type_text(type_expression: &TypeExpression) -> String {
         TypeKind::Fallible { success, error } => {
             format!("({} ! {})", type_text(success), type_text(error))
         }
-        TypeKind::Function {
-            parameters,
-            return_type,
-        } => {
-            let parameters: Vec<_> = parameters.iter().map(type_text).collect();
-            let return_type = return_type.as_ref().map_or(String::new(), |return_type| {
-                format!(" -> {}", type_text(return_type))
-            });
-            format!("fun({}){return_type}", parameters.join(", "))
-        }
     }
 }
 

@@ -1,0 +1,7 @@
+Binding total
+  Call
+    Name add
+    Argument
+      Integer 1
+    Argument b
+      Integer 2

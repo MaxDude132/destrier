@@ -16,7 +16,7 @@ fun uses_named_arguments() -> Int {
     add(a = 1, b = 2)
 }
 
-fun takes_a_function(numbers: List<Int>, transform: fun(Int) -> Int) -> List<Int> {
+fun takes_a_function(numbers: List<Int>, transform: { fun call(self, number: Int) -> Int }) -> List<Int> {
     numbers.map(transform)
 }
 
