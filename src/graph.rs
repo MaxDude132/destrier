@@ -314,6 +314,8 @@ pub enum Label {
     /// The body of a `for` expression: it runs when the generator is consumed.
     LazyBody,
     Block,
+    /// The body of an `atomic` block.
+    Atomic,
 }
 
 /// Infers effects and builds the dependency graph of every function and of
@@ -1255,6 +1257,11 @@ impl<'a> Analyzer<'a> {
             ExpressionKind::Block(block) => {
                 let (graph, result) = self.block(block, used);
                 self.add_child(Label::Block, graph);
+                value = result;
+            }
+            ExpressionKind::Atomic(block) => {
+                let (graph, result) = self.block(block, used);
+                self.add_child(Label::Atomic, graph);
                 value = result;
             }
             ExpressionKind::Return(returned) => {
@@ -2361,7 +2368,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(iterable, names);
             block_names(body, names);
         }
-        ExpressionKind::Block(block) => block_names(block, names),
+        ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block_names(block, names),
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 expression_names(value, names);
@@ -2482,6 +2489,7 @@ impl Printer<'_> {
             Label::Body => "body".to_string(),
             Label::LazyBody => "body, run when consumed".to_string(),
             Label::Block => "block".to_string(),
+            Label::Atomic => "atomic".to_string(),
         }
     }
 

@@ -241,3 +241,25 @@ Build step 5 (the thread pool) needed these.
     - Only functions can be declared inside a body; classes, types and enums stay at the top level.
     - The compiler moves each local function to the top level, with what it captures as extra leading parameters (`scale.times_factor(factor, number)`). A direct call passes them straight in; using the name as a value makes a closure holding them. Effects are inferred as for any function, so a local function that writes a file the caller named orders by that file.
     - Found while building this: a `for` loop ending a function that returns `Unit` was treated as a lazy generator by the effect analysis, so its effects could be reordered with the caller's. It is now a statement that runs at once, as code generation already did.
+
+58. **Atomic effect groups (decided).** Decided by Maxime on 2026-12-12: all or nothing (rejected: checking everything first and then acting, and undo steps written by the user). `atomic { ... }` runs its block so that the effects inside happen together or not at all:
+
+    ```
+    fun save_pair(first: String, second: String) -> Unit ! FileError {
+        atomic {
+            write_file("one.txt", first)?
+            write_file("two.txt", second)?
+            print("saved both")
+        }
+    }
+    ```
+
+    How the compiler reads the rest:
+    - File writes inside the block go to a temporary file next to the target (`one.txt.murmur-<process>-<number>`), and text printed inside is held. When the block finishes normally, each written file is moved into place (a rename, which is atomic per file) and then the held text is printed, in order. A read inside the block of a file it wrote sees the staged contents.
+    - The block is cancelled, and nothing inside it happens, when a `?` or `fail` inside it leaves the function, when the block's own value is a failure (`outcome = atomic { ...; write_file(a, b) }` with a failing last write), or when the program panics or stops on a failure. Temporary files are removed then, and at exit.
+    - `return` inside an atomic block is a checker error (the block would stop halfway); return after the block, or use `fail` to cancel it.
+    - `atomic` is a word only when a `{` follows it, so `atomic` stays usable as a name.
+    - Atomic blocks nest: an inner block that succeeds joins the outer one (its effects happen when the outer block ends); an inner block that is cancelled drops only its own effects.
+    - What runs inside a block runs on one thread, in order; the block as a whole still runs in parallel with lines on other targets, ordered as usual with lines on the same targets (the graph shows it as one line with an `atomic:` body).
+    - The block covers what it does while it runs, including inside the functions it calls. A function value made inside and called later is not covered.
+    - Not covered: reading from the console, and anything outside the program. If moving one of several files into place fails at the end (for example the disk filled up), the program panics, since the files already moved cannot be put back; within one file system this does not happen in practice.

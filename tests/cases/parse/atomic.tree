@@ -1,0 +1,22 @@
+Binding total
+  Atomic
+    PassUp ?
+      Call
+        Name write_file
+        Argument
+          String "a.txt"
+        Argument
+          String "x"
+    Call
+      Name print
+      Argument
+        String "done"
+    Integer 1
+Binding atomic
+  Integer 3
+Call
+  Name print
+  Argument
+    Binary +
+      Name atomic
+      Name total

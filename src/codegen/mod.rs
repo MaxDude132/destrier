@@ -206,6 +206,9 @@ struct FunctionState<'ctx> {
     declared: Vec<(String, Type)>,
     /// Set in the function of a node of a parallel block.
     node: Option<parallel::NodeState<'ctx>>,
+    /// How many `atomic` blocks are open at this point of the function: an
+    /// early exit cancels each of them.
+    atomic_depth: usize,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -409,6 +412,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             tail: false,
             declared: Vec::new(),
             node: None,
+            atomic_depth: 0,
         });
     }
 
@@ -941,6 +945,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "murmur_read_line" => pointer_return.fn_type(&[], false),
+            "murmur_atomic_begin" | "murmur_atomic_commit" | "murmur_atomic_abort" => {
+                void.fn_type(&[], false)
+            }
             "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
             "murmur_release_edges" => void.fn_type(
                 &[

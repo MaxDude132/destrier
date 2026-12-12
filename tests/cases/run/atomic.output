@@ -1,0 +1,9 @@
+cancelled: No such file or directory
+/tmp/murmur-atomic-pair-1.txt is missing
+not committed
+/tmp/murmur-atomic-dropped.txt is missing
+inside: first
+inner cancelled
+after inner: first
+total 6
+outside: second

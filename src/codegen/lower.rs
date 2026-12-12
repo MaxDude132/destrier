@@ -471,6 +471,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.state().tail = tail;
                 self.lower_block(block, used)
             }
+            ExpressionKind::Atomic(block) => self.lower_atomic(block, used),
             ExpressionKind::Partial { function, captured } => {
                 self.lower_partial(function, captured, None, span)
             }
@@ -1182,6 +1183,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// script, the message of the failure it passes up. In the function of a
     /// node, the value goes to the block's frame and the node returns 1.
     pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        // Leaving cancels the atomic blocks still open. The script's exit
+        // ends the program, which throws their staged effects away anyway.
+        if !matches!(self.state().returns, Returns::Script) {
+            for _ in 0..self.state().atomic_depth {
+                self.call_runtime("murmur_atomic_abort", &[])?;
+            }
+        }
         match self.state().returns.clone() {
             Returns::Script => {
                 self.call_runtime("murmur_script_failed", &[value])?;
@@ -1199,6 +1207,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         Ok(())
+    }
+
+    /// `atomic { ... }`: the runtime stages file writes and holds printed
+    /// text from the start of the block, and puts them in place only when
+    /// the block finishes with a value that is not a failure. An early exit
+    /// cancels the block (see `leave_with_exit_value`).
+    fn lower_atomic(&mut self, block: &Block, used: bool) -> Result<Value<'ctx>> {
+        self.call_runtime("murmur_atomic_begin", &[])?;
+        self.state().atomic_depth += 1;
+        // The block must finish before its effects are put in place, so its
+        // last call cannot be a tail call.
+        self.state().tail = false;
+        let value = self.lower_block(block, used);
+        self.state().atomic_depth -= 1;
+        let value = value?;
+        if let CType::Fallible(..) = &value.ty {
+            let present = self.is_present(value.value, &value.ty)?;
+            let commit = self.append_block("atomic.commit");
+            let abort = self.append_block("atomic.abort");
+            let done = self.append_block("atomic.done");
+            self.builder
+                .build_conditional_branch(present, commit, abort)?;
+            self.builder.position_at_end(commit);
+            self.call_runtime("murmur_atomic_commit", &[])?;
+            self.builder.build_unconditional_branch(done)?;
+            self.builder.position_at_end(abort);
+            self.call_runtime("murmur_atomic_abort", &[])?;
+            self.builder.build_unconditional_branch(done)?;
+            self.builder.position_at_end(done);
+        } else {
+            self.call_runtime("murmur_atomic_commit", &[])?;
+        }
+        Ok(value)
     }
 
     /// Leaves the function returning `none`.
@@ -1948,7 +1989,9 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             collect_names(iterable, names);
             collect_names_in_block(body, names);
         }
-        ExpressionKind::Block(block) => collect_names_in_block(block, names),
+        ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
+            collect_names_in_block(block, names)
+        }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 collect_names(value, names);

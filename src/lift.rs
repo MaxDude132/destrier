@@ -345,7 +345,9 @@ impl Lifter<'_> {
                 self.expression(iterable, outer);
                 self.block(body, outer);
             }
-            ExpressionKind::Block(block) => self.block(block, outer),
+            ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
+                self.block(block, outer)
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value, outer);

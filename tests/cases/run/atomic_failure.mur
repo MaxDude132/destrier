@@ -1,0 +1,9 @@
+// A failure passed up by the script inside an atomic block ends the program;
+// nothing the block did happens.
+print("before")
+atomic {
+    write_file("/tmp/murmur-atomic-failure.txt", "x")?
+    print("held")
+    read_file("/tmp/murmur-no-such-dir/missing.txt")?
+}
+print("never")

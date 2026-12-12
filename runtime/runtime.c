@@ -325,7 +325,193 @@ bool murmur_string_to_float(String *string, double *out) {
 
 // ----- Console and files -----------------------------------------------------
 
+// ----- Atomic groups -----------------------------------------------------------
+//
+// `atomic { ... }` runs its body with a group: files it writes go to a
+// temporary file next to the target, and what it prints is held. When the
+// body succeeds the temporary files are renamed into place and the text is
+// printed; when it fails they are removed and the text dropped. Groups nest:
+// an inner group that succeeds hands what it holds to the outer one. A body
+// runs on one thread (blocks inside it are not split over the pool), so the
+// group is per thread.
+
+typedef struct Staged {
+    char *target;
+    char *normalized;
+    char *temporary;
+    struct Staged *next;
+} Staged;
+
+typedef struct Group {
+    struct Group *parent;
+    Staged *files;
+    char *printed;
+    size_t printed_length;
+    size_t printed_capacity;
+} Group;
+
+static _Thread_local Group *current_group = NULL;
+static char *normalized_path(const char *path);
+
+// Temporary files not yet renamed or removed, removed at exit (a panic or a
+// failure of the script leaves through `exit`).
+static pthread_mutex_t temporaries_lock = PTHREAD_MUTEX_INITIALIZER;
+static char **temporaries = NULL;
+static size_t temporary_count = 0;
+static size_t temporary_capacity = 0;
+static _Atomic int64_t temporary_counter = 0;
+
+static void remember_temporary(char *path) {
+    pthread_mutex_lock(&temporaries_lock);
+    if (temporary_count == temporary_capacity) {
+        temporary_capacity = temporary_capacity == 0 ? 8 : temporary_capacity * 2;
+        temporaries = realloc(temporaries, temporary_capacity * sizeof(char *));
+        if (temporaries == NULL) {
+            out_of_memory();
+        }
+    }
+    temporaries[temporary_count++] = path;
+    pthread_mutex_unlock(&temporaries_lock);
+}
+
+static void forget_temporary(const char *path) {
+    pthread_mutex_lock(&temporaries_lock);
+    for (size_t index = 0; index < temporary_count; index++) {
+        if (temporaries[index] == path) {
+            temporaries[index] = temporaries[--temporary_count];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&temporaries_lock);
+}
+
+static void remove_temporaries(void) {
+    pthread_mutex_lock(&temporaries_lock);
+    for (size_t index = 0; index < temporary_count; index++) {
+        unlink(temporaries[index]);
+    }
+    temporary_count = 0;
+    pthread_mutex_unlock(&temporaries_lock);
+}
+
+static Staged *find_staged(Group *group, const char *normalized) {
+    for (; group != NULL; group = group->parent) {
+        for (Staged *staged = group->files; staged != NULL; staged = staged->next) {
+            if (strcmp(staged->normalized, normalized) == 0) {
+                return staged;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void free_staged(Staged *staged) {
+    free(staged->target);
+    free(staged->normalized);
+    free(staged->temporary);
+    free(staged);
+}
+
+static void append_staged(Group *group, Staged *staged) {
+    staged->next = NULL;
+    Staged **slot = &group->files;
+    while (*slot != NULL) {
+        slot = &(*slot)->next;
+    }
+    *slot = staged;
+}
+
+static void hold_text(Group *group, const char *bytes, size_t length) {
+    if (group->printed_length + length > group->printed_capacity) {
+        size_t capacity = group->printed_capacity == 0 ? 256 : group->printed_capacity;
+        while (capacity < group->printed_length + length) {
+            capacity *= 2;
+        }
+        group->printed = realloc(group->printed, capacity);
+        if (group->printed == NULL) {
+            out_of_memory();
+        }
+        group->printed_capacity = capacity;
+    }
+    memcpy(group->printed + group->printed_length, bytes, length);
+    group->printed_length += length;
+}
+
+void murmur_atomic_begin(void) {
+    Group *group = allocate_bytes(sizeof(Group));
+    memset(group, 0, sizeof(Group));
+    group->parent = current_group;
+    current_group = group;
+}
+
+void murmur_atomic_commit(void) {
+    Group *group = current_group;
+    current_group = group->parent;
+    Group *parent = group->parent;
+    Staged *staged = group->files;
+    while (staged != NULL) {
+        Staged *next = staged->next;
+        if (parent != NULL) {
+            Staged *existing = NULL;
+            for (Staged *other = parent->files; other != NULL; other = other->next) {
+                if (strcmp(other->normalized, staged->normalized) == 0) {
+                    existing = other;
+                }
+            }
+            if (existing != NULL) {
+                rename(staged->temporary, existing->temporary);
+                forget_temporary(staged->temporary);
+                free_staged(staged);
+            } else {
+                append_staged(parent, staged);
+            }
+        } else {
+            if (rename(staged->temporary, staged->target) != 0) {
+                char message[512];
+                snprintf(message, sizeof message, "an atomic group could not put %s in place: %s",
+                         staged->target, strerror(errno));
+                raise_panic(copy_text(message));
+            }
+            forget_temporary(staged->temporary);
+            free_staged(staged);
+        }
+        staged = next;
+    }
+    if (parent != NULL) {
+        hold_text(parent, group->printed, group->printed_length);
+    } else if (group->printed_length > 0) {
+        fwrite(group->printed, 1, group->printed_length, stdout);
+    }
+    free(group->printed);
+    free(group);
+}
+
+void murmur_atomic_abort(void) {
+    Group *group = current_group;
+    current_group = group->parent;
+    Staged *staged = group->files;
+    while (staged != NULL) {
+        Staged *next = staged->next;
+        unlink(staged->temporary);
+        forget_temporary(staged->temporary);
+        free_staged(staged);
+        staged = next;
+    }
+    free(group->printed);
+    free(group);
+}
+
+// Whether code runs inside an atomic group, where blocks stay on one thread.
+static bool in_atomic_group(void) {
+    return current_group != NULL;
+}
+
 void murmur_print(String *string) {
+    if (current_group != NULL) {
+        hold_text(current_group, string->bytes, (size_t)string->length);
+        hold_text(current_group, "\n", 1);
+        return;
+    }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
 }
@@ -366,7 +552,17 @@ String *murmur_read_line(void) {
 
 // The file's contents, or NULL with `*error` set to a message.
 String *murmur_read_file(String *path, String **error) {
-    FILE *file = fopen(path->bytes, "rb");
+    // Inside an atomic group, a file the group wrote reads as written.
+    const char *opened = path->bytes;
+    if (current_group != NULL) {
+        char *normalized = normalized_path(path->bytes);
+        Staged *staged = find_staged(current_group, normalized);
+        free(normalized);
+        if (staged != NULL) {
+            opened = staged->temporary;
+        }
+    }
+    FILE *file = fopen(opened, "rb");
     if (file == NULL) {
         *error = string_from_c(strerror(errno));
         return NULL;
@@ -400,9 +596,42 @@ String *murmur_read_file(String *path, String **error) {
 
 // NULL on success, or an error message.
 String *murmur_write_file(String *path, String *contents) {
-    FILE *file = fopen(path->bytes, "wb");
+    Staged *staged = NULL;
+    const char *opened = path->bytes;
+    if (current_group != NULL) {
+        // Written next to the target, so that putting it in place is a
+        // rename, and so that a directory that does not exist fails now.
+        char *normalized = normalized_path(path->bytes);
+        for (Staged *other = current_group->files; other != NULL; other = other->next) {
+            if (strcmp(other->normalized, normalized) == 0) {
+                staged = other;
+            }
+        }
+        if (staged != NULL) {
+            free(normalized);
+        } else {
+            staged = allocate_bytes(sizeof(Staged));
+            staged->target = copy_text(path->bytes);
+            staged->normalized = normalized;
+            size_t length = strlen(path->bytes) + 64;
+            staged->temporary = allocate_bytes(length);
+            snprintf(staged->temporary, length, "%s.murmur-%ld-%" PRId64, path->bytes,
+                     (long)getpid(), atomic_fetch_add(&temporary_counter, 1));
+            staged->next = NULL;
+        }
+        opened = staged->temporary;
+    }
+    FILE *file = fopen(opened, "wb");
     if (file == NULL) {
-        return string_from_c(strerror(errno));
+        int saved = errno;
+        if (staged != NULL && find_staged(current_group, staged->normalized) != staged) {
+            free_staged(staged);
+        }
+        return string_from_c(strerror(saved));
+    }
+    if (staged != NULL && find_staged(current_group, staged->normalized) != staged) {
+        remember_temporary(staged->temporary);
+        append_staged(current_group, staged);
     }
     size_t written = fwrite(contents->bytes, 1, (size_t)contents->length, file);
     int saved = errno;
@@ -1187,7 +1416,7 @@ static int64_t now(void) {
 // tries it again while threads are idle, so a block whose work grew (or
 // whose first calls were the short ones of a recursion) gets another chance.
 static bool should_run_in_parallel(const BlockInfo *info) {
-    if (thread_count <= 1 || atomic_load(&queued) >= thread_count) {
+    if (thread_count <= 1 || atomic_load(&queued) >= thread_count || in_atomic_group()) {
         return false;
     }
     int64_t runs = atomic_load_explicit(&info->profile->runs, memory_order_relaxed);
@@ -1733,6 +1962,7 @@ static void *script_main(void *argument) {
 int32_t murmur_main(void (*script)(void)) {
     script_function = script;
     track_peak = getenv("MURMUR_STATS") != NULL;
+    atexit(remove_temporaries);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);

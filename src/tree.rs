@@ -292,6 +292,7 @@ impl Printer {
                 });
             }
             ExpressionKind::Block(block) => self.block("Block", block),
+            ExpressionKind::Atomic(block) => self.block("Atomic", block),
             ExpressionKind::Partial { function, captured } => {
                 self.line(format!("Partial {function}"));
                 self.nested(|printer| {

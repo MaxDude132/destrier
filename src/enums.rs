@@ -194,7 +194,7 @@ impl Resolver {
                 self.expression(iterable);
                 self.block(body);
             }
-            ExpressionKind::Block(block) => self.block(block),
+            ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

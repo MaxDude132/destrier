@@ -1,0 +1,8 @@
+// A panic inside an atomic block drops its held prints and staged writes.
+print("before")
+atomic {
+    write_file("/tmp/murmur-atomic-panic.txt", "x")?
+    print("held")
+    items = [1]
+    print(items[3])
+}

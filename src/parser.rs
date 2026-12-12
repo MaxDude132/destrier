@@ -1227,6 +1227,14 @@ impl Parser {
                 self.advance();
                 ExpressionKind::SelfValue
             }
+            TokenKind::Identifier(name)
+                if name == "atomic"
+                    && *self.nth_kind(1) == TokenKind::LeftBrace
+                    && !self.no_block =>
+            {
+                self.advance();
+                ExpressionKind::Atomic(self.block()?)
+            }
             TokenKind::Identifier(name) => {
                 self.advance();
                 ExpressionKind::Name(name)

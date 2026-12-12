@@ -1292,7 +1292,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             visit(iterable, f);
             block(body, f);
         }
-        ExpressionKind::Block(inner) => block(inner, f),
+        ExpressionKind::Block(inner) | ExpressionKind::Atomic(inner) => block(inner, f),
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 visit(value, f);

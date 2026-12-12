@@ -146,6 +146,8 @@ struct Context {
     self_class: Option<ClassId>,
     /// The bindings made with `=`, in order, for the summary.
     bindings: Vec<(String, Type)>,
+    /// How many `atomic` blocks the checker is inside.
+    atomic_depth: usize,
 }
 
 /// Which cases of a matched value a pattern, or a set of arms, covers.
@@ -1369,6 +1371,7 @@ impl Checker {
             is_script: true,
             self_class: None,
             bindings: Vec::new(),
+            atomic_depth: 0,
         });
         self.locals.clear();
         self.consumed.clear();
@@ -1402,6 +1405,7 @@ impl Checker {
             is_script: false,
             self_class: if has_self { class } else { None },
             bindings: Vec::new(),
+            atomic_depth: 0,
         });
         self.locals.clear();
         self.consumed.clear();
@@ -2102,9 +2106,24 @@ impl Checker {
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::Atomic(block) => {
+                self.context.as_mut().expect("context").atomic_depth += 1;
+                let ty = self.block(block, used);
+                self.context.as_mut().expect("context").atomic_depth -= 1;
+                ty
+            }
             ExpressionKind::Partial { .. } => Type::Error,
             ExpressionKind::Return(value) => {
                 self.note_lazy_exit(span, "`return`");
+                if self.context().atomic_depth > 0 {
+                    self.error(
+                        Diagnostic::error("`return` inside an atomic block", span)
+                            .with_label("the block would stop halfway")
+                            .with_help(
+                                "let the block finish and return after it, or use `fail` to cancel everything it did",
+                            ),
+                    );
+                }
                 let return_type = self.context().return_type.clone();
                 if self.context().is_script {
                     self.error(
@@ -2322,6 +2341,7 @@ impl Checker {
             is_script: false,
             self_class: enclosing.self_class,
             bindings: Vec::new(),
+            atomic_depth: 0,
         });
         let consumed = std::mem::take(&mut self.consumed);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
