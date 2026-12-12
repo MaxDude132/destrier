@@ -1299,6 +1299,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None

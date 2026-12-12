@@ -1022,6 +1022,7 @@ impl<'a> Analyzer<'a> {
         let mut value = Value::default();
         match &expression.kind {
             ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
@@ -2375,6 +2376,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None

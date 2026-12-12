@@ -1844,7 +1844,7 @@ impl Checker {
     fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
         let span = expression.span;
         match &expression.kind {
-            ExpressionKind::Integer(_) => Type::Int,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_) => Type::Int,
             ExpressionKind::Float(_) => Type::Float,
             ExpressionKind::Bool(_) => Type::Bool,
             ExpressionKind::None => Type::None,

@@ -1,0 +1,38 @@
+// An `Int` never overflows: it grows as big as it needs to.
+fun factorial(n: Int) -> Int {
+    if n <= 1 { 1 } else { n * factorial(n - 1) }
+}
+
+fun power(base: Int, exponent: Int) -> Int {
+    if exponent == 0 { 1 } else { base * power(base, exponent - 1) }
+}
+
+largest_word = 9223372036854775807
+print(largest_word + 1)
+print(-largest_word - 2)
+print(largest_word * largest_word)
+huge = factorial(40)
+print(huge)
+print((huge / factorial(38))?)
+print(huge % 1000000007)
+print(-huge / 7)
+print(-huge % 7)
+print(power(2, 200))
+print(power(-3, 75))
+print(123456789012345678901234567890 - 123456789012345678901234567889)
+print(huge == factorial(40))
+print(huge > factorial(39))
+print(-huge < 0)
+print(huge.to_float())
+print(1000000000000000000000000.0.to_int())
+print("-98765432109876543210".to_int() ?? 0)
+print([1, 2][huge] ?? -1)
+print(match huge - huge + 5 {
+    0 => "zero"
+    1..=9 => "small"
+    _ => "other"
+})
+for n in (power(2, 64) - 1)..=power(2, 64) {
+    print(n)
+}
+print("{huge / 2}")

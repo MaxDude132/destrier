@@ -1207,6 +1207,10 @@ impl Parser {
                 self.advance();
                 ExpressionKind::Integer(value)
             }
+            TokenKind::BigInteger(digits) => {
+                self.advance();
+                ExpressionKind::BigInteger(digits)
+            }
             TokenKind::Float(value) => {
                 self.advance();
                 ExpressionKind::Float(value)

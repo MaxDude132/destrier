@@ -29,6 +29,7 @@
 
 mod calls;
 mod dynamic;
+mod integers;
 mod lower;
 mod parallel;
 mod patterns;
@@ -48,7 +49,9 @@ use inkwell::module::{Linkage, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType as LlvmFunctionType, StructType,
 };
-use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue};
+use inkwell::values::{
+    BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
@@ -193,6 +196,13 @@ impl Returns {
             other => other,
         }
     }
+}
+
+/// A part of a value that holds a count: an object pointer, or an `Int`
+/// word that may point to a big number.
+enum Counted<'ctx> {
+    Pointer(PointerValue<'ctx>),
+    Int(IntValue<'ctx>),
 }
 
 struct FunctionState<'ctx> {
@@ -867,15 +877,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         &self,
         value: BasicValueEnum<'ctx>,
         ty: &CType,
-        out: &mut Vec<PointerValue<'ctx>>,
+        out: &mut Vec<Counted<'ctx>>,
     ) -> Result<()> {
         match ty {
             CType::String
             | CType::List(_)
             | CType::Generator(_)
             | CType::Class(_)
-            | CType::Function(_) => out.push(value.into_pointer_value()),
-            CType::Dynamic(_) => out.push(self.extract(value, 0)?.into_pointer_value()),
+            | CType::Function(_) => out.push(Counted::Pointer(value.into_pointer_value())),
+            CType::Int => out.push(Counted::Int(value.into_int_value())),
+            CType::Dynamic(_) => out.push(Counted::Pointer(
+                self.extract(value, 0)?.into_pointer_value(),
+            )),
             CType::Optional(inner) if inner.is_counted() => {
                 let payload = self.extract(value, 1)?;
                 self.counted_pointers(payload, inner, out)?;
@@ -899,8 +912,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
         let retain = self.runtime("murmur_retain");
-        for pointer in pointers {
-            self.builder.build_call(retain, &[pointer.into()], "")?;
+        for counted in pointers {
+            match counted {
+                Counted::Pointer(pointer) => {
+                    self.builder.build_call(retain, &[pointer.into()], "")?;
+                }
+                Counted::Int(word) => self.count_int(word, false)?,
+            }
         }
         Ok(())
     }
@@ -909,8 +927,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
         let release = self.runtime("murmur_release");
-        for pointer in pointers {
-            self.builder.build_call(release, &[pointer.into()], "")?;
+        for counted in pointers {
+            match counted {
+                Counted::Pointer(pointer) => {
+                    self.builder.build_call(release, &[pointer.into()], "")?;
+                }
+                Counted::Int(word) => self.count_int(word, true)?,
+            }
         }
         Ok(())
     }
@@ -955,6 +978,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "murmur_read_line" => pointer_return.fn_type(&[], false),
+            "murmur_int_from_i64" | "murmur_int_negate" => {
+                self.context.i64_type().fn_type(&[i64_type], false)
+            }
+            "murmur_int_from_text" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_int_add"
+            | "murmur_int_subtract"
+            | "murmur_int_multiply"
+            | "murmur_int_divide"
+            | "murmur_int_remainder"
+            | "murmur_int_compare" => self
+                .context
+                .i64_type()
+                .fn_type(&[i64_type, i64_type], false),
+            "murmur_int_equal" => bool_type.fn_type(&[i64_type, i64_type], false),
+            "murmur_int_to_float" => self.context.f64_type().fn_type(&[i64_type], false),
+            "murmur_float_to_int" => self.context.i64_type().fn_type(&[f64_type], false),
+            "llvm.sadd.with.overflow.i64"
+            | "llvm.ssub.with.overflow.i64"
+            | "llvm.smul.with.overflow.i64" => self
+                .context
+                .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
+                .fn_type(&[i64_type, i64_type], false),
             "murmur_atomic_begin" | "murmur_atomic_commit" | "murmur_atomic_abort" => {
                 void.fn_type(&[], false)
             }
@@ -990,7 +1035,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
-            "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
             other => panic!("unknown runtime function `{other}`"),
         };
         let function = self.module.add_function(name, function_type, None);

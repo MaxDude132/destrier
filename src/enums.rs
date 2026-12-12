@@ -113,6 +113,7 @@ impl Resolver {
         }
         match &mut expression.kind {
             ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)
             | ExpressionKind::Bool(_)
             | ExpressionKind::None

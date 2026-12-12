@@ -776,7 +776,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
-            CType::Int => self.call_runtime_value("murmur_int_to_string", &[value.value])?,
+            CType::Int => {
+                let text = self.call_runtime_value("murmur_int_to_string", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Float => self.call_runtime_value("murmur_float_to_string", &[value.value])?,
             CType::Bool => {
                 let wide = self.builder.build_int_z_extend(
@@ -1008,24 +1012,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(Some(self.text_of(value, span)?));
             }
             (CType::Int, "to_float") => Value {
-                value: self
-                    .builder
-                    .build_signed_int_to_float(
-                        receiver.value.into_int_value(),
-                        self.context.f64_type(),
-                        "",
-                    )?
-                    .into(),
+                value: self.call_runtime_value("murmur_int_to_float", &[receiver.value])?,
                 ty: CType::Float,
             },
             (CType::Float, "to_int") => Value {
-                value: self.call_runtime_value("llvm.fptosi.sat.i64.f64", &[receiver.value])?,
+                value: self.call_runtime_value("murmur_float_to_int", &[receiver.value])?,
                 ty: CType::Int,
             },
-            (CType::String, "length") => Value {
-                value: self.call_runtime_value("murmur_string_length", &[receiver.value])?,
-                ty: CType::Int,
-            },
+            (CType::String, "length") => {
+                let count = self
+                    .call_runtime_value("murmur_string_length", &[receiver.value])?
+                    .into_int_value();
+                Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                }
+            }
             (CType::String, "is_empty") => {
                 let length =
                     self.load_field(self.string_struct(), receiver.value.into_pointer_value(), 2)?;
@@ -1062,12 +1064,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty,
                 }
             }
-            (CType::List(_), "length") => Value {
-                value: self
-                    .list_length(receiver.value.into_pointer_value())?
-                    .into(),
-                ty: CType::Int,
-            },
+            (CType::List(_), "length") => {
+                let count = self.list_length(receiver.value.into_pointer_value())?;
+                Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                }
+            }
             (CType::List(_), "is_empty") => {
                 let length = self.list_length(receiver.value.into_pointer_value())?;
                 Value {
@@ -1091,15 +1094,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 else {
                     return Ok(Some(self.never()));
                 };
-                let index = values[0].value.into_int_value();
+                let word = values[0].value.into_int_value();
+                self.count_int(word, true)?;
+                let (index, small) = self.index_of_int(word)?;
                 let list = receiver.value.into_pointer_value();
                 let length = self.list_length(list)?;
-                let inside = self.builder.build_int_compare(
+                let below = self.builder.build_int_compare(
                     inkwell::IntPredicate::ULT,
                     index,
                     length,
                     "",
                 )?;
+                let inside = self.builder.build_and(small, below, "")?;
                 let ty = CType::optional(element.clone());
                 let present_block = self.append_block("get.present");
                 let absent_block = self.append_block("get.absent");

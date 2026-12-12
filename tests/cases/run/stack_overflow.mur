@@ -1,7 +1,7 @@
 // Recursion too deep for the stack is a panic; what was printed before stays.
-fun depth(n: Int) -> Int {
-    if n == 0 { 0 } else { 1 + depth(n - 1) }
+fun repeat(count: Int) -> String {
+    if count == 0 { "" } else { repeat(count - 1) + "x" }
 }
 
 print("before")
-print(depth(1000000000))
+print(repeat(1000000000).length())

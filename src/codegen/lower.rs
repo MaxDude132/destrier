@@ -318,11 +318,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(value) => Ok(Value {
-                value: self
-                    .context
-                    .i64_type()
-                    .const_int(*value as u64, true)
-                    .into(),
+                value: self.int_literal(*value)?.into(),
+                ty: CType::Int,
+            }),
+            ExpressionKind::BigInteger(digits) => Ok(Value {
+                value: self.int_literal_text(digits)?.into(),
                 ty: CType::Int,
             }),
             ExpressionKind::Float(value) => Ok(Value {
@@ -349,13 +349,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let value = self.lower(operand)?;
                 let result: BasicValueEnum = match (operator, &value.ty) {
                     (UnaryOperator::Negate, CType::Int) => {
-                        let zero = self.context.i64_type().const_zero();
-                        self.wrapping_arithmetic(
-                            BinaryOperator::Subtract,
-                            zero,
-                            value.value.into_int_value(),
-                        )?
-                        .into()
+                        let word = value.value.into_int_value();
+                        let negated = self.int_negate(word)?;
+                        self.count_int(word, true)?;
+                        negated.into()
                     }
                     (UnaryOperator::Negate, CType::Float) => self
                         .builder
@@ -389,6 +386,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     unreachable!("checked index on a list")
                 };
                 let index_value = index.value.into_int_value();
+                // `get_item` takes the index word.
                 let result = self.get_item(
                     list.value.into_pointer_value(),
                     &element,
@@ -584,7 +582,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .build_load(self.llvm_type(element), pointer, "")?)
     }
 
-    /// `list[index]`: the item (retained) or an `IndexError` failure.
+    /// `list[index]`: the item (retained) or an `IndexError` failure. Takes
+    /// the index word.
     fn get_item(
         &mut self,
         list: PointerValue<'ctx>,
@@ -597,19 +596,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .expect("IndexError has concrete fields");
         let ty = CType::fallible(element.clone(), CType::Class(instance));
         let length = self.list_length(list)?;
+        let (position, small) = self.index_of_int(index)?;
         // Unsigned comparison also catches negative indexes.
-        let inside = self
+        let below = self
             .builder
-            .build_int_compare(IntPredicate::ULT, index, length, "")?;
+            .build_int_compare(IntPredicate::ULT, position, length, "")?;
+        let inside = self.builder.build_and(small, below, "")?;
         let good = self.append_block("index.inside");
         let bad = self.append_block("index.outside");
         self.builder.build_conditional_branch(inside, good, bad)?;
         self.builder.position_at_end(good);
-        let item = self.load_element(list, element, index)?;
+        let item = self.load_element(list, element, position)?;
         self.retain(item, element)?;
         let good_value = self.success(item, &ty)?;
         let good_end = self.current_block();
         self.builder.position_at_end(bad);
+        let length_word = self.int_from_count(length)?;
         let error = self.build_object(
             instance,
             vec![
@@ -618,7 +620,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Int,
                 },
                 Value {
-                    value: length.into(),
+                    value: length_word.into(),
                     ty: CType::Int,
                 },
             ],
@@ -752,16 +754,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Int => {
                 let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
                 match operator {
-                    BinaryOperator::Add => {
-                        self.wrapping_arithmetic(BinaryOperator::Add, a, b)?.into()
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
+                        self.int_arithmetic(operator, a, b)?.into()
                     }
-                    BinaryOperator::Subtract => self
-                        .wrapping_arithmetic(BinaryOperator::Subtract, a, b)?
-                        .into(),
-                    BinaryOperator::Multiply => self
-                        .wrapping_arithmetic(BinaryOperator::Multiply, a, b)?
-                        .into(),
-                    _ => self.divide(operator, a, b)?.into(),
+                    // A literal divisor other than zero.
+                    _ => self.int_divide(operator, a, b)?.into(),
                 }
             }
             CType::Float => {
@@ -788,21 +785,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// `+`, `-` or `*` on `Int` values. A result too big for an `Int` wraps
-    /// around (two's complement), as decided for Murmur.
-    fn wrapping_arithmetic(
-        &mut self,
-        operator: BinaryOperator,
-        a: IntValue<'ctx>,
-        b: IntValue<'ctx>,
-    ) -> Result<IntValue<'ctx>> {
-        Ok(match operator {
-            BinaryOperator::Add => self.builder.build_int_add(a, b, "")?,
-            BinaryOperator::Subtract => self.builder.build_int_sub(a, b, "")?,
-            _ => self.builder.build_int_mul(a, b, "")?,
-        })
-    }
-
     /// `Int` `/` or `%` by a divisor that may be zero: the result, or a
     /// `DivisionByZero` failure.
     fn checked_divide(
@@ -817,20 +799,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .expect("DivisionByZero has concrete fields");
         let ty = CType::fallible(CType::Int, CType::Class(instance));
         let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
-        let zero = self.builder.build_int_compare(
-            IntPredicate::EQ,
-            b,
-            self.context.i64_type().const_zero(),
-            "",
-        )?;
+        let zero = self.int_is_zero(b)?;
         let good = self.append_block("divide.nonzero");
         let bad = self.append_block("divide.zero");
         self.builder.build_conditional_branch(zero, bad, good)?;
         self.builder.position_at_end(good);
-        let quotient = self.divide(operator, a, b)?;
+        let quotient = self.int_divide(operator, a, b)?;
         let good_value = self.success(quotient.into(), &ty)?;
         let good_end = self.current_block();
         self.builder.position_at_end(bad);
+        // The error keeps the dividend, which is borrowed here.
+        self.count_int(a, false)?;
         let error = self.build_object(
             instance,
             vec![Value {
@@ -855,63 +834,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// Stops the program with a panic when `condition` holds.
-    fn panic_if(&mut self, condition: IntValue<'ctx>, message: &str) -> Result<()> {
-        let fine = self.append_block("check.fine");
-        let failed = self.append_block("check.panic");
-        self.builder
-            .build_conditional_branch(condition, failed, fine)?;
-        self.builder.position_at_end(failed);
-        let text = self.c_string(message)?;
-        self.call_runtime("murmur_panic_text", &[text.into()])?;
-        self.builder.build_unreachable()?;
-        self.builder.position_at_end(fine);
-        Ok(())
-    }
-
-    /// Integer `/` and `%`: dividing by zero panics, and so does `MIN / -1`,
-    /// which wraps around to `MIN`. `MIN % -1` is 0.
-    fn divide(
-        &mut self,
-        operator: BinaryOperator,
-        a: IntValue<'ctx>,
-        b: IntValue<'ctx>,
-    ) -> Result<IntValue<'ctx>> {
-        let i64_type = self.context.i64_type();
-        let zero =
-            self.builder
-                .build_int_compare(IntPredicate::EQ, b, i64_type.const_zero(), "")?;
-        self.panic_if(zero, "division by zero")?;
-        let minus_one =
-            self.builder
-                .build_int_compare(IntPredicate::EQ, b, i64_type.const_all_ones(), "")?;
-        if operator == BinaryOperator::Divide {
-            let minimum = self.builder.build_int_compare(
-                IntPredicate::EQ,
-                a,
-                i64_type.const_int(i64::MIN as u64, true),
-                "",
-            )?;
-            // `MIN / -1` wraps around to `MIN`, like the other operators.
-            let overflow = self.builder.build_and(minus_one, minimum, "")?;
-            let safe = self
-                .builder
-                .build_select(overflow, i64_type.const_int(1, false), b, "")?
-                .into_int_value();
-            let quotient = self.builder.build_int_signed_div(a, safe, "")?;
-            return Ok(self
-                .builder
-                .build_select(overflow, a, quotient, "")?
-                .into_int_value());
-        }
-        // With b == -1 the remainder is 0; use b = 1 so MIN % -1 is defined.
-        let safe = self
-            .builder
-            .build_select(minus_one, i64_type.const_int(1, false), b, "")?
-            .into_int_value();
-        Ok(self.builder.build_int_signed_rem(a, safe, "")?)
-    }
-
     /// `==`: built in for basic types, the `equals` method otherwise. Takes
     /// the operands as given by `lower_operand` and releases them.
     fn equal(
@@ -923,7 +845,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<IntValue<'ctx>> {
         let result = match &left.ty {
-            CType::Int | CType::Bool => self.builder.build_int_compare(
+            CType::Int => {
+                self.int_equal(left.value.into_int_value(), right.value.into_int_value())?
+            }
+            CType::Bool => self.builder.build_int_compare(
                 IntPredicate::EQ,
                 left.value.into_int_value(),
                 right.value.into_int_value(),
@@ -994,11 +919,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => (IntPredicate::SGE, FloatPredicate::OGE),
         };
         let value = match &left.ty {
-            CType::Int => self.builder.build_int_compare(
+            CType::Int => self.int_compare(
                 signed,
                 left.value.into_int_value(),
                 right.value.into_int_value(),
-                "",
             )?,
             CType::Float => self.builder.build_float_compare(
                 float,
@@ -2098,6 +2022,7 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             }
         }
         ExpressionKind::Integer(_)
+        | ExpressionKind::BigInteger(_)
         | ExpressionKind::Float(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::None

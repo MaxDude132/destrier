@@ -196,6 +196,8 @@ pub struct Expression {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Integer(i64),
+    /// An integer literal too big for 64 bits, as its decimal digits.
+    BigInteger(String),
     Float(f64),
     Bool(bool),
     None,

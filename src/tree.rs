@@ -148,6 +148,7 @@ impl Printer {
     fn expression(&mut self, expression: &Expression) {
         match &expression.kind {
             ExpressionKind::Integer(value) => self.line(format!("Integer {value}")),
+            ExpressionKind::BigInteger(digits) => self.line(format!("Integer {digits}")),
             ExpressionKind::Float(value) => self.line(format!("Float {value:?}")),
             ExpressionKind::Bool(value) => self.line(format!("Bool {value}")),
             ExpressionKind::None => self.line("None"),
