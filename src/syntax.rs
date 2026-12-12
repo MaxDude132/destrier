@@ -451,6 +451,8 @@ pub enum BinaryOperator {
     RangeExclusive,
     /// `a..=b`
     RangeInclusive,
+    /// `a -> b`: a `Pair`.
+    Pair,
 }
 
 impl BinaryOperator {
@@ -472,6 +474,7 @@ impl BinaryOperator {
             BinaryOperator::Default => "??",
             BinaryOperator::RangeExclusive => "..",
             BinaryOperator::RangeInclusive => "..=",
+            BinaryOperator::Pair => "->",
         }
     }
 }

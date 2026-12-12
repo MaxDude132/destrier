@@ -1087,6 +1087,20 @@ impl<'a> Analyzer<'a> {
                 value.effects.extend(left_value.effects);
                 value.effects.extend(right_value.effects);
                 match operator {
+                    BinaryOperator::Pair => {
+                        value.value.class = match self.type_of(expression) {
+                            Some(Type::Class(class)) => Some(*class),
+                            _ => None,
+                        };
+                        value
+                            .value
+                            .fields
+                            .insert("first".to_string(), left_value.value);
+                        value
+                            .value
+                            .fields
+                            .insert("second".to_string(), right_value.value);
+                    }
                     BinaryOperator::Equal | BinaryOperator::NotEqual => {
                         let implicit = self.implicit_method(
                             left,
@@ -1649,6 +1663,14 @@ impl<'a> Analyzer<'a> {
                 }
                 (Some(Type::List(_)), "reversed" | "slice" | "take" | "skip" | "sorted") => {
                     value.value = list_of(receiver.element());
+                }
+                // What maps and sets hold is not followed: values taken out
+                // of them may do anything their type allows.
+                (Some(Type::Map(..) | Type::Set(_)), _) => {
+                    value.value = self.unknown(call);
+                }
+                (Some(Type::List(_)), "to_map" | "to_set") => {
+                    value.value = self.unknown(call);
                 }
                 (Some(Type::List(_)), "append") => {
                     let item = argument_values

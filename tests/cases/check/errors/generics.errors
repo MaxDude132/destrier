@@ -52,7 +52,7 @@ error: `Int` does not take type arguments
    |
 42 | flat: Int<String> = 3
    |       ^^^^^^^^^^^ unexpected `<...>`
-   = help: only `List`, `Generator` and generic classes take type arguments
+   = help: only `List`, `Generator`, `Map`, `Set` and generic classes take type arguments
 
 error: `Dog` does not fit `Named`, the bound of `T`
   --> check/errors/generics.mur:43:7

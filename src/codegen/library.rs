@@ -23,9 +23,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Option<Value<'ctx>>> {
         let value = match (&receiver.ty, name) {
             (CType::String, _) => self.string_method(receiver, name, arguments, span)?,
+            (CType::List(element), "to_set" | "to_map") => {
+                let element = (**element).clone();
+                Some(self.list_to_collection(receiver.value, &element, name, span)?)
+            }
             (CType::List(element), _) => {
                 let element = (**element).clone();
                 self.list_method(receiver, &element, name, arguments, span)?
+            }
+            (CType::Map(key, value), _) => {
+                let (key, value) = ((**key).clone(), (**value).clone());
+                self.map_method(receiver, &key, &value, name, arguments, span)?
+            }
+            (CType::Set(item), _) => {
+                let item = (**item).clone();
+                self.set_method(receiver, &item, name, arguments, span)?
             }
             (CType::Int, "absolute") => Some(Value {
                 value: self.call_runtime_value("murmur_int_absolute", &[receiver.value])?,
@@ -716,6 +728,680 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             let equal = this.equal(&left, &right, false, false, span)?;
             this.builder.build_return(Some(&equal))?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
+    }
+}
+
+// ----- Maps, sets and pairs ---------------------------------------------------
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// An empty runtime map for these keys; `value` is `None` for a set.
+    pub(super) fn new_map(
+        &mut self,
+        key: &CType,
+        value: Option<&CType>,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let key_info = self.type_info(key)?;
+        let value_info = match value {
+            Some(value) => self.type_info(value)?.into(),
+            None => self.null().into(),
+        };
+        let compare = self.key_compare_function(key, span)?;
+        self.call_runtime_value("murmur_map_new", &[key_info.into(), value_info, compare])
+    }
+
+    /// Comparison for keys, which may also be `Bool`.
+    fn key_compare_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
+        if matches!(ty, CType::Bool) {
+            return Ok(self
+                .runtime("murmur_compare_bool")
+                .as_global_value()
+                .as_pointer_value()
+                .into());
+        }
+        self.compare_function(ty, span)
+    }
+
+    /// A copy of `map` (borrowed) with an owned key and value moved in.
+    fn map_with(
+        &mut self,
+        map: BasicValueEnum<'ctx>,
+        key: Value<'ctx>,
+        key_type: &CType,
+        value: Option<(Value<'ctx>, &CType)>,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let key = self.convert(key, key_type, span)?;
+        let key_slot = self.entry_alloca(key_type)?;
+        self.builder.build_store(key_slot, key)?;
+        let value_slot = match value {
+            Some((value, value_type)) => {
+                let value = self.convert(value, value_type, span)?;
+                let slot = self.entry_alloca(value_type)?;
+                self.builder.build_store(slot, value)?;
+                slot
+            }
+            None => self.null(),
+        };
+        self.call_runtime_value(
+            "murmur_map_with",
+            &[map, key_slot.into(), value_slot.into()],
+        )
+    }
+
+    /// The value slot for an owned key (released here), or null.
+    fn map_find(
+        &mut self,
+        map: BasicValueEnum<'ctx>,
+        key: Value<'ctx>,
+        key_type: &CType,
+        span: Span,
+    ) -> Result<PointerValue<'ctx>> {
+        let key = self.convert(key, key_type, span)?;
+        let slot = self.entry_alloca(key_type)?;
+        self.builder.build_store(slot, key)?;
+        let found = self
+            .call_runtime_value("murmur_map_find", &[map, slot.into()])?
+            .into_pointer_value();
+        self.release(key, key_type)?;
+        Ok(found)
+    }
+
+    /// Whether a runtime pointer is not null.
+    fn is_found(&self, pointer: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
+        Ok(self.builder.build_is_not_null(pointer, "")?)
+    }
+
+    /// `Map.of(key -> value, ...)` and `Set.of(item, ...)`.
+    pub(super) fn lower_collection_of(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let ty = checked.as_ref().and_then(|ty| self.concretize(ty));
+        let (key_type, value_type) = match &ty {
+            Some(CType::Map(key, value)) => ((**key).clone(), Some((**value).clone())),
+            Some(CType::Set(item)) => ((**item).clone(), None),
+            _ => {
+                return Err(CodegenError::new(
+                    format!("code generation cannot pick concrete types for this `{name}`"),
+                    span,
+                ));
+            }
+        };
+        let ty = ty.expect("matched above");
+        // Keys of an empty literal are never compared.
+        let compare_key = if matches!(key_type, CType::Never) {
+            CType::Int
+        } else {
+            key_type.clone()
+        };
+        let mut map = self.new_map(&compare_key, value_type.as_ref(), span)?;
+        for argument in arguments {
+            let item = self.lower(&argument.value)?;
+            if item.ty == CType::Never {
+                self.release(map, &ty)?;
+                return Ok(item);
+            }
+            let next = match &value_type {
+                Some(value_type) => {
+                    let CType::Class(instance) = item.ty else {
+                        return Err(CodegenError::new(
+                            "internal error: a map entry is a pair",
+                            argument.value.span,
+                        ));
+                    };
+                    let (first, second) = self.pair_fields(instance, item.value)?;
+                    self.map_with(map, first, &key_type, Some((second, value_type)), span)?
+                }
+                None => self.map_with(map, item, &key_type, None, span)?,
+            };
+            self.release(map, &ty)?;
+            map = next;
+        }
+        Ok(Value { value: map, ty })
+    }
+
+    /// The fields of an owned pair object, retained, releasing the pair.
+    fn pair_fields(
+        &mut self,
+        instance: usize,
+        pair: BasicValueEnum<'ctx>,
+    ) -> Result<(Value<'ctx>, Value<'ctx>)> {
+        let layout = self.instances[instance].llvm;
+        let fields = self.instances[instance].fields.clone();
+        let object = pair.into_pointer_value();
+        let first = self.load_field(layout, object, 2)?;
+        let second = self.load_field(layout, object, 3)?;
+        self.retain(first, &fields[0])?;
+        self.retain(second, &fields[1])?;
+        self.release(pair, &CType::Class(instance))?;
+        Ok((
+            Value {
+                value: first,
+                ty: fields[0].clone(),
+            },
+            Value {
+                value: second,
+                ty: fields[1].clone(),
+            },
+        ))
+    }
+
+    /// `map[key]`: the value (retained) or a `KeyError` failure. Takes the
+    /// map borrowed and the key owned.
+    pub(super) fn map_index(
+        &mut self,
+        map: &Value<'ctx>,
+        key: Value<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let CType::Map(key_type, value_type) = map.ty.clone() else {
+            unreachable!("checked index on a map")
+        };
+        let instance = self
+            .default_instance(self.key_error)
+            .expect("KeyError has concrete fields");
+        let ty = CType::fallible((*value_type).clone(), CType::Class(instance));
+        // The key's text is made only when it is missing.
+        let key_copy = key.clone();
+        self.retain(key_copy.value, &key_copy.ty)?;
+        let slot = self.map_find(map.value, key, &key_type, span)?;
+        let found = self.is_found(slot)?;
+        let good = self.append_block("key.found");
+        let bad = self.append_block("key.missing");
+        let merge = self.append_block("key.end");
+        self.builder.build_conditional_branch(found, good, bad)?;
+        self.builder.position_at_end(good);
+        self.release(key_copy.value, &key_copy.ty)?;
+        let item = self
+            .builder
+            .build_load(self.llvm_type(&value_type), slot, "")?;
+        self.retain(item, &value_type)?;
+        let good_value = self.success(item, &ty)?;
+        let good_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad);
+        let text = self.text_of(key_copy, span)?;
+        let error = self.build_object(instance, vec![text], span)?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
+    /// Methods of `Map` (borrowed receiver).
+    fn map_method(
+        &mut self,
+        receiver: &Value<'ctx>,
+        key_type: &CType,
+        value_type: &CType,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let map = receiver.value;
+        let map_type = receiver.ty.clone();
+        let value = match name {
+            "length" | "is_empty" => self.collection_size(map, name)?,
+            "get" | "contains_key" => {
+                let Some(values) =
+                    self.arguments_of(&["key"], std::slice::from_ref(key_type), arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let slot = self.map_find(map, values[0].clone(), key_type, span)?;
+                let found = self.is_found(slot)?;
+                if name == "contains_key" {
+                    Value {
+                        value: found.into(),
+                        ty: CType::Bool,
+                    }
+                } else {
+                    self.optional_from_slot(found, slot, value_type, span)?
+                }
+            }
+            "with" => {
+                let Some(values) = self.arguments_of(
+                    &["key", "value"],
+                    &[key_type.clone(), value_type.clone()],
+                    arguments,
+                    span,
+                )?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let result = self.map_with(
+                    map,
+                    values[0].clone(),
+                    key_type,
+                    Some((values[1].clone(), value_type)),
+                    span,
+                )?;
+                Value {
+                    value: result,
+                    ty: map_type,
+                }
+            }
+            "without" => {
+                let Some(values) =
+                    self.arguments_of(&["key"], std::slice::from_ref(key_type), arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                self.collection_without(map, &map_type, values[0].clone(), key_type, span)?
+            }
+            "with_all" => {
+                let Some(values) = self.arguments_of(
+                    &["other"],
+                    std::slice::from_ref(&map_type),
+                    arguments,
+                    span,
+                )?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                self.collection_combine(map, &map_type, values[0].clone(), None, span)?
+            }
+            "keys" | "values" => {
+                let keys = self.flag(name == "keys");
+                let element = if name == "keys" { key_type } else { value_type };
+                Value {
+                    value: self.call_runtime_value("murmur_map_list", &[map, keys])?,
+                    ty: CType::List(Rc::new(element.clone())),
+                }
+            }
+            "entries" => {
+                let checked = self.checked.expression_types.get(&span).cloned();
+                let ty = checked.as_ref().and_then(|ty| self.concretize(ty));
+                let Some(CType::List(pair)) = ty else {
+                    return Err(CodegenError::new(
+                        "code generation cannot pick concrete types for these entries",
+                        span,
+                    ));
+                };
+                let CType::Class(instance) = *pair else {
+                    return Err(CodegenError::new("internal error: entries are pairs", span));
+                };
+                let keys = self.call_runtime_value("murmur_map_list", &[map, self.flag(true)])?;
+                let values =
+                    self.call_runtime_value("murmur_map_list", &[map, self.flag(false)])?;
+                let info = self.type_info(&CType::Class(instance))?;
+                let builder = self.pair_builder(instance)?;
+                let entries = self.call_runtime_value(
+                    "murmur_list_zip",
+                    &[
+                        keys,
+                        values,
+                        info.into(),
+                        builder.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                self.release(keys, &CType::List(Rc::new(key_type.clone())))?;
+                self.release(values, &CType::List(Rc::new(value_type.clone())))?;
+                Value {
+                    value: entries,
+                    ty: CType::List(pair.clone()),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    /// Methods of `Set` (borrowed receiver).
+    fn set_method(
+        &mut self,
+        receiver: &Value<'ctx>,
+        item_type: &CType,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let set = receiver.value;
+        let set_type = receiver.ty.clone();
+        let value = match name {
+            "length" | "is_empty" => self.collection_size(set, name)?,
+            "contains" => {
+                let Some(values) =
+                    self.arguments_of(&["item"], std::slice::from_ref(item_type), arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let slot = self.map_find(set, values[0].clone(), item_type, span)?;
+                Value {
+                    value: self.is_found(slot)?.into(),
+                    ty: CType::Bool,
+                }
+            }
+            "with" => {
+                let Some(values) =
+                    self.arguments_of(&["item"], std::slice::from_ref(item_type), arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                Value {
+                    value: self.map_with(set, values[0].clone(), item_type, None, span)?,
+                    ty: set_type,
+                }
+            }
+            "without" => {
+                let Some(values) =
+                    self.arguments_of(&["item"], std::slice::from_ref(item_type), arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                self.collection_without(set, &set_type, values[0].clone(), item_type, span)?
+            }
+            "union" | "intersection" | "difference" => {
+                let Some(values) = self.arguments_of(
+                    &["other"],
+                    std::slice::from_ref(&set_type),
+                    arguments,
+                    span,
+                )?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let filter = match name {
+                    "union" => None,
+                    "intersection" => Some(true),
+                    _ => Some(false),
+                };
+                self.collection_combine(set, &set_type, values[0].clone(), filter, span)?
+            }
+            "to_list" => Value {
+                value: self.call_runtime_value("murmur_map_list", &[set, self.flag(true)])?,
+                ty: CType::List(Rc::new(item_type.clone())),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn collection_size(&mut self, map: BasicValueEnum<'ctx>, name: &str) -> Result<Value<'ctx>> {
+        let length = self
+            .call_runtime_value("murmur_map_length", &[map])?
+            .into_int_value();
+        Ok(if name == "length" {
+            Value {
+                value: self.int_from_count(length)?.into(),
+                ty: CType::Int,
+            }
+        } else {
+            Value {
+                value: self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        length,
+                        self.context.i64_type().const_zero(),
+                        "",
+                    )?
+                    .into(),
+                ty: CType::Bool,
+            }
+        })
+    }
+
+    fn collection_without(
+        &mut self,
+        map: BasicValueEnum<'ctx>,
+        map_type: &CType,
+        key: Value<'ctx>,
+        key_type: &CType,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let key = self.convert(key, key_type, span)?;
+        let slot = self.entry_alloca(key_type)?;
+        self.builder.build_store(slot, key)?;
+        let result = self.call_runtime_value("murmur_map_without", &[map, slot.into()])?;
+        self.release(key, key_type)?;
+        Ok(Value {
+            value: result,
+            ty: map_type.clone(),
+        })
+    }
+
+    /// `with_all` and `union` (`filter` none), `intersection` (keep keys in
+    /// the other) and `difference` (keep keys not in it). Takes `other` owned.
+    fn collection_combine(
+        &mut self,
+        map: BasicValueEnum<'ctx>,
+        map_type: &CType,
+        other: Value<'ctx>,
+        filter: Option<bool>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let other_value = self.same_collection(other, map_type, span)?;
+        let result = match filter {
+            None => self.call_runtime_value("murmur_map_with_all", &[map, other_value])?,
+            Some(keep) => self.call_runtime_value(
+                "murmur_map_filter_keys",
+                &[map, other_value, self.flag(keep)],
+            )?,
+        };
+        self.release(other_value, map_type)?;
+        Ok(Value {
+            value: result,
+            ty: map_type.clone(),
+        })
+    }
+
+    /// An owned map or set as the receiver's type: an empty literal's has no
+    /// key type of its own.
+    fn same_collection(
+        &mut self,
+        value: Value<'ctx>,
+        ty: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        if value.ty == *ty {
+            return Ok(value.value);
+        }
+        self.convert(value, ty, span)
+    }
+
+    /// An empty map or set converted to a typed one: a new empty one, since
+    /// the runtime map knows how to compare its keys.
+    pub(super) fn retype_empty_collection(
+        &mut self,
+        value: Value<'ctx>,
+        target: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let empty = match target {
+            CType::Map(key, value_type) => self.new_map(key, Some(value_type), span)?,
+            CType::Set(item) => self.new_map(item, None, span)?,
+            _ => unreachable!("only maps and sets are retyped"),
+        };
+        self.release(value.value, &value.ty)?;
+        Ok(empty)
+    }
+
+    /// `T?` from a value slot the runtime found, or null.
+    fn optional_from_slot(
+        &mut self,
+        found: IntValue<'ctx>,
+        slot: PointerValue<'ctx>,
+        element: &CType,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let ty = CType::optional(element.clone());
+        let present_block = self.append_block("slot.present");
+        let absent_block = self.append_block("slot.absent");
+        let merge = self.append_block("slot.end");
+        self.builder
+            .build_conditional_branch(found, present_block, absent_block)?;
+        self.builder.position_at_end(present_block);
+        let item = self.builder.build_load(self.llvm_type(element), slot, "")?;
+        self.retain(item, element)?;
+        let present_value = self.convert(
+            Value {
+                value: item,
+                ty: element.clone(),
+            },
+            &ty,
+            span,
+        )?;
+        let present_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(absent_block);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        let absent_value = self.none_of(&ty);
+        phi.add_incoming(&[(&present_value, present_end), (&absent_value, absent_block)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
+    /// `void build(ptr first, ptr second, ptr out)`: a pair object from two
+    /// owned values in memory, for the runtime.
+    fn pair_builder(&mut self, instance: usize) -> Result<FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("pair");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let fields = self.instances[instance].fields.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let first = function
+                .get_nth_param(0)
+                .expect("first")
+                .into_pointer_value();
+            let second = function
+                .get_nth_param(1)
+                .expect("second")
+                .into_pointer_value();
+            let out = function.get_nth_param(2).expect("out").into_pointer_value();
+            let first = Value {
+                value: this
+                    .builder
+                    .build_load(this.llvm_type(&fields[0]), first, "")?,
+                ty: fields[0].clone(),
+            };
+            let second = Value {
+                value: this
+                    .builder
+                    .build_load(this.llvm_type(&fields[1]), second, "")?,
+                ty: fields[1].clone(),
+            };
+            let pair = this.build_object(instance, vec![first, second], Span::default())?;
+            this.builder.build_store(out, pair.value)?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
+    }
+
+    /// `to_set` on a list of keys, and `to_map` on a list of pairs.
+    fn list_to_collection(
+        &mut self,
+        list: BasicValueEnum<'ctx>,
+        element: &CType,
+        name: &str,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let ty = checked
+            .as_ref()
+            .and_then(|ty| self.concretize(ty))
+            .ok_or_else(|| {
+                CodegenError::new(format!("code generation cannot type this `{name}`"), span)
+            })?;
+        let result = match (&ty, element) {
+            (CType::Set(item), _) => {
+                let item = if matches!(**item, CType::Never) {
+                    CType::Int
+                } else {
+                    (**item).clone()
+                };
+                let empty = self.new_map(&item, None, span)?;
+                self.call_runtime_value("murmur_map_from_list", &[empty, list, self.null().into()])?
+            }
+            (CType::Map(key, value), CType::Class(instance)) => {
+                let empty = self.new_map(key, Some(value), span)?;
+                let splitter = self.pair_splitter(*instance, key, value)?;
+                self.call_runtime_value(
+                    "murmur_map_from_list",
+                    &[
+                        empty,
+                        list,
+                        splitter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?
+            }
+            (CType::Map(key, value), _) => {
+                // An empty list literal.
+                let key = if matches!(**key, CType::Never) {
+                    CType::Int
+                } else {
+                    (**key).clone()
+                };
+                self.new_map(&key, Some(value), span)?
+            }
+            _ => unreachable!("checked collection type"),
+        };
+        Ok(Value { value: result, ty })
+    }
+
+    /// `void split(ptr pair, ptr key_out, ptr value_out)`: the fields of a
+    /// borrowed pair in memory, retained and converted to the map's types.
+    fn pair_splitter(
+        &mut self,
+        instance: usize,
+        key: &CType,
+        value: &CType,
+    ) -> Result<FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("split");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let key = key.clone();
+        let value = value.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let pair = function
+                .get_nth_param(0)
+                .expect("pair")
+                .into_pointer_value();
+            let key_out = function.get_nth_param(1).expect("key").into_pointer_value();
+            let value_out = function
+                .get_nth_param(2)
+                .expect("value")
+                .into_pointer_value();
+            let object = this.builder.build_load(this.pointer_type(), pair, "")?;
+            this.retain(object, &CType::Class(instance))?;
+            let (first, second) = this.pair_fields(instance, object)?;
+            let first = this.convert(first, &key, Span::default())?;
+            let second = this.convert(second, &value, Span::default())?;
+            this.builder.build_store(key_out, first)?;
+            this.builder.build_store(value_out, second)?;
+            this.builder.build_return(None)?;
             Ok(())
         })?;
         let _: () = result;

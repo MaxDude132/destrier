@@ -5,10 +5,10 @@ class Box<T>
   value: T
   fun get() -> T
   fun replace(value: T) -> Box<T>
-class Pair<A, B>
+class Couple<A, B>
   left: A
   right: B
-  fun swap() -> Pair<B, A>
+  fun swap() -> Couple<B, A>
 class Node<T>
   value: T
   next: Node<T>?
@@ -32,7 +32,7 @@ script
   value: Int
   replaced: Box<String>
   wrapped: Box<Float>
-  swapped: Pair<String, Int>
+  swapped: Couple<String, Int>
   chain: Node<Int>
   shelf: Shelf<User>
   tagged: Labeled<User>

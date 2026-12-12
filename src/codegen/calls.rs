@@ -92,6 +92,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
 
+        if let ExpressionKind::Field { object, field } = &callee.kind
+            && let ExpressionKind::Name(name) = &object.kind
+            && matches!(name.as_str(), "Map" | "Set")
+            && field.name == "of"
+            && self.lookup(name).is_none()
+        {
+            return self.lower_collection_of(name, arguments, span);
+        }
+
         if let ExpressionKind::Field { object, field } = &callee.kind {
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
@@ -831,6 +840,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 text
             }
+            CType::Class(instance) if self.class_of(instance) == self.key_error => {
+                // `KeyError.to_string()`.
+                let layout = self.instances[instance].llvm;
+                let object = value.value.into_pointer_value();
+                let key = self.load_field(layout, object, 2)?;
+                let text = self.call_runtime_value("murmur_key_error_text", &[key])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Class(instance) if self.class_of(instance) == self.index_error => {
                 // `IndexError.to_string()`.
                 let layout = self.instances[instance].llvm;
@@ -1029,6 +1047,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Class(instance), "to_string")
                 if self.class_of(*instance) == self.file_error
                     || self.class_of(*instance) == self.index_error
+                    || self.class_of(*instance) == self.key_error
                     || self.class_of(*instance) == self.division_by_zero
                     || self.class_of(*instance) == self.float_error =>
             {

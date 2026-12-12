@@ -1,0 +1,17 @@
+fun shout
+  effects: console
+  3: print("hi")
+     effects: console
+
+top level
+  effects: console, file "a.txt"
+  6: pair = 1 -> shout
+  7: action = pair.second
+     when called or consumed: console
+     after: 6 (pair)
+  8: write_file("a.txt", "x")?
+     effects: file "a.txt"
+     may leave early
+  9: action()
+     effects: console
+     after: 7 (action)

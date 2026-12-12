@@ -24,6 +24,10 @@ pub enum Type {
     /// A lazy sequence: ranges and `for` expressions. Nothing runs until it
     /// is consumed by a `for` statement, `fold`, or `.to_list()`.
     Generator(Box<Type>),
+    /// `Map<K, V>`: an immutable map from keys to values, ordered by key.
+    Map(Box<Type>, Box<Type>),
+    /// `Set<T>`: an immutable set, ordered.
+    Set(Box<Type>),
     /// `T?`
     Optional(Box<Type>),
     /// `T ! E`
@@ -274,6 +278,45 @@ impl Types {
                 ]
             }
             Type::Generator(element) => vec![method("to_list", Type::List(element.clone()))],
+            Type::Map(key, value) => {
+                let key = (**key).clone();
+                let value = (**value).clone();
+                let map = ty.clone();
+                vec![
+                    method("length", Type::Int),
+                    method("is_empty", Type::Bool),
+                    taking(
+                        "get",
+                        &[("key", key.clone())],
+                        Type::optional(value.clone()),
+                    ),
+                    taking("contains_key", &[("key", key.clone())], Type::Bool),
+                    taking(
+                        "with",
+                        &[("key", key.clone()), ("value", value.clone())],
+                        map.clone(),
+                    ),
+                    taking("without", &[("key", key.clone())], map.clone()),
+                    taking("with_all", &[("other", map.clone())], map),
+                    method("keys", Type::List(Box::new(key))),
+                    method("values", Type::List(Box::new(value))),
+                ]
+            }
+            Type::Set(element) => {
+                let item = (**element).clone();
+                let set = ty.clone();
+                vec![
+                    method("length", Type::Int),
+                    method("is_empty", Type::Bool),
+                    taking("contains", &[("item", item.clone())], Type::Bool),
+                    taking("with", &[("item", item.clone())], set.clone()),
+                    taking("without", &[("item", item.clone())], set.clone()),
+                    taking("union", &[("other", set.clone())], set.clone()),
+                    taking("intersection", &[("other", set.clone())], set.clone()),
+                    taking("difference", &[("other", set.clone())], set),
+                    method("to_list", Type::List(Box::new(item))),
+                ]
+            }
             Type::List(element) => {
                 let item = (**element).clone();
                 let list = Type::List(element.clone());
@@ -487,7 +530,11 @@ impl Types {
             | (Type::Unit, Type::Unit)
             | (Type::None, Type::None) => true,
             (Type::List(actual), Type::List(expected))
-            | (Type::Generator(actual), Type::Generator(expected)) => self.fits(actual, expected),
+            | (Type::Generator(actual), Type::Generator(expected))
+            | (Type::Set(actual), Type::Set(expected)) => self.fits(actual, expected),
+            (Type::Map(actual_key, actual_value), Type::Map(expected_key, expected_value)) => {
+                self.fits(actual_key, expected_key) && self.fits(actual_value, expected_value)
+            }
             // Enums are closed: only their variants and themselves fit.
             (Type::Class(class), Type::Enum(id)) => self.classes[*class]
                 .enumeration
@@ -624,9 +671,11 @@ impl Types {
     pub fn is_generic(&self, ty: &Type) -> bool {
         match ty {
             Type::Parameter(_) => true,
-            Type::List(inner) | Type::Generator(inner) | Type::Optional(inner) => {
-                self.is_generic(inner)
-            }
+            Type::List(inner)
+            | Type::Generator(inner)
+            | Type::Optional(inner)
+            | Type::Set(inner) => self.is_generic(inner),
+            Type::Map(key, value) => self.is_generic(key) || self.is_generic(value),
             Type::Fallible(success, error) => self.is_generic(success) || self.is_generic(error),
             Type::Shape(shape) => {
                 shape.fields.iter().any(|(_, ty)| self.is_generic(ty))
@@ -893,8 +942,13 @@ impl Types {
                     out.push(parameter.clone());
                 }
             }
-            Type::List(inner) | Type::Generator(inner) | Type::Optional(inner) => {
-                self.parameters_in(inner, out)
+            Type::List(inner)
+            | Type::Generator(inner)
+            | Type::Optional(inner)
+            | Type::Set(inner) => self.parameters_in(inner, out),
+            Type::Map(key, value) => {
+                self.parameters_in(key, out);
+                self.parameters_in(value, out);
             }
             Type::Fallible(success, error) => {
                 self.parameters_in(success, out);
@@ -955,8 +1009,13 @@ impl Types {
             }
             (Type::List(pattern), Type::List(actual))
             | (Type::Generator(pattern), Type::Generator(actual))
+            | (Type::Set(pattern), Type::Set(actual))
             | (Type::Optional(pattern), Type::Optional(actual)) => {
                 self.bind(pattern, actual, bindings)
+            }
+            (Type::Map(pattern_key, pattern_value), Type::Map(actual_key, actual_value)) => {
+                self.bind(pattern_key, actual_key, bindings);
+                self.bind(pattern_value, actual_value, bindings);
             }
             (Type::Optional(_), Type::None) => {}
             (Type::Optional(pattern), _) => self.bind(pattern, actual, bindings),
@@ -1033,6 +1092,11 @@ impl Types {
                 .map_or(Type::Never, |(_, ty)| ty.clone()),
             Type::List(inner) => Type::List(Box::new(self.substitute(inner, bindings))),
             Type::Generator(inner) => Type::Generator(Box::new(self.substitute(inner, bindings))),
+            Type::Set(inner) => Type::Set(Box::new(self.substitute(inner, bindings))),
+            Type::Map(key, value) => Type::Map(
+                Box::new(self.substitute(key, bindings)),
+                Box::new(self.substitute(value, bindings)),
+            ),
             Type::Optional(inner) => Type::optional(self.substitute(inner, bindings)),
             Type::Fallible(success, error) => Type::Fallible(
                 Box::new(self.substitute(success, bindings)),
@@ -1128,6 +1192,14 @@ impl Types {
                 (Type::List(left), Type::List(right)) => self
                     .join(left, right)
                     .map(|element| Type::List(Box::new(element))),
+                (Type::Set(left), Type::Set(right)) => self
+                    .join(left, right)
+                    .map(|element| Type::Set(Box::new(element))),
+                (Type::Map(left_key, left_value), Type::Map(right_key, right_value)) => {
+                    let key = self.join(left_key, right_key)?;
+                    let value = self.join(left_value, right_value)?;
+                    Some(Type::Map(Box::new(key), Box::new(value)))
+                }
                 (
                     Type::Class(_) | Type::Shape(_) | Type::Enum(_),
                     Type::Class(_) | Type::Shape(_) | Type::Enum(_),
@@ -1198,6 +1270,10 @@ impl Types {
             Type::Unit => "Unit".to_string(),
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),
+            Type::Set(element) => format!("Set<{}>", self.display(element)),
+            Type::Map(key, value) => {
+                format!("Map<{}, {}>", self.display(key), self.display(value))
+            }
             Type::Optional(inner) => match **inner {
                 Type::Fallible(..) | Type::Function(_) => format!("({})?", self.display(inner)),
                 _ => format!("{}?", self.display(inner)),

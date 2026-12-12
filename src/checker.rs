@@ -85,7 +85,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 11] = [
+const BUILT_IN_TYPES: [&str; 14] = [
     "Int",
     "Float",
     "Bool",
@@ -93,6 +93,9 @@ const BUILT_IN_TYPES: [&str; 11] = [
     "Unit",
     "List",
     "Generator",
+    "Map",
+    "Set",
+    "KeyError",
     "FileError",
     "IndexError",
     "DivisionByZero",
@@ -293,7 +296,19 @@ impl Checker {
     /// other in any order.
     fn declare(&mut self, program: &Program) {
         let mut seen: HashMap<String, Span> = HashMap::new();
-        for item in &program.items {
+        // The built-in declarations written in Murmur come last; a program
+        // declaration with one of their names comes before.
+        let last_class_named = |wanted: &str| {
+            program
+                .items
+                .iter()
+                .rposition(|item| matches!(item, Item::Class(class) if class.name.name == wanted))
+        };
+        let built_in_items: Vec<usize> = crate::modules::BUILT_IN_NAMES
+            .iter()
+            .filter_map(|name| last_class_named(name))
+            .collect();
+        for (position, item) in program.items.iter().enumerate() {
             let (name, declaration) = match item {
                 Item::TypeDeclaration(declaration) => {
                     self.type_declarations
@@ -362,8 +377,11 @@ impl Checker {
                 }
                 Item::Statement(_) | Item::Import(_) => continue,
             };
+            let reserved = crate::modules::BUILT_IN_NAMES.contains(&name.name.as_str())
+                && !built_in_items.contains(&position);
             if BUILT_IN_TYPES.contains(&name.name.as_str())
                 || BUILT_IN_FUNCTIONS.contains(&name.name.as_str())
+                || reserved
             {
                 self.error(
                     Diagnostic::error(format!("`{}` is built in", name.name), name.span)
@@ -441,6 +459,20 @@ impl Checker {
             Declaration::Class(self.types.classes.len() - 1),
         );
         self.types.classes.push(ClassInfo {
+            name: "KeyError".to_string(),
+            fields: vec![("key".to_string(), Type::String)],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "KeyError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+        self.types.classes.push(ClassInfo {
             name: "DivisionByZero".to_string(),
             fields: vec![("dividend".to_string(), Type::Int)],
             methods: vec![Signature {
@@ -474,6 +506,166 @@ impl Checker {
         match self.declarations.get("DivisionByZero") {
             Some(Declaration::Class(id)) => Type::Class(*id),
             _ => Type::Error,
+        }
+    }
+
+    /// `Map.of(key -> value, ...)` and `Set.of(item, ...)`.
+    fn collection_of(
+        &mut self,
+        name: &str,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        if field.name != "of" {
+            self.error(
+                Diagnostic::error(format!("`{name}` has no `{}`", field.name), field.span)
+                    .with_label("not found")
+                    .with_help(format!(
+                        "make a {} with `{name}.of(...)`",
+                        name.to_lowercase()
+                    )),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let pair = match self.declarations.get("Pair").copied() {
+            Some(Declaration::Class(id)) => Some(id),
+            _ => None,
+        };
+        let mut key = Type::Never;
+        let mut value = Type::Never;
+        for argument in arguments {
+            if let Some(argument_name) = &argument.name {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{name}.of` takes no named arguments"),
+                        argument_name.span,
+                    )
+                    .with_label("named argument"),
+                );
+            }
+            let ty = self.expression(&argument.value, true);
+            if ty.is_error() {
+                continue;
+            }
+            let (item_key, item_value) = if name == "Map" {
+                let parts = match &ty {
+                    Type::Class(id) => self
+                        .types
+                        .class_arguments(*id)
+                        .filter(|(template, _)| Some(*template) == pair)
+                        .map(|(_, arguments)| (arguments[0].clone(), arguments[1].clone())),
+                    _ => None,
+                };
+                let Some(parts) = parts else {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`Map.of` takes pairs, but this is `{}`", self.display(&ty)),
+                            argument.value.span,
+                        )
+                        .with_label("not a pair")
+                        .with_help("write each entry as `key -> value`"),
+                    );
+                    key = Type::Error;
+                    value = Type::Error;
+                    continue;
+                };
+                parts
+            } else {
+                (ty, Type::Never)
+            };
+            let what = if name == "Map" { "keys" } else { "items" };
+            match self.types.join(&key, &item_key) {
+                Some(joined) => key = joined,
+                None => {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "{what} must have one type, but this one is `{}` and the ones before are `{}`",
+                                self.display(&item_key),
+                                self.display(&key)
+                            ),
+                            argument.value.span,
+                        )
+                        .with_label("different type"),
+                    );
+                    key = Type::Error;
+                }
+            }
+            match self.types.join(&value, &item_value) {
+                Some(joined) => value = joined,
+                None => {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "values must have one type, but this one is `{}` and the ones before are `{}`",
+                                self.display(&item_value),
+                                self.display(&value)
+                            ),
+                            argument.value.span,
+                        )
+                        .with_label("different type"),
+                    );
+                    value = Type::Error;
+                }
+            }
+        }
+        let what = if name == "Map" {
+            "map keys"
+        } else {
+            "set items"
+        };
+        self.require_key(&key, span, what);
+        if name == "Map" {
+            Type::Map(Box::new(key), Box::new(value))
+        } else {
+            Type::Set(Box::new(key))
+        }
+    }
+
+    /// `A` and `B` of a `Pair<A, B>`.
+    fn pair_parts(&self, ty: &Type) -> Option<(Type, Type)> {
+        let Some(Declaration::Class(pair)) = self.declarations.get("Pair").copied() else {
+            return None;
+        };
+        let Type::Class(id) = ty else {
+            return None;
+        };
+        let (template, arguments) = self.types.class_arguments(*id)?;
+        (template == pair).then(|| (arguments[0].clone(), arguments[1].clone()))
+    }
+
+    /// `Pair<A, B>`, the type of `a -> b`.
+    fn pair_type(&mut self, first: Type, second: Type) -> Type {
+        let Some(Declaration::Class(template)) = self.declarations.get("Pair").copied() else {
+            return Type::Error;
+        };
+        let instance = self.types.instantiate(template, vec![first, second]);
+        Type::Class(instance)
+    }
+
+    fn key_error(&self) -> Type {
+        match self.declarations.get("KeyError") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        }
+    }
+
+    /// Map keys and set items must be ordered basic values.
+    fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
+        if !is_key(ty) {
+            self.error(
+                Diagnostic::error(
+                    format!(
+                        "{what} must be `Int`, `Float`, `String` or `Bool`, not `{}`",
+                        self.display(ty)
+                    ),
+                    span,
+                )
+                .with_label("cannot be a key")
+                .with_help("use a field of it as the key, such as an id or a name"),
+            );
         }
     }
 
@@ -1119,7 +1311,7 @@ impl Checker {
         span: Span,
         declarations: &[&TypeDeclaration],
     ) -> Type {
-        let generic = matches!(name.name.as_str(), "List" | "Generator");
+        let generic = matches!(name.name.as_str(), "List" | "Generator" | "Set" | "Map");
         let generic_class = match self.declarations.get(&name.name) {
             Some(Declaration::Class(id)) if !self.types.classes[*id].type_parameters.is_empty() => {
                 Some(Generic::Class(*id))
@@ -1137,9 +1329,16 @@ impl Checker {
         {
             return self.generic_class_type(generic, name, arguments, span, declarations);
         }
-        let expected_arguments = usize::from(generic);
+        let expected_arguments = match name.name.as_str() {
+            "Map" => 2,
+            _ => usize::from(generic),
+        };
         if arguments.len() != expected_arguments {
-            let message = if generic {
+            let message = if name.name == "Map" {
+                Diagnostic::error("`Map` needs two type arguments", span)
+                    .with_label("missing key or value type")
+                    .with_help("write the key and value types, as in `Map<String, Int>`")
+            } else if generic {
                 Diagnostic::error(format!("`{}` needs one type argument", name.name), span)
                     .with_label("missing element type")
                     .with_help(format!(
@@ -1162,7 +1361,7 @@ impl Checker {
                             name.name
                         )
                     } else {
-                        "only `List`, `Generator` and generic classes take type arguments"
+                        "only `List`, `Generator`, `Map`, `Set` and generic classes take type arguments"
                             .to_string()
                     },
                 )
@@ -1183,6 +1382,17 @@ impl Checker {
             "Generator" => {
                 let element = self.resolve_type(&arguments[0], declarations);
                 return Type::Generator(Box::new(element));
+            }
+            "Set" => {
+                let element = self.resolve_type(&arguments[0], declarations);
+                self.require_key(&element, arguments[0].span, "set items");
+                return Type::Set(Box::new(element));
+            }
+            "Map" => {
+                let key = self.resolve_type(&arguments[0], declarations);
+                self.require_key(&key, arguments[0].span, "map keys");
+                let value = self.resolve_type(&arguments[1], declarations);
+                return Type::Map(Box::new(key), Box::new(value));
             }
             _ => {}
         }
@@ -1783,6 +1993,22 @@ impl Checker {
                             );
                                 Type::Error
                             }
+                            Type::Map(key, _) | Type::Set(key) if **key == Type::Never => {
+                                let example = if matches!(value_type, Type::Map(..)) {
+                                    "Map<String, Int> = Map.of()"
+                                } else {
+                                    "Set<Int> = Set.of()"
+                                };
+                                self.error(
+                                Diagnostic::error(
+                                    format!("the type of `{}` cannot be worked out from an empty collection", name.name),
+                                    value.span,
+                                )
+                                .with_label("of what?")
+                                .with_help(format!("write the type: `{}: {example}`", name.name)),
+                            );
+                                Type::Error
+                            }
                             Type::List(element) if **element == Type::Never => {
                                 self.error(
                                 Diagnostic::error(
@@ -1937,6 +2163,14 @@ impl Checker {
             ExpressionKind::Index { object, index } => {
                 let object_type = self.expression(object, true);
                 let index_type = self.expression(index, true);
+                if let Type::Map(key, value) = &object_type {
+                    // Getting a value gives the value or a failure.
+                    if !self.types.fits(&index_type, key) {
+                        let key = (**key).clone();
+                        self.mismatch(&index_type, &key, index.span, "the map's keys");
+                    }
+                    return Type::Fallible(value.clone(), Box::new(self.key_error()));
+                }
                 if !self.types.fits(&index_type, &Type::Int) {
                     self.mismatch(
                         &index_type,
@@ -2486,6 +2720,9 @@ impl Checker {
                 _ => Type::Error,
             };
         }
+        if operator == BinaryOperator::Pair {
+            return self.pair_type(left_type, right_type);
+        }
         let symbol = operator.symbol();
         let same = left_type == right_type;
         match operator {
@@ -2641,7 +2878,7 @@ impl Checker {
                 }
                 Type::Generator(Box::new(Type::Int))
             }
-            BinaryOperator::Default => unreachable!("handled above"),
+            BinaryOperator::Default | BinaryOperator::Pair => unreachable!("handled above"),
         }
     }
 
@@ -3120,6 +3357,14 @@ impl Checker {
                 Some(Declaration::Class(id)) => return self.construct(id, arguments, span),
                 _ => {}
             }
+        }
+
+        if let ExpressionKind::Field { object, field } = &callee.kind
+            && let ExpressionKind::Name(name) = &object.kind
+            && matches!(name.as_str(), "Map" | "Set")
+            && self.lookup(name).is_none()
+        {
+            return self.collection_of(name, field, arguments, span);
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
@@ -3666,8 +3911,52 @@ impl Checker {
             }
             (
                 Type::List(element),
-                "contains" | "index_of" | "sorted" | "minimum" | "maximum" | "join" | "sum",
+                "contains" | "index_of" | "sorted" | "minimum" | "maximum" | "join" | "sum"
+                | "to_set",
             ) => Some(self.list_item_method(element, field, arguments, span)),
+            (Type::List(element), "to_map") => {
+                let element = (**element).clone();
+                let signature = Signature {
+                    name: "to_map".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.to_map`");
+                let parts = self.pair_parts(&element);
+                match parts {
+                    Some((key, value)) => {
+                        self.require_key(&key, field.span, "map keys");
+                        Some(Type::Map(Box::new(key), Box::new(value)))
+                    }
+                    None if matches!(element, Type::Never | Type::Error) => {
+                        Some(Type::Map(Box::new(Type::Never), Box::new(Type::Never)))
+                    }
+                    None => {
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "`.to_map` needs a list of pairs, but the list holds `{}`",
+                                    self.display(&element)
+                                ),
+                                field.span,
+                            )
+                            .with_label("not pairs")
+                            .with_help("make pairs first, as in `users.map(entry).to_map()` with `fun entry(user: User) -> Pair<String, User> { user.name -> user }`"),
+                        );
+                        Some(Type::Error)
+                    }
+                }
+            }
+            (Type::Map(key, value), "entries") => {
+                let signature = Signature {
+                    name: "entries".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.entries`");
+                let pair = self.pair_type((**key).clone(), (**value).clone());
+                Some(Type::List(Box::new(pair)))
+            }
             _ => None,
         }
     }
@@ -3731,6 +4020,13 @@ impl Checker {
                     is_ordered(&item),
                     "`Int`, `Float` or `String` items",
                     "to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
+                ),
+                "to_set" => (
+                    Vec::new(),
+                    Type::Set(Box::new(item.clone())),
+                    is_key(&item),
+                    "`Int`, `Float`, `String` or `Bool` items",
+                    "sets hold basic values; use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
                     vec![("separator".to_string(), Type::String)],
@@ -4276,6 +4572,11 @@ impl Checker {
                         .unwrap();
                     }
                 }
+                Item::Class(class)
+                    if crate::modules::BUILT_IN_NAMES.contains(&class.name.name.as_str()) =>
+                {
+                    class_index += 1;
+                }
                 Item::Class(class) => {
                     let info = &self.types.classes[class_index];
                     let parameters: Vec<String> = info
@@ -4403,6 +4704,14 @@ fn edit_distance(left: &str, right: &str) -> usize {
         }
     }
     row[right.len()]
+}
+
+/// Types that can be map keys and set items.
+fn is_key(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int | Type::Float | Type::String | Type::Bool | Type::Never | Type::Error
+    ) || matches!(ty, Type::Parameter(_))
 }
 
 /// Types `<`, `sorted` and `minimum` can order.
