@@ -19,6 +19,7 @@ pub mod lexer;
 pub mod lift;
 pub mod modules;
 pub mod parser;
+pub mod server;
 pub mod source;
 pub mod syntax;
 pub mod tree;

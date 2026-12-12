@@ -1,0 +1,51 @@
+{
+  "name": "murmur",
+  "displayName": "Murmur",
+  "description": "Murmur language support: syntax colors, errors as you type, formatting, hover types and go to definition",
+  "version": "0.1.0",
+  "publisher": "murmur",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages", "Formatters"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "murmur",
+        "aliases": ["Murmur", "murmur"],
+        "extensions": [".mur"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "murmur",
+        "scopeName": "source.murmur",
+        "path": "./syntaxes/murmur.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Murmur",
+      "properties": {
+        "murmur.path": {
+          "type": "string",
+          "default": "mur",
+          "description": "The `mur` command that runs the language server (`mur lsp`). A full path if `mur` is not on your PATH."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.2.0"
+  },
+  "scripts": {
+    "package": "vsce package --allow-missing-repository --skip-license"
+  }
+}

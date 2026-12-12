@@ -51,12 +51,29 @@ pub fn load(path: &str, text: String) -> Result<Loaded, (Vec<Diagnostic>, Source
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
+    load_with(path, text, &root, &|file| std::fs::read_to_string(file))
+}
+
+/// Like [`load`], with module paths found from `root` instead of the
+/// entry script's folder, and files read through `read`. The language
+/// server uses it to check any file of a project, with the text of the
+/// files open in the editor. An entry script below `root` gets its module
+/// name (`geometry.shapes`), so that relative imports and imports of
+/// itself work.
+pub fn load_with(
+    path: &str,
+    text: String,
+    root: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let entry_name = entry_module_name(&root, Path::new(path));
     let (program, mut diagnostics) = parser::parse_program_at(&text, 0);
     let mut sources = SourceMap::single(SourceFile::new(path, text));
-    let mut modules = vec![Module::new(String::new(), program)];
+    let mut modules = vec![Module::new(entry_name.clone(), program)];
     let mut index_of: HashMap<String, usize> = HashMap::new();
-    index_of.insert(String::new(), 0);
+    index_of.insert(entry_name, 0);
 
     // Read every imported file, breadth first.
     let mut next = 0;
@@ -93,7 +110,7 @@ pub fn load(path: &str, text: String) -> Result<Loaded, (Vec<Diagnostic>, Source
                 );
                 continue;
             }
-            let text = match std::fs::read_to_string(&file) {
+            let text = match read(&file) {
                 Ok(text) => text,
                 Err(error) => {
                     let mut diagnostic = Diagnostic::error(
@@ -298,6 +315,29 @@ impl Module {
         } else {
             format!("{}.{name}", self.name)
         }
+    }
+}
+
+/// `geometry.shapes` for `root/geometry/shapes.mur`; empty for a file
+/// right in `root` (the usual entry script) or outside it.
+fn entry_module_name(root: &Path, path: &Path) -> String {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(relative) = path
+        .with_extension("")
+        .strip_prefix(&root)
+        .map(Path::to_path_buf)
+    else {
+        return String::new();
+    };
+    let parts: Vec<String> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.len() <= 1 {
+        String::new()
+    } else {
+        parts.join(".")
     }
 }
 
