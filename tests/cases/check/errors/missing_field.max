@@ -1,0 +1,9 @@
+type Named = {
+    name: String
+}
+
+fun describe(thing: Named) -> String {
+    "This is {thing.name}"
+}
+
+describe(42)

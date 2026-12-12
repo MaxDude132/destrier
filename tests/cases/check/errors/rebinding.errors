@@ -1,0 +1,19 @@
+error: `sum` is already bound
+ --> check/errors/rebinding.max:3:5
+  |
+3 |     sum = sum + 1
+  |     ^^^ bound again here
+2 |     sum = n + 1
+  |     ^^^ first bound here
+  = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
+
+error: `n` is already bound
+ --> check/errors/rebinding.max:4:9
+  |
+4 |     for n in 1..3 { n }
+  |         ^ bound again here
+1 | fun total(n: Int) -> Int {
+  |           ^ first bound here
+  = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
+
+2 errors found in check/errors/rebinding.max

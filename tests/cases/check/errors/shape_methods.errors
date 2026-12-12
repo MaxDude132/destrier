@@ -1,0 +1,22 @@
+error: `Speaker` has no field or method `volume`
+  --> check/errors/shape_methods.max:16:31
+   |
+16 |     speaker.speak() + speaker.volume
+   |                               ^^^^^^ not found
+   = help: only the members listed in the parameter's type can be used; add it to the shape
+
+error: expected `Speaker`, found `Robot`
+  --> check/errors/shape_methods.max:19:8
+   |
+19 | listen(Robot())
+   |        ^^^^^^^ argument `speaker`
+   = help: method `speak` of `Robot` is `fun speak(self) -> Int`, but `fun speak(self) -> String` is needed
+
+error: expected `Speaker`, found `Mime`
+  --> check/errors/shape_methods.max:20:8
+   |
+20 | listen(Mime(name = "Marcel"))
+   |        ^^^^^^^^^^^^^^^^^^^^^ argument `speaker`
+   = help: `Mime` has no method `speak`
+
+3 errors found in check/errors/shape_methods.max

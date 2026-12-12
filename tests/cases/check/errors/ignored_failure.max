@@ -1,0 +1,10 @@
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun check() {
+    parse_age("12")
+    print("done")
+}
+
+age = parse_age("x")

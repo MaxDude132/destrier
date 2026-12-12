@@ -1,0 +1,44 @@
+type Named = {
+    name: String
+}
+
+type Printable = {
+    fun to_string(self) -> String
+}
+
+type Pet = Named & {
+    species: String
+    fun speak(self) -> String
+}
+
+class User {
+    name: String
+    age: Int
+}
+
+class Dog {
+    name: String
+    species: String
+
+    fun speak(self) -> String {
+        "Woof, I am {self.name}"
+    }
+}
+
+fun describe(thing: Named) -> String {
+    "This is " + thing.name
+}
+
+fun introduce(pet: Pet) -> String {
+    "{pet.name} the {pet.species} says {pet.speak()}"
+}
+
+fun show(value: Printable) -> String {
+    value.to_string()
+}
+
+a = describe(User(name = "Max", age = 30))
+b = describe(Dog(name = "Rex", species = "dog"))
+c = introduce(Dog(name = "Rex", species = "dog"))
+d = show(42)
+e = show("text")

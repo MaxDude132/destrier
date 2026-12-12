@@ -1,0 +1,37 @@
+error: `name` returns `String`, but its body ends with `Int`
+ --> check/errors/return_types.max:2:5
+  |
+2 |     42
+  |     ^^ this is `Int`
+1 | fun name() -> String {
+  |               ^^^^^^ return type declared here
+
+error: `find` returns `Int?`, but its body ends with `String?`
+ --> check/errors/return_types.max:6:5
+  |
+6 |     if id > 0 { "found" }
+  |     ^^^^^^^^^^^^^^^^^^^^^ this is `String?`
+5 | fun find(id: Int) -> Int? {
+  |                      ^^^^ return type declared here
+
+error: the branches give different types: `Int` and `String`
+  --> check/errors/return_types.max:10:24
+   |
+10 |     if flag { 1 } else { "two" }
+   |                        ^^^^^^^^^ this is `String`
+   = help: every branch of a value must give the same type
+
+error: `return` needs a value here
+  --> check/errors/return_types.max:14:5
+   |
+14 |     return
+   |     ^^^^^^ the function returns `Int`
+
+error: `return` outside a function
+  --> check/errors/return_types.max:17:1
+   |
+17 | return 1
+   | ^^^^^^^^ the script has nothing to return to
+   = help: to stop the script with an error, use `fail error`
+
+5 errors found in check/errors/return_types.max

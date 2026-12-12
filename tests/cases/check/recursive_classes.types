@@ -1,0 +1,11 @@
+class Node
+  value: Int
+  next: Node?
+type Linked = { value: Int, next: Node? }
+fun sum(node: Linked) -> Int
+  rest: Node?
+fun length(node: Node?) -> Int
+script
+  list: Node
+  total: Int
+  count: Int

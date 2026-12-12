@@ -1,0 +1,45 @@
+class Counter {
+    count: Int
+
+    fun increment(self) -> Counter {
+        self.with(count = self.count + 1)
+    }
+
+    fun zero() -> Counter {
+        Counter(count = 0)
+    }
+
+    fun to_bool(self) -> Bool {
+        self.count > 0
+    }
+}
+
+fun grade(n: Int) -> String {
+    if n > 90 {
+        "A"
+    } else if n > 80 {
+        "B"
+    } else {
+        "C"
+    }
+}
+
+fun early(n: Int) -> Int {
+    if n < 0 { return 0 }
+    n * 2
+}
+
+squares = for n in 1..=10 { n * n }
+for word in ["a", "b"] {
+    print(word)
+}
+counter = Counter.zero().increment()
+active = if counter { "active" } else { "idle" }
+first = squares[0]
+maybe_first = squares.get(0)
+size = squares.length()
+ratio = 3.0 / 2.0
+negative = -first
+flags = !true && false || first % 2 == 0
+text = "{first} squared"
+nothing = ()

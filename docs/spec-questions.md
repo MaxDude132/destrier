@@ -66,3 +66,35 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. Eac
 ### Spec text
 
 14. The Build order section said the compiler host was "not yet confirmed" while the Decisions table said it was. Fixed in the spec: Rust with inkwell, confirmed.
+
+## Open: choices made by the type checker
+
+The spec did not settle these. The type checker makes the choice described under each one; each is small to change.
+
+15. **Ranges.** `1..=10` is a `List<Int>`, so it works anywhere a list does (`for`, `map`, indexing).
+
+16. **Equality.** `==` and `!=` compare two values of the same basic type: `Int`, `Float`, `Bool`, `String` or `Unit`. Comparing class instances or lists is an error for now. `value == none` is an error suggesting `value is none`.
+
+17. **Built-in functions.** `print(value)` takes anything with `to_string()`. `read_line() -> String?` (absent at the end of input). `read_file(path: String) -> String ! String` and `write_file(path: String, contents: String) -> Unit ! String`, with the error message as a `String`. `panic(message: String)` never returns. Built-ins cannot be passed as values.
+
+18. **Built-in methods.** `Int`: `to_string`, `to_float`. `Float`: `to_string`, `to_int`. `Bool`: `to_string`. `String`: `to_string`, `length`, `is_empty`, `to_int() -> Int?`, `to_float() -> Float?`. `List<T>`: `length`, `is_empty`, `get(index) -> T?`, `map`, `filter`, `fold`. Classes get `with`. `map`, `filter` and `fold` are the only generic methods, built into the checker.
+
+19. **Interpolation.** `"{value}"` needs a value with `to_string()`. Optionals and failures must be handled first.
+
+20. **Constructors.** Arguments are passed by name only, as the spec says (`User(name = "Max", age = 30)`); a positional argument is an error showing the named form.
+
+21. **The script.** Top-level statements are checked like the body of a function returning `Unit ! E`, where `E` is anything with `to_string()`, since the error is printed. `return` is not allowed at the top level (use `fail`). Top-level bindings are not visible inside functions: functions see only their parameters, their own bindings and top-level declarations.
+
+22. **Optional `if` around an optional.** `if c { find_user(1) }` is a `User?`, not a `User??`: both kinds of absence are the same `none`.
+
+23. **Narrowing.** Applies to names in `value? { }`, `value ? a : b` and `match` arms, as the spec says. `if value is Failure(message) { ... }` binds `message` in the body only when the `is` is the whole condition (not inside `&&`). There is no flow narrowing yet: after `value? { } else { return }`, `value` is still optional.
+
+24. **Unused failures.** A statement whose value can fail, and a binding holding a `T ! E` that is never read, are errors. Parameters of type `T ! E` are exempt: they are the caller's failure.
+
+25. **Methods as values.** Only named top-level functions can be passed as values; `numbers.map(user.greeting)` is an error.
+
+26. **Function type parameter names.** An unnamed parameter in `(Int) -> Int` is called `value` (`value1`, `value2` when there are several), which only matters for named arguments when calling it.
+
+27. **`match` on shapes.** A `User { .. }` pattern on a value typed by a shape (not the class itself) is allowed when `User` fits the shape, but it does not count toward exhaustiveness.
+
+28. **Mixed classes in a list.** The spec says a `List<Named>` must hold one concrete class in V1, because of monomorphization. The type checker does not enforce this yet; code generation will.

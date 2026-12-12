@@ -22,12 +22,12 @@ print("fibonacci sum: {a + b}")
 | Step | Build order from the spec | State |
 | --- | --- | --- |
 | 1 | Lexer and parser to a syntax tree, with good error messages | Done |
-| 2 | Type checker: shapes, structural checks, narrowing, exhaustive match, unhandled failures | Not started |
+| 2 | Type checker: shapes, structural checks, narrowing, exhaustive match, unhandled failures | Done |
 | 3 | Sequential code generation to LLVM IR | Not started |
 | 4 | Effect inference and the dependency graph | Not started |
 | 5 | Thread pool runtime running the graph in parallel | Not started |
 
-Today the compiler reads a `.max` file and either prints its syntax tree or reports syntax errors. It does not check types or produce a program yet. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+Today the compiler reads a `.max` file, parses it and checks its types, then prints what it inferred or reports the errors it found. It does not produce a program yet. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Building
 
@@ -42,6 +42,7 @@ The binary is `target/release/maxlang`. LLVM is not needed yet. Code generation 
 ## Using the compiler
 
 ```sh
+maxlang check program.max    # check types and print the inferred types
 maxlang parse program.max    # print the syntax tree
 maxlang tokens program.max   # print the tokens
 maxlang run program.max      # compile and run (not implemented yet)
@@ -65,7 +66,18 @@ error: parameter `a` needs a type
   = help: parameter types are always required: write `a: Type`
 ```
 
-The parser recovers after an error and keeps going, so one run reports every broken statement in a file.
+Type errors explain what is missing:
+
+```text
+error: expected `Named`, found `Int`
+ --> check/errors/missing_field.max:9:10
+  |
+9 | describe(42)
+  |          ^^ argument `thing`
+  = help: `Int` has no field `name`
+```
+
+The parser and the type checker both keep going after an error, so one run reports every problem in a file.
 
 ## Testing
 
@@ -78,13 +90,14 @@ This runs the unit tests and the case tests. Each case is a `.max` file under `t
 | File | Meaning |
 | --- | --- |
 | `name.tree` | The file parses, and `maxlang parse` prints exactly this tree |
-| `name.errors` | The file fails, and these are exactly the errors printed |
+| `name.types` | The file type checks, and `maxlang check` prints exactly this summary |
+| `name.errors` | The file fails, and these are exactly the errors printed (cases under `tests/cases/check` run `maxlang check`, the others `maxlang parse`) |
 | `name.output` | `maxlang run` prints exactly this (for when code generation exists) |
 
 To add a case, write the `.max` file, then record the compiler's current output and review it:
 
 ```sh
-MAXLANG_BLESS=1 cargo test --test cases   # writes .tree or .errors files
+MAXLANG_BLESS=1 cargo test --test cases   # writes .tree, .types or .errors files
 git diff tests/cases                       # check they are right
 ```
 
@@ -97,6 +110,8 @@ To run only some cases, pass a filter: `cargo test --test cases -- match`.
 | `src/lexer.rs` | Source text to tokens, including string interpolation and new line handling |
 | `src/parser.rs` | Tokens to the syntax tree, with error recovery; the precedence table is at the top |
 | `src/syntax.rs` | The syntax tree types |
+| `src/checker.rs` | The type checker: declarations, structural checks, narrowing, `match` coverage, unhandled failures |
+| `src/types.rs` | Types as the checker sees them, and the structural "fits" relation |
 | `src/tree.rs` | Prints a syntax tree as indented text |
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup |

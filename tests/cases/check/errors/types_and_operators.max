@@ -1,0 +1,23 @@
+class User {
+    name: String
+    age: Int
+}
+
+fun add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+total = 1 + 2.5
+words = "age: " + 30
+same = User(name = "a", age = 1) == User(name = "a", age = 1)
+counted = if 3 { "yes" } else { "no" }
+user = User(name = "Max")
+other = User("Max", 30)
+sum = add(1, c = 2)
+older = user.with(agee = 31)
+wrong = add("one", 2)
+mistyped = usr.name
+unknown: Strin = "x"
+nobody = none
+empty = []
+mixed = [1, "two"]
