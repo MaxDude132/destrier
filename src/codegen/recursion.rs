@@ -17,7 +17,8 @@
 //! Starting `count(n - 1)` before the `if` has decided would recurse
 //! forever. So a statement that may call a recursive function (directly or
 //! through other functions) waits for every earlier statement that may
-//! leave.
+//! leave. The same rule keeps loops from computing items ahead when the loop
+//! may stop early.
 
 use super::parallel::visit;
 use crate::syntax::*;

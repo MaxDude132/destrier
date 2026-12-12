@@ -168,6 +168,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let both = self.builder.build_and(low, high, "")?;
                 self.require(both, fail)
             }
+            PatternKind::Destructure { class, .. } if matches!(value.ty, CType::Dynamic(_)) => {
+                let CType::Dynamic(shape) = value.ty else {
+                    unreachable!("a shape value")
+                };
+                // Objects in shape values are of their class's default
+                // instance (see dynamic.rs).
+                let instance = self
+                    .class_names
+                    .get(&class.name)
+                    .copied()
+                    .and_then(|class| self.default_instance(class));
+                let Some(instance) = instance else {
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    return Ok(());
+                };
+                let (test, object) = self.dynamic_is_instance(value.value, shape, instance)?;
+                self.require(test, fail)?;
+                self.test_plain_pattern(object, pattern, fail, bindings)
+            }
             PatternKind::Destructure { class, fields, .. } => {
                 let CType::Class(instance) = &value.ty else {
                     self.builder.build_unconditional_branch(fail)?;

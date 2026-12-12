@@ -1,0 +1,81 @@
+// A value that can be one of several classes: its type is the shape the
+// classes share, and fields and methods are found at run time.
+type Named = {
+    name: String
+}
+
+class User {
+    name: String
+    age: Int
+
+    fun describe(self, prefix: String) -> String {
+        "{prefix} user {self.name}, {self.age}"
+    }
+}
+
+class Dog {
+    name: String
+    species: String
+
+    fun describe(self, prefix: String) -> String {
+        "{prefix} dog {self.name} ({self.species})"
+    }
+}
+
+class Cat {
+    name: String
+}
+
+class Box {
+    item: Named
+    name: String
+}
+
+fun pick(flag: Bool) -> Named {
+    if flag { User("Max", 30) } else { Dog("Rex", "dog") }
+}
+
+fun hello(thing: Named) -> String {
+    "hello {thing.name}"
+}
+
+fun is_long(thing: Named) -> Bool {
+    thing.name.length() > 3
+}
+
+fun kind(thing: Named) -> String {
+    match thing {
+        User { age, .. } => "a user aged {age}"
+        Dog { species, .. } => "a {species}"
+        Box { item, .. } => "a box holding {item.name}"
+        _ => "something else"
+    }
+}
+
+// Recursive, so the return type cannot be worked out from the body.
+fun nest(depth: Int) -> Named {
+    if depth == 0 { return Cat("Tom") }
+    inner = nest(depth - 1)
+    if depth % 2 == 0 { Box(inner, "box {depth}") } else { User("level {depth}", depth) }
+}
+
+for round in 0..2 {
+    flag = round == 0
+    pet = if flag { User("Max", 30) } else { Dog("Rex", "dog") }
+    print(hello(pet))
+    print(pet.describe("the"))
+    print(pick(!flag).name)
+    // A shape value joined with a class lacking `describe`: only `name` is
+    // left, and the value moves to the smaller shape at run time.
+    other = if flag { pet } else { Cat("Tom") }
+    print(kind(other))
+}
+
+things = [User("Ann", 3), Dog("Fido", "beagle"), Cat("Felix"), Box(Dog("Rex", "dog"), "crate")]
+for thing in things {
+    print("{thing.name}: {kind(thing)}")
+}
+print(things.map(hello).length())
+print(things.filter(is_long).length())
+print(kind(nest(4)))
+print(nest(3).name)

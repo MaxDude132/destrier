@@ -16,8 +16,9 @@
 //! The order of effects is therefore exactly that of a one-thread run. A
 //! panic in the prepare part of an item is raised when the loop reaches that
 //! item, after the effects of the items before it, as in a one-thread run.
-//! Bindings that may leave the function (`?`, `return`, `fail`) stay in the
-//! consume part, so leaving early never needs to cross threads.
+//! Only loops whose body never leaves the function are split: computing
+//! items ahead of a loop that may stop early could start work that a
+//! one-thread run never does, such as a recursion that never ends.
 
 use super::types::{CType, FunctionType};
 use super::{Generator, Result, Returns, Value};
@@ -36,6 +37,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return 0;
         };
         if plan.nodes.len() != body.statements.len() {
+            return 0;
+        }
+        // Items are computed ahead only for loops that never stop early: an
+        // item after the one where the loop stops might never finish (see
+        // recursion.rs).
+        if body_may_leave(body) {
             return 0;
         }
         let mut count = 0;
@@ -251,4 +258,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.pop_scope()?;
         Ok(true)
     }
+}
+
+/// Whether a statement of the block may leave the function.
+pub(super) fn body_may_leave(body: &Block) -> bool {
+    body.statements.iter().any(|statement| match statement {
+        Statement::Binding { value, .. } => super::parallel::may_leave(value),
+        Statement::Expression(expression) => super::parallel::may_leave(expression),
+    })
 }

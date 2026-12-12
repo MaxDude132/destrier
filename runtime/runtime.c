@@ -547,6 +547,20 @@ Iterator *maxlang_generator_start(Generator *generator) {
     return generator->start(generator);
 }
 
+// Set while starting a generator for a loop that may stop early: mapped
+// values are then computed one at a time, when the loop asks for them,
+// never ahead (an item after the one where the loop stops could recurse
+// forever).
+static _Thread_local bool start_in_order;
+
+Iterator *maxlang_generator_start_in_order(Generator *generator) {
+    bool saved = start_in_order;
+    start_in_order = true;
+    Iterator *iterator = generator->start(generator);
+    start_in_order = saved;
+    return iterator;
+}
+
 bool maxlang_iterator_next(Iterator *iterator, void *out) {
     return iterator->next(iterator, out);
 }
@@ -748,14 +762,14 @@ static Iterator *mapped_start_with(Generator *generator, bool (*next)(Iterator *
 }
 
 static Iterator *map_start(Generator *generator) {
-    if (generator->pure) {
+    if (generator->pure && !start_in_order) {
         return batch_start(generator, false);
     }
     return mapped_start_with(generator, map_next);
 }
 
 static Iterator *filter_start(Generator *generator) {
-    if (generator->pure) {
+    if (generator->pure && !start_in_order) {
         return batch_start(generator, true);
     }
     return mapped_start_with(generator, filter_next);

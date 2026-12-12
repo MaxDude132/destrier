@@ -12,12 +12,11 @@ error: expected `List<Int>`, found `Generator<Int>`
    |              ^^^^^ argument `numbers`
    = help: a generator is lazy: turn it into a list with `.to_list()`
 
-error: a list cannot mix `User` and `Dog` values in V1
+error: list items must have one type, but this one is `Int` and the ones before are `User`
   --> check/errors/generators_and_lists.max:17:23
    |
-17 | mixed = [User("Max"), Dog("Rex")]
-   |                       ^^^^^^^^^^ a `Dog`
-   |          ^^^^^^^^^^^ a `User`
-   = help: each list holds values of one class until runtime dispatch arrives after V1
+17 | mixed = [User("Max"), 3]
+   |                       ^ different type
+   = help: lists in V1 hold values of one type
 
 3 errors found in check/errors/generators_and_lists.max

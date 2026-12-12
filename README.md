@@ -207,7 +207,7 @@ To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
 ## How programs run
 
-Each function is compiled once per combination of concrete classes passed to it, so a parameter typed by a shape costs nothing at run time. Optional values and failures are small structs (`{ present, value }` and `{ failed, value, error }`), never heap allocations. Strings, lists, generators, objects and function values live on the heap with an atomic reference count, as in V1 of the spec's Memory section; releasing is iterative, so freeing a list of a million nodes cannot overflow the stack. Values are released when the scope that holds them ends, not yet right after their last use. Functions use LLVM's `fastcc` with `-tailcallopt`, so tail calls never grow the stack, including between different functions.
+Each function is compiled once per combination of concrete classes passed to it, so a parameter typed by a shape costs nothing at run time. A value that really can be of several classes (`if flag { user } else { dog }`, `[user, dog]`) is a pair of the object and a small table of functions for the fields and methods of the shape the classes share; reading a field or calling a method looks in the table, and `match` reads the class from it. Optional values and failures are small structs (`{ present, value }` and `{ failed, value, error }`), never heap allocations. Strings, lists, generators, objects and function values live on the heap with an atomic reference count, as in V1 of the spec's Memory section; releasing is iterative, so freeing a list of a million nodes cannot overflow the stack. A binding's value is released right after the last statement that reads it. Functions use LLVM's `fastcc` with `-tailcallopt`, so tail calls never grow the stack, including between different functions.
 
 ### On the thread pool
 
@@ -266,6 +266,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/codegen/parallel.rs` | Blocks run on the thread pool: one function per statement, the frame, and the table of the graph's edges |
 | `src/codegen/recursion.rs` | Which code may call a recursive function, so it never runs ahead of an early exit |
 | `src/codegen/pipeline.rs` | `for` statements whose first lines are pure: those lines run ahead of the loop, on the pool |
+| `src/codegen/dynamic.rs` | Values of several classes: the tables of fields and methods, and conversions between shapes |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/diagnostic.rs` | Error messages and their rendering |

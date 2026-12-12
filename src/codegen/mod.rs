@@ -28,6 +28,7 @@
 //! types ([`types::CType`]), so field access and method calls are direct.
 
 mod calls;
+mod dynamic;
 mod lower;
 mod parallel;
 mod patterns;
@@ -248,6 +249,14 @@ pub struct Generator<'ctx, 'program> {
     /// Which code may call a recursive function.
     recursion: recursion::Recursion,
     exit_narrowing: Option<lower::ExitNarrowing>,
+    /// Shapes whose values can be of several classes (runtime dispatch).
+    dynamics: Vec<dynamic::DynamicShape<'ctx>>,
+    dynamic_keys: HashMap<String, usize>,
+    /// The table of each (class instance, shape) pair made so far.
+    vtables: HashMap<(InstanceId, usize), GlobalValue<'ctx>>,
+    /// Functions turning the table of one shape into the table of another,
+    /// filled in once every class that can reach them is known.
+    dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -311,6 +320,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             counter: 0,
             recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
+            dynamics: Vec::new(),
+            dynamic_keys: HashMap::new(),
+            vtables: HashMap::new(),
+            dynamic_conversions: HashMap::new(),
         }
     }
 
@@ -347,9 +360,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.end_function();
 
         // Every function the script reaches, and every function they reach.
-        while let Some(key) = self.pending.pop() {
-            self.lower_function_body(&key)?;
-        }
+        self.finish_functions()?;
 
         let i32_type = self.context.i32_type();
         let main = self
@@ -509,6 +520,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | CType::Generator(_)
             | CType::Class(_)
             | CType::Function(_) => self.pointer_type().into(),
+            CType::Dynamic(_) => self
+                .context
+                .struct_type(
+                    &[self.pointer_type().into(), self.pointer_type().into()],
+                    false,
+                )
+                .into(),
             CType::Optional(inner) => self
                 .context
                 .struct_type(
@@ -701,6 +719,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let converted = self.convert(value, success, span)?;
                 self.success(converted, target)
             }
+            (CType::Dynamic(target), CType::Class(_) | CType::Dynamic(_)) => {
+                self.make_dynamic(value, *target, span)
+            }
             (CType::Unit, _) => {
                 // A value thrown away where Unit is expected.
                 self.release(value.value, &value.ty)?;
@@ -735,6 +756,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Class(id) => self.checked.types.classes[self.instances[*id].class]
                 .name
                 .clone(),
+            CType::Dynamic(id) => self
+                .checked
+                .types
+                .display(&Type::Shape(self.dynamics[*id].shape.clone())),
             CType::List(element) => format!("List<{}>", self.describe(element)),
             CType::Generator(element) => format!("Generator<{}>", self.describe(element)),
             CType::Optional(inner) => format!("{}?", self.describe(inner)),
@@ -758,7 +783,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The common type of two branches.
-    fn join(&self, first: &CType, second: &CType, span: Span) -> Result<CType> {
+    fn join(&mut self, first: &CType, second: &CType, span: Span) -> Result<CType> {
         Ok(match (first, second) {
             (CType::Never, other) | (other, CType::Never) => other.clone(),
             _ if first == second => first.clone(),
@@ -779,6 +804,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             (CType::Optional(inner), other) | (other, CType::Optional(inner)) => {
                 CType::optional(self.join(inner, other, span)?)
+            }
+            (CType::Class(_) | CType::Dynamic(_), CType::Class(_) | CType::Dynamic(_))
+                if self.join_objects(first, second).is_some() =>
+            {
+                self.join_objects(first, second).expect("joined")
             }
             _ => {
                 return Err(CodegenError::new(
@@ -810,6 +840,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | CType::Generator(_)
             | CType::Class(_)
             | CType::Function(_) => out.push(value.into_pointer_value()),
+            CType::Dynamic(_) => out.push(self.extract(value, 0)?.into_pointer_value()),
             CType::Optional(inner) if inner.is_counted() => {
                 let payload = self.extract(value, 1)?;
                 self.counted_pointers(payload, inner, out)?;
@@ -914,9 +945,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "maxlang_list_fold" | "maxlang_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "maxlang_generator_start" | "maxlang_list_generator" | "maxlang_generator_to_list" => {
-                pointer_return.fn_type(&[pointer], false)
-            }
+            "maxlang_generator_start"
+            | "maxlang_generator_start_in_order"
+            | "maxlang_list_generator"
+            | "maxlang_generator_to_list" => pointer_return.fn_type(&[pointer], false),
             "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
             "maxlang_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
@@ -1212,12 +1244,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             Type::Class(id) => CType::Class(self.default_instance(*id)?),
             Type::Shape(shape) => {
-                // A function type is a shape with only `call`.
+                // A function type is a shape with only `call`; any other
+                // shape is a value of any class that fits it.
                 if !shape.fields.is_empty()
                     || shape.methods.len() != 1
                     || shape.methods[0].name != "call"
                 {
-                    return None;
+                    return self.dynamic_for(shape).map(CType::Dynamic);
                 }
                 CType::Function(Rc::new(self.concretize_signature(&shape.methods[0])?))
             }
@@ -1520,10 +1553,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(instance.clone());
         }
         let signature = self.callable_signature(callable);
-        let return_type = match self.concretize(&signature.return_type) {
-            Some(ty) => ty,
-            None => self.infer_return_type(&key, &signature, span)?,
+        // A function declared to return a shape returns the class its body
+        // gives when there is one; a shape value only when it gives several
+        // classes, or when it is recursive.
+        let return_type = if mentions_object_shape(&signature.return_type) {
+            match self.infer_return_type(&key, &signature, span) {
+                Ok(ty) => ty,
+                Err(error) => match self.concretize(&signature.return_type) {
+                    Some(ty) if !self.function_instances.contains_key(&key) => ty,
+                    _ => return Err(error),
+                },
+            }
+        } else {
+            match self.concretize(&signature.return_type) {
+                Some(ty) => ty,
+                None => self.infer_return_type(&key, &signature, span)?,
+            }
         };
+        if let Some(instance) = self.function_instances.get(&key) {
+            return Ok(instance.clone());
+        }
         let name = self.callable_name(callable);
         let function_type = self.function_llvm_type(&key.parameters, &return_type, false);
         let function = self
@@ -1819,6 +1868,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.position_at_end(block);
         }
         Ok(Some(function))
+    }
+}
+
+/// Whether a declared type holds a shape that is not a function type.
+fn mentions_object_shape(ty: &Type) -> bool {
+    match ty {
+        Type::Shape(shape) => {
+            !shape.fields.is_empty() || shape.methods.len() != 1 || shape.methods[0].name != "call"
+        }
+        Type::List(inner) | Type::Generator(inner) | Type::Optional(inner) => {
+            mentions_object_shape(inner)
+        }
+        Type::Fallible(success, error) => {
+            mentions_object_shape(success) || mentions_object_shape(error)
+        }
+        _ => false,
     }
 }
 

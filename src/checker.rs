@@ -1278,42 +1278,8 @@ impl Checker {
             },
             ExpressionKind::List(items) => {
                 let mut element = Type::Never;
-                let mut first_class: Option<(ClassId, Span)> = None;
                 for item in items {
                     let ty = self.expression(item, true);
-                    // V1 compiles one copy of the code per concrete class, so a
-                    // list cannot mix classes even when they share a shape.
-                    let class = match &ty {
-                        Type::Class(id) => Some(*id),
-                        Type::Optional(inner) => match **inner {
-                            Type::Class(id) => Some(id),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(class) = class {
-                        match first_class {
-                            None => first_class = Some((class, item.span)),
-                            Some((first, first_span)) if first != class => {
-                                let message = format!(
-                                    "a list cannot mix `{}` and `{}` values in V1",
-                                    self.types.classes[first].name, self.types.classes[class].name
-                                );
-                                self.error(
-                                    Diagnostic::error(message, item.span)
-                                        .with_label(format!("a `{}`", self.types.classes[class].name))
-                                        .with_related(
-                                            first_span,
-                                            format!("a `{}`", self.types.classes[first].name),
-                                        )
-                                        .with_help("each list holds values of one class until runtime dispatch arrives after V1"),
-                                );
-                                element = Type::Error;
-                                continue;
-                            }
-                            Some(_) => {}
-                        }
-                    }
                     match self.types.join(&element, &ty) {
                         Some(joined) => element = joined,
                         None => {

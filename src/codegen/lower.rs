@@ -1594,8 +1594,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.position_at_end(exit);
             }
             CType::Generator(element) => {
-                let iterator =
-                    self.call_runtime_value("maxlang_generator_start", &[source.value])?;
+                // A loop that may stop early takes items one at a time, so
+                // nothing is computed for items after the one it stops at.
+                let start = if super::pipeline::body_may_leave(body) {
+                    "maxlang_generator_start_in_order"
+                } else {
+                    "maxlang_generator_start"
+                };
+                let iterator = self.call_runtime_value(start, &[source.value])?;
                 self.bind(" iterator", iterator, source.ty.clone(), true);
                 let slot = self.entry_alloca(&element)?;
                 let header = self.append_block("for.header");

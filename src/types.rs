@@ -350,9 +350,67 @@ impl Types {
                 (Type::Optional(inner), other) | (other, Type::Optional(inner)) => {
                     self.join(inner, other).map(Type::optional)
                 }
+                (Type::List(left), Type::List(right)) => self
+                    .join(left, right)
+                    .map(|element| Type::List(Box::new(element))),
+                (Type::Class(_) | Type::Shape(_), Type::Class(_) | Type::Shape(_)) => {
+                    Some(self.common_shape(left, right))
+                }
                 _ => None,
             },
         }
+    }
+
+    /// The members two values of different classes (or shapes) share: a
+    /// field when both have it with types that fit one another, a method
+    /// when both have it with the same parameters.
+    pub fn common_shape(&self, left: &Type, right: &Type) -> Type {
+        let (Some(left), Some(right)) = (self.members(left), self.members(right)) else {
+            return Type::Shape(Rc::new(Shape::default()));
+        };
+        let wider = |first: &Type, second: &Type| {
+            if self.fits(first, second) {
+                Some(second.clone())
+            } else if self.fits(second, first) {
+                Some(first.clone())
+            } else {
+                None
+            }
+        };
+        let fields = left
+            .fields
+            .iter()
+            .filter_map(|(name, ty)| {
+                let other = right.field(name)?;
+                Some((name.clone(), wider(ty, other)?))
+            })
+            .collect();
+        let methods = left
+            .methods
+            .iter()
+            .filter_map(|signature| {
+                let other = right.method(&signature.name)?;
+                if other.parameters.len() != signature.parameters.len()
+                    || other
+                        .parameters
+                        .iter()
+                        .zip(&signature.parameters)
+                        .any(|((_, first), (_, second))| first != second)
+                {
+                    return None;
+                }
+                Some(Signature {
+                    name: signature.name.clone(),
+                    parameters: signature.parameters.clone(),
+                    return_type: wider(&signature.return_type, &other.return_type)?,
+                })
+            })
+            .collect();
+        Type::Shape(Rc::new(Shape {
+            name: None,
+            fields,
+            methods,
+        }))
     }
 
     pub fn display(&self, ty: &Type) -> String {

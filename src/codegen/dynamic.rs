@@ -1,0 +1,559 @@
+//! Values that can be of several classes: runtime dispatch.
+//!
+//! Most code is compiled once per concrete class (monomorphization). When one
+//! value can hold different classes, as in `if flag { user } else { dog }` or
+//! `[user, dog]`, its type is the shape the classes share, and the value is
+//! a pair `{ object, table }`. The table is a constant made for each pair of
+//! class instance and shape: the instance's number, then one function per
+//! field of the shape (returning the field's value) and one per method
+//! (calling the class's method). Reading a field or calling a method goes
+//! through the table.
+//!
+//! A value of one shape used where another shape is wanted gets the table
+//! for the other shape from a function that looks at the instance number.
+//! That function is filled in at the end, once every class that can reach
+//! it is known.
+//!
+//! A class whose fields are typed by shapes can have several instances (one
+//! per combination of field types). Before it goes into a shape value, an
+//! object is copied into its class's *default* instance, the one whose
+//! shape-typed fields are shape values, so that a `match` on the class can
+//! tell which layout the object has.
+
+use super::types::CType;
+use super::{CodegenError, FAST_CALL, Generator, Result, Returns, Value};
+use crate::source::Span;
+use crate::types::{Shape, Type};
+use inkwell::IntPredicate;
+use inkwell::module::Linkage;
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, StructType};
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
+use std::rc::Rc;
+
+pub struct DynamicShape<'ctx> {
+    /// The shape as the type checker sees it.
+    pub shape: Rc<Shape>,
+    pub fields: Vec<(String, CType)>,
+    /// Name, parameter types (without `self`), return type.
+    pub methods: Vec<(String, Vec<CType>, CType)>,
+    /// `{ i64 instance, ptr field..., ptr method... }`
+    pub table: StructType<'ctx>,
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// The concrete type of values of this shape that can be of any class
+    /// fitting it, or `None` when one of its members has no concrete type.
+    pub(super) fn dynamic_for(&mut self, shape: &Rc<Shape>) -> Option<usize> {
+        let key = self.shape_key(shape);
+        if let Some(id) = self.dynamic_keys.get(&key) {
+            return Some(*id);
+        }
+        // Registered first: a shape can mention itself.
+        let id = self.dynamics.len();
+        self.dynamic_keys.insert(key.clone(), id);
+        self.dynamics.push(DynamicShape {
+            shape: shape.clone(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            table: self.context.opaque_struct_type(&format!("shape.{id}")),
+        });
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut complete = true;
+        for (name, ty) in &shape.fields {
+            match self.concretize(ty) {
+                Some(ty) => fields.push((name.clone(), ty)),
+                None => complete = false,
+            }
+        }
+        for signature in &shape.methods {
+            let mut parameters = Vec::new();
+            for (_, ty) in &signature.parameters {
+                match self.concretize(ty) {
+                    Some(ty) => parameters.push(ty),
+                    None => complete = false,
+                }
+            }
+            match self.concretize(&signature.return_type) {
+                Some(ty) => methods.push((signature.name.clone(), parameters, ty)),
+                None => complete = false,
+            }
+        }
+        if !complete {
+            self.dynamic_keys.remove(&key);
+            return None;
+        }
+        let pointer = self.pointer_type();
+        let mut entries = vec![self.context.i64_type().as_basic_type_enum()];
+        entries.extend((0..fields.len() + methods.len()).map(|_| pointer.as_basic_type_enum()));
+        self.dynamics[id].table.set_body(&entries, false);
+        self.dynamics[id].fields = fields;
+        self.dynamics[id].methods = methods;
+        Some(id)
+    }
+
+    /// Shapes with the same members are one concrete type.
+    fn shape_key(&self, shape: &Shape) -> String {
+        let types = &self.checked.types;
+        let mut members: Vec<String> = shape
+            .fields
+            .iter()
+            .map(|(name, ty)| format!("{name}: {}", types.display(ty)))
+            .collect();
+        members.extend(shape.methods.iter().map(|signature| {
+            let parameters: Vec<String> = signature
+                .parameters
+                .iter()
+                .map(|(_, ty)| types.display(ty))
+                .collect();
+            format!(
+                "fun {}({}) -> {}",
+                signature.name,
+                parameters.join(", "),
+                types.display(&signature.return_type)
+            )
+        }));
+        members.sort();
+        members.join(", ")
+    }
+
+    /// The type the checker gives values of this concrete type, for classes
+    /// and shape values.
+    fn object_type(&self, ty: &CType) -> Option<Type> {
+        match ty {
+            CType::Class(instance) => Some(Type::Class(self.class_of(*instance))),
+            CType::Dynamic(id) => Some(Type::Shape(self.dynamics[*id].shape.clone())),
+            _ => None,
+        }
+    }
+
+    /// The common concrete type of two values of different classes (or
+    /// shapes): a shape value. `None` when they are not both objects.
+    pub(super) fn join_objects(&mut self, first: &CType, second: &CType) -> Option<CType> {
+        let first_type = self.object_type(first)?;
+        let second_type = self.object_type(second)?;
+        // A shape value that the other fits keeps its shape.
+        if let CType::Dynamic(_) = first
+            && self.checked.types.fits(&second_type, &first_type)
+        {
+            return Some(first.clone());
+        }
+        if let CType::Dynamic(_) = second
+            && self.checked.types.fits(&first_type, &second_type)
+        {
+            return Some(second.clone());
+        }
+        let Type::Shape(shape) = self.checked.types.common_shape(&first_type, &second_type) else {
+            return None;
+        };
+        self.dynamic_for(&shape).map(CType::Dynamic)
+    }
+
+    /// Converts an owned class value or shape value to a shape value.
+    pub(super) fn make_dynamic(
+        &mut self,
+        value: Value<'ctx>,
+        target: usize,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let ty = CType::Dynamic(target);
+        match value.ty {
+            CType::Class(instance) => {
+                let (object, instance) =
+                    self.canonical(value.value.into_pointer_value(), instance, span)?;
+                let table = self.vtable(instance, target, span)?;
+                self.build_struct(&ty, &[object.into(), table.into()])
+            }
+            CType::Dynamic(source) if source == target => Ok(value.value),
+            CType::Dynamic(source) => {
+                let convert = self.dynamic_conversion(source, target);
+                let object = self.extract(value.value, 0)?;
+                let table = self.extract(value.value, 1)?;
+                let table = self
+                    .builder
+                    .build_call(convert, &[table.into()], "")?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("a table");
+                self.build_struct(&ty, &[object, table])
+            }
+            other => Err(self.unsupported_conversion(&other, &ty, span)),
+        }
+    }
+
+    /// Copies an object into its class's default instance when it is
+    /// another instance of the class.
+    fn canonical(
+        &mut self,
+        object: PointerValue<'ctx>,
+        instance: usize,
+        span: Span,
+    ) -> Result<(PointerValue<'ctx>, usize)> {
+        let class = self.class_of(instance);
+        let Some(default) = self.default_instance(class) else {
+            return Ok((object, instance));
+        };
+        if default == instance {
+            return Ok((object, instance));
+        }
+        let layout = self.instances[instance].llvm;
+        let field_types = self.instances[instance].fields.clone();
+        let mut values = Vec::new();
+        for (index, ty) in field_types.iter().enumerate() {
+            let value = self.load_field(layout, object, index as u32 + 2)?;
+            self.retain(value, ty)?;
+            values.push(Value {
+                value,
+                ty: ty.clone(),
+            });
+        }
+        let copy = self.build_object(default, values, span)?;
+        self.release(object.into(), &CType::Class(instance))?;
+        Ok((copy.value.into_pointer_value(), default))
+    }
+
+    /// The constant table of a class instance seen as a shape.
+    fn vtable(&mut self, instance: usize, shape: usize, span: Span) -> Result<PointerValue<'ctx>> {
+        if let Some(global) = self.vtables.get(&(instance, shape)) {
+            return Ok(global.as_pointer_value());
+        }
+        let table = self.dynamics[shape].table;
+        let name = self.fresh("table");
+        let global = self.module.add_global(table, None, &name);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.vtables.insert((instance, shape), global);
+
+        let mut entries: Vec<BasicValueEnum<'ctx>> = vec![
+            self.context
+                .i64_type()
+                .const_int(instance as u64, false)
+                .into(),
+        ];
+        let fields = self.dynamics[shape].fields.clone();
+        for (field, ty) in &fields {
+            let getter = self.field_getter(instance, field, ty, span)?;
+            entries.push(getter.as_global_value().as_pointer_value().into());
+        }
+        let methods = self.dynamics[shape].methods.clone();
+        for (method, parameters, return_type) in &methods {
+            let thunk = self.method_thunk(instance, method, parameters, return_type, span)?;
+            entries.push(thunk.as_global_value().as_pointer_value().into());
+        }
+        global.set_initializer(&table.const_named_struct(&entries));
+        Ok(global.as_pointer_value())
+    }
+
+    /// `T get(ptr object)`: the field's value, owned, as the shape's type.
+    fn field_getter(
+        &mut self,
+        instance: usize,
+        field: &str,
+        ty: &CType,
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
+        let Some(index) = self.field_index(instance, field) else {
+            return Err(CodegenError::new(
+                format!("internal error: no field `{field}` for a shape value"),
+                span,
+            ));
+        };
+        let function_type = self
+            .llvm_type(ty)
+            .fn_type(&[self.pointer_type().into()], false);
+        let name = self.fresh("get");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let layout = self.instances[instance].llvm;
+        let field_type = self.instances[instance].fields[index].clone();
+        let target = ty.clone();
+        self.with_function(function, Returns::Known(target.clone()), |this| {
+            let object = function
+                .get_nth_param(0)
+                .expect("object")
+                .into_pointer_value();
+            let value = this.load_field(layout, object, index as u32 + 2)?;
+            this.retain(value, &field_type)?;
+            let converted = this.convert(
+                Value {
+                    value,
+                    ty: field_type.clone(),
+                },
+                &target,
+                span,
+            )?;
+            this.builder.build_return(Some(&converted))?;
+            Ok(())
+        })?;
+        Ok(function)
+    }
+
+    /// `R call(ptr object, parameters...)`: calls the class's method. Takes
+    /// the object and the arguments owned, as methods do.
+    fn method_thunk(
+        &mut self,
+        instance: usize,
+        method: &str,
+        parameters: &[CType],
+        return_type: &CType,
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
+        let class = self.class_of(instance);
+        let Some(callable) = self.method(class, method) else {
+            return Err(CodegenError::new(
+                format!(
+                    "code generation does not support the built-in method `{method}` of `{}` through a shape yet",
+                    self.checked.types.classes[class].name
+                ),
+                span,
+            ));
+        };
+        let mut llvm_parameters: Vec<BasicMetadataTypeEnum<'ctx>> =
+            vec![self.pointer_type().into()];
+        llvm_parameters.extend(parameters.iter().map(|ty| {
+            let ty: BasicMetadataTypeEnum<'ctx> = self.llvm_type(ty).into();
+            ty
+        }));
+        let function_type = self.llvm_type(return_type).fn_type(&llvm_parameters, false);
+        let name = self.fresh("call");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let mut key = vec![CType::Class(instance)];
+        key.extend(parameters.iter().cloned());
+        let target = return_type.clone();
+        self.with_function(function, Returns::Known(target.clone()), |this| {
+            let copy = this.function_instance(callable, key, span)?;
+            let arguments: Vec<BasicMetadataValueEnum<'ctx>> = function
+                .get_param_iter()
+                .map(|parameter| parameter.into())
+                .collect();
+            let call = this.builder.build_call(copy.function, &arguments, "")?;
+            call.set_call_convention(FAST_CALL);
+            let result = call.try_as_basic_value().basic().expect("a value");
+            let converted = this.convert(
+                Value {
+                    value: result,
+                    ty: copy.return_type.clone(),
+                },
+                &target,
+                span,
+            )?;
+            this.builder.build_return(Some(&converted))?;
+            Ok(())
+        })?;
+        Ok(function)
+    }
+
+    /// The function in a shape value's table at `entry` (fields first).
+    fn table_entry(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        shape: usize,
+        entry: usize,
+    ) -> Result<PointerValue<'ctx>> {
+        let table_type = self.dynamics[shape].table;
+        let table = self.extract(value, 1)?.into_pointer_value();
+        let slot = self
+            .builder
+            .build_struct_gep(table_type, table, entry as u32 + 1, "")?;
+        Ok(self
+            .builder
+            .build_load(self.pointer_type(), slot, "")?
+            .into_pointer_value())
+    }
+
+    /// `value.field` on a shape value, when the shape has that field.
+    pub(super) fn dynamic_field(
+        &mut self,
+        value: &Value<'ctx>,
+        shape: usize,
+        field: &str,
+    ) -> Result<Option<Value<'ctx>>> {
+        let Some(index) = self.dynamics[shape]
+            .fields
+            .iter()
+            .position(|(name, _)| name == field)
+        else {
+            return Ok(None);
+        };
+        let ty = self.dynamics[shape].fields[index].1.clone();
+        let getter = self.table_entry(value.value, shape, index)?;
+        let function_type = self
+            .llvm_type(&ty)
+            .fn_type(&[self.pointer_type().into()], false);
+        let object = self.extract(value.value, 0)?;
+        let result = self
+            .builder
+            .build_indirect_call(function_type, getter, &[object.into()], "")?
+            .try_as_basic_value()
+            .basic()
+            .expect("a value");
+        Ok(Some(Value { value: result, ty }))
+    }
+
+    /// The parameter types of a method of a shape value.
+    pub(super) fn dynamic_method(&self, shape: usize, method: &str) -> Option<Vec<CType>> {
+        self.dynamics[shape]
+            .methods
+            .iter()
+            .find(|(name, _, _)| name == method)
+            .map(|(_, parameters, _)| parameters.clone())
+    }
+
+    /// Calls a method of a shape value; the receiver and arguments are
+    /// owned and passed on.
+    pub(super) fn call_dynamic_method(
+        &mut self,
+        receiver: Value<'ctx>,
+        shape: usize,
+        method: &str,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let fields = self.dynamics[shape].fields.len();
+        let index = self.dynamics[shape]
+            .methods
+            .iter()
+            .position(|(name, _, _)| name == method)
+            .expect("the method exists");
+        let (_, parameters, return_type) = self.dynamics[shape].methods[index].clone();
+        let thunk = self.table_entry(receiver.value, shape, fields + index)?;
+        let object = self.extract(receiver.value, 0)?;
+        let mut values: Vec<BasicMetadataValueEnum<'ctx>> = vec![object.into()];
+        for (argument, ty) in arguments.into_iter().zip(&parameters) {
+            values.push(self.convert(argument, ty, span)?.into());
+        }
+        let mut llvm_parameters: Vec<BasicMetadataTypeEnum<'ctx>> =
+            vec![self.pointer_type().into()];
+        llvm_parameters.extend(parameters.iter().map(|ty| {
+            let ty: BasicMetadataTypeEnum<'ctx> = self.llvm_type(ty).into();
+            ty
+        }));
+        let function_type = self
+            .llvm_type(&return_type)
+            .fn_type(&llvm_parameters, false);
+        let result = self
+            .builder
+            .build_indirect_call(function_type, thunk, &values, "")?
+            .try_as_basic_value()
+            .basic()
+            .expect("a value");
+        Ok(Value {
+            value: result,
+            ty: return_type,
+        })
+    }
+
+    /// Tests whether a shape value holds an object of this instance; the
+    /// object itself, borrowed, typed by the instance.
+    pub(super) fn dynamic_is_instance(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        shape: usize,
+        instance: usize,
+    ) -> Result<(inkwell::values::IntValue<'ctx>, Value<'ctx>)> {
+        let table_type = self.dynamics[shape].table;
+        let table = self.extract(value, 1)?.into_pointer_value();
+        let slot = self.builder.build_struct_gep(table_type, table, 0, "")?;
+        let held = self
+            .builder
+            .build_load(self.context.i64_type(), slot, "")?
+            .into_int_value();
+        let test = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            held,
+            self.context.i64_type().const_int(instance as u64, false),
+            "",
+        )?;
+        let object = self.extract(value, 0)?;
+        Ok((
+            test,
+            Value {
+                value: object,
+                ty: CType::Class(instance),
+            },
+        ))
+    }
+
+    /// `ptr convert(ptr table)`: the table of the same object for another
+    /// shape. Its body is written by [`Self::finish_dynamic_conversions`].
+    fn dynamic_conversion(&mut self, source: usize, target: usize) -> FunctionValue<'ctx> {
+        if let Some(function) = self.dynamic_conversions.get(&(source, target)) {
+            return *function;
+        }
+        let pointer = self.pointer_type();
+        let function_type = pointer.fn_type(&[pointer.into()], false);
+        let name = self.fresh("convert.shape");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.dynamic_conversions.insert((source, target), function);
+        function
+    }
+
+    /// Compiles every pending function, making the tables conversions
+    /// between shapes need, until nothing new appears; then writes the
+    /// conversion functions.
+    pub(super) fn finish_functions(&mut self) -> Result<()> {
+        loop {
+            while let Some(key) = self.pending.pop() {
+                self.lower_function_body(&key)?;
+            }
+            let mut missing = Vec::new();
+            for (source, target) in self.dynamic_conversions.keys() {
+                for (instance, shape) in self.vtables.keys() {
+                    if shape == source && !self.vtables.contains_key(&(*instance, *target)) {
+                        missing.push((*instance, *target));
+                    }
+                }
+            }
+            if missing.is_empty() && self.pending.is_empty() {
+                break;
+            }
+            for (instance, target) in missing {
+                self.vtable(instance, target, Span::default())?;
+            }
+        }
+        let conversions: Vec<((usize, usize), FunctionValue<'ctx>)> = self
+            .dynamic_conversions
+            .iter()
+            .map(|(key, function)| (*key, *function))
+            .collect();
+        for ((source, target), function) in conversions {
+            let entry = self.context.append_basic_block(function, "entry");
+            let unknown = self.context.append_basic_block(function, "unknown");
+            self.builder.position_at_end(entry);
+            let table = function
+                .get_nth_param(0)
+                .expect("table")
+                .into_pointer_value();
+            let source_table = self.dynamics[source].table;
+            let slot = self.builder.build_struct_gep(source_table, table, 0, "")?;
+            let instance = self
+                .builder
+                .build_load(self.context.i64_type(), slot, "")?
+                .into_int_value();
+            let mut cases = Vec::new();
+            let instances: Vec<usize> = self
+                .vtables
+                .keys()
+                .filter(|(_, shape)| *shape == source)
+                .map(|(instance, _)| *instance)
+                .collect();
+            for held in instances {
+                let block = self.context.append_basic_block(function, "case");
+                self.builder.position_at_end(block);
+                let converted = self.vtables[&(held, target)].as_pointer_value();
+                self.builder.build_return(Some(&converted))?;
+                cases.push((self.context.i64_type().const_int(held as u64, false), block));
+            }
+            self.builder.position_at_end(unknown);
+            self.builder.build_unreachable()?;
+            self.builder.position_at_end(entry);
+            self.builder.build_switch(instance, unknown, &cases)?;
+        }
+        Ok(())
+    }
+}
