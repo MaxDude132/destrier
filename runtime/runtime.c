@@ -1274,6 +1274,75 @@ void maxlang_release_edges(Block *block, int32_t node, const Successor *successo
     }
 }
 
+// Lexically normalizes a path the way the compiler normalizes literal paths
+// (`normalize_path` in graph.rs): drops `.` and empty parts, resolves `..`
+// against the part before it, and makes a relative path absolute against
+// the working directory. Symbolic links are not followed.
+static char *normalized_path(const char *path) {
+    char *joined;
+    if (path[0] == '/') {
+        joined = strdup(path);
+    } else {
+        char *directory = getcwd(NULL, 0);
+        if (directory == NULL) {
+            directory = strdup(".");
+        }
+        size_t length = strlen(directory) + strlen(path) + 2;
+        joined = allocate_bytes(length);
+        snprintf(joined, length, "%s/%s", directory, path);
+        free(directory);
+    }
+    size_t length = strlen(joined);
+    char *result = allocate_bytes(length + 2);
+    size_t used = 0;  // `result` holds "/a/b" without a trailing slash
+    char *part = joined;
+    while (*part != '\0') {
+        while (*part == '/') {
+            part++;
+        }
+        char *end = part;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        size_t size = (size_t)(end - part);
+        if (size == 0 || (size == 1 && part[0] == '.')) {
+            // nothing
+        } else if (size == 2 && part[0] == '.' && part[1] == '.') {
+            while (used > 0 && result[used - 1] != '/') {
+                used--;
+            }
+            if (used > 0) {
+                used--;  // the slash before the removed part
+            }
+        } else {
+            result[used++] = '/';
+            memcpy(result + used, part, size);
+            used += size;
+        }
+        part = end;
+    }
+    if (used == 0) {
+        result[used++] = '/';
+    }
+    result[used] = '\0';
+    free(joined);
+    return result;
+}
+
+// Whether two paths name the same file, for a `maybe` edge between two
+// effects on files whose paths are only known at run time.
+bool maxlang_same_file(const String *first, const String *second) {
+    if (first->length == second->length && memcmp(first->bytes, second->bytes, (size_t)first->length) == 0) {
+        return true;
+    }
+    char *a = normalized_path(first->bytes);
+    char *b = normalized_path(second->bytes);
+    bool same = strcmp(a, b) == 0;
+    free(a);
+    free(b);
+    return same;
+}
+
 // ----- Collections on the pool -----------------------------------------------
 //
 // `map` and `filter` with a function the compiler knows to be pure (given a

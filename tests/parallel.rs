@@ -247,3 +247,12 @@ fn mapping_a_pure_function_computes_items_at_once() {
     });
     assert_eq!(result.stdout, "2056916\n");
 }
+
+#[test]
+fn writes_to_paths_that_differ_at_run_time_overlap() {
+    let result = eventually("paths_at_run_time", 4, |run| {
+        statistic(&run.stderr, "edges dropped early") >= 1
+            && statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "2178309 2178309\n514229\n");
+}

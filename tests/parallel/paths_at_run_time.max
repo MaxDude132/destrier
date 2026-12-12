@@ -1,0 +1,23 @@
+// Two writes whose paths are only known at run time: when the paths turn
+// out to differ, the second write (and the slow work in it) does not wait
+// for the first. When they are the same file, the order is kept.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun file_name(n: Int) -> String {
+    "out{n}.txt"
+}
+
+fun write_twice(first: String, second: String) -> Unit ! FileError {
+    write_file(first, "{fibonacci(30)}")?
+    write_file(second, "{fibonacci(29)}")?
+}
+
+first = file_name(1)
+second = file_name(2)
+write_file(first, "{fibonacci(32)}")?
+write_file(second, "{fibonacci(32)}")?
+print(read_file(first)? + " " + read_file(second)?)
+write_twice("same.txt", "./same.txt")?
+print(read_file("same.txt")?)

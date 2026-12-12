@@ -149,7 +149,7 @@ Build step 5 (the thread pool) needed these.
 
 47. **Not done yet in V1 (gaps, not choices).**
     - Loop iterations: done for pure work (item 48). Bodies whose effects act on different targets in different iterations (one file per item) still run those effects one iteration after the other.
-    - A `maybe` edge for a target known only at run time (a path computed at run time, a function passed as an argument) is kept: the later statement waits even when the two targets turn out to differ. Only edges from branches (item 42) are released early. Comparing paths at run time (item 40) needs the runtime to know each statement's path before it starts.
+    - A `maybe` edge between two file effects is released at run time once both paths are known and differ (item 49). A `maybe` edge for anything else known only at run time (a function passed as an argument, a path computed inside an expression such as `"{dir}/a.txt"`) is kept: the later statement waits even when the two targets turn out to differ.
     - Values are released when their scope ends, not right after their last use, and every count is atomic. The spec's Memory section stages "drop after last use" into V1; it is still to do.
     - `MAXLANG_THREADS` sets the number of threads and `MAXLANG_STATS` prints what ran in parallel. They are for testing and tuning, not part of the language.
 
@@ -160,3 +160,5 @@ Build step 5 (the thread pool) needed these.
     - `fold` stays in order: each step needs the previous total. Folding a mapped list or generator still gets the mapped part in parallel.
 
     In every case the output is exactly that of a one-thread run, panics included; only the speed changes. With an effectful function (`print` inside the mapped function), items are computed one by one, in order, when consumed.
+
+49. **File paths compared at run time (how the compiler reads items 40 and 42).** When a statement waits for an earlier one only because their files may be the same (`write_file(first, a)` then `write_file(second, b)` with paths computed at run time), and every such path is a literal, a parameter or a binding (not an expression), the block gets a small extra task that compares the paths as soon as they are known. If they name different files, the later statement stops waiting. Paths are compared after making them absolute against the working directory and removing `.`, `..` and repeated slashes, without following symbolic links (two paths reaching one file through a link count as different files, as the spec allows in V1). A path built inside the call, such as `write_file("{dir}/a.txt", text)`, is not compared: bind it to a name first.

@@ -34,7 +34,8 @@
 use super::types::CType;
 use super::{Generator, Result, Returns, Value};
 use crate::graph::{
-    BlockGraph, Branching, Edge, ProgramGraph, Reason, Targets, released_by_branch,
+    BlockGraph, Branching, Edge, FilePath, Overlap, ProgramGraph, Reason, Target, Targets,
+    conflict, released_by_branch,
 };
 use crate::source::Span;
 use crate::syntax::*;
@@ -47,6 +48,9 @@ use std::rc::Rc;
 /// The dependency graph of one block, as code generation needs it.
 pub struct BlockPlan {
     pub nodes: Vec<PlanNode>,
+    /// The parameter names of the function the block is in, for file
+    /// targets named by a parameter.
+    pub parameters: Rc<Vec<String>>,
 }
 
 pub struct PlanNode {
@@ -55,6 +59,8 @@ pub struct PlanNode {
     pub may_exit: bool,
     /// The statement acts on no target.
     pub pure: bool,
+    /// Every target the statement may act on.
+    pub effects: Targets,
     pub after: Vec<(usize, Vec<Reason>)>,
     pub branches: Option<Branching>,
 }
@@ -63,12 +69,17 @@ pub struct PlanNode {
 pub fn plans(graph: &ProgramGraph) -> HashMap<Span, Rc<BlockPlan>> {
     let mut plans = HashMap::new();
     for function in &graph.functions {
-        collect(&function.body, &mut plans);
+        let parameters = Rc::new(function.parameters.clone());
+        collect(&function.body, &parameters, &mut plans);
     }
     plans
 }
 
-fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
+fn collect(
+    block: &BlockGraph,
+    parameters: &Rc<Vec<String>>,
+    plans: &mut HashMap<Span, Rc<BlockPlan>>,
+) {
     let nodes = block
         .nodes
         .iter()
@@ -76,6 +87,7 @@ fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
             span: node.span,
             may_exit: node.may_exit,
             pure: node.effects.is_empty(),
+            effects: node.effects.clone(),
             after: node
                 .after
                 .iter()
@@ -84,10 +96,16 @@ fn collect(block: &BlockGraph, plans: &mut HashMap<Span, Rc<BlockPlan>>) {
             branches: node.branches.clone(),
         })
         .collect();
-    plans.insert(block.span, Rc::new(BlockPlan { nodes }));
+    plans.insert(
+        block.span,
+        Rc::new(BlockPlan {
+            nodes,
+            parameters: parameters.clone(),
+        }),
+    );
     for node in &block.nodes {
         for (_, child) in &node.children {
-            collect(child, plans);
+            collect(child, parameters, plans);
         }
     }
 }
@@ -105,6 +123,12 @@ pub(super) struct NodeState<'ctx> {
     /// For each branch of the statement, by the span of its body: the edges
     /// (waiting node, edge index) released as soon as the branch is chosen.
     drops: HashMap<Span, Vec<(u32, u32)>>,
+}
+
+/// Where a check node finds a path.
+enum PathSource {
+    Literal(String),
+    Slot(u32),
 }
 
 /// A name narrowed by a statement that always leaves when the name is absent
@@ -463,6 +487,56 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
 
+        // Nodes that compare file paths known only at run time, and release
+        // the edges between effects on files that turn out to differ.
+        let graph_edges = edges.len();
+        for edge in 0..graph_edges {
+            let (from, to, droppable) = edges[edge];
+            if !droppable {
+                continue;
+            }
+            let Some(pairs) = self.path_pairs(plan, from, &edge_reasons[edge]) else {
+                continue;
+            };
+            let mut resolved = Vec::new();
+            let mut waits = BTreeSet::new();
+            let mut resolve = |path: &FilePath| -> Option<PathSource> {
+                let name = match path {
+                    FilePath::Literal(text) => return Some(PathSource::Literal(text.clone())),
+                    FilePath::Local(name) => name.clone(),
+                    FilePath::Parameter(index) => plan.parameters.get(*index)?.clone(),
+                    FilePath::Computed => return None,
+                };
+                if let Some(&binder) = bound_by.get(&name) {
+                    if binding_types[binder] != Some(CType::String) {
+                        return None;
+                    }
+                    waits.insert(binder);
+                    return Some(PathSource::Slot(binding_slot(binder)));
+                }
+                let position = captures.iter().position(|(other, _, _)| *other == name)?;
+                (captures[position].2 == CType::String).then_some(PathSource::Slot(position as u32))
+            };
+            for (first, second) in &pairs {
+                match (resolve(first), resolve(second)) {
+                    (Some(first), Some(second)) => resolved.push((first, second)),
+                    _ => {
+                        resolved.clear();
+                        break;
+                    }
+                }
+            }
+            if resolved.is_empty() {
+                continue;
+            }
+            let check = functions.len();
+            let function = self.path_check(&block_name, check, &resolved, (to, edge))?;
+            functions.push(function);
+            for binder in waits {
+                edges.push((binder, check, false));
+            }
+        }
+
         // The table the runtime reads.
         let info = self.block_info(&block_name, &functions, &edges)?;
 
@@ -675,6 +749,113 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Called where the body of a branch starts: in the function of a node,
     /// releases the edges that this branch makes unnecessary.
+    /// For an edge whose only reasons are files that may be the same: each
+    /// pair of paths (later statement, earlier statement) to compare. `None`
+    /// when some reason cannot be settled by comparing paths.
+    fn path_pairs(
+        &self,
+        plan: &BlockPlan,
+        earlier: usize,
+        reasons: &[Reason],
+    ) -> Option<Vec<(FilePath, FilePath)>> {
+        if reasons.is_empty() {
+            return None;
+        }
+        let mut pairs = Vec::new();
+        for reason in reasons {
+            let Reason::MaybeTarget(target @ Target::File(path, _)) = reason else {
+                return None;
+            };
+            for other in &plan.nodes[earlier].effects {
+                match (conflict(target, other), other) {
+                    (Overlap::Different, _) => {}
+                    (Overlap::Maybe, Target::File(other_path, _)) => {
+                        pairs.push((path.clone(), other_path.clone()));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        (!pairs.is_empty()).then_some(pairs)
+    }
+
+    /// `i32 check(frame, block, index)`: releases the edge when every pair
+    /// of paths names different files.
+    fn path_check(
+        &mut self,
+        block_name: &str,
+        index: usize,
+        pairs: &[(PathSource, PathSource)],
+        (to, edge): (usize, usize),
+    ) -> Result<inkwell::values::FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let i32_type = self.context.i32_type();
+        let node_type = i32_type.fn_type(&[pointer.into(), pointer.into(), i32_type.into()], false);
+        let function = self.module.add_function(
+            &format!("{block_name}.paths{index}"),
+            node_type,
+            Some(Linkage::Private),
+        );
+        let saved = self.builder.get_insert_block();
+        let entry = self.context.append_basic_block(function, "entry");
+        let release = self.context.append_basic_block(function, "release");
+        let done = self.context.append_basic_block(function, "done");
+        self.builder.position_at_end(entry);
+        let frame = function
+            .get_nth_param(0)
+            .expect("frame")
+            .into_pointer_value();
+        let block = function
+            .get_nth_param(1)
+            .expect("block")
+            .into_pointer_value();
+        let mut same = self.context.bool_type().const_zero();
+        for (first, second) in pairs {
+            let load = |this: &mut Self, source: &PathSource| -> Result<BasicValueEnum<'ctx>> {
+                Ok(match source {
+                    PathSource::Literal(text) => this.string_literal(text).into(),
+                    PathSource::Slot(slot) => this.load_frame_slot(frame, *slot, &CType::String)?,
+                })
+            };
+            let first = load(self, first)?;
+            let second = load(self, second)?;
+            let result = self
+                .call_runtime_value("maxlang_same_file", &[first, second])?
+                .into_int_value();
+            same = self.builder.build_or(same, result, "")?;
+        }
+        self.builder.build_conditional_branch(same, done, release)?;
+        self.builder.position_at_end(release);
+        let pair = self
+            .context
+            .struct_type(&[i32_type.into(), i32_type.into()], false);
+        let array = pair.const_array(&[pair.const_named_struct(&[
+            i32_type.const_int(to as u64, false).into(),
+            i32_type.const_int(edge as u64, false).into(),
+        ])]);
+        let name = self.fresh("released");
+        let global = self.module.add_global(array.get_type(), None, &name);
+        global.set_initializer(&array);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.call_runtime(
+            "maxlang_release_edges",
+            &[
+                block.into(),
+                i32_type.const_int(index as u64, false).into(),
+                global.as_pointer_value().into(),
+                i32_type.const_int(1, false).into(),
+            ],
+        )?;
+        self.builder.build_unconditional_branch(done)?;
+        self.builder.position_at_end(done);
+        self.builder.build_return(Some(&i32_type.const_zero()))?;
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        Ok(function)
+    }
+
     pub(super) fn enter_branch(&mut self, span: Span) -> Result<()> {
         let Some(node) = self.state().node.as_mut() else {
             return Ok(());

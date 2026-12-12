@@ -918,6 +918,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer], false)
             }
             "maxlang_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
+            "maxlang_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "maxlang_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
             "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
             "llvm.sadd.with.overflow.i64"
