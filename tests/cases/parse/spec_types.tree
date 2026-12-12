@@ -3,7 +3,11 @@ Type Printable = { fun to_string(self) -> String }
 Type Pet = (Named & { species: String, fun speak(self) -> String })
 Type Inline = { x: Int, y: Int }
 Type Lookup = (User? ! DatabaseError)
-Type Callback = fun(Int, String) -> Bool
+Type Callback = ((Int, String) -> Bool)
+Type Transform = ((number: Int) -> Int?)
+Type Callable = { fun call(self, number: Int) -> Int }
+Type Optional = ((Int) -> Int)?
+Type Producer = (() -> ())
 Type Nothing = ()
 Function describe(thing: Named) -> String
   Binary +

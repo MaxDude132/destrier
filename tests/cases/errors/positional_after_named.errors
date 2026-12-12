@@ -1,0 +1,9 @@
+error: positional argument after a named argument
+ --> errors/positional_after_named.max:1:20
+  |
+1 | total = add(a = 1, 2)
+  |                    ^ positional argument
+  |             ^ named argument
+  = help: put positional arguments first, or name this one too
+
+1 error found in errors/positional_after_named.max

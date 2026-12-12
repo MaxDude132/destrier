@@ -336,11 +336,20 @@ pub fn type_text(type_expression: &TypeExpression) -> String {
             parameters,
             return_type,
         } => {
-            let parameters: Vec<_> = parameters.iter().map(type_text).collect();
-            let return_type = return_type.as_ref().map_or(String::new(), |return_type| {
-                format!(" -> {}", type_text(return_type))
-            });
-            format!("fun({}){return_type}", parameters.join(", "))
+            let parameters: Vec<_> = parameters
+                .iter()
+                .map(|parameter| match &parameter.name {
+                    Some(name) => {
+                        format!("{}: {}", name.name, type_text(&parameter.type_expression))
+                    }
+                    None => type_text(&parameter.type_expression),
+                })
+                .collect();
+            format!(
+                "(({}) -> {})",
+                parameters.join(", "),
+                type_text(return_type)
+            )
         }
     }
 }

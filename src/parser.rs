@@ -9,15 +9,18 @@
 //! | Level          | Operators                          | Grouping        |
 //! |----------------|------------------------------------|-----------------|
 //! | choose         | `value ? a : b`                    | right           |
-//! | default        | `??`                               | right           |
 //! | or             | `||`                               | left            |
 //! | and            | `&&`                               | left            |
 //! | comparison     | `== != < <= > >=`, `is Pattern`    | not chainable   |
+//! | default        | `??`                               | right           |
 //! | range          | `..`, `..=`                        | not chainable   |
 //! | additive       | `+ -`                              | left            |
 //! | multiplicative | `* / %`                            | left            |
 //! | unary          | `-x`, `!x`                         | prefix          |
 //! | postfix        | calls, `.field`, `[index]`, `x?`   | left            |
+//!
+//! This is the familiar C order, with `??` placed just above the comparisons
+//! (as in Swift and Kotlin) so that `age ?? 0 > 18` means `(age ?? 0) > 18`.
 
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{self, StringPiece, Token, TokenKind};
@@ -485,42 +488,15 @@ impl Parser {
                 }
                 TypeKind::Named { name, arguments }
             }
-            TokenKind::LeftParenthesis => {
-                let open = self.advance().span;
-                if self.eat(&TokenKind::RightParenthesis) {
-                    TypeKind::Unit
-                } else {
-                    let inner = self.type_expression()?;
-                    self.expect_closing(&TokenKind::RightParenthesis, open, "`)`")?;
-                    return Ok(inner);
-                }
-            }
+            TokenKind::LeftParenthesis => return self.parenthesized_type(),
             TokenKind::LeftBrace => TypeKind::Shape(self.shape()?),
             TokenKind::Fun => {
-                self.advance();
-                let open = self
-                    .expect(
-                        &TokenKind::LeftParenthesis,
-                        "`(` after `fun` in a function type",
-                    )?
-                    .span;
-                let mut parameters = Vec::new();
-                while !self.at(&TokenKind::RightParenthesis) {
-                    parameters.push(self.type_expression()?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect_closing(&TokenKind::RightParenthesis, open, "`,` or `)`")?;
-                let return_type = if self.eat(&TokenKind::Arrow) {
-                    Some(Box::new(self.type_expression()?))
-                } else {
-                    None
-                };
-                TypeKind::Function {
-                    parameters,
-                    return_type,
-                }
+                return Err(Diagnostic::error(
+                    "function types are written without `fun`",
+                    self.peek().span,
+                )
+                .with_label("remove `fun`")
+                .with_help("write a function type without `fun`: `(Int) -> Int`"));
             }
             _ => return Err(self.expected("a type")),
         };
@@ -528,6 +504,59 @@ impl Parser {
             kind,
             span: self.span_from(start),
         })
+    }
+
+    /// `()`, `(T)` for grouping, or a function type `(A, name: B) -> R`.
+    fn parenthesized_type(&mut self) -> Result<TypeExpression> {
+        let start = self.peek().span.start;
+        let open = self.expect(&TokenKind::LeftParenthesis, "`(`")?.span;
+        let mut parameters = Vec::new();
+        self.skip_newlines();
+        while !self.at(&TokenKind::RightParenthesis) {
+            let name = match (self.peek_kind(), self.nth_kind(1)) {
+                (TokenKind::Identifier(_), TokenKind::Colon) => {
+                    let name = self.identifier("a parameter name")?;
+                    self.advance(); // `:`
+                    Some(name)
+                }
+                _ => None,
+            };
+            let type_expression = self.type_expression()?;
+            parameters.push(FunctionTypeParameter {
+                name,
+                type_expression,
+            });
+            self.skip_newlines();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect_closing(&TokenKind::RightParenthesis, open, "`,` or `)`")?;
+        if self.eat(&TokenKind::Arrow) {
+            self.skip_newlines();
+            let return_type = self.type_expression()?;
+            return Ok(TypeExpression {
+                kind: TypeKind::Function {
+                    parameters,
+                    return_type: Box::new(return_type),
+                },
+                span: self.span_from(start),
+            });
+        }
+        let span = self.span_from(start);
+        match parameters.len() {
+            0 => Ok(TypeExpression {
+                kind: TypeKind::Unit,
+                span,
+            }),
+            1 if parameters[0].name.is_none() => {
+                Ok(parameters.pop().expect("one parameter").type_expression)
+            }
+            _ => Err(self
+                .expected("`->` and a return type")
+                .with_help("a list of types in parentheses is a function type: `(Int, Int) -> Int`; tuples are not in V1")),
+        }
     }
 
     /// `{ field: Type  fun method(self) -> Type }`, members separated by new lines or commas.
@@ -662,7 +691,7 @@ impl Parser {
     /// `value ? a : b`. The `?` must have a space before it; a `?` touching the
     /// value is the postfix pass-up operator.
     fn choose(&mut self) -> Result<Expression> {
-        let subject = self.default()?;
+        let subject = self.or()?;
         if self.at(&TokenKind::Question) && self.peek().space_before {
             self.advance();
             self.skip_newlines();
@@ -691,7 +720,7 @@ impl Parser {
     }
 
     fn default(&mut self) -> Result<Expression> {
-        let left = self.or()?;
+        let left = self.range()?;
         if self.eat(&TokenKind::QuestionQuestion) {
             self.skip_newlines();
             let right = self.default()?;
@@ -721,7 +750,7 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> Result<Expression> {
-        let left = self.range()?;
+        let left = self.default()?;
         let result = if self.eat(&TokenKind::Is) {
             self.skip_newlines();
             let pattern = self.pattern()?;
@@ -736,7 +765,7 @@ impl Parser {
         } else if let Some(operator) = comparison_operator(self.peek_kind()) {
             self.advance();
             self.skip_newlines();
-            let right = self.range()?;
+            let right = self.default()?;
             binary(operator, left, right)
         } else {
             return Ok(left);
@@ -928,6 +957,19 @@ impl Parser {
                     _ => None,
                 };
                 let value = parser.expression()?;
+                if name.is_none()
+                    && let Some(named) = arguments
+                        .iter()
+                        .find_map(|argument: &Argument| argument.name.as_ref())
+                {
+                    return Err(Diagnostic::error(
+                        "positional argument after a named argument",
+                        value.span,
+                    )
+                    .with_label("positional argument")
+                    .with_related(named.span, "named argument")
+                    .with_help("put positional arguments first, or name this one too"));
+                }
                 arguments.push(Argument { name, value });
                 if !parser.eat(&TokenKind::Comma) {
                     break;

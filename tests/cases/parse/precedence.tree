@@ -1,0 +1,31 @@
+Binding adult
+  Binary >
+    Binary ??
+      Name age
+      Integer 0
+    Integer 18
+Binding total
+  Binary ??
+    Name first
+    Binary +
+      Integer 0
+      Integer 1
+Binding either
+  Binary ||
+    Binary ??
+      Name a
+      Name b
+    Binary &&
+      Name c
+      Name d
+Binding picked
+  Choose
+    Name maybe
+    Present
+      Binary +
+        Integer 1
+        Integer 2
+    Absent
+      Binary ??
+        Name fallback
+        Integer 3

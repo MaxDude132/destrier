@@ -9,13 +9,12 @@ fun parse_age(text: String) -> Int ! String {
     text.to_int() ?? fail "not a number: {text}"
 }
 
-fun main() -> Unit ! String {
-    a = fibonacci(30)          // these two run in parallel
-    b = fibonacci(31)
-    max = User(name = "Max", age = parse_age("30")?)
-    print(max.greeting())
-    print("fibonacci sum: {a + b}")
-}
+// top-level statements are the program: there is no main function
+a = fibonacci(30)          // these two run in parallel
+b = fibonacci(31)
+max = User(name = "Max", age = parse_age("30")?)
+print(max.greeting())
+print("fibonacci sum: {a + b}")
 ```
 
 ## Status
@@ -28,7 +27,7 @@ fun main() -> Unit ! String {
 | 4 | Effect inference and the dependency graph | Not started |
 | 5 | Thread pool runtime running the graph in parallel | Not started |
 
-Today the compiler reads a `.max` file and either prints its syntax tree or reports syntax errors. It does not check types or produce a program yet. Open questions about the spec that came up while writing the parser are listed in [docs/spec-questions.md](docs/spec-questions.md).
+Today the compiler reads a `.max` file and either prints its syntax tree or reports syntax errors. It does not check types or produce a program yet. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Building
 
