@@ -1,0 +1,172 @@
+//! Turns a checked program into a native executable: LLVM IR from
+//! [`codegen`], optimized and compiled to an object file, then linked with
+//! the runtime (`runtime/runtime.c`) by the system C compiler.
+
+use crate::checker::Checked;
+use crate::codegen;
+use crate::diagnostic::Diagnostic;
+use crate::syntax::Program;
+use inkwell::OptimizationLevel;
+use inkwell::context::Context;
+use inkwell::module::Module;
+use inkwell::passes::PassBuilderOptions;
+use inkwell::targets::{
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+
+/// The runtime's source, compiled and linked into every program.
+const RUNTIME: &str = include_str!("../runtime/runtime.c");
+
+/// Why a build failed.
+pub enum BuildError {
+    /// A problem in the program, pointing at its source.
+    Program(Diagnostic),
+    /// A problem with the tools: LLVM, the C compiler, the file system.
+    Tool(String),
+}
+
+fn program_error(error: codegen::CodegenError) -> BuildError {
+    let mut diagnostic =
+        Diagnostic::error(error.message, error.span).with_label("not supported yet");
+    if let Some(help) = error.help {
+        diagnostic = diagnostic.with_help(help);
+    }
+    BuildError::Program(diagnostic)
+}
+
+/// LLVM options that must be set once per process, before any code is
+/// generated. `-tailcallopt` makes every call marked `tail` between
+/// `fastcc` functions a real tail call, which the spec guarantees.
+fn configure_llvm() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let arguments = [c"maxlang".as_ptr(), c"-tailcallopt".as_ptr()];
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(
+                arguments.len() as i32,
+                arguments.as_ptr(),
+                std::ptr::null(),
+            );
+        }
+    });
+}
+
+fn target_machine() -> Result<TargetMachine, BuildError> {
+    Target::initialize_native(&InitializationConfig::default()).map_err(BuildError::Tool)?;
+    let triple = TargetMachine::get_default_triple();
+    let target =
+        Target::from_triple(&triple).map_err(|error| BuildError::Tool(error.to_string()))?;
+    target
+        .create_target_machine(
+            &triple,
+            TargetMachine::get_host_cpu_name()
+                .to_str()
+                .unwrap_or("generic"),
+            TargetMachine::get_host_cpu_features()
+                .to_str()
+                .unwrap_or(""),
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| {
+            BuildError::Tool("LLVM cannot create a target machine for this computer".to_string())
+        })
+}
+
+/// Generates and optimizes the module for a program.
+fn optimized_module<'ctx>(
+    context: &'ctx Context,
+    program: &Program,
+    checked: &Checked,
+    machine: &TargetMachine,
+) -> Result<Module<'ctx>, BuildError> {
+    configure_llvm();
+    let module = codegen::generate(context, program, checked).map_err(program_error)?;
+    module.set_triple(&machine.get_triple());
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    module
+        .run_passes("default<O2>", machine, PassBuilderOptions::create())
+        .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
+    Ok(module)
+}
+
+/// The LLVM IR of a program, before optimization, for `maxlang llvm`.
+pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildError> {
+    configure_llvm();
+    let context = Context::create();
+    let module = codegen::generate(&context, program, checked).map_err(program_error)?;
+    Ok(module.print_to_string().to_string())
+}
+
+/// Compiles a program to a native executable at `output`.
+pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), BuildError> {
+    let machine = target_machine()?;
+    let context = Context::create();
+    let module = optimized_module(&context, program, checked, &machine)?;
+
+    let work = WorkDirectory::new()?;
+    let object = work.path.join("program.o");
+    machine
+        .write_to_file(&module, FileType::Object, &object)
+        .map_err(|error| {
+            BuildError::Tool(format!("LLVM could not write the object file: {error}"))
+        })?;
+    let runtime = work.path.join("runtime.c");
+    std::fs::write(&runtime, RUNTIME)
+        .map_err(|error| BuildError::Tool(format!("cannot write the runtime: {error}")))?;
+
+    // The C compiler compiles the runtime and links everything.
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let result = Command::new(&compiler)
+        .arg("-O2")
+        .arg("-std=c11")
+        .arg("-o")
+        .arg(output)
+        .arg(&object)
+        .arg(&runtime)
+        .arg("-lm")
+        .output()
+        .map_err(|error| {
+            BuildError::Tool(format!(
+                "cannot run the C compiler `{compiler}` to link the program: {error}"
+            ))
+        })?;
+    if !result.status.success() {
+        return Err(BuildError::Tool(format!(
+            "linking with `{compiler}` failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// A temporary directory, removed when dropped.
+pub struct WorkDirectory {
+    pub path: PathBuf,
+}
+
+impl WorkDirectory {
+    pub fn new() -> Result<Self, BuildError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "maxlang-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).map_err(|error| {
+            BuildError::Tool(format!("cannot create a temporary directory: {error}"))
+        })?;
+        Ok(WorkDirectory { path })
+    }
+}
+
+impl Drop for WorkDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}

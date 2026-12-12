@@ -1,0 +1,60 @@
+// Recursion: guaranteed tail calls, recursive classes, and freeing long
+// chains without overflowing the stack.
+class Node {
+    value: Int
+    next: Node?
+}
+
+type Linked = {
+    value: Int
+    next: Node?
+}
+
+fun sum(node: Linked) -> Int {
+    rest = node.next
+    rest ? node.value + sum(rest) : node.value
+}
+
+fun length(node: Node?) -> Int {
+    match node {
+        none => 0
+        present => 1 + length(present.next)
+    }
+}
+
+fun count_down(n: Int, total: Int) -> Int {
+    if n == 0 { total } else { count_down(n - 1, total + n) }
+}
+
+fun is_even(n: Int) -> Bool {
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fun is_odd(n: Int) -> Bool {
+    if n == 0 { false } else { is_even(n - 1) }
+}
+
+fun build(n: Int, list: Node?) -> Node? {
+    if n == 0 { list } else { build(n - 1, Node(value = n, next = list)) }
+}
+
+fun walk(node: Node?, total: Int) -> Int {
+    match node {
+        none => total
+        present => walk(present.next, total + present.value)
+    }
+}
+
+fun repeat(text: String, times: Int, done: String) -> String {
+    if times == 0 { return done }
+    repeat(text, times - 1, done + text)
+}
+
+list = Node(value = 1, next = Node(value = 2, next = none))
+print(sum(list))
+print(length(list))
+print(count_down(10000000, 0))
+print(is_even(1000001))
+long = build(1000000, none)
+print(walk(long, 0))
+print(repeat("ab", 3, ""))

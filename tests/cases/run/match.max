@@ -1,0 +1,69 @@
+// match with literals, ranges, guards, none, Failure and destructuring.
+class User {
+    name: String
+    age: Int
+}
+
+fun find_user(id: Int) -> User? {
+    if id == 1 { User(name = "Max", age = 30) }
+}
+
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun size(n: Int) -> String {
+    match n {
+        0 => "zero"
+        1..=9 => "low"
+        n2 if n2 > 100 => "off the charts"
+        -5..0 => "a bit negative"
+        _ => "high"
+    }
+}
+
+fun describe(user: User) -> String {
+    match user {
+        User { name, age } if age >= 18 => "{name} is an adult"
+        User { name, .. } => "{name} is a minor"
+    }
+}
+
+fun answer(flag: Bool) -> String {
+    match flag {
+        true => "yes"
+        false => "no"
+    }
+}
+
+fun word(text: String) -> Int {
+    match text {
+        "one" => 1
+        "two" => 2
+        _ => 0
+    }
+}
+
+for n in [0, 5, 500, -3, 50] {
+    print(size(n))
+}
+print(describe(User("Max", 30)))
+print(describe(User("Tim", 12)))
+print(answer(true))
+print(answer(false))
+print(word("two") + word("one") + word("ten"))
+print(match find_user(1) {
+    none => "nobody here"
+    user => "hello {user.name}"
+})
+print(match find_user(2) {
+    none => "nobody here"
+    user => "hello {user.name}"
+})
+print(match parse_age("12") {
+    Failure(message) => message
+    age => "age {age}"
+})
+print(if parse_age("x") is Failure(message) { message } else { "fine" })
+print(find_user(1) is none)
+print(parse_age("3") is Failure(_))

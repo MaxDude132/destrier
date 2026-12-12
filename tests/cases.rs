@@ -7,8 +7,11 @@
 //! - `name.errors`: the file must fail, and the errors printed must match.
 //!   Cases under `check/` are run with `maxlang check`, others with
 //!   `maxlang parse`.
-//! - `name.output`: `maxlang run` must print exactly this. Use it for programs
-//!   once code generation exists; until then such cases fail.
+//! - `name.output`: `maxlang run` must print exactly this on standard output.
+//!   Cases under `run/` are programs: they are compiled and run, with
+//!   `MAXLANG_CHECK_LEAKS` set so that a value never freed fails the case.
+//!   A `name.errors` file next to a `run/` case is what the program must print
+//!   on standard error, and the program must then exit with a failure.
 //!
 //! A case needs at least one expectation file. To create or update `.tree`,
 //! `.types` and `.errors` files from the current compiler output, run
@@ -100,6 +103,7 @@ fn maxlang(root: &Path, command: &str, case: &str) -> Outcome {
         .arg(command)
         .arg(case)
         .current_dir(root)
+        .env("MAXLANG_CHECK_LEAKS", "1")
         .output()
         .expect("the maxlang binary runs");
     Outcome {
@@ -111,6 +115,9 @@ fn maxlang(root: &Path, command: &str, case: &str) -> Outcome {
 
 fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     let name = relative(root, case);
+    if name.starts_with("run/") {
+        return run_program(root, case, bless);
+    }
     let (command, success_extension, what) = if name.starts_with("check/") {
         ("check", "types", "type summary")
     } else {
@@ -169,6 +176,44 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
         compare("program output", &expected, &ran.stdout)?;
     }
     Ok(())
+}
+
+/// A `run/` case: the program is compiled and run.
+fn run_program(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
+    let name = relative(root, case);
+    let output_path = case.with_extension("output");
+    let errors_path = case.with_extension("errors");
+    let ran = maxlang(root, "run", &name);
+    if bless {
+        write(&output_path, &ran.stdout);
+        if ran.success {
+            remove(&errors_path);
+        } else {
+            write(&errors_path, &ran.stderr);
+        }
+    }
+    let Some(expected_output) = read(&output_path) else {
+        return Err(format!(
+            "no expectation file: add {name} with a .output file, or run with MAXLANG_BLESS=1 to record the current output"
+        ));
+    };
+    match read(&errors_path) {
+        Some(expected_errors) => {
+            if ran.success {
+                return Err("expected the program to fail, but it succeeded".to_string());
+            }
+            compare("standard error", &expected_errors, &ran.stderr)?;
+        }
+        None => {
+            if !ran.success {
+                return Err(format!(
+                    "expected the program to run, but it failed:\n{}",
+                    ran.stderr
+                ));
+            }
+        }
+    }
+    compare("program output", &expected_output, &ran.stdout)
 }
 
 fn compare(what: &str, expected: &str, actual: &str) -> Result<(), String> {

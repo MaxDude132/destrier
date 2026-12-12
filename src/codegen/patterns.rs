@@ -1,0 +1,318 @@
+//! `match` and patterns.
+
+use super::lower::Branch;
+use super::types::CType;
+use super::{CodegenError, Generator, Result, Value};
+use crate::source::Span;
+use crate::syntax::*;
+use inkwell::basic_block::BasicBlock;
+use inkwell::values::{BasicValueEnum, IntValue};
+use inkwell::{FloatPredicate, IntPredicate};
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// Emits the tests of a pattern against a value. On a mismatch, jumps to
+    /// `fail`; otherwise continues in the current block. `covered` says
+    /// whether earlier arms already handled absence and failure, so that a
+    /// binding gets the narrowed type. Bindings borrow from the value.
+    pub(super) fn test_pattern(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        pattern: &Pattern,
+        covered: (bool, bool),
+        fail: BasicBlock<'ctx>,
+        bindings: &mut Vec<(String, Value<'ctx>)>,
+    ) -> Result<()> {
+        match &pattern.kind {
+            PatternKind::Wildcard => Ok(()),
+            PatternKind::Binding(name) => {
+                let narrowed = self.strip(value, ty, covered.0, covered.1)?;
+                bindings.push((name.clone(), narrowed));
+                Ok(())
+            }
+            PatternKind::None => match ty {
+                CType::Optional(_) => {
+                    let present = self.extract(value, 0)?.into_int_value();
+                    let absent = self.builder.build_not(present, "")?;
+                    self.require(absent, fail)
+                }
+                CType::Fallible(success, _) => {
+                    let failed = self.extract(value, 0)?.into_int_value();
+                    let succeeded = self.builder.build_not(failed, "")?;
+                    self.require(succeeded, fail)?;
+                    let payload = self.extract(value, 1)?;
+                    self.test_pattern(payload, success, pattern, (false, false), fail, bindings)
+                }
+                CType::None => Ok(()),
+                _ => {
+                    // Never absent: the pattern never matches.
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    Ok(())
+                }
+            },
+            PatternKind::Failure(inner) => match ty {
+                CType::Fallible(_, error) => {
+                    let failed = self.extract(value, 0)?.into_int_value();
+                    self.require(failed, fail)?;
+                    let carried = self.extract(value, 2)?;
+                    self.test_pattern(carried, error, inner, (false, false), fail, bindings)
+                }
+                _ => {
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    Ok(())
+                }
+            },
+            _ => {
+                // Literals, ranges and classes look at the present value.
+                let plain = match ty {
+                    CType::Fallible(..) | CType::Optional(_) => {
+                        let present = self.is_present(value, ty)?;
+                        self.require(present, fail)?;
+                        match ty {
+                            CType::Fallible(success, _) => {
+                                let payload = self.extract(value, 1)?;
+                                return self.test_pattern(
+                                    payload,
+                                    success,
+                                    pattern,
+                                    (false, false),
+                                    fail,
+                                    bindings,
+                                );
+                            }
+                            _ => self.strip(value, ty, true, false)?,
+                        }
+                    }
+                    CType::None => {
+                        self.builder.build_unconditional_branch(fail)?;
+                        self.start_dead_block();
+                        return Ok(());
+                    }
+                    _ => Value {
+                        value,
+                        ty: ty.clone(),
+                    },
+                };
+                self.test_plain_pattern(plain, pattern, fail, bindings)
+            }
+        }
+    }
+
+    fn test_plain_pattern(
+        &mut self,
+        value: Value<'ctx>,
+        pattern: &Pattern,
+        fail: BasicBlock<'ctx>,
+        bindings: &mut Vec<(String, Value<'ctx>)>,
+    ) -> Result<()> {
+        let i64_type = self.context.i64_type();
+        match &pattern.kind {
+            PatternKind::Integer(expected) => {
+                let test = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    value.value.into_int_value(),
+                    i64_type.const_int(*expected as u64, true),
+                    "",
+                )?;
+                self.require(test, fail)
+            }
+            PatternKind::Float(expected) => {
+                let test = self.builder.build_float_compare(
+                    FloatPredicate::OEQ,
+                    value.value.into_float_value(),
+                    self.context.f64_type().const_float(*expected),
+                    "",
+                )?;
+                self.require(test, fail)
+            }
+            PatternKind::Bool(expected) => {
+                let test = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    value.value.into_int_value(),
+                    self.context.bool_type().const_int(*expected as u64, false),
+                    "",
+                )?;
+                self.require(test, fail)
+            }
+            PatternKind::String(expected) => {
+                let literal = self.string_literal(expected);
+                let test = self
+                    .call_runtime_value("maxlang_string_equal", &[value.value, literal.into()])?
+                    .into_int_value();
+                self.require(test, fail)
+            }
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let number = value.value.into_int_value();
+                let low = self.builder.build_int_compare(
+                    IntPredicate::SGE,
+                    number,
+                    i64_type.const_int(*start as u64, true),
+                    "",
+                )?;
+                let high = self.builder.build_int_compare(
+                    if *inclusive {
+                        IntPredicate::SLE
+                    } else {
+                        IntPredicate::SLT
+                    },
+                    number,
+                    i64_type.const_int(*end as u64, true),
+                    "",
+                )?;
+                let both = self.builder.build_and(low, high, "")?;
+                self.require(both, fail)
+            }
+            PatternKind::Destructure { class, fields, .. } => {
+                let CType::Class(instance) = &value.ty else {
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    return Ok(());
+                };
+                let instance = *instance;
+                let wanted = self.class_names.get(&class.name).copied();
+                if wanted != Some(self.class_of(instance)) {
+                    // Values here are always of another class.
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    return Ok(());
+                }
+                let layout = self.instances[instance].llvm;
+                for field in fields {
+                    let Some(index) = self.field_index(instance, &field.name.name) else {
+                        return Err(CodegenError::new(
+                            "internal error: unknown field in pattern",
+                            field.name.span,
+                        ));
+                    };
+                    let field_type = self.instances[instance].fields[index].clone();
+                    let field_value = self.load_field(
+                        layout,
+                        value.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?;
+                    match &field.pattern {
+                        None => bindings.push((
+                            field.name.name.clone(),
+                            Value {
+                                value: field_value,
+                                ty: field_type,
+                            },
+                        )),
+                        Some(inner) => self.test_pattern(
+                            field_value,
+                            &field_type,
+                            inner,
+                            (false, false),
+                            fail,
+                            bindings,
+                        )?,
+                    }
+                }
+                Ok(())
+            }
+            PatternKind::Wildcard
+            | PatternKind::Binding(_)
+            | PatternKind::None
+            | PatternKind::Failure(_) => self.test_pattern(
+                value.value,
+                &value.ty,
+                pattern,
+                (false, false),
+                fail,
+                bindings,
+            ),
+        }
+    }
+
+    /// Continues when `test` holds, jumps to `fail` otherwise.
+    fn require(&mut self, test: IntValue<'ctx>, fail: BasicBlock<'ctx>) -> Result<()> {
+        let next = self.append_block("pattern.next");
+        self.builder.build_conditional_branch(test, next, fail)?;
+        self.builder.position_at_end(next);
+        Ok(())
+    }
+
+    pub(super) fn lower_match(
+        &mut self,
+        subject: &Expression,
+        arms: &[MatchArm],
+        span: Span,
+        used: bool,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let (value, _) = self.subject(subject)?;
+        let mut covered = (false, false);
+        let mut branches = Vec::new();
+        for arm in arms {
+            let next = self.append_block("match.next");
+            self.push_scope();
+            let mut bindings = Vec::new();
+            self.test_pattern(
+                value.value,
+                &value.ty,
+                &arm.pattern,
+                covered,
+                next,
+                &mut bindings,
+            )?;
+            for (name, bound) in bindings {
+                self.bind(&name, bound.value, bound.ty, false);
+            }
+            if let Some(guard) = &arm.guard {
+                let test = self.lower(guard)?;
+                match test.ty {
+                    CType::Bool => {
+                        let body = self.append_block("match.body");
+                        self.builder.build_conditional_branch(
+                            test.value.into_int_value(),
+                            body,
+                            next,
+                        )?;
+                        self.builder.position_at_end(body);
+                    }
+                    _ => {
+                        return Err(CodegenError::new(
+                            "code generation only supports `Bool` guards",
+                            guard.span,
+                        ));
+                    }
+                }
+            } else {
+                match &arm.pattern.kind {
+                    PatternKind::None => covered.0 = true,
+                    PatternKind::Failure(inner)
+                        if matches!(
+                            inner.kind,
+                            PatternKind::Wildcard | PatternKind::Binding(_)
+                        ) =>
+                    {
+                        covered.1 = true
+                    }
+                    _ => {}
+                }
+            }
+            self.state().tail = tail;
+            let body = self.lower_expression(&arm.body, used)?;
+            self.state().tail = false;
+            self.pop_scope()?;
+            branches.push(Branch {
+                block: self.current_block(),
+                value: body,
+            });
+            self.builder.position_at_end(next);
+        }
+        // The checker made sure the arms cover every case.
+        self.builder.build_unreachable()?;
+        self.start_dead_block();
+        let result = self.finish_branches(branches, used, span)?;
+        self.pop_scope()?;
+        Ok(result)
+    }
+}

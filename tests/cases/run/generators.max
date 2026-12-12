@@ -1,0 +1,45 @@
+// Ranges and `for` expressions are lazy; `for` statements run at once.
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun is_even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun noisy(number: Int) -> Int {
+    print("computing {number}")
+    number * 10
+}
+
+range = 1..=10
+squares = for n in range { n * n }
+evens = squares.filter(is_even)
+print(evens.to_list().length())
+print(evens.fold(0, add))
+print((0..5).map(square).to_list().fold(0, add))
+print((1..=3).fold(0, add))
+offset = 100
+shifted = for n in 1..4 { n + offset }
+print(shifted.to_list().fold(0, add))
+lazy = for n in [1, 2] { noisy(n) }
+print("nothing computed yet")
+print(lazy.fold(0, add))
+print(lazy.fold(0, add))
+words = for word in ["a", "b", "c"] { "<{word}>" }
+for word in words {
+    print(word)
+}
+for value in squares.map(square) {
+    if value > 1000 {
+        print(value)
+    }
+}
+pairs = for row in 1..=2 { for column in 1..=2 { row * column } }
+for row in pairs {
+    print(row.to_list().fold(0, add))
+}

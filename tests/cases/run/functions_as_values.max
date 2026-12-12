@@ -1,0 +1,74 @@
+// Named functions, static methods, bound methods and objects with `call`.
+type Transform = (Int) -> Int
+
+class Doubler {
+    fun call(self, value: Int) -> Int {
+        value * 2
+    }
+}
+
+class User {
+    name: String
+
+    fun greeting(self) -> String {
+        "Hello, {self.name}"
+    }
+
+    fun greet(self, other: String) -> String {
+        "{self.name} greets {other}"
+    }
+
+    fun guest() -> User {
+        User("Guest")
+    }
+}
+
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun is_even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+fun apply_twice(transform: Transform, value: Int) -> Int {
+    transform(transform(value))
+}
+
+fun describe(transform: (number: Int) -> String, value: Int) -> String {
+    transform(number = value)
+}
+
+fun label(number: Int) -> String {
+    "#{number}"
+}
+
+fun call_twice(action: () -> String) -> String {
+    action() + " / " + action()
+}
+
+fun join(total: String, item: String) -> String {
+    total + item + ";"
+}
+
+numbers = [1, 2, 3, 4]
+print(numbers.map(square).fold(0, add))
+print(numbers.filter(is_even).length())
+print(numbers.fold(0, add))
+print(apply_twice(square, 3))
+print(apply_twice(Doubler(), 3))
+print(describe(label, 7))
+max = User("Max")
+greeting = max.greeting
+print(call_twice(greeting))
+greet = max.greet
+print(greet("Rex"))
+make_guest = User.guest
+print(make_guest().name)
+print(["a", "b"].map(max.greet).fold("", join))
+squaring = square
+print(squaring(9))

@@ -23,21 +23,25 @@ print("fibonacci sum: {a + b}")
 | --- | --- | --- |
 | 1 | Lexer and parser to a syntax tree, with good error messages | Done |
 | 2 | Type checker: shapes, structural checks, narrowing, exhaustive match, unhandled failures | Done |
-| 3 | Sequential code generation to LLVM IR | Not started |
+| 3 | Sequential code generation to LLVM IR | Done |
 | 4 | Effect inference and the dependency graph | Not started |
 | 5 | Thread pool runtime running the graph in parallel | Not started |
 
-Today the compiler reads a `.max` file, parses it and checks its types, then prints what it inferred or reports the errors it found. It does not produce a program yet. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
+Today the compiler reads a `.max` file, checks it, and compiles it through LLVM to a native program that runs on a single thread, in source order. Effects on the same target therefore already happen in source order; running independent work in parallel is steps 4 and 5. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Building
 
-You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)).
+You need:
+
+- Rust 1.88 or newer ([rustup.rs](https://rustup.rs)).
+- LLVM 18 with its development files. The compiler uses [inkwell](https://github.com/TheDan64/inkwell) with the `llvm18-1` feature. On Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev`. On macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`.
+- A C compiler (`cc`, or the one named by `CC`), which compiles the runtime and links programs.
 
 ```sh
 cargo build --release
 ```
 
-The binary is `target/release/maxlang`. LLVM is not needed yet. Code generation (step 3) will add [inkwell](https://github.com/TheDan64/inkwell), which supports LLVM 12 to 23 through one Cargo feature per version (for example `llvm18-1` for LLVM 18.1); at that point you will need a matching LLVM installed.
+The binary is `target/release/maxlang`.
 
 ## Using the compiler
 
@@ -45,8 +49,9 @@ The binary is `target/release/maxlang`. LLVM is not needed yet. Code generation 
 maxlang check program.max    # check types and print the inferred types
 maxlang parse program.max    # print the syntax tree
 maxlang tokens program.max   # print the tokens
-maxlang run program.max      # compile and run (not implemented yet)
-maxlang build program.max    # compile to a native program (not implemented yet)
+maxlang run program.max      # compile and run
+maxlang build program.max    # compile to a native program named `program`
+maxlang llvm program.max     # print the generated LLVM IR
 ```
 
 During development, run it through Cargo:
@@ -92,16 +97,22 @@ This runs the unit tests and the case tests. Each case is a `.max` file under `t
 | `name.tree` | The file parses, and `maxlang parse` prints exactly this tree |
 | `name.types` | The file type checks, and `maxlang check` prints exactly this summary |
 | `name.errors` | The file fails, and these are exactly the errors printed (cases under `tests/cases/check` run `maxlang check`, the others `maxlang parse`) |
-| `name.output` | `maxlang run` prints exactly this (for when code generation exists) |
+| `name.output` | `maxlang run` prints exactly this (cases under `tests/cases/run`) |
+
+Cases under `tests/cases/run` are programs: they are compiled and run with `MAXLANG_CHECK_LEAKS` set, so a value that is never freed fails the case. A `.errors` file next to one is what the program must print on standard error, and it must then exit with a failure.
 
 To add a case, write the `.max` file, then record the compiler's current output and review it:
 
 ```sh
-MAXLANG_BLESS=1 cargo test --test cases   # writes .tree, .types or .errors files
+MAXLANG_BLESS=1 cargo test --test cases   # writes .tree, .types, .errors or .output files
 git diff tests/cases                       # check they are right
 ```
 
 To run only some cases, pass a filter: `cargo test --test cases -- match`.
+
+## How programs run
+
+Each function is compiled once per combination of concrete classes passed to it, so a parameter typed by a shape costs nothing at run time. Optional values and failures are small structs (`{ present, value }` and `{ failed, value, error }`), never heap allocations. Strings, lists, generators, objects and function values live on the heap with an atomic reference count, as in V1 of the spec's Memory section; releasing is iterative, so freeing a list of a million nodes cannot overflow the stack. Values are released when the scope that holds them ends, not yet right after their last use. Functions use LLVM's `fastcc` with `-tailcallopt`, so tail calls never grow the stack, including between different functions.
 
 ## Layout
 
@@ -113,6 +124,9 @@ To run only some cases, pass a filter: `cargo test --test cases -- match`.
 | `src/checker.rs` | The type checker: declarations, structural checks, narrowing, `match` coverage, unhandled failures |
 | `src/types.rs` | Types as the checker sees them, and the structural "fits" relation |
 | `src/tree.rs` | Prints a syntax tree as indented text |
+| `src/codegen/` | Code generation to LLVM IR: concrete types and copies per class (`types.rs`, `mod.rs`), statements and expressions (`lower.rs`), calls (`calls.rs`), `match` (`patterns.rs`) |
+| `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
+| `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files |
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup |
 | `src/main.rs` | The `maxlang` command line tool |

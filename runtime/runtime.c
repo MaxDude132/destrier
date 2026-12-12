@@ -1,0 +1,752 @@
+// The MaxLang runtime, linked into every compiled program.
+//
+// Generated code and this file share the memory layouts described below; the
+// code generator (src/codegen) mirrors them, so a change here needs the same
+// change there.
+//
+// Memory: every heap value starts with an `Object` header holding its
+// reference count and a `drop` function that releases what it points to.
+// Counts are atomic (V1 of the spec's Memory section). A negative count marks
+// a value that is never freed, such as a string literal. Releasing is
+// iterative, so freeing a long chain of values cannot overflow the stack.
+//
+// Ownership convention: generated functions take their arguments owned and
+// return owned values. The functions in this file borrow their arguments
+// (they retain what they keep) and return owned values.
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ----- Objects and reference counting --------------------------------------
+
+typedef struct Object {
+    _Atomic int64_t count;
+    void (*drop)(struct Object *object);
+} Object;
+
+static void out_of_memory(void) {
+    fflush(stdout);
+    fputs("panic: out of memory\n", stderr);
+    exit(101);
+}
+
+static void *allocate_bytes(size_t size) {
+    void *memory = malloc(size);
+    if (memory == NULL) {
+        out_of_memory();
+    }
+    return memory;
+}
+
+// Objects allocated and not yet freed, checked at the end of the program
+// when the environment variable MAXLANG_CHECK_LEAKS is set.
+static _Atomic int64_t live_objects;
+
+void *maxlang_allocate(int64_t size, void (*drop)(Object *)) {
+    Object *object = allocate_bytes((size_t)size);
+    atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed);
+    atomic_init(&object->count, 1);
+    object->drop = drop;
+    return object;
+}
+
+void maxlang_retain(void *value) {
+    Object *object = value;
+    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+        return;
+    }
+    atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
+}
+
+// Objects whose count reached zero, waiting for their drop to run. Dropping
+// one releases its children, which land here instead of recursing.
+static _Thread_local Object **pending;
+static _Thread_local size_t pending_count;
+static _Thread_local size_t pending_capacity;
+static _Thread_local bool draining;
+
+void maxlang_release(void *value) {
+    Object *object = value;
+    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
+    if (pending_count == pending_capacity) {
+        pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
+        pending = realloc(pending, pending_capacity * sizeof(Object *));
+        if (pending == NULL) {
+            out_of_memory();
+        }
+    }
+    pending[pending_count++] = object;
+    if (draining) {
+        return;
+    }
+    draining = true;
+    while (pending_count > 0) {
+        Object *next = pending[--pending_count];
+        if (next->drop != NULL) {
+            next->drop(next);
+        }
+        free(next);
+        atomic_fetch_sub_explicit(&live_objects, 1, memory_order_relaxed);
+    }
+    draining = false;
+}
+
+// Called when the script reaches its end. Returns the exit code.
+int32_t maxlang_finish(void) {
+    fflush(stdout);
+    int64_t live = atomic_load(&live_objects);
+    if (getenv("MAXLANG_CHECK_LEAKS") != NULL && live != 0) {
+        fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
+        return 3;
+    }
+    return 0;
+}
+
+// ----- Panics and script failure -------------------------------------------
+
+typedef struct String {
+    Object header;
+    int64_t length;
+    char bytes[];  // UTF-8, followed by a NUL that is not part of the text
+} String;
+
+_Noreturn void maxlang_panic_text(const char *message) {
+    fflush(stdout);
+    fprintf(stderr, "panic: %s\n", message);
+    exit(101);
+}
+
+_Noreturn void maxlang_panic(String *message) {
+    maxlang_panic_text(message->bytes);
+}
+
+_Noreturn void maxlang_index_out_of_bounds(int64_t index, int64_t length) {
+    char message[128];
+    snprintf(message, sizeof message, "index %" PRId64 " is out of bounds for a list of length %" PRId64,
+             index, length);
+    maxlang_panic_text(message);
+}
+
+// A failure passed up at the top level of the script: print it and stop.
+_Noreturn void maxlang_script_failed(String *message) {
+    fflush(stdout);
+    fprintf(stderr, "error: %s\n", message->bytes);
+    exit(1);
+}
+
+// ----- Strings ---------------------------------------------------------------
+
+String *maxlang_string_new(const char *bytes, int64_t length) {
+    String *string = maxlang_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    string->length = length;
+    memcpy(string->bytes, bytes, (size_t)length);
+    string->bytes[length] = '\0';
+    return string;
+}
+
+static String *string_from_c(const char *text) {
+    return maxlang_string_new(text, (int64_t)strlen(text));
+}
+
+String *maxlang_string_concat(String *left, String *right) {
+    int64_t length = left->length + right->length;
+    String *string = maxlang_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    string->length = length;
+    memcpy(string->bytes, left->bytes, (size_t)left->length);
+    memcpy(string->bytes + left->length, right->bytes, (size_t)right->length);
+    string->bytes[length] = '\0';
+    return string;
+}
+
+bool maxlang_string_equal(String *left, String *right) {
+    return left->length == right->length &&
+           memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
+}
+
+// Byte order, which for UTF-8 is the order of code points.
+int64_t maxlang_string_compare(String *left, String *right) {
+    int64_t shorter = left->length < right->length ? left->length : right->length;
+    int result = memcmp(left->bytes, right->bytes, (size_t)shorter);
+    if (result != 0) {
+        return result < 0 ? -1 : 1;
+    }
+    return left->length < right->length ? -1 : (left->length > right->length ? 1 : 0);
+}
+
+// The number of characters (Unicode code points), not bytes.
+int64_t maxlang_string_length(String *string) {
+    int64_t count = 0;
+    for (int64_t index = 0; index < string->length; index++) {
+        if (((unsigned char)string->bytes[index] & 0xC0) != 0x80) {
+            count++;
+        }
+    }
+    return count;
+}
+
+String *maxlang_int_to_string(int64_t value) {
+    char text[32];
+    snprintf(text, sizeof text, "%" PRId64, value);
+    return string_from_c(text);
+}
+
+// The shortest text that reads back as the same number, always with a
+// decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
+String *maxlang_float_to_string(double value) {
+    char text[64];
+    for (int precision = 1; precision <= 17; precision++) {
+        snprintf(text, sizeof text, "%.*g", precision, value);
+        if (strtod(text, NULL) == value) {
+            break;
+        }
+    }
+    if (strpbrk(text, ".enai") == NULL) {
+        strcat(text, ".0");
+    }
+    return string_from_c(text);
+}
+
+String *maxlang_bool_to_string(int64_t value) {
+    return string_from_c(value ? "true" : "false");
+}
+
+// Whole text only: an optional sign then digits, no spaces. False when the
+// text is not a number or does not fit in an Int.
+bool maxlang_string_to_int(String *string, int64_t *out) {
+    const char *text = string->bytes;
+    int64_t length = string->length;
+    int64_t index = 0;
+    bool negative = false;
+    if (index < length && (text[index] == '-' || text[index] == '+')) {
+        negative = text[index] == '-';
+        index++;
+    }
+    if (index == length) {
+        return false;
+    }
+    uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    uint64_t value = 0;
+    for (; index < length; index++) {
+        char digit = text[index];
+        if (digit < '0' || digit > '9') {
+            return false;
+        }
+        uint64_t next = value * 10 + (uint64_t)(digit - '0');
+        if (value > (limit - (uint64_t)(digit - '0')) / 10 || next > limit) {
+            return false;
+        }
+        value = next;
+    }
+    *out = negative ? (int64_t)(0 - value) : (int64_t)value;
+    return true;
+}
+
+bool maxlang_string_to_float(String *string, double *out) {
+    const char *text = string->bytes;
+    if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
+        return false;
+    }
+    if ((int64_t)strlen(text) != string->length) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (end != text + string->length || errno == ERANGE) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+// ----- Console and files -----------------------------------------------------
+
+void maxlang_print(String *string) {
+    fwrite(string->bytes, 1, (size_t)string->length, stdout);
+    fputc('\n', stdout);
+}
+
+// A line without its line break, or NULL at the end of input.
+String *maxlang_read_line(void) {
+    fflush(stdout);
+    size_t capacity = 128;
+    size_t length = 0;
+    char *buffer = allocate_bytes(capacity);
+    int character;
+    bool any = false;
+    while ((character = fgetc(stdin)) != EOF) {
+        any = true;
+        if (character == '\n') {
+            break;
+        }
+        if (length + 1 >= capacity) {
+            capacity *= 2;
+            buffer = realloc(buffer, capacity);
+            if (buffer == NULL) {
+                out_of_memory();
+            }
+        }
+        buffer[length++] = (char)character;
+    }
+    if (!any) {
+        free(buffer);
+        return NULL;
+    }
+    if (length > 0 && buffer[length - 1] == '\r') {
+        length--;
+    }
+    String *line = maxlang_string_new(buffer, (int64_t)length);
+    free(buffer);
+    return line;
+}
+
+// The file's contents, or NULL with `*error` set to a message.
+String *maxlang_read_file(String *path, String **error) {
+    FILE *file = fopen(path->bytes, "rb");
+    if (file == NULL) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    size_t capacity = 4096;
+    size_t length = 0;
+    char *buffer = allocate_bytes(capacity);
+    size_t read;
+    while ((read = fread(buffer + length, 1, capacity - length, file)) > 0) {
+        length += read;
+        if (length == capacity) {
+            capacity *= 2;
+            buffer = realloc(buffer, capacity);
+            if (buffer == NULL) {
+                out_of_memory();
+            }
+        }
+    }
+    bool failed = ferror(file) != 0;
+    int saved = errno;
+    fclose(file);
+    if (failed) {
+        free(buffer);
+        *error = string_from_c(strerror(saved));
+        return NULL;
+    }
+    String *contents = maxlang_string_new(buffer, (int64_t)length);
+    free(buffer);
+    return contents;
+}
+
+// NULL on success, or an error message.
+String *maxlang_write_file(String *path, String *contents) {
+    FILE *file = fopen(path->bytes, "wb");
+    if (file == NULL) {
+        return string_from_c(strerror(errno));
+    }
+    size_t written = fwrite(contents->bytes, 1, (size_t)contents->length, file);
+    int saved = errno;
+    if (fclose(file) != 0 || written != (size_t)contents->length) {
+        return string_from_c(strerror(saved != 0 ? saved : errno));
+    }
+    return NULL;
+}
+
+// ----- Values of any type ----------------------------------------------------
+
+// How to copy and release one value of a type, generated by the compiler for
+// each type that is stored in a list or passed through a generator. `retain`
+// and `release` take a pointer to the value.
+typedef struct TypeInfo {
+    int64_t size;
+    void (*retain)(void *value);
+    void (*release)(void *value);
+} TypeInfo;
+
+// A function value: generated code calls `code` directly. The runtime calls
+// it through an adapter generated per signature, which moves the arguments
+// out of the given slots and stores the result.
+typedef struct Closure {
+    Object header;
+    void *code;
+} Closure;
+
+typedef void (*Adapter1)(Closure *function, void *argument, void *result);
+typedef void (*Adapter2)(Closure *function, void *first, void *second, void *result);
+
+// ----- Lists -----------------------------------------------------------------
+
+typedef struct List {
+    Object header;
+    int64_t length;
+    const TypeInfo *element;
+    char data[];
+} List;
+
+static void list_drop(Object *object) {
+    List *list = (List *)object;
+    if (list->element->release == NULL) {
+        return;
+    }
+    for (int64_t index = 0; index < list->length; index++) {
+        list->element->release(list->data + index * list->element->size);
+    }
+}
+
+// A list with room for `length` elements, which the caller fills.
+List *maxlang_list_new(const TypeInfo *element, int64_t length) {
+    List *list = maxlang_allocate((int64_t)sizeof(List) + length * element->size, list_drop);
+    list->length = length;
+    list->element = element;
+    return list;
+}
+
+List *maxlang_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result) {
+    List *mapped = maxlang_list_new(result, list->length);
+    // Only count elements that exist, in case the function panics midway.
+    mapped->length = 0;
+    int64_t size = list->element->size;
+    for (int64_t index = 0; index < list->length; index++) {
+        char argument[size];
+        memcpy(argument, list->data + index * size, (size_t)size);
+        if (list->element->retain != NULL) {
+            list->element->retain(argument);
+        }
+        adapter(function, argument, mapped->data + index * result->size);
+        mapped->length = index + 1;
+    }
+    return mapped;
+}
+
+List *maxlang_list_filter(List *list, Closure *function, Adapter1 adapter) {
+    const TypeInfo *element = list->element;
+    List *kept = maxlang_list_new(element, list->length);
+    kept->length = 0;
+    int64_t size = element->size;
+    for (int64_t index = 0; index < list->length; index++) {
+        char *slot = list->data + index * size;
+        char argument[size];
+        memcpy(argument, slot, (size_t)size);
+        if (element->retain != NULL) {
+            element->retain(argument);
+        }
+        bool keep = false;
+        adapter(function, argument, &keep);
+        if (keep) {
+            memcpy(kept->data + kept->length * size, slot, (size_t)size);
+            if (element->retain != NULL) {
+                element->retain(slot);
+            }
+            kept->length++;
+        }
+    }
+    return kept;
+}
+
+// `total` holds the owned starting value and receives the owned result.
+void maxlang_list_fold(List *list, void *total, Closure *function, Adapter2 adapter,
+                       const TypeInfo *total_type) {
+    int64_t size = list->element->size;
+    for (int64_t index = 0; index < list->length; index++) {
+        char item[size];
+        memcpy(item, list->data + index * size, (size_t)size);
+        if (list->element->retain != NULL) {
+            list->element->retain(item);
+        }
+        char next[total_type->size];
+        adapter(function, total, item, next);
+        memcpy(total, next, (size_t)total_type->size);
+    }
+}
+
+// ----- Generators ------------------------------------------------------------
+//
+// A generator describes a lazy sequence and can be consumed any number of
+// times. Consuming it starts an iterator, which holds the position.
+
+typedef struct Iterator {
+    Object header;
+    // Stores the next value (owned) in `out` and returns true, or returns
+    // false at the end.
+    bool (*next)(struct Iterator *iterator, void *out);
+} Iterator;
+
+typedef struct Generator {
+    Object header;
+    Iterator *(*start)(struct Generator *generator);
+    const TypeInfo *element;
+} Generator;
+
+Iterator *maxlang_generator_start(Generator *generator) {
+    return generator->start(generator);
+}
+
+bool maxlang_iterator_next(Iterator *iterator, void *out) {
+    return iterator->next(iterator, out);
+}
+
+// Ranges: start..end, or start..=end when inclusive.
+
+typedef struct Range {
+    Generator generator;
+    int64_t start;
+    int64_t end;
+    bool inclusive;
+} Range;
+
+typedef struct RangeIterator {
+    Iterator iterator;
+    int64_t current;
+    int64_t end;
+    bool inclusive;
+    bool done;
+} RangeIterator;
+
+static bool range_next(Iterator *iterator, void *out) {
+    RangeIterator *range = (RangeIterator *)iterator;
+    if (range->done) {
+        return false;
+    }
+    if (range->inclusive ? range->current > range->end : range->current >= range->end) {
+        range->done = true;
+        return false;
+    }
+    *(int64_t *)out = range->current;
+    if (range->current == INT64_MAX) {
+        range->done = true;
+    } else {
+        range->current++;
+    }
+    return true;
+}
+
+static Iterator *range_start(Generator *generator) {
+    Range *range = (Range *)generator;
+    RangeIterator *iterator = maxlang_allocate(sizeof(RangeIterator), NULL);
+    iterator->iterator.next = range_next;
+    iterator->current = range->start;
+    iterator->end = range->end;
+    iterator->inclusive = range->inclusive;
+    iterator->done = false;
+    return &iterator->iterator;
+}
+
+static const TypeInfo int_type = {sizeof(int64_t), NULL, NULL};
+
+Generator *maxlang_range(int64_t start, int64_t end, int64_t inclusive) {
+    Range *range = maxlang_allocate(sizeof(Range), NULL);
+    range->generator.start = range_start;
+    range->generator.element = &int_type;
+    range->start = start;
+    range->end = end;
+    range->inclusive = inclusive != 0;
+    return &range->generator;
+}
+
+// A list read as a generator, for `for` expressions over lists.
+
+typedef struct ListGenerator {
+    Generator generator;
+    List *list;
+} ListGenerator;
+
+typedef struct ListIterator {
+    Iterator iterator;
+    List *list;
+    int64_t index;
+} ListIterator;
+
+static void list_generator_drop(Object *object) {
+    maxlang_release(((ListGenerator *)object)->list);
+}
+
+static void list_iterator_drop(Object *object) {
+    maxlang_release(((ListIterator *)object)->list);
+}
+
+static bool list_next(Iterator *iterator, void *out) {
+    ListIterator *items = (ListIterator *)iterator;
+    if (items->index >= items->list->length) {
+        return false;
+    }
+    const TypeInfo *element = items->list->element;
+    char *slot = items->list->data + items->index * element->size;
+    memcpy(out, slot, (size_t)element->size);
+    if (element->retain != NULL) {
+        element->retain(out);
+    }
+    items->index++;
+    return true;
+}
+
+static Iterator *list_start(Generator *generator) {
+    ListGenerator *source = (ListGenerator *)generator;
+    ListIterator *iterator = maxlang_allocate(sizeof(ListIterator), list_iterator_drop);
+    iterator->iterator.next = list_next;
+    maxlang_retain(source->list);
+    iterator->list = source->list;
+    iterator->index = 0;
+    return &iterator->iterator;
+}
+
+Generator *maxlang_list_generator(List *list) {
+    ListGenerator *generator = maxlang_allocate(sizeof(ListGenerator), list_generator_drop);
+    generator->generator.start = list_start;
+    generator->generator.element = list->element;
+    maxlang_retain(list);
+    generator->list = list;
+    return &generator->generator;
+}
+
+// `map` and `filter` on a generator, and `for` expressions, which map their
+// body over the source.
+
+typedef struct Mapped {
+    Generator generator;
+    Generator *source;
+    Closure *function;
+    void *adapter;
+} Mapped;
+
+typedef struct MappedIterator {
+    Iterator iterator;
+    Iterator *source;
+    const TypeInfo *source_element;
+    Closure *function;
+    void *adapter;
+} MappedIterator;
+
+static void mapped_drop(Object *object) {
+    Mapped *mapped = (Mapped *)object;
+    maxlang_release(mapped->source);
+    maxlang_release(mapped->function);
+}
+
+static void mapped_iterator_drop(Object *object) {
+    MappedIterator *mapped = (MappedIterator *)object;
+    maxlang_release(mapped->source);
+    maxlang_release(mapped->function);
+}
+
+static bool map_next(Iterator *iterator, void *out) {
+    MappedIterator *mapped = (MappedIterator *)iterator;
+    char item[mapped->source_element->size];
+    if (!mapped->source->next(mapped->source, item)) {
+        return false;
+    }
+    ((Adapter1)mapped->adapter)(mapped->function, item, out);
+    return true;
+}
+
+static bool filter_next(Iterator *iterator, void *out) {
+    MappedIterator *mapped = (MappedIterator *)iterator;
+    const TypeInfo *element = mapped->source_element;
+    for (;;) {
+        char item[element->size];
+        if (!mapped->source->next(mapped->source, item)) {
+            return false;
+        }
+        char argument[element->size];
+        memcpy(argument, item, (size_t)element->size);
+        if (element->retain != NULL) {
+            element->retain(argument);
+        }
+        bool keep = false;
+        ((Adapter1)mapped->adapter)(mapped->function, argument, &keep);
+        if (keep) {
+            memcpy(out, item, (size_t)element->size);
+            return true;
+        }
+        if (element->release != NULL) {
+            element->release(item);
+        }
+    }
+}
+
+static Iterator *mapped_start_with(Generator *generator, bool (*next)(Iterator *, void *)) {
+    Mapped *mapped = (Mapped *)generator;
+    MappedIterator *iterator = maxlang_allocate(sizeof(MappedIterator), mapped_iterator_drop);
+    iterator->iterator.next = next;
+    iterator->source = mapped->source->start(mapped->source);
+    iterator->source_element = mapped->source->element;
+    maxlang_retain(mapped->function);
+    iterator->function = mapped->function;
+    iterator->adapter = mapped->adapter;
+    return &iterator->iterator;
+}
+
+static Iterator *map_start(Generator *generator) {
+    return mapped_start_with(generator, map_next);
+}
+
+static Iterator *filter_start(Generator *generator) {
+    return mapped_start_with(generator, filter_next);
+}
+
+static Generator *mapped_new(Generator *source, Closure *function, void *adapter,
+                             const TypeInfo *element, Iterator *(*start)(Generator *)) {
+    Mapped *mapped = maxlang_allocate(sizeof(Mapped), mapped_drop);
+    mapped->generator.start = start;
+    mapped->generator.element = element;
+    maxlang_retain(source);
+    mapped->source = source;
+    maxlang_retain(function);
+    mapped->function = function;
+    mapped->adapter = adapter;
+    return &mapped->generator;
+}
+
+Generator *maxlang_generator_map(Generator *source, Closure *function, Adapter1 adapter,
+                                 const TypeInfo *result) {
+    return mapped_new(source, function, (void *)adapter, result, map_start);
+}
+
+Generator *maxlang_generator_filter(Generator *source, Closure *function, Adapter1 adapter) {
+    return mapped_new(source, function, (void *)adapter, source->element, filter_start);
+}
+
+List *maxlang_generator_to_list(Generator *generator) {
+    const TypeInfo *element = generator->element;
+    int64_t capacity = 8;
+    List *list = maxlang_list_new(element, capacity);
+    list->length = 0;
+    Iterator *iterator = generator->start(generator);
+    for (;;) {
+        if (list->length == capacity) {
+            capacity *= 2;
+            List *grown = realloc(list, sizeof(List) + (size_t)(capacity * element->size));
+            if (grown == NULL) {
+                out_of_memory();
+            }
+            list = grown;
+        }
+        if (!iterator->next(iterator, list->data + list->length * element->size)) {
+            break;
+        }
+        list->length++;
+    }
+    maxlang_release(iterator);
+    return list;
+}
+
+void maxlang_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
+                            const TypeInfo *total_type) {
+    Iterator *iterator = generator->start(generator);
+    for (;;) {
+        char item[generator->element->size];
+        if (!iterator->next(iterator, item)) {
+            break;
+        }
+        char next[total_type->size];
+        adapter(function, total, item, next);
+        memcpy(total, next, (size_t)total_type->size);
+    }
+    maxlang_release(iterator);
+}

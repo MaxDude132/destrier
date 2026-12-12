@@ -28,6 +28,14 @@ use std::rc::Rc;
 /// the inferred type of every binding, printed by `maxlang check`.
 pub struct Checked {
     pub summary: String,
+    /// The class table: program classes in declaration order, then the
+    /// built-in `FileError`.
+    pub types: Types,
+    /// Signatures of the top-level functions, in declaration order.
+    pub functions: Vec<Rc<Signature>>,
+    /// The resolved type of every binding annotation (`name: Type = value`),
+    /// keyed by the annotation's span.
+    pub annotations: HashMap<Span, Type>,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -39,7 +47,13 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.span.start);
     let summary = checker.summary(program);
-    (Checked { summary }, checker.diagnostics)
+    let checked = Checked {
+        summary,
+        types: std::mem::take(&mut checker.types),
+        functions: std::mem::take(&mut checker.functions),
+        annotations: std::mem::take(&mut checker.annotations),
+    };
+    (checked, checker.diagnostics)
 }
 
 /// Binding names and their inferred types, in order.
@@ -195,6 +209,7 @@ struct Checker {
     /// Set by an `if` or presence block whose absent or failing branch always
     /// exits: after that statement, the name keeps its narrowed type.
     exit_narrowing: Option<(Span, String, Type)>,
+    annotations: HashMap<Span, Type>,
 }
 
 impl Checker {
@@ -1077,6 +1092,7 @@ impl Checker {
                 let ty = match type_expression {
                     Some(annotation) => {
                         let annotated = self.resolve_type(annotation, &[]);
+                        self.annotations.insert(annotation.span, annotated.clone());
                         if !self.types.fits(&value_type, &annotated) {
                             self.mismatch(
                                 &value_type,
