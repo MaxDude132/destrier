@@ -280,6 +280,21 @@ pub enum ExpressionKind {
     Fail(Box<Expression>),
 }
 
+impl Expression {
+    /// Whether this is an integer literal other than zero (`2`, `-3`): a
+    /// division by it can never fail.
+    pub fn is_nonzero_integer_literal(&self) -> bool {
+        match &self.kind {
+            ExpressionKind::Integer(value) => *value != 0,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Negate,
+                operand,
+            } => operand.is_nonzero_integer_literal(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StringPart {
     Text(String),

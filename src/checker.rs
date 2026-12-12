@@ -29,7 +29,7 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError` and `IndexError`.
+    /// built-in `FileError`, `IndexError` and `DivisionByZero`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -85,7 +85,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
-const BUILT_IN_TYPES: [&str; 9] = [
+const BUILT_IN_TYPES: [&str; 10] = [
     "Int",
     "Float",
     "Bool",
@@ -95,6 +95,7 @@ const BUILT_IN_TYPES: [&str; 9] = [
     "Generator",
     "FileError",
     "IndexError",
+    "DivisionByZero",
 ];
 
 struct Local {
@@ -438,6 +439,27 @@ impl Checker {
             "IndexError".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
+        self.types.classes.push(ClassInfo {
+            name: "DivisionByZero".to_string(),
+            fields: vec![("dividend".to_string(), Type::Int)],
+            methods: vec![Signature {
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "DivisionByZero".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+    }
+
+    fn division_by_zero(&self) -> Type {
+        match self.declarations.get("DivisionByZero") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        }
     }
 
     fn index_error(&self) -> Type {
@@ -2471,6 +2493,17 @@ impl Checker {
                 if same
                     && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
                 {
+                    // Dividing an `Int` gives a failure when the divisor is
+                    // zero, unless it is a literal other than zero.
+                    if left_type == Type::Int
+                        && matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder)
+                        && !right.is_nonzero_integer_literal()
+                    {
+                        return Type::Fallible(
+                            Box::new(Type::Int),
+                            Box::new(self.division_by_zero()),
+                        );
+                    }
                     return left_type;
                 }
                 let mut diagnostic = Diagnostic::error(

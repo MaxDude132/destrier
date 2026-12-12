@@ -4,5 +4,5 @@ atomic {
     write_file("/tmp/murmur-atomic-panic.txt", "x")?
     print("held")
     items = [1]
-    print(10 / (items.length() - 1))
+    panic("stopped inside the block")
 }

@@ -2,4 +2,5 @@
 numbers = [1, 2, 3]
 print(numbers.get(5) ?? 0)
 print(numbers[1]?)
-print(10 / (numbers[0]? - 1))
+print(10 / (numbers[0]? - 1) ?? 0)
+panic("numbers ran out")

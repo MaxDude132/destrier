@@ -1,0 +1,18 @@
+// Dividing an `Int` gives the result or a `DivisionByZero` failure, unless
+// the divisor is a literal other than zero.
+fun average(total: Int, count: Int) -> Int ! DivisionByZero {
+    (total / count)?
+}
+
+half = 7 / 2
+print(half)
+print(-7 % 3)
+print(average(10, 4)?)
+print(average(10, 0) ?? -1)
+print(match 5 % (2 - 2) {
+    Failure(error) => "{error.dividend}: {error}"
+    rest => "rest {rest}"
+})
+print(7.0 / 0.0)
+zero = 0
+print((1 / zero)?)

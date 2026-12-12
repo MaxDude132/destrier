@@ -225,6 +225,7 @@ pub struct Generator<'ctx, 'program> {
     class_names: HashMap<String, ClassId>,
     file_error: ClassId,
     index_error: ClassId,
+    division_by_zero: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -304,6 +305,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let index_error = class_items.len();
         class_names.insert("IndexError".to_string(), index_error);
         class_items.push(None);
+        let division_by_zero = class_items.len();
+        class_names.insert("DivisionByZero".to_string(), division_by_zero);
+        class_items.push(None);
 
         let module = context.create_module("program");
         let graph = crate::graph::build(program, checked);
@@ -326,6 +330,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             class_names,
             file_error,
             index_error,
+            division_by_zero,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),

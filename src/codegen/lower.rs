@@ -692,6 +692,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             });
         }
         let result = match operator {
+            BinaryOperator::Divide | BinaryOperator::Remainder
+                if left_value.ty == CType::Int && !right.is_nonzero_integer_literal() =>
+            {
+                self.checked_divide(operator, &left_value, &right_value, span)?
+            }
             BinaryOperator::Add
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
@@ -795,6 +800,58 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             BinaryOperator::Add => self.builder.build_int_add(a, b, "")?,
             BinaryOperator::Subtract => self.builder.build_int_sub(a, b, "")?,
             _ => self.builder.build_int_mul(a, b, "")?,
+        })
+    }
+
+    /// `Int` `/` or `%` by a divisor that may be zero: the result, or a
+    /// `DivisionByZero` failure.
+    fn checked_divide(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let instance = self
+            .default_instance(self.division_by_zero)
+            .expect("DivisionByZero has concrete fields");
+        let ty = CType::fallible(CType::Int, CType::Class(instance));
+        let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
+        let zero = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            b,
+            self.context.i64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("divide.nonzero");
+        let bad = self.append_block("divide.zero");
+        self.builder.build_conditional_branch(zero, bad, good)?;
+        self.builder.position_at_end(good);
+        let quotient = self.divide(operator, a, b)?;
+        let good_value = self.success(quotient.into(), &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: a.into(),
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("divide.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
         })
     }
 
