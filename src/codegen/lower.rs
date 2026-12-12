@@ -242,10 +242,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Unary { operator, operand } => {
                 let value = self.lower(operand)?;
                 let result: BasicValueEnum = match (operator, &value.ty) {
-                    (UnaryOperator::Negate, CType::Int) => self
-                        .builder
-                        .build_int_neg(value.value.into_int_value(), "")?
-                        .into(),
+                    (UnaryOperator::Negate, CType::Int) => {
+                        let zero = self.context.i64_type().const_zero();
+                        self.checked_arithmetic(
+                            "llvm.ssub.with.overflow.i64",
+                            zero,
+                            value.value.into_int_value(),
+                        )?
+                        .into()
+                    }
                     (UnaryOperator::Negate, CType::Float) => self
                         .builder
                         .build_float_neg(value.value.into_float_value(), "")?
@@ -601,9 +606,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Int => {
                 let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
                 match operator {
-                    BinaryOperator::Add => self.builder.build_int_add(a, b, "")?.into(),
-                    BinaryOperator::Subtract => self.builder.build_int_sub(a, b, "")?.into(),
-                    BinaryOperator::Multiply => self.builder.build_int_mul(a, b, "")?.into(),
+                    BinaryOperator::Add => self
+                        .checked_arithmetic("llvm.sadd.with.overflow.i64", a, b)?
+                        .into(),
+                    BinaryOperator::Subtract => self
+                        .checked_arithmetic("llvm.ssub.with.overflow.i64", a, b)?
+                        .into(),
+                    BinaryOperator::Multiply => self
+                        .checked_arithmetic("llvm.smul.with.overflow.i64", a, b)?
+                        .into(),
                     _ => self.divide(operator, a, b)?.into(),
                 }
             }
@@ -631,8 +642,36 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// Integer `/` and `%`: dividing by zero panics, and `MIN / -1` wraps
-    /// like the other operators instead of being undefined.
+    /// `+`, `-` or `*` on `Int` values, panicking on overflow.
+    fn checked_arithmetic(
+        &mut self,
+        intrinsic: &str,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        let result = self.call_runtime_value(intrinsic, &[a.into(), b.into()])?;
+        let value = self.extract(result, 0)?.into_int_value();
+        let overflowed = self.extract(result, 1)?.into_int_value();
+        self.panic_if(overflowed, "integer overflow")?;
+        Ok(value)
+    }
+
+    /// Stops the program with a panic when `condition` holds.
+    fn panic_if(&mut self, condition: IntValue<'ctx>, message: &str) -> Result<()> {
+        let fine = self.append_block("check.fine");
+        let failed = self.append_block("check.panic");
+        self.builder
+            .build_conditional_branch(condition, failed, fine)?;
+        self.builder.position_at_end(failed);
+        let text = self.c_string(message)?;
+        self.call_runtime("maxlang_panic_text", &[text.into()])?;
+        self.builder.build_unreachable()?;
+        self.builder.position_at_end(fine);
+        Ok(())
+    }
+
+    /// Integer `/` and `%`: dividing by zero panics, and so does `MIN / -1`,
+    /// whose result does not fit. `MIN % -1` is 0.
     fn divide(
         &mut self,
         operator: BinaryOperator,
@@ -643,34 +682,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let zero =
             self.builder
                 .build_int_compare(IntPredicate::EQ, b, i64_type.const_zero(), "")?;
-        let fine = self.append_block("divide.fine");
-        let by_zero = self.append_block("divide.zero");
-        self.builder.build_conditional_branch(zero, by_zero, fine)?;
-        self.builder.position_at_end(by_zero);
-        let message = self.c_string("division by zero")?;
-        self.call_runtime("maxlang_panic_text", &[message.into()])?;
-        self.builder.build_unreachable()?;
-        self.builder.position_at_end(fine);
+        self.panic_if(zero, "division by zero")?;
         let minus_one =
             self.builder
                 .build_int_compare(IntPredicate::EQ, b, i64_type.const_all_ones(), "")?;
-        // With b == -1, use b = 1 and negate afterwards.
+        if operator == BinaryOperator::Divide {
+            let minimum = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                a,
+                i64_type.const_int(i64::MIN as u64, true),
+                "",
+            )?;
+            let overflow = self.builder.build_and(minus_one, minimum, "")?;
+            self.panic_if(overflow, "integer overflow")?;
+            return Ok(self.builder.build_int_signed_div(a, b, "")?);
+        }
+        // With b == -1 the remainder is 0; use b = 1 so MIN % -1 is defined.
         let safe = self
             .builder
             .build_select(minus_one, i64_type.const_int(1, false), b, "")?
             .into_int_value();
-        Ok(if operator == BinaryOperator::Divide {
-            let quotient = self.builder.build_int_signed_div(a, safe, "")?;
-            let negated = self.builder.build_int_neg(quotient, "")?;
-            self.builder
-                .build_select(minus_one, negated, quotient, "")?
-                .into_int_value()
-        } else {
-            let remainder = self.builder.build_int_signed_rem(a, safe, "")?;
-            self.builder
-                .build_select(minus_one, i64_type.const_zero(), remainder, "")?
-                .into_int_value()
-        })
+        Ok(self.builder.build_int_signed_rem(a, safe, "")?)
     }
 
     /// `==`: built in for basic types, the `equals` method otherwise. Takes
