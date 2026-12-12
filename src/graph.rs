@@ -44,14 +44,22 @@ use std::fmt::Write;
 pub enum Target {
     /// Standard input and output: `print` and `read_line`.
     Console,
-    /// One file, named by its path.
-    File(FilePath),
+    /// One file, named by its path, read or written.
+    File(FilePath, FileUse),
     /// Whatever calling or consuming a parameter (or a field of it, or a
     /// method called on it) does. Known only at each call site, where the
     /// argument replaces it.
     Argument(Access),
     /// Could be any target: the analysis cannot tell which code runs.
     Any,
+}
+
+/// Whether an effect on a file only reads it. Reads of the same file may
+/// run together; a write waits for every earlier read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileUse {
+    Read,
+    Write,
 }
 
 /// A parameter, or part of it, as seen from inside the function.
@@ -97,9 +105,25 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
             Overlap::Maybe
         }
         (Target::Console, Target::Console) => Overlap::Same,
-        (Target::File(first), Target::File(second)) => path_overlap(first, second),
+        (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
         _ => Overlap::Different,
     }
+}
+
+/// Whether two effects must keep their source order: they share a target,
+/// unless both only read a file.
+pub fn conflict(first: &Target, second: &Target) -> Overlap {
+    match (first, second) {
+        (Target::File(_, FileUse::Read), Target::File(_, FileUse::Read)) => Overlap::Different,
+        _ => overlap(first, second),
+    }
+}
+
+/// Whether an earlier effect surely orders everything before it for this
+/// target: it surely acts on the same target and is not a mere read, so
+/// every earlier conflicting effect already comes before it.
+fn ends_search(target: &Target, earlier: &Target) -> bool {
+    overlap(target, earlier) == Overlap::Same && !matches!(earlier, Target::File(_, FileUse::Read))
 }
 
 fn path_overlap(first: &FilePath, second: &FilePath) -> Overlap {
@@ -754,7 +778,7 @@ impl<'a> Analyzer<'a> {
                     let found = node
                         .effects
                         .iter()
-                        .map(|other| overlap(target, other))
+                        .map(|other| conflict(target, other))
                         .max()
                         .unwrap_or(Overlap::Different);
                     match found {
@@ -768,7 +792,11 @@ impl<'a> Analyzer<'a> {
                                 .entry(earlier)
                                 .or_default()
                                 .push(Reason::Target(target.clone()));
-                            break;
+                            // A read after reads keeps looking for the
+                            // write before them; a write ends the search.
+                            if node.effects.iter().any(|other| ends_search(target, other)) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1295,7 +1323,12 @@ impl<'a> Analyzer<'a> {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    value.effects.insert(Target::File(path));
+                    let file_use = if name == "read_file" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::File(path, file_use));
                     return value;
                 }
                 "panic" => {
@@ -1617,7 +1650,7 @@ impl<'a> Analyzer<'a> {
         for target in targets {
             match target {
                 Target::Argument(access) => result.extend(self.resolve(access, call_site)),
-                Target::File(FilePath::Parameter(index)) => {
+                Target::File(FilePath::Parameter(index), file_use) => {
                     let path = match call_site.slots.get(*index) {
                         Some(Some(Slot {
                             expression: Some(expression),
@@ -1625,7 +1658,7 @@ impl<'a> Analyzer<'a> {
                         })) => self.path_of(expression),
                         _ => FilePath::Computed,
                     };
-                    result.insert(Target::File(path));
+                    result.insert(Target::File(path, *file_use));
                 }
                 other => {
                     result.insert(other.clone());
@@ -1828,8 +1861,8 @@ fn generalize(targets: &Targets) -> Targets {
         .iter()
         .map(|target| match target {
             Target::Argument(_) => Target::Any,
-            Target::File(FilePath::Parameter(_) | FilePath::Local(_)) => {
-                Target::File(FilePath::Computed)
+            Target::File(FilePath::Parameter(_) | FilePath::Local(_), file_use) => {
+                Target::File(FilePath::Computed, *file_use)
             }
             other => other.clone(),
         })
@@ -1841,7 +1874,9 @@ fn forget_locals(targets: &Targets) -> Targets {
     targets
         .iter()
         .map(|target| match target {
-            Target::File(FilePath::Local(_)) => Target::File(FilePath::Computed),
+            Target::File(FilePath::Local(_), file_use) => {
+                Target::File(FilePath::Computed, *file_use)
+            }
             other => other.clone(),
         })
         .collect()
@@ -1853,8 +1888,8 @@ fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
         targets
             .iter()
             .map(|target| match target {
-                Target::File(FilePath::Local(name)) if scope.contains_key(name) => {
-                    Target::File(FilePath::Computed)
+                Target::File(FilePath::Local(name), file_use) if scope.contains_key(name) => {
+                    Target::File(FilePath::Computed, *file_use)
                 }
                 other => other.clone(),
             })
@@ -2118,12 +2153,18 @@ impl Printer<'_> {
     fn target(&self, target: &Target) -> String {
         match target {
             Target::Console => "console".to_string(),
-            Target::File(path) => match path {
-                FilePath::Literal(path) => format!("file {path:?}"),
-                FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
-                FilePath::Local(name) => format!("file <{name}>"),
-                FilePath::Computed => "file <computed>".to_string(),
-            },
+            Target::File(path, file_use) => {
+                let file = match path {
+                    FilePath::Literal(path) => format!("file {path:?}"),
+                    FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
+                    FilePath::Local(name) => format!("file <{name}>"),
+                    FilePath::Computed => "file <computed>".to_string(),
+                };
+                match file_use {
+                    FileUse::Read => format!("{file} (read)"),
+                    FileUse::Write => file,
+                }
+            }
             Target::Argument(access) => {
                 let mut name = self.parameter(access.parameter).to_string();
                 for step in &access.path {
@@ -2202,18 +2243,21 @@ mod tests {
 
     #[test]
     fn compares_targets() {
-        let file = |path: &str| Target::File(FilePath::Literal(path.to_string()));
+        let file = |path: &str| Target::File(FilePath::Literal(path.to_string()), FileUse::Write);
         assert_eq!(overlap(&Target::Console, &Target::Console), Overlap::Same);
         assert_eq!(overlap(&Target::Console, &file("a")), Overlap::Different);
         assert_eq!(overlap(&file("a"), &file("a")), Overlap::Same);
         assert_eq!(overlap(&file("a"), &file("b")), Overlap::Different);
         assert_eq!(overlap(&file("a"), &file("/home/a")), Overlap::Maybe);
         assert_eq!(overlap(&file("/a"), &file("/b")), Overlap::Different);
-        let parameter = Target::File(FilePath::Parameter(0));
+        let parameter = Target::File(FilePath::Parameter(0), FileUse::Write);
         assert_eq!(overlap(&parameter, &parameter), Overlap::Same);
         assert_eq!(overlap(&parameter, &file("a")), Overlap::Maybe);
         assert_eq!(
-            overlap(&parameter, &Target::File(FilePath::Parameter(1))),
+            overlap(
+                &parameter,
+                &Target::File(FilePath::Parameter(1), FileUse::Write)
+            ),
             Overlap::Maybe
         );
         assert_eq!(overlap(&Target::Any, &Target::Console), Overlap::Maybe);
@@ -2223,7 +2267,13 @@ mod tests {
             method: None,
         });
         assert_eq!(overlap(&argument, &file("a")), Overlap::Maybe);
-        let computed = Target::File(FilePath::Computed);
+        let computed = Target::File(FilePath::Computed, FileUse::Write);
         assert_eq!(overlap(&computed, &computed), Overlap::Maybe);
+        let read = |path: &str| Target::File(FilePath::Literal(path.to_string()), FileUse::Read);
+        assert_eq!(conflict(&read("a"), &read("a")), Overlap::Different);
+        assert_eq!(conflict(&read("a"), &file("a")), Overlap::Same);
+        assert_eq!(conflict(&file("a"), &read("a")), Overlap::Same);
+        assert!(ends_search(&read("a"), &file("a")));
+        assert!(!ends_search(&file("a"), &read("a")));
     }
 }

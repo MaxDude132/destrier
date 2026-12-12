@@ -7,16 +7,32 @@
 //! ordered: the later one must reach the earlier one through the edges left.
 
 use maxlang::checker::check_program;
-use maxlang::graph::{self, BlockGraph, FilePath, FunctionGraph, Reason, Target};
+use maxlang::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target};
 use maxlang::parser::parse_program;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// A target as it is at run time.
+/// A target as it is at run time, with whether the effect only reads it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Concrete {
     Console,
     File(String),
+}
+
+type Effect = (Concrete, bool);
+
+/// Two effects must stay ordered when they act on the same target, unless
+/// both only read it.
+fn conflicts(first: &BTreeSet<Effect>, second: &BTreeSet<Effect>) -> Vec<Concrete> {
+    first
+        .iter()
+        .flat_map(|(target, read)| {
+            second
+                .iter()
+                .filter(move |(other, other_read)| other == target && !(*read && *other_read))
+                .map(|(other, _)| other.clone())
+        })
+        .collect()
 }
 
 /// A small deterministic random number generator (xorshift).
@@ -46,21 +62,27 @@ struct Simulation<'a> {
 
 impl Simulation<'_> {
     /// The concrete targets of one symbolic target in one statement.
-    fn concretize(&mut self, target: &Target) -> BTreeSet<Concrete> {
+    fn concretize(&mut self, target: &Target) -> BTreeSet<Effect> {
         match target {
-            Target::Console => BTreeSet::from([Concrete::Console]),
-            Target::File(FilePath::Literal(path)) => BTreeSet::from([Concrete::File(path.clone())]),
-            Target::File(FilePath::Parameter(index)) => {
-                BTreeSet::from([self.named_file(&format!("parameter {index}"))])
+            Target::Console => BTreeSet::from([(Concrete::Console, false)]),
+            Target::File(path, file_use) => {
+                let file = match path {
+                    FilePath::Literal(path) => Concrete::File(path.clone()),
+                    FilePath::Parameter(index) => self.named_file(&format!("parameter {index}")),
+                    FilePath::Local(name) => self.named_file(&format!("binding {name}")),
+                    FilePath::Computed => self.any_file(),
+                };
+                BTreeSet::from([(file, *file_use == FileUse::Read)])
             }
-            Target::File(FilePath::Local(name)) => {
-                BTreeSet::from([self.named_file(&format!("binding {name}"))])
-            }
-            Target::File(FilePath::Computed) => BTreeSet::from([self.any_file()]),
             Target::Argument(_) | Target::Any => {
                 let count = self.random.next() % 3;
                 (0..count)
-                    .map(|_| self.random.pick(&self.universe).clone())
+                    .map(|_| {
+                        let target = self.random.pick(&self.universe).clone();
+                        let read =
+                            matches!(target, Concrete::File(_)) && self.random.next() % 2 == 0;
+                        (target, read)
+                    })
                     .collect()
             }
         }
@@ -86,7 +108,7 @@ impl Simulation<'_> {
 
     fn check_block(&mut self, block: &BlockGraph, path: &str) -> Result<(), String> {
         // Each statement's targets, as concrete values per symbolic target.
-        let concrete: Vec<Vec<(Target, BTreeSet<Concrete>)>> = block
+        let concrete: Vec<Vec<(Target, BTreeSet<Effect>)>> = block
             .nodes
             .iter()
             .map(|node| {
@@ -96,7 +118,7 @@ impl Simulation<'_> {
                     .collect()
             })
             .collect();
-        let all = |index: usize| -> BTreeSet<Concrete> {
+        let all = |index: usize| -> BTreeSet<Effect> {
             concrete[index]
                 .iter()
                 .flat_map(|(_, values)| values.iter().cloned())
@@ -114,7 +136,7 @@ impl Simulation<'_> {
                     Reason::MaybeTarget(target) => concrete[index]
                         .iter()
                         .filter(|(symbolic, _)| symbolic == target)
-                        .any(|(_, values)| !values.is_disjoint(&earlier)),
+                        .any(|(_, values)| !conflicts(values, &earlier).is_empty()),
                 });
                 if keep {
                     kept[index].push(edge.node);
@@ -135,7 +157,7 @@ impl Simulation<'_> {
             let later_targets = all(later);
             for earlier in 0..later {
                 let earlier_targets = all(earlier);
-                let shared: Vec<&Concrete> = later_targets.intersection(&earlier_targets).collect();
+                let shared = conflicts(&later_targets, &earlier_targets);
                 if !shared.is_empty() && !reached.contains(&earlier) {
                     return Err(format!(
                         "{path}: statements {earlier} and {later} both act on {shared:?} but are not ordered"
@@ -159,7 +181,7 @@ impl Simulation<'_> {
 fn literal_files(block: &BlockGraph, files: &mut BTreeSet<String>) {
     for node in &block.nodes {
         for target in node.effects.iter().chain(&node.deferred) {
-            if let Target::File(FilePath::Literal(path)) = target {
+            if let Target::File(FilePath::Literal(path), _) = target {
                 files.insert(path.clone());
             }
         }

@@ -119,7 +119,7 @@ Code generation (build step 3) needed these. All were decided by Maxime on 2026-
 
 ## Effects and the dependency graph
 
-Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 39 and 43 were decided by Maxime on 2026-12-12; items 40 to 42 are how the compiler reads the spec and are being reviewed.
+Build step 4 (effect inference and the dependency graph) needed these. None of these change a program's output; they decide what may run at the same time. Items 36 to 41 and 43 were decided by Maxime on 2026-12-12; item 42 is how the compiler reads the spec and is being reviewed.
 
 36. **Which code a call reaches (decided).** Effects are inferred per copy of a function, like the copies code generation makes for each set of argument classes, so a method call runs exactly the method of the value's class: `label(quiet)` is pure when `Quiet.describe` is, even if another class's `describe` prints. Inside a function, a method called on a parameter shows as `effects of <thing>.describe`, filled in by each caller. Only when a value's class cannot be followed at all does a call get the effects of every class's method of that name that fits the value's type.
 
@@ -129,9 +129,9 @@ Build step 4 (effect inference and the dependency graph) needed these. None of t
 
 39. **Lazy generators (decided).** A `for` expression, and `map` and `filter` on a generator, do nothing when they run: their body's effects happen where the generator is consumed (a `for` statement, `fold`, `to_list`). A function that returns a generator is pure; consuming what it returned has the body's effects. A generator can be consumed only once: any use of a generator binding (consuming it, wrapping it with `map` or `filter`, passing it on) uses it up, so using it again is a type error, and so is using one bound outside a loop inside the loop's body. Using it in two branches of an `if` or `match` is fine, since only one runs. The error suggests calling `.to_list()` once and reusing the list.
 
-40. **File paths.** A path written as a literal is compared after normalizing it as text: `./out/../a.txt` and `a.txt` are the same file, and two different relative paths are different files, since the working directory cannot change during a run. A relative and an absolute path may be the same file, so they are compared at run time. A path computed at run time is compared at run time; until then the effect waits for every earlier effect on a file it might share. Symbolic links are not followed, as the spec allows.
+40. **File paths (decided).** A path written as a literal is compared after normalizing it as text: `./out/../a.txt` and `a.txt` are the same file, and two different relative paths are different files, since the working directory cannot change during a run. A relative and an absolute path may be the same file, so they are resolved to full paths and compared when the program runs. A path computed at run time is compared at run time too; until then the effect waits for every earlier effect on a file it might share. Symbolic links are not followed, as the spec allows.
 
-41. **Reading counts as acting.** Two `read_file` calls on the same file run in source order, like writes. Reads could safely overlap; that could come later without changing any output.
+41. **Reads (decided).** Reads of the same file may run at the same time. A write waits for every earlier read and write of its file, and a read waits for the last write before it. `maxlang graph` marks reads with `(read)`.
 
 42. **Branches.** An `if`, `match` or presence block is one statement for the graph of its block: its effects are those of every branch, since which branch runs is only known at run time. Inside each branch the same rules apply again.
 

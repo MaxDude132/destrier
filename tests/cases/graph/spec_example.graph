@@ -3,7 +3,7 @@ fun fibonacci
   4: if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
 
 fun save_all
-  effects: console, file "a.txt", file "b.txt", file "settings.txt"
+  effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
   8: a = fibonacci(35)
   9: b = fibonacci(36)
   10: print("computing...")
@@ -17,14 +17,14 @@ fun save_all
       after: 9 (b)
       may leave early
   13: settings = read_file("settings.txt")?
-      effects: file "settings.txt"
+      effects: file "settings.txt" (read)
       may leave early
   14: print("settings: {settings}")
       effects: console
       after: 10 (console), 13 (settings)
 
 top level
-  effects: console, file "a.txt", file "b.txt", file "settings.txt"
+  effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
   17: save_all()?
-      effects: console, file "a.txt", file "b.txt", file "settings.txt"
+      effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
       may leave early
