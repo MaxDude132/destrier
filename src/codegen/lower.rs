@@ -350,8 +350,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let result: BasicValueEnum = match (operator, &value.ty) {
                     (UnaryOperator::Negate, CType::Int) => {
                         let zero = self.context.i64_type().const_zero();
-                        self.checked_arithmetic(
-                            "llvm.ssub.with.overflow.i64",
+                        self.wrapping_arithmetic(
+                            BinaryOperator::Subtract,
                             zero,
                             value.value.into_int_value(),
                         )?
@@ -747,14 +747,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Int => {
                 let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
                 match operator {
-                    BinaryOperator::Add => self
-                        .checked_arithmetic("llvm.sadd.with.overflow.i64", a, b)?
-                        .into(),
+                    BinaryOperator::Add => {
+                        self.wrapping_arithmetic(BinaryOperator::Add, a, b)?.into()
+                    }
                     BinaryOperator::Subtract => self
-                        .checked_arithmetic("llvm.ssub.with.overflow.i64", a, b)?
+                        .wrapping_arithmetic(BinaryOperator::Subtract, a, b)?
                         .into(),
                     BinaryOperator::Multiply => self
-                        .checked_arithmetic("llvm.smul.with.overflow.i64", a, b)?
+                        .wrapping_arithmetic(BinaryOperator::Multiply, a, b)?
                         .into(),
                     _ => self.divide(operator, a, b)?.into(),
                 }
@@ -783,18 +783,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// `+`, `-` or `*` on `Int` values, panicking on overflow.
-    fn checked_arithmetic(
+    /// `+`, `-` or `*` on `Int` values. A result too big for an `Int` wraps
+    /// around (two's complement), as decided for Murmur.
+    fn wrapping_arithmetic(
         &mut self,
-        intrinsic: &str,
+        operator: BinaryOperator,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
-        let result = self.call_runtime_value(intrinsic, &[a.into(), b.into()])?;
-        let value = self.extract(result, 0)?.into_int_value();
-        let overflowed = self.extract(result, 1)?.into_int_value();
-        self.panic_if(overflowed, "integer overflow")?;
-        Ok(value)
+        Ok(match operator {
+            BinaryOperator::Add => self.builder.build_int_add(a, b, "")?,
+            BinaryOperator::Subtract => self.builder.build_int_sub(a, b, "")?,
+            _ => self.builder.build_int_mul(a, b, "")?,
+        })
     }
 
     /// Stops the program with a panic when `condition` holds.
@@ -812,7 +813,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Integer `/` and `%`: dividing by zero panics, and so does `MIN / -1`,
-    /// whose result does not fit. `MIN % -1` is 0.
+    /// which wraps around to `MIN`. `MIN % -1` is 0.
     fn divide(
         &mut self,
         operator: BinaryOperator,
@@ -834,9 +835,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 i64_type.const_int(i64::MIN as u64, true),
                 "",
             )?;
+            // `MIN / -1` wraps around to `MIN`, like the other operators.
             let overflow = self.builder.build_and(minus_one, minimum, "")?;
-            self.panic_if(overflow, "integer overflow")?;
-            return Ok(self.builder.build_int_signed_div(a, b, "")?);
+            let safe = self
+                .builder
+                .build_select(overflow, i64_type.const_int(1, false), b, "")?
+                .into_int_value();
+            let quotient = self.builder.build_int_signed_div(a, safe, "")?;
+            return Ok(self
+                .builder
+                .build_select(overflow, a, quotient, "")?
+                .into_int_value());
         }
         // With b == -1 the remainder is 0; use b = 1 so MIN % -1 is defined.
         let safe = self

@@ -986,12 +986,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
             "llvm.fptosi.sat.i64.f64" => self.context.i64_type().fn_type(&[f64_type], false),
-            "llvm.sadd.with.overflow.i64"
-            | "llvm.ssub.with.overflow.i64"
-            | "llvm.smul.with.overflow.i64" => self
-                .context
-                .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
-                .fn_type(&[i64_type, i64_type], false),
             other => panic!("unknown runtime function `{other}`"),
         };
         let function = self.module.add_function(name, function_type, None);

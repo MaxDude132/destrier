@@ -1,6 +1,10 @@
-// Int overflow is a bug: it stops the program with a panic.
+// Int arithmetic wraps around when a result does not fit.
 largest = 9223372036854775807
+smallest = -largest - 1
 print(largest - 1 + 1)
-print(-largest - 1)
-print((-largest - 1) % -1)
 print(largest + 1)
+print(smallest - 1)
+print(-smallest)
+print(largest * 2)
+print(smallest / -1)
+print(smallest % -1)
