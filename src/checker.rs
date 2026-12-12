@@ -84,7 +84,7 @@ enum Resolution {
 }
 
 /// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "read_line", "read_file", "write_file", "panic"];
+const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
 const BUILT_IN_TYPES: [&str; 14] = [
     "Int",
     "Float",
@@ -2494,13 +2494,16 @@ impl Checker {
                 );
                 Type::Error
             }
-            None if BUILT_IN_FUNCTIONS.contains(&name) => {
+            None if let Some(short) = crate::modules::built_in_function(name) => {
                 self.error(
-                    Diagnostic::error(format!("built-in `{name}` cannot be used as a value"), span)
-                        .with_label("not called")
-                        .with_help(
-                            "call it directly, or wrap it in a named function to pass it around",
-                        ),
+                    Diagnostic::error(
+                        format!("built-in `{short}` cannot be used as a value"),
+                        span,
+                    )
+                    .with_label("not called")
+                    .with_help(
+                        "call it directly, or wrap it in a named function to pass it around",
+                    ),
                 );
                 Type::Error
             }
@@ -2517,7 +2520,11 @@ impl Checker {
                 candidates.extend(BUILT_IN_FUNCTIONS);
                 let mut diagnostic = Diagnostic::error(format!("unknown name `{name}`"), span)
                     .with_label("not found");
-                if let Some(suggestion) = closest(name, candidates) {
+                if crate::modules::FILE_FUNCTIONS.contains(&name) {
+                    diagnostic = diagnostic.with_help(format!(
+                        "`{name}` is in the `files` module: add `from files import {name}`"
+                    ));
+                } else if let Some(suggestion) = closest(name, candidates) {
                     diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
                 } else if self.context().is_script {
                     diagnostic = diagnostic.with_help("bindings must be made before they are used");
@@ -3649,26 +3656,27 @@ impl Checker {
         Type::Class(class)
     }
 
-    /// `print`, `read_line`, `read_file`, `write_file` and `panic`.
+    /// `print`, `read_line`, `panic`, and the functions of `files`.
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
-        let (parameters, return_type) = match name {
+        let short = crate::modules::built_in_function(name)?;
+        let file_error = self.file_error();
+        let fallible =
+            |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
+        let path = || ("path".to_string(), Type::String);
+        let contents = || ("contents".to_string(), Type::String);
+        let (parameters, return_type) = match short {
+            "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
+            "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
+            "file_exists" => (vec![path()], Type::Bool),
+            "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
             "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),
-            "read_file" => (
-                vec![("path".to_string(), Type::String)],
-                Type::Fallible(Box::new(Type::String), Box::new(self.file_error())),
-            ),
-            "write_file" => (
-                vec![
-                    ("path".to_string(), Type::String),
-                    ("contents".to_string(), Type::String),
-                ],
-                Type::Fallible(Box::new(Type::Unit), Box::new(self.file_error())),
-            ),
+            "read_file" => (vec![path()], fallible(Type::String)),
+            "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
             _ => return None,
         };
-        if name == "print" {
+        if short == "print" {
             // Check printability with the dedicated message.
             let matched = self.match_arguments(&parameters, arguments, span, "`print`");
             if let Some(Some((ty, value_span))) = matched.first() {

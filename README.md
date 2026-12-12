@@ -211,6 +211,28 @@ print(colors.length())                    // 2
 
 The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64 and 65 of [docs/spec-questions.md](docs/spec-questions.md).
 
+## Library modules
+
+Topic libraries are modules imported by name, without a prefix, like the files of a project: `from path import join`. A project file with the same name as a library module (`path.mur`) makes the import an error until one of them is renamed.
+
+| Module | Functions |
+| --- | --- |
+| `files` | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`, `create_folder` |
+| `path` | `join`, `parts`, `name`, `parent`, `extension`, `stem`, `is_absolute`, `normalize` |
+
+```murmur
+from files import append_file, list_folder, create_folder
+from path import join, extension
+
+create_folder("logs/2026")?                       // makes missing folders too
+append_file(join("logs", "today.txt"), "started\n")?
+for name in list_folder("logs")? {                // names, sorted
+    print("{name}: {extension(name) ?? "folder"}")
+}
+```
+
+Every file function that can fail gives `T ! FileError`; `file_exists` gives a `Bool`. Their effects are ordered by path, and a folder counts as the same target as the files inside it, so `list_folder("logs")` waits for an earlier `append_file("logs/today.txt", ...)`. Inside `atomic { }`, appends and deletions are staged like writes and the group sees its own changes; folders a failed group created are removed again when empty. `path` is written in Murmur ([library/path.mur](library/path.mur)) and only works on text: `normalize("a/../b")` is `b` without looking at the disk. The details are in item 66 of [docs/spec-questions.md](docs/spec-questions.md).
+
 ## Building
 
 You need:
@@ -326,25 +348,25 @@ The script itself runs on a thread with a 256 MB stack, as do the pool's threads
 
 ```text
 fun save_all
-  effects: console, file "a.txt", file "b.txt", file "settings.txt"
-  8: a = fibonacci(35)
-  9: b = fibonacci(36)
-  10: print("computing...")
+  effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
+  10: a = fibonacci(35)
+  11: b = fibonacci(36)
+  12: print("computing...")
       effects: console
-  11: write_file("a.txt", "{a}")?
+  13: write_file("a.txt", "{a}")?
       effects: file "a.txt"
-      after: 8 (a)
+      after: 10 (a)
       may leave early
-  12: write_file("b.txt", "{b}")?
+  14: write_file("b.txt", "{b}")?
       effects: file "b.txt"
-      after: 9 (b)
+      after: 11 (b)
       may leave early
-  13: settings = read_file("settings.txt")?
-      effects: file "settings.txt"
+  15: settings = read_file("settings.txt")?
+      effects: file "settings.txt" (read)
       may leave early
-  14: print("settings: {settings}")
+  16: print("settings: {settings}")
       effects: console
-      after: 10 (console), 13 (settings)
+      after: 12 (console), 15 (settings)
 ```
 
 A statement waits for the statements that made the bindings it reads, and for the previous statement acting on the same target. A target known only at run time (`file <path>` for a parameter, `file <computed>`, `effects of <action>` for a function passed in, `effects of <thing>.describe` for a method of an argument) gives `maybe` edges, which the runtime drops once both targets are known and differ. Statements holding a block (`if`, `match`, `for`) list the graph of each block below them. Each copy of a function knows the classes it was given, so method calls are exact, and functions stored in fields and lists keep their effects. How the compiler decides which code a call reaches, the choices it made where the spec is not explicit, and the early exit rule are items 36 to 43 of [docs/spec-questions.md](docs/spec-questions.md).

@@ -1,4 +1,6 @@
 // Effects of methods reached through exposed fields.
+from files import write_file
+
 class Logger {
     path: String
     fun log(text: String) -> Unit ! FileError { write_file(self.path, text) }

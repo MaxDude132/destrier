@@ -1,3 +1,5 @@
+from files import write_file
+
 fun log_all(prefix: String, items: List<String>) {
     fun log(item: String) {
         print("{prefix}{item}")

@@ -1,25 +1,25 @@
 fun loud
   effects: console
-  3: print("checking {number}")
+  5: print("checking {number}")
      effects: console
-  4: number > 1
+  6: number > 1
 
 fun Tag.equals
   effects: console
-  10: print("comparing")
+  12: print("comparing")
       effects: console
-  11: self.name == other.name
+  13: self.name == other.name
 
 top level
   effects: console, file "out.txt"
-  15: numbers = [1, 2, 3]
-  16: found = numbers.any(loud)
+  17: numbers = [1, 2, 3]
+  18: found = numbers.any(loud)
       effects: console
-      after: 15 (numbers)
-  17: tags = [Tag(name = "a")]
-  18: has = tags.contains(Tag(name = "b"))
+      after: 17 (numbers)
+  19: tags = [Tag(name = "a")]
+  20: has = tags.contains(Tag(name = "b"))
       effects: console
-      after: 16 (console), 17 (tags)
-  19: write_file("out.txt", "x")?
+      after: 18 (console), 19 (tags)
+  21: write_file("out.txt", "x")?
       effects: file "out.txt"
       may leave early

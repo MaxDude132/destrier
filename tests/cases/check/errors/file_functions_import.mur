@@ -1,0 +1,3 @@
+// The file functions live in the `files` module.
+text = read_file("notes.txt")
+print(text ?? "none")

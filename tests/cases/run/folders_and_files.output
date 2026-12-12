@@ -1,0 +1,27 @@
+true
+one
+two
+
+b.txt, inner, notes.txt
+false
+cannot delete: No such file or directory
+cannot list: No such file or directory
+cannot create: Not a directory
+group failed: No such file or directory
+inner, notes.txt
+one
+two
+
+cannot delete: Is a directory
+cannot delete: Is a directory
+false
+e.txt, inner, notes.txt
+one
+two
+three
+
+e.txt, inner, notes.txt
+one
+two
+three
+

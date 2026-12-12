@@ -1,4 +1,6 @@
 // List methods that call functions carry their effects.
+from files import write_file
+
 fun loud(number: Int) -> Bool {
     print("checking {number}")
     number > 1

@@ -1,0 +1,100 @@
+// Paths as text, split at "/". Nothing here touches the file system.
+
+// `first` followed by `second`, with one "/" between them. An absolute
+// `second` replaces `first`.
+fun join(first: String, second: String) -> String {
+    if second.starts_with("/") || first.is_empty() {
+        second
+    } else if first.ends_with("/") {
+        first + second
+    } else {
+        "{first}/{second}"
+    }
+}
+
+// The parts between the slashes, without empty ones: "/a//b/" gives a, b.
+fun parts(path: String) -> List<String> {
+    path.split("/").filter(is_part)
+}
+
+// The last part: "notes/todo.txt" gives "todo.txt". None for "" and "/".
+fun name(path: String) -> String? {
+    parts(path).last()
+}
+
+// The folder holding the last part: "notes/todo.txt" gives "notes", "/notes"
+// gives "/". None when there is no folder in the path, as in "todo.txt".
+fun parent(path: String) -> String? {
+    pieces = parts(path)
+    absolute = is_absolute(path)
+    if pieces.length() > 1 {
+        folder = pieces.take(pieces.length() - 1).join("/")
+        if absolute { "/{folder}" } else { folder }
+    } else if absolute && pieces.length() == 1 {
+        "/"
+    } else {
+        none
+    }
+}
+
+// What follows the last dot of the name: "photo.jpeg" gives "jpeg". None
+// without a dot, and for names that only start with one, like ".profile".
+fun extension(path: String) -> String? {
+    last = name(path) ?? return none
+    pieces = last.split(".")
+    if pieces.length() > 1 && !last.starts_with(".") || pieces.length() > 2 {
+        pieces.last()
+    } else {
+        none
+    }
+}
+
+// The name without its extension: "photo.jpeg" gives "photo".
+fun stem(path: String) -> String? {
+    last = name(path) ?? return none
+    found = extension(path) ?? return last
+    last.slice(0, last.length() - found.length() - 1)
+}
+
+// Whether the path starts at the root of the file system.
+fun is_absolute(path: String) -> Bool {
+    path.starts_with("/")
+}
+
+// The path with "." parts removed and each ".." taking away the part before
+// it: "a/./b/../c" gives "a/c".
+fun normalize(path: String) -> String {
+    kept = parts(path).fold(empty_parts(), step)
+    joined = kept.join("/")
+    if is_absolute(path) {
+        // Nothing is above the root: what is left of ".." goes.
+        "/{kept.filter(is_not_up).join("/")}"
+    } else if joined.is_empty() {
+        "."
+    } else {
+        joined
+    }
+}
+
+private fun is_part(text: String) -> Bool {
+    !text.is_empty()
+}
+
+private fun is_not_up(part: String) -> Bool {
+    part != ".."
+}
+
+private fun empty_parts() -> List<String> {
+    []
+}
+
+private fun step(kept: List<String>, part: String) -> List<String> {
+    match part {
+        "." => kept
+        ".." => {
+            previous = kept.last() ?? ".."
+            if previous == ".." { kept.append("..") } else { kept.take(kept.length() - 1) }
+        }
+        _ => kept.append(part)
+    }
+}

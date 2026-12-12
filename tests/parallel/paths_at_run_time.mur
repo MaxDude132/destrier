@@ -1,6 +1,8 @@
 // Two writes whose paths are only known at run time: when the paths turn
 // out to differ, the second write (and the slow work in it) does not wait
 // for the first. When they are the same file, the order is kept.
+from files import read_file, write_file
+
 fun fibonacci(n: Int) -> Int {
     if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
 }

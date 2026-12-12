@@ -1,5 +1,7 @@
 // A failure passed up by the script inside an atomic block ends the program;
 // nothing the block did happens.
+from files import read_file, write_file
+
 print("before")
 atomic {
     write_file("/tmp/murmur-atomic-failure.txt", "x")?

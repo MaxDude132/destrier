@@ -34,6 +34,47 @@ pub const BUILT_IN_FILE: &str = "<built-in>";
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
 pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 
+/// The library modules written in Murmur, imported by name like a project's
+/// own files (`from path import join`) when the project has no file of that
+/// name.
+const LIBRARY: [(&str, &str); 1] = [("path", include_str!("../library/path.mur"))];
+
+/// The source of a library module.
+pub fn library_module(name: &str) -> Option<&'static str> {
+    LIBRARY
+        .iter()
+        .find(|(module, _)| *module == name)
+        .map(|(_, text)| *text)
+}
+
+/// The functions of the built-in `files` module. They are part of the
+/// compiler, which orders their effects by path; importing one gives its
+/// full name, `files.read_file`.
+pub const FILE_FUNCTIONS: [&str; 7] = [
+    "read_file",
+    "write_file",
+    "append_file",
+    "delete_file",
+    "file_exists",
+    "list_folder",
+    "create_folder",
+];
+
+/// The built-in function a name in the merged program stands for, by its
+/// short name: `print`, `read_line` and `panic` are always there; the file
+/// functions come from `files`.
+pub fn built_in_function(name: &str) -> Option<&'static str> {
+    if let Some(short) = name.strip_prefix("files.") {
+        return FILE_FUNCTIONS
+            .iter()
+            .copied()
+            .find(|function| *function == short);
+    }
+    ["print", "read_line", "panic"]
+        .into_iter()
+        .find(|function| *function == name)
+}
+
 /// The extension of Murmur files.
 pub const EXTENSION: &str = "mur";
 
@@ -120,8 +161,38 @@ pub fn load_with(
                 );
                 continue;
             }
-            let text = match read(&file) {
-                Ok(text) => text,
+            let library = if import.level == 0 {
+                library_module(&name)
+            } else {
+                None
+            };
+            let library = if import.level == 0 && name == "files" {
+                Some("")
+            } else {
+                library
+            };
+            let found = match (read(&file), library) {
+                (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok((text.to_string(), format!("<library>/{name}.{EXTENSION}")))
+                }
+                (Ok(_), Some(_)) => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("`{name}` is both a library module and a file of this project"),
+                            path_span(&import),
+                        )
+                        .with_label("ambiguous import")
+                        .with_help(format!(
+                            "rename `{shown}` so that `from {name} import ...` means the library module"
+                        )),
+                    );
+                    index_of.insert(name, usize::MAX);
+                    continue;
+                }
+                (other, _) => other.map(|text| (text, shown.clone())),
+            };
+            let (text, shown) = match found {
+                Ok(found) => found,
                 Err(error) => {
                     let mut diagnostic = Diagnostic::error(
                         format!("cannot find the module `{name}`"),
@@ -146,7 +217,20 @@ pub fn load_with(
             diagnostics.append(&mut found);
             sources.files.push(SourceFile::new(shown, text).at(base));
             index_of.insert(name.clone(), modules.len());
-            modules.push(Module::new(name, program));
+            let mut module = Module::new(name, program);
+            if module.name == "files"
+                && import.level == 0
+                && sources
+                    .files
+                    .last()
+                    .is_some_and(|file| file.name.starts_with("<library>"))
+            {
+                // Declared by the compiler, not in Murmur.
+                for function in FILE_FUNCTIONS {
+                    module.declared.insert(function.to_string(), Span::at(base));
+                }
+            }
+            modules.push(module);
         }
         next += 1;
     }
@@ -789,5 +873,71 @@ impl Renamer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_with_files(files: &[(&str, &str)]) -> Result<Loaded, Vec<Diagnostic>> {
+        let (entry, text) = files[0];
+        let files: Vec<(PathBuf, String)> = files
+            .iter()
+            .map(|(name, text)| (Path::new("/project").join(name), text.to_string()))
+            .collect();
+        let read = move |path: &Path| {
+            files
+                .iter()
+                .find(|(name, _)| name == path)
+                .map(|(_, text)| text.clone())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        load_with(
+            &format!("/project/{entry}"),
+            text.to_string(),
+            Path::new("/project"),
+            &read,
+        )
+        .map_err(|(diagnostics, _)| diagnostics)
+    }
+
+    #[test]
+    fn library_modules_are_found_by_name() {
+        let loaded = load_with_files(&[(
+            "main.mur",
+            "from path import join\nprint(join(\"a\", \"b\"))\n",
+        )])
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+        assert!(
+            loaded
+                .sources
+                .files
+                .iter()
+                .any(|file| file.name == "<library>/path.mur")
+        );
+    }
+
+    #[test]
+    fn a_project_file_named_like_a_library_module_is_an_error() {
+        let errors = load_with_files(&[
+            ("main.mur", "from path import join\n"),
+            ("path.mur", "fun join() -> Int { 1 }\n"),
+        ])
+        .err()
+        .expect("the import is ambiguous");
+        assert!(
+            errors[0]
+                .message
+                .contains("both a library module and a file of this project")
+        );
+    }
+
+    #[test]
+    fn relative_imports_never_reach_the_library() {
+        let errors = load_with_files(&[("main.mur", "from .path import join\n")])
+            .err()
+            .expect("there is no project file");
+        assert!(errors[0].message.contains("cannot find the module `path`"));
     }
 }

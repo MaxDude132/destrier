@@ -1,4 +1,6 @@
 // `atomic { }`: the effects inside happen all together or not at all.
+from files import read_file, write_file
+
 fun save_pair(first: String, second: String) -> Unit ! FileError {
     atomic {
         write_file("/tmp/murmur-atomic-pair-1.txt", first)?

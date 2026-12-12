@@ -1,0 +1,8 @@
+error: unknown name `read_file`
+ --> check/errors/file_functions_import.mur:2:8
+  |
+2 | text = read_file("notes.txt")
+  |        ^^^^^^^^^ not found
+  = help: `read_file` is in the `files` module: add `from files import read_file`
+
+1 error found in check/errors/file_functions_import.mur

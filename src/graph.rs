@@ -130,7 +130,8 @@ fn ends_search(target: &Target, earlier: &Target) -> bool {
 fn path_overlap(first: &FilePath, second: &FilePath) -> Overlap {
     match (first, second) {
         (FilePath::Literal(first), FilePath::Literal(second)) => {
-            if first == second {
+            if first == second || inside(first, second) || inside(second, first) {
+                // The same file, or a folder and a file in it.
                 Overlap::Same
             } else if first.starts_with('/') == second.starts_with('/') {
                 // Both relative to the same working directory, or both
@@ -146,6 +147,21 @@ fn path_overlap(first: &FilePath, second: &FilePath) -> Overlap {
         }
         (FilePath::Local(first), FilePath::Local(second)) if first == second => Overlap::Same,
         _ => Overlap::Maybe,
+    }
+}
+
+/// Whether the normalized path `inner` is inside the folder `outer`, both
+/// relative or both absolute.
+fn inside(inner: &str, outer: &str) -> bool {
+    if inner.starts_with('/') != outer.starts_with('/') {
+        return false;
+    }
+    match outer {
+        "/" => inner != "/",
+        "." | "" => !inner.starts_with(".."),
+        _ => inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('/')),
     }
 }
 
@@ -1518,7 +1534,7 @@ impl<'a> Analyzer<'a> {
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
         {
-            match name.as_str() {
+            match crate::modules::built_in_function(name).unwrap_or("") {
                 "print" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
@@ -1534,13 +1550,14 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Console);
                     return value;
                 }
-                "read_file" | "write_file" => {
+                short @ ("read_file" | "write_file" | "append_file" | "delete_file"
+                | "file_exists" | "list_folder" | "create_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let file_use = if name == "read_file" {
+                    let file_use = if matches!(short, "read_file" | "file_exists" | "list_folder") {
                         FileUse::Read
                     } else {
                         FileUse::Write

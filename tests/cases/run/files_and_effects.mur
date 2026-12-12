@@ -1,4 +1,6 @@
 // Effects run in source order; file failures are FileError values.
+from files import read_file, write_file
+
 fun save(path: String, text: String) -> Unit ! FileError {
     write_file(path, text)?
     print("saved {path}")

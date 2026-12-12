@@ -1,6 +1,8 @@
 // An effect on the console and an effect on a file act on different
 // targets, so the slow work behind each runs at the same time. Reading the
 // file back waits for the write.
+from files import read_file, write_file
+
 fun fibonacci(n: Int) -> Int {
     if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
 }
