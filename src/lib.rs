@@ -13,6 +13,7 @@ pub mod codegen;
 pub mod diagnostic;
 pub mod driver;
 pub mod enums;
+pub mod format;
 pub mod graph;
 pub mod lexer;
 pub mod lift;
