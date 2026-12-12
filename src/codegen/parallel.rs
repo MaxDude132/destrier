@@ -197,8 +197,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if !self.recursion.may_recurse(statement, &is_local) {
                 continue;
             }
-            for earlier in 0..later {
-                if plan.nodes[earlier].may_exit {
+            for (earlier, node) in plan.nodes[..later].iter().enumerate() {
+                if node.may_exit {
                     barriers.push((earlier, later));
                 }
             }
