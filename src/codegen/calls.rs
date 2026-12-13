@@ -915,6 +915,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "pause" => vec!["nanoseconds".into()],
+            "http_read" | "http_write" => vec![
+                "method".into(),
+                "url".into(),
+                "headers".into(),
+                "body".into(),
+                "milliseconds".into(),
+            ],
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
             _ => return Ok(None),
@@ -1029,6 +1036,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(changes, "")?;
                 let ty = CType::List(Rc::new(CType::Int));
                 self.file_result(path, ty, changes.into(), failed, slot, span)?
+            }
+            "http_read" | "http_write" => {
+                let [method, url, headers, body, milliseconds] =
+                    <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let answer = self
+                    .call_runtime_value(
+                        "murmur_http",
+                        &[
+                            method.value,
+                            url.value,
+                            headers.value,
+                            body.value,
+                            milliseconds.value,
+                            slot.into(),
+                        ],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (method, CType::String),
+                    (headers, CType::String),
+                    (body, CType::String),
+                    (milliseconds, CType::Int),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let failed = self.builder.build_is_null(answer, "")?;
+                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
             }
             "system_seed" => {
                 let seed = self

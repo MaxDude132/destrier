@@ -1,0 +1,44 @@
+// Run by tests/http.rs, which serves the base URL it writes to standard input.
+from http import get, post, put, delete, send, Request
+from time import Duration
+
+base = read_line() ?? panic("no base URL")
+
+hello = get("{base}/hello")?
+print("{hello.status} {hello.reason}: {hello.body}")
+print(hello.header("X-Twice") ?? "no header")
+print(hello.header("content-type") ?? "no header")
+
+created = post("{base}/items", "pear")?
+print("{created.status}: {created.body}")
+print(put("{base}/items/1", "fig")?.body)
+print(delete("{base}/items/1")?.status)
+print(get("{base}/moved")?.body)
+
+typed = Request.get("{base}/typed").with_header("Accept", "application/json")
+print(send(typed)?.body)
+patched = send(Request("patch", "{base}/items/2", Map(), "plum", Duration.of_seconds(5)))?
+print(patched.body)
+print(send(Request.head("{base}/hello"))?.body.is_empty())
+
+missing = match get("{base}/missing") {
+    Failure(error) => "{error} ({error.status ?? 0}, {error.body ?? "no body"})"
+    response => "unexpected {response.status}"
+}
+print(missing)
+broken = match send(Request.post("{base}/broken", "x")) {
+    Failure(error) => "{error.message}: {error.body ?? "no body"}"
+    response => "unexpected {response.status}"
+}
+print(broken)
+refused = match get("http://127.0.0.1:1/") {
+    Failure(error) => "no answer: {error.status ?? 0}, {error.body ?? "no body"}"
+    response => "unexpected {response.status}"
+}
+print(refused)
+
+// Writes to one URL keep their order.
+first = post("{base}/log", "1")?
+second = post("{base}/log", "2")?
+third = post("{base}/log", "3")?
+print("logged {first.body} {second.body} {third.body}")

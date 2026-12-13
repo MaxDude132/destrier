@@ -1062,6 +1062,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }
             "murmur_pause" => void.fn_type(&[self.context.i64_type().into()], false),
+            "murmur_http" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, i64_type, pointer],
+                false,
+            ),
             "murmur_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),

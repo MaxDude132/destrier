@@ -19,6 +19,7 @@ enum Concrete {
     Clock,
     Pause,
     File(String),
+    Web(String),
 }
 
 type Effect = (Concrete, bool);
@@ -78,13 +79,22 @@ impl Simulation<'_> {
                 };
                 BTreeSet::from([(file, *file_use == FileUse::Read)])
             }
+            Target::Web(url, web_use) => {
+                let web = match url {
+                    FilePath::Literal(url) => Concrete::Web(url.clone()),
+                    FilePath::Parameter(index) => self.named_web(&format!("parameter {index}")),
+                    FilePath::Local(name) => self.named_web(&format!("binding {name}")),
+                    FilePath::Computed => self.any_web(),
+                };
+                BTreeSet::from([(web, *web_use == FileUse::Read)])
+            }
             Target::Argument(_) | Target::Any => {
                 let count = self.random.next() % 3;
                 (0..count)
                     .map(|_| {
                         let target = self.random.pick(&self.universe).clone();
-                        let read =
-                            matches!(target, Concrete::File(_)) && self.random.next() & 1 == 0;
+                        let read = matches!(target, Concrete::File(_) | Concrete::Web(_))
+                            && self.random.next() & 1 == 0;
                         (target, read)
                     })
                     .collect()
@@ -99,6 +109,24 @@ impl Simulation<'_> {
                 return candidate;
             }
         }
+    }
+
+    fn any_web(&mut self) -> Concrete {
+        loop {
+            let candidate = self.random.pick(&self.universe).clone();
+            if matches!(candidate, Concrete::Web(_)) {
+                return candidate;
+            }
+        }
+    }
+
+    fn named_web(&mut self, key: &str) -> Concrete {
+        if let Some(value) = self.named.get(key) {
+            return value.clone();
+        }
+        let value = self.any_web();
+        self.named.insert(key.to_string(), value.clone());
+        value
     }
 
     fn named_file(&mut self, key: &str) -> Concrete {
@@ -212,8 +240,14 @@ impl Simulation<'_> {
 fn literal_files(block: &BlockGraph, files: &mut BTreeSet<String>) {
     for node in &block.nodes {
         for target in node.effects.iter().chain(&node.deferred) {
-            if let Target::File(FilePath::Literal(path), _) = target {
-                files.insert(path.clone());
+            match target {
+                Target::File(FilePath::Literal(path), _) => {
+                    files.insert(path.clone());
+                }
+                Target::Web(FilePath::Literal(url), _) => {
+                    files.insert(format!("url {url}"));
+                }
+                _ => {}
             }
         }
         for (_, child) in &node.children {
@@ -263,8 +297,16 @@ fn same_target_effects_stay_ordered_at_run_time() {
             Concrete::Console,
             Concrete::File("fresh-1".to_string()),
             Concrete::File("fresh-2".to_string()),
+            Concrete::Web("fresh-url".to_string()),
         ];
-        universe.extend(files.into_iter().map(Concrete::File));
+        universe.extend(
+            files
+                .into_iter()
+                .map(|name| match name.strip_prefix("url ") {
+                    Some(url) => Concrete::Web(url.to_string()),
+                    None => Concrete::File(name),
+                }),
+        );
         for function in &program_graph.functions {
             for seed in 1..=200u64 {
                 let mut simulation = Simulation {

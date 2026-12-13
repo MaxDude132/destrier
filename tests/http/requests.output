@@ -1,0 +1,14 @@
+200 OK: GET /hello accept=*/*
+a, b
+text/plain
+201: POST /items pear
+PUT /items/1 fig
+204
+GET /hello accept=*/*
+GET /typed accept=application/json
+PATCH /items/2 plum
+true
+BASE/missing: 404 Not Found (404, no such thing)
+500 Internal Server Error: it broke
+no answer: 0, no body
+logged 1 2 3

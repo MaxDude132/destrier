@@ -220,6 +220,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `files` | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`, `create_folder` |
 | `path` | `join`, `parts`, `name`, `parent`, `extension`, `stem`, `is_absolute`, `normalize` |
 | `json` | `parse`, `parse<T>`, `to_json`, `Json`, `JsonError` |
+| `http` | `get`, `post`, `put`, `delete`, `send`, `Request`, `Response`, `HttpError` |
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 
@@ -251,6 +252,23 @@ user = parse<User>("\{\"name\": \"Ada\", \"tags\": [\"admin\"]}")?
 print(user.email ?? "no email")                       // no email
 print(to_json(user))                                  // {"name":"Ada","tags":["admin"],"email":null}
 print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
+```
+
+HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases, and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
+
+```murmur
+from http import get, send, Request
+from json import parse
+
+class Repository {
+    name: String
+    stargazers_count: Int
+}
+
+found = get("https://api.github.com/repos/rust-lang/rust")?
+print(parse<Repository>(found.body)?.stargazers_count)
+request = Request.get("https://example.com/").with_header("Accept", "text/html")
+print(send(request)?.header("content-type") ?? "unknown")
 ```
 
 Times are values as well. `now()` reads the clock, an effect ordered only with other clock reads, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See item 68.
