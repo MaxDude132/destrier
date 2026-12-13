@@ -1981,6 +1981,390 @@ List *murmur_list_folder(String *path, const TypeInfo *info, String **error) {
     return list;
 }
 
+// ----- Library: time zones --------------------------------------------------
+//
+// A zone is read from a TZif file (the system's zone database) into a list of
+// Ints, so that the Murmur code of the `time` module can work out offsets
+// without effects: [n, t1 .. tn, o0 .. on], where t1 < .. < tn are the
+// moments (Unix seconds) the offset changes, o0 is the offset (seconds east
+// of UTC) before t1 and oi the offset from ti on. The rule at the end of the
+// file, for the years after its last transition, is expanded up to 2200.
+
+typedef struct ZoneRule {
+    int kind;  // 0: Mm.w.d, 1: Jn (1..365, no Feb 29), 2: n (0..365)
+    int month, week, weekday, day;
+    int64_t time;  // seconds after local midnight
+} ZoneRule;
+
+static int64_t days_from_civil(int64_t year, int64_t month, int64_t day) {
+    year -= month <= 2;
+    int64_t era = (year >= 0 ? year : year - 399) / 400;
+    int64_t of_era = year - era * 400;
+    int64_t of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    return era * 146097 + of_cycle - 719468;
+}
+
+static bool is_leap(int64_t year) {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static int days_in_month(int64_t year, int month) {
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return month == 2 && is_leap(year) ? 29 : days[month - 1];
+}
+
+static const char *zone_name_end(const char *p) {
+    if (*p == '<') {
+        const char *end = strchr(p, '>');
+        return end == NULL ? NULL : end + 1;
+    }
+    const char *start = p;
+    while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
+        p++;
+    }
+    return p - start >= 3 ? p : NULL;
+}
+
+// [+-]hh[:mm[:ss]] in seconds; NULL on a malformed offset.
+static const char *zone_offset(const char *p, int64_t *seconds) {
+    int sign = 1;
+    if (*p == '+' || *p == '-') {
+        sign = *p == '-' ? -1 : 1;
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return NULL;
+    }
+    int64_t parts[3] = {0, 0, 0};
+    for (int index = 0; index < 3; index++) {
+        if (*p < '0' || *p > '9') {
+            return NULL;
+        }
+        while (*p >= '0' && *p <= '9') {
+            parts[index] = parts[index] * 10 + (*p++ - '0');
+        }
+        if (*p != ':' || index == 2) {
+            break;
+        }
+        p++;
+    }
+    *seconds = sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]);
+    return p;
+}
+
+static const char *zone_rule(const char *p, ZoneRule *rule) {
+    rule->time = 7200;
+    if (*p == 'M') {
+        rule->kind = 0;
+        int values[3] = {0, 0, 0};
+        p++;
+        for (int index = 0; index < 3; index++) {
+            if (*p < '0' || *p > '9') {
+                return NULL;
+            }
+            while (*p >= '0' && *p <= '9') {
+                values[index] = values[index] * 10 + (*p++ - '0');
+            }
+            if (index < 2) {
+                if (*p != '.') {
+                    return NULL;
+                }
+                p++;
+            }
+        }
+        rule->month = values[0];
+        rule->week = values[1];
+        rule->weekday = values[2];
+        if (rule->month < 1 || rule->month > 12 || rule->week < 1 || rule->week > 5 ||
+            rule->weekday > 6) {
+            return NULL;
+        }
+    } else {
+        rule->kind = *p == 'J' ? 1 : 2;
+        if (*p == 'J') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') {
+            return NULL;
+        }
+        rule->day = 0;
+        while (*p >= '0' && *p <= '9') {
+            rule->day = rule->day * 10 + (*p++ - '0');
+        }
+    }
+    if (*p == '/') {
+        p = zone_offset(p + 1, &rule->time);
+    }
+    return p;
+}
+
+// The local moment (seconds since the epoch, as if local time were UTC) a
+// rule names in a year.
+static int64_t rule_moment(const ZoneRule *rule, int64_t year) {
+    int64_t day;
+    if (rule->kind == 0) {
+        int64_t first = days_from_civil(year, rule->month, 1);
+        // 1970-01-01 was a Thursday (4).
+        int64_t weekday = ((first % 7) + 11) % 7;
+        int64_t offset = (rule->weekday - weekday + 7) % 7 + (rule->week - 1) * 7;
+        int last = days_in_month(year, rule->month);
+        while (offset >= last) {
+            offset -= 7;
+        }
+        day = first + offset;
+    } else if (rule->kind == 1) {
+        int64_t of_year = rule->day - 1;
+        if (is_leap(year) && rule->day >= 60) {
+            of_year++;
+        }
+        day = days_from_civil(year, 1, 1) + of_year;
+    } else {
+        day = days_from_civil(year, 1, 1) + rule->day;
+    }
+    return day * 86400 + rule->time;
+}
+
+typedef struct ZoneData {
+    int64_t *moments;
+    int64_t *offsets;  // count + 1
+    size_t count;
+    size_t capacity;
+} ZoneData;
+
+static void zone_add(ZoneData *zone, int64_t moment, int64_t offset) {
+    if (zone->count > 0 && moment <= zone->moments[zone->count - 1]) {
+        return;
+    }
+    if (zone->offsets[zone->count] == offset) {
+        return;  // no change
+    }
+    if (zone->count + 1 >= zone->capacity) {
+        zone->capacity = zone->capacity * 2 + 16;
+        zone->moments = realloc(zone->moments, zone->capacity * sizeof(int64_t));
+        zone->offsets = realloc(zone->offsets, (zone->capacity + 1) * sizeof(int64_t));
+        if (zone->moments == NULL || zone->offsets == NULL) {
+            out_of_memory();
+        }
+    }
+    zone->moments[zone->count++] = moment;
+    zone->offsets[zone->count] = offset;
+}
+
+static int64_t big_endian(const unsigned char *bytes, int size) {
+    uint64_t value = 0;
+    for (int index = 0; index < size; index++) {
+        value = (value << 8) | bytes[index];
+    }
+    if (size == 4) {
+        return (int32_t)(uint32_t)value;
+    }
+    return (int64_t)value;
+}
+
+// Applies the POSIX TZ rule `footer` from the year of `from` to 2200.
+static bool zone_footer(ZoneData *zone, const char *footer, int64_t from) {
+    const char *p = zone_name_end(footer);
+    int64_t standard;
+    if (p == NULL || (p = zone_offset(p, &standard)) == NULL) {
+        return false;
+    }
+    standard = -standard;  // POSIX offsets count west
+    if (*p == '\0') {
+        zone_add(zone, from, standard);
+        return true;
+    }
+    p = zone_name_end(p);
+    if (p == NULL) {
+        return false;
+    }
+    int64_t daylight = standard + 3600;
+    if (*p != ',' && *p != '\0') {
+        if ((p = zone_offset(p, &daylight)) == NULL) {
+            return false;
+        }
+        daylight = -daylight;
+    }
+    ZoneRule start, end;
+    if (*p != ',' || (p = zone_rule(p + 1, &start)) == NULL || *p != ',' ||
+        (p = zone_rule(p + 1, &end)) == NULL) {
+        return false;
+    }
+    int64_t year = 1970 + from / 31556952 - 1;
+    for (; year <= 2200; year++) {
+        int64_t begins = rule_moment(&start, year) - standard;
+        int64_t ends = rule_moment(&end, year) - daylight;
+        if (begins < ends) {
+            if (begins > from) zone_add(zone, begins, daylight);
+            if (ends > from) zone_add(zone, ends, standard);
+        } else {
+            // Southern hemisphere: daylight time spans the new year.
+            if (ends > from) zone_add(zone, ends, standard);
+            if (begins > from) zone_add(zone, begins, daylight);
+        }
+    }
+    return true;
+}
+
+// The zone in the TZif file at `path`, as described above, or NULL with
+// `*error` set.
+List *murmur_zone_data(String *path, const TypeInfo *info, String **error) {
+    FILE *file = fopen(path->bytes, "rb");
+    if (file == NULL) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    size_t capacity = 4096, length = 0, read;
+    unsigned char *bytes = allocate_bytes(capacity);
+    while ((read = fread(bytes + length, 1, capacity - length, file)) > 0) {
+        length += read;
+        if (length == capacity) {
+            capacity *= 2;
+            bytes = realloc(bytes, capacity);
+            if (bytes == NULL) {
+                out_of_memory();
+            }
+        }
+    }
+    fclose(file);
+    ZoneData zone = {0};
+    zone.offsets = allocate_bytes(sizeof(int64_t));
+    const char *problem = NULL;
+    const unsigned char *data = bytes;
+    size_t left = length;
+    int time_size = 4;
+    for (int pass = 0; pass < 2; pass++) {
+        if (left < 44 || memcmp(data, "TZif", 4) != 0) {
+            problem = "not a time zone file";
+            break;
+        }
+        int version = data[4];
+        int64_t counts[6];
+        for (int index = 0; index < 6; index++) {
+            counts[index] = big_endian(data + 20 + index * 4, 4);
+        }
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        int64_t transitions = counts[3], types = counts[4];
+        size_t block = (size_t)(transitions * time_size + transitions + types * 6 + counts[5] +
+                                counts[2] * (time_size + 4) + counts[1] + counts[0]);
+        if (types < 1 || left < 44 + block) {
+            problem = "a damaged time zone file";
+            break;
+        }
+        if (pass == 0 && version >= '2') {
+            // Skip the 32-bit block: the 64-bit one follows.
+            data += 44 + block;
+            left -= 44 + block;
+            time_size = 8;
+            continue;
+        }
+        const unsigned char *moments = data + 44;
+        const unsigned char *indices = moments + transitions * time_size;
+        const unsigned char *kinds = indices + transitions;
+        // Before the first transition: the first type that is not daylight
+        // time, as the TZif format says.
+        int64_t first = 0;
+        for (int64_t index = 0; index < types; index++) {
+            if (kinds[index * 6 + 4] == 0) {
+                first = index;
+                break;
+            }
+        }
+        zone.offsets[0] = big_endian(kinds + first * 6, 4);
+        int64_t last = INT64_MIN;
+        for (int64_t index = 0; index < transitions; index++) {
+            int kind = indices[index];
+            if (kind >= types) {
+                problem = "a damaged time zone file";
+                break;
+            }
+            last = big_endian(moments + index * time_size, time_size);
+            zone_add(&zone, last, big_endian(kinds + kind * 6, 4));
+        }
+        if (problem == NULL && time_size == 8) {
+            const char *after = (const char *)data + 44 + block;
+            size_t rest = left - 44 - block;
+            if (rest > 2 && after[0] == '\n') {
+                const char *close = memchr(after + 1, '\n', rest - 1);
+                if (close != NULL && close > after + 1) {
+                    char *footer = allocate_bytes((size_t)(close - after));
+                    memcpy(footer, after + 1, (size_t)(close - after - 1));
+                    footer[close - after - 1] = '\0';
+                    int64_t from = last == INT64_MIN ? days_from_civil(1970, 1, 1) : last;
+                    if (!zone_footer(&zone, footer, from)) {
+                        problem = "a time zone rule this library cannot read";
+                    }
+                    free(footer);
+                }
+            }
+        }
+        break;
+    }
+    free(bytes);
+    if (problem != NULL) {
+        free(zone.moments);
+        free(zone.offsets);
+        *error = string_from_c(problem);
+        return NULL;
+    }
+    size_t count = zone.count;
+    List *list = murmur_list_new(info, (int64_t)(2 * count + 2));
+    int64_t *words = (int64_t *)list->data;
+    words[0] = (int64_t)count * 2 + 1;
+    for (size_t index = 0; index < count; index++) {
+        words[1 + index] = zone.moments[index] * 2 + 1;
+    }
+    for (size_t index = 0; index <= count; index++) {
+        words[1 + count + index] = zone.offsets[index] * 2 + 1;
+    }
+    free(zone.moments);
+    free(zone.offsets);
+    return list;
+}
+
+// Nanoseconds since 1970-01-01T00:00:00Z, as an Int.
+
+int64_t murmur_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return murmur_int_from_i64((int64_t)now.tv_sec * 1000000000 + now.tv_nsec);
+}
+
+// Waits for `word` nanoseconds (an Int); nothing for zero or less.
+void murmur_pause(int64_t word) {
+    int64_t nanoseconds;
+    if (is_small(word)) {
+        nanoseconds = word >> 1;
+    } else {
+        nanoseconds = murmur_int_compare(word, 1) > 0 ? INT64_MAX : 0;
+    }
+    if (nanoseconds <= 0) {
+        return;
+    }
+    struct timespec wait = {nanoseconds / 1000000000, nanoseconds % 1000000000};
+    while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
+    }
+}
+
+// The name of the system's zone: TZ when set, else where /etc/localtime
+// points inside the zone database, else "local" (meaning /etc/localtime).
+String *murmur_local_zone(void) {
+    const char *variable = getenv("TZ");
+    if (variable != NULL && variable[0] != '\0') {
+        return string_from_c(variable[0] == ':' ? variable + 1 : variable);
+    }
+    char target[4096];
+    ssize_t length = readlink("/etc/localtime", target, sizeof target - 1);
+    if (length > 0) {
+        target[length] = '\0';
+        const char *found = strstr(target, "zoneinfo/");
+        if (found != NULL) {
+            return string_from_c(found + strlen("zoneinfo/"));
+        }
+    }
+    return string_from_c("local");
+}
+
 // ----- Library: lists --------------------------------------------------------
 
 typedef bool (*EqualFunction)(void *left, void *right);

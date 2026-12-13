@@ -45,6 +45,11 @@ use std::fmt::Write;
 pub enum Target {
     /// Standard input and output: `print` and `read_line`.
     Console,
+    /// The system clock: `now`.
+    Clock,
+    /// `sleep`: a pause that everything written before it in its block
+    /// comes before, and everything written after it comes after.
+    Pause,
     /// One file, named by its path, read or written.
     File(FilePath, FileUse),
     /// Whatever calling or consuming a parameter (or a field of it, or a
@@ -105,7 +110,9 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
         (Target::Any | Target::Argument(_), _) | (_, Target::Any | Target::Argument(_)) => {
             Overlap::Maybe
         }
-        (Target::Console, Target::Console) => Overlap::Same,
+        (Target::Console, Target::Console)
+        | (Target::Clock, Target::Clock)
+        | (Target::Pause, Target::Pause) => Overlap::Same,
         (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
         _ => Overlap::Different,
     }
@@ -917,6 +924,39 @@ impl<'a> Analyzer<'a> {
                 }
             }
 
+            // A pause comes after every earlier statement, and every later
+            // statement comes after the last pause before it.
+            if result.effects.contains(&Target::Pause) {
+                for earlier in 0..nodes.len() {
+                    after
+                        .entry(earlier)
+                        .or_default()
+                        .push(Reason::Target(Target::Pause));
+                }
+            } else {
+                for (earlier, node) in nodes.iter().enumerate().rev() {
+                    if !node.effects.contains(&Target::Pause) {
+                        continue;
+                    }
+                    let reason = if node.partial.contains(&Target::Pause) {
+                        Reason::MaybeTarget(Target::Pause)
+                    } else {
+                        Reason::Target(Target::Pause)
+                    };
+                    let sure = matches!(reason, Reason::Target(_));
+                    let reasons = after.entry(earlier).or_default();
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
+                    if sure {
+                        break;
+                    }
+                }
+            }
+            for reasons in after.values_mut() {
+                reasons.dedup();
+            }
+
             if let Some(name) = &binds {
                 bound.insert(name.clone(), index);
             }
@@ -1548,6 +1588,29 @@ impl<'a> Analyzer<'a> {
                 }
                 "read_line" => {
                     value.effects.insert(Target::Console);
+                    return value;
+                }
+                "now" => {
+                    value.effects.insert(Target::Clock);
+                    return value;
+                }
+                "pause" => {
+                    value.effects.insert(Target::Pause);
+                    return value;
+                }
+                "local_zone" => {
+                    // Reads the environment and where /etc/localtime points.
+                    let path = FilePath::Literal("/etc/localtime".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Read));
+                    return value;
+                }
+                "zone_data" => {
+                    let parameters = ["path".to_string()];
+                    let path = match line_up(&parameters, arguments)[0] {
+                        Some(index) => self.path_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
                 "system_seed" => {
@@ -2550,7 +2613,16 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
 /// The graph as text, printed by `mur graph`.
 pub fn print(graph: &ProgramGraph, source: &SourceMap) -> String {
     let mut out = String::new();
-    for (index, function) in graph.functions.iter().enumerate() {
+    // Functions of library modules are left out: they are not the
+    // program's own code.
+    let shown = graph.functions.iter().filter(|function| {
+        function.name == "top level"
+            || !source
+                .file(function.body.span.start)
+                .name
+                .starts_with("<library>")
+    });
+    for (index, function) in shown.enumerate() {
         if index > 0 {
             out.push('\n');
         }
@@ -2677,6 +2749,8 @@ impl Printer<'_> {
     fn target(&self, target: &Target) -> String {
         match target {
             Target::Console => "console".to_string(),
+            Target::Clock => "clock".to_string(),
+            Target::Pause => "pause".to_string(),
             Target::File(path, file_use) => {
                 let file = match path {
                     FilePath::Literal(path) => format!("file {path:?}"),

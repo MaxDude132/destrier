@@ -907,12 +907,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let names: Vec<String> = match name {
             "print" => vec!["value".into()],
-            "read_line" | "system_seed" => Vec::new(),
-            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder" => {
+            "read_line" | "system_seed" | "now" | "local_zone" => Vec::new(),
+            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
+            | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
+            "pause" => vec!["nanoseconds".into()],
             _ => return Ok(None),
         };
         let hints = vec![None; names.len()];
@@ -964,6 +966,47 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(names, "")?;
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(path, ty, names.into(), failed, slot, span)?
+            }
+            "now" => {
+                let nanoseconds = self.call_runtime_value("murmur_now", &[])?;
+                let ty = self
+                    .concretize(&self.checked.expression_types[&span].clone())
+                    .expect("Instant is concrete");
+                let CType::Class(instant) = ty.clone() else {
+                    unreachable!("now gives an Instant")
+                };
+                self.build_object(
+                    instant,
+                    vec![Value {
+                        value: nanoseconds,
+                        ty: CType::Int,
+                    }],
+                    span,
+                )?
+            }
+            "pause" => {
+                let nanoseconds = values[0].clone();
+                self.call_runtime("murmur_pause", &[nanoseconds.value])?;
+                self.release(nanoseconds.value, &CType::Int)?;
+                unit
+            }
+            "local_zone" => Value {
+                value: self.call_runtime_value("murmur_local_zone", &[])?,
+                ty: CType::String,
+            },
+            "zone_data" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let info = self.type_info(&CType::Int)?;
+                let changes = self
+                    .call_runtime_value(
+                        "murmur_zone_data",
+                        &[path.value, info.into(), slot.into()],
+                    )?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(changes, "")?;
+                let ty = CType::List(Rc::new(CType::Int));
+                self.file_result(path, ty, changes.into(), failed, slot, span)?
             }
             "system_seed" => {
                 let seed = self

@@ -1,0 +1,664 @@
+// Time: instants and durations, calendar dates and times of day, and time
+// zones from the system's zone database. Everything here is a plain value;
+// only `now`, `Zone.named` and `Zone.local` act on the outside world.
+
+// A failure to understand a date, a time or a zone.
+class TimeError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// ----- Durations -------------------------------------------------------------
+
+// A length of time, counted in nanoseconds; it may be negative.
+class Duration {
+    nanoseconds: Int
+
+    fun of_nanoseconds(count: Int) -> Duration {
+        Duration(nanoseconds = count)
+    }
+
+    fun of_milliseconds(count: Int) -> Duration {
+        Duration(nanoseconds = count * 1000000)
+    }
+
+    fun of_seconds(count: Int) -> Duration {
+        Duration(nanoseconds = count * 1000000000)
+    }
+
+    fun of_minutes(count: Int) -> Duration {
+        Duration(nanoseconds = count * 60000000000)
+    }
+
+    fun of_hours(count: Int) -> Duration {
+        Duration(nanoseconds = count * 3600000000000)
+    }
+
+    fun of_days(count: Int) -> Duration {
+        Duration(nanoseconds = count * 86400000000000)
+    }
+
+    fun plus(other: Duration) -> Duration {
+        Duration(nanoseconds = self.nanoseconds + other.nanoseconds)
+    }
+
+    fun minus(other: Duration) -> Duration {
+        Duration(nanoseconds = self.nanoseconds - other.nanoseconds)
+    }
+
+    fun times(factor: Int) -> Duration {
+        Duration(nanoseconds = self.nanoseconds * factor)
+    }
+
+    fun is_negative() -> Bool {
+        self.nanoseconds < 0
+    }
+
+    // Whole units, rounded toward zero.
+    fun whole_milliseconds() -> Int {
+        self.nanoseconds / 1000000
+    }
+
+    fun whole_seconds() -> Int {
+        self.nanoseconds / 1000000000
+    }
+
+    fun whole_minutes() -> Int {
+        self.nanoseconds / 60000000000
+    }
+
+    fun whole_hours() -> Int {
+        self.nanoseconds / 3600000000000
+    }
+
+    fun whole_days() -> Int {
+        self.nanoseconds / 86400000000000
+    }
+
+    fun total_seconds() -> Float {
+        self.nanoseconds.to_float() / 1000000000.0
+    }
+
+    fun equals(other: Duration) -> Bool {
+        self.nanoseconds == other.nanoseconds
+    }
+
+    fun is_shorter_than(other: Duration) -> Bool {
+        self.nanoseconds < other.nanoseconds
+    }
+
+    // Like "1h 2m 3.5s", "250ms" or "-4s"; "0s" for nothing.
+    fun to_string() -> String {
+        if self.nanoseconds < 0 {
+            return "-" + Duration(nanoseconds = -self.nanoseconds).to_string()
+        }
+        if self.nanoseconds < 1000000000 && self.nanoseconds > 0 {
+            return if self.nanoseconds % 1000000 == 0 {
+                "{self.nanoseconds / 1000000}ms"
+            } else if self.nanoseconds % 1000 == 0 {
+                "{self.nanoseconds / 1000}µs"
+            } else {
+                "{self.nanoseconds}ns"
+            }
+        }
+        hours = self.nanoseconds / 3600000000000
+        minutes = self.nanoseconds / 60000000000 % 60
+        seconds = self.nanoseconds % 60000000000
+        parts = [
+            if hours > 0 { "{hours}h" } else { "" },
+            if minutes > 0 { "{minutes}m" } else { "" },
+            if seconds > 0 || hours + minutes == 0 {
+                "{seconds_text(seconds)}s"
+            } else {
+                ""
+            },
+        ]
+        parts.filter(is_not_empty).join(" ")
+    }
+}
+
+// ----- Instants --------------------------------------------------------------
+
+// A moment, as nanoseconds since 1970-01-01T00:00:00Z.
+class Instant {
+    nanoseconds: Int
+
+    fun of_unix_seconds(seconds: Int) -> Instant {
+        Instant(nanoseconds = seconds * 1000000000)
+    }
+
+    // "2026-12-13T15:04:01Z", "2026-12-13T15:04:01.5+01:00", ...
+    fun parse(text: String) -> Instant ! TimeError {
+        zoned = parse_offset_date_time(text)?
+        zoned.to_instant()
+    }
+
+    fun unix_seconds() -> Int {
+        floor_divide(self.nanoseconds, 1000000000)
+    }
+
+    fun plus(duration: Duration) -> Instant {
+        Instant(nanoseconds = self.nanoseconds + duration.nanoseconds)
+    }
+
+    fun minus(duration: Duration) -> Instant {
+        Instant(nanoseconds = self.nanoseconds - duration.nanoseconds)
+    }
+
+    // The time from `earlier` to this instant.
+    fun since(earlier: Instant) -> Duration {
+        Duration(nanoseconds = self.nanoseconds - earlier.nanoseconds)
+    }
+
+    fun is_before(other: Instant) -> Bool {
+        self.nanoseconds < other.nanoseconds
+    }
+
+    fun is_after(other: Instant) -> Bool {
+        self.nanoseconds > other.nanoseconds
+    }
+
+    fun equals(other: Instant) -> Bool {
+        self.nanoseconds == other.nanoseconds
+    }
+
+    // The date and time this instant is in a zone.
+    fun in_zone(zone: Zone) -> ZonedDateTime {
+        offset = zone.offset_at(self)
+        local = self.nanoseconds + offset.nanoseconds
+        ZonedDateTime(date_time = date_time_of(local), offset = offset, zone = zone)
+    }
+
+    // In UTC: "2026-12-13T15:04:01Z", with a fraction only when there is one.
+    fun to_string() -> String {
+        "{date_time_of(self.nanoseconds)}Z"
+    }
+}
+
+// Waits for `duration`. Everything written before `sleep` in its block
+// happens before the wait, and everything written after it, after.
+fun sleep(duration: Duration) -> Unit {
+    pause(duration.nanoseconds)
+}
+
+// ----- Dates and times of day ----------------------------------------------
+
+enum Weekday {
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+    Sunday
+}
+
+// A day of the calendar, with no time and no zone.
+class Date {
+    year: Int
+    month: Int
+    day: Int
+
+    // Fails for a day that does not exist, such as February 30.
+    fun of(year: Int, month: Int, day: Int) -> Date ! TimeError {
+        if month < 1 || month > 12 {
+            fail TimeError(message = "there is no month {month}")
+        }
+        if day < 1 || day > days_in_month(year, month) {
+            fail TimeError(message = "there is no day {day} in {year}-{two_digits(month)}")
+        }
+        Date(year = year, month = month, day = day)
+    }
+
+    // "2026-12-13".
+    fun parse(text: String) -> Date ! TimeError {
+        pieces = text.split("-")
+        if pieces.length() != 3 || pieces.get(1) ?? "" == "" {
+            fail TimeError(message = "`{text}` is not a date like 2026-12-13")
+        }
+        year = number(pieces.get(0) ?? "", text)?
+        month = number(pieces.get(1) ?? "", text)?
+        day = number(pieces.get(2) ?? "", text)?
+        Date.of(year, month, day)
+    }
+
+    // The days since 1970-01-01, negative before it.
+    fun days_since_epoch() -> Int {
+        days_from_civil(self.year, self.month, self.day)
+    }
+
+    fun plus_days(count: Int) -> Date {
+        date_of(self.days_since_epoch() + count)
+    }
+
+    // The same day `count` months later (or earlier), moved back to the
+    // month's last day when it has fewer days: Jan 31 plus one month is
+    // Feb 28 or 29.
+    fun plus_months(count: Int) -> Date {
+        months = self.year * 12 + self.month - 1 + count
+        year = floor_divide(months, 12)
+        month = months - year * 12 + 1
+        Date(year = year, month = month, day = self.day.minimum(days_in_month(year, month)))
+    }
+
+    fun plus_years(count: Int) -> Date {
+        self.plus_months(count * 12)
+    }
+
+    // The days from this date to `other`, negative when `other` is earlier.
+    fun days_until(other: Date) -> Int {
+        other.days_since_epoch() - self.days_since_epoch()
+    }
+
+    fun weekday() -> Weekday {
+        match floor_remainder(self.days_since_epoch() + 3, 7) {
+            0 => Weekday.Monday
+            1 => Weekday.Tuesday
+            2 => Weekday.Wednesday
+            3 => Weekday.Thursday
+            4 => Weekday.Friday
+            5 => Weekday.Saturday
+            _ => Weekday.Sunday
+        }
+    }
+
+    // 1 for January 1.
+    fun day_of_year() -> Int {
+        days_from_civil(self.year, self.month, self.day) - days_from_civil(self.year, 1, 1) + 1
+    }
+
+    fun is_leap_year() -> Bool {
+        is_leap(self.year)
+    }
+
+    fun is_before(other: Date) -> Bool {
+        self.days_since_epoch() < other.days_since_epoch()
+    }
+
+    fun is_after(other: Date) -> Bool {
+        self.days_since_epoch() > other.days_since_epoch()
+    }
+
+    fun equals(other: Date) -> Bool {
+        self.year == other.year && self.month == other.month && self.day == other.day
+    }
+
+    // At a time of day, giving a date and time with no zone.
+    fun at(time: Time) -> DateTime {
+        DateTime(date = self, time = time)
+    }
+
+    fun to_string() -> String {
+        year = if self.year >= 0 && self.year < 10000 {
+            zeros_before("{self.year}", 4)
+        } else {
+            "{self.year}"
+        }
+        "{year}-{two_digits(self.month)}-{two_digits(self.day)}"
+    }
+}
+
+// A time of day, from 00:00 to 23:59:59.999999999.
+class Time {
+    hour: Int
+    minute: Int
+    second: Int
+    nanosecond: Int
+
+    fun of(hour: Int, minute: Int, second: Int) -> Time ! TimeError {
+        if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+            fail TimeError(
+                message = "{hour}:{two_digits(minute)}:{two_digits(second)} is not a time of day",
+            )
+        }
+        Time(hour = hour, minute = minute, second = second, nanosecond = 0)
+    }
+
+    fun midnight() -> Time {
+        Time(hour = 0, minute = 0, second = 0, nanosecond = 0)
+    }
+
+    // "15:04", "15:04:01" or "15:04:01.25".
+    fun parse(text: String) -> Time ! TimeError {
+        pieces = text.split(":")
+        if pieces.length() < 2 || pieces.length() > 3 {
+            fail TimeError(message = "`{text}` is not a time like 15:04:01")
+        }
+        hour = number(pieces.get(0) ?? "", text)?
+        minute = number(pieces.get(1) ?? "", text)?
+        seconds = (pieces.get(2) ?? "0").split(".")
+        second = number(seconds.get(0) ?? "", text)?
+        fraction = seconds.get(1) ?? "0"
+        if seconds.length() > 2 || fraction.length() > 9 {
+            fail TimeError(message = "`{text}` is not a time like 15:04:01")
+        }
+        nanosecond = number(fraction + "0".repeat(9 - fraction.length()), text)?
+        time = Time.of(hour, minute, second)?
+        time.with(nanosecond = nanosecond)
+    }
+
+    // Nanoseconds since midnight.
+    fun nanoseconds_of_day() -> Int {
+        ((self.hour * 60 + self.minute) * 60 + self.second) * 1000000000 + self.nanosecond
+    }
+
+    fun equals(other: Time) -> Bool {
+        self.nanoseconds_of_day() == other.nanoseconds_of_day()
+    }
+
+    fun is_before(other: Time) -> Bool {
+        self.nanoseconds_of_day() < other.nanoseconds_of_day()
+    }
+
+    fun to_string() -> String {
+        fraction = if self.nanosecond == 0 {
+            ""
+        } else {
+            "." + without_trailing_zeros(zeros_before("{self.nanosecond}", 9))
+        }
+        "{two_digits(self.hour)}:{two_digits(self.minute)}:{two_digits(self.second)}{fraction}"
+    }
+}
+
+// A date and a time of day, with no zone: what a wall clock and a calendar
+// show.
+class DateTime {
+    date: Date
+    time: Time
+
+    // "2026-12-13T15:04:01" (a space instead of the T works too).
+    fun parse(text: String) -> DateTime ! TimeError {
+        pieces = text.replace(" ", "T").split("T")
+        if pieces.length() != 2 {
+            fail TimeError(message = "`{text}` is not a date and time like 2026-12-13T15:04:01")
+        }
+        date = Date.parse(pieces.get(0) ?? "")?
+        time = Time.parse(pieces.get(1) ?? "")?
+        DateTime(date = date, time = time)
+    }
+
+    fun plus(duration: Duration) -> DateTime {
+        date_time_of(self.nanoseconds_since_epoch() + duration.nanoseconds)
+    }
+
+    // As if this were in UTC.
+    fun nanoseconds_since_epoch() -> Int {
+        self.date.days_since_epoch() * 86400000000000 + self.time.nanoseconds_of_day()
+    }
+
+    // The instant this date and time is in a zone. A time skipped when the
+    // clocks go forward is read with the offset before the change (02:30
+    // becomes 03:30); a time that happens twice when they go back is the
+    // first of the two.
+    fun in_zone(zone: Zone) -> Instant {
+        local = self.nanoseconds_since_epoch()
+        guess = Instant(
+            nanoseconds = local - zone.offset_at(Instant(nanoseconds = local)).nanoseconds,
+        )
+        before = zone.offset_at(Instant(nanoseconds = guess.nanoseconds - 86400000000000))
+        earlier = Instant(nanoseconds = local - before.nanoseconds)
+        if zone.offset_at(earlier).equals(before) {
+            earlier
+        } else {
+            Instant(nanoseconds = local - zone.offset_at(guess).nanoseconds)
+        }
+    }
+
+    fun equals(other: DateTime) -> Bool {
+        self.nanoseconds_since_epoch() == other.nanoseconds_since_epoch()
+    }
+
+    fun is_before(other: DateTime) -> Bool {
+        self.nanoseconds_since_epoch() < other.nanoseconds_since_epoch()
+    }
+
+    fun to_string() -> String {
+        "{self.date}T{self.time}"
+    }
+}
+
+// ----- Time zones ------------------------------------------------------------
+
+// A zone of the system's zone database, such as Europe/Paris, with every
+// change of its offset from UTC.
+class Zone {
+    name: String
+    // [n, t1 .. tn, o0 .. on]: the offset is o0 before t1 and oi from ti on
+    // (t in Unix seconds, o in seconds east of UTC).
+    changes: List<Int>
+
+    fun utc() -> Zone {
+        Zone(name = "UTC", changes = [0, 0])
+    }
+
+    // A fixed offset from UTC, such as +01:00.
+    fun fixed(offset: Duration) -> Zone {
+        Zone(name = offset_text(offset), changes = [0, offset.whole_seconds()])
+    }
+
+    // A zone of the database, such as "Europe/Paris" or "America/New_York".
+    fun named(name: String) -> Zone ! TimeError {
+        if name.is_empty() || name.starts_with("/") || name.split("/").contains("..") {
+            fail TimeError(message = "`{name}` is not a time zone name")
+        }
+        Zone.load(name, "/usr/share/zoneinfo/{name}")
+    }
+
+    // The zone of this computer: TZ when it is set, else the system's.
+    fun local() -> Zone ! TimeError {
+        name = local_zone()
+        if name == "local" {
+            Zone.load(name, "/etc/localtime")
+        } else if name.starts_with("/") {
+            Zone.load(name, name)
+        } else {
+            Zone.named(name)
+        }
+    }
+
+    fun load(name: String, path: String) -> Zone ! TimeError {
+        changes = match zone_data(path) {
+            Failure(error) => fail TimeError(
+                message = "unknown time zone `{name}`: {error.message}",
+            )
+            changes => changes
+        }
+        Zone(name = name, changes = changes)
+    }
+
+    // The offset from UTC at an instant.
+    fun offset_at(instant: Instant) -> Duration {
+        count = self.changes.get(0) ?? 0
+        seconds = instant.unix_seconds()
+        index = last_change_before(self.changes, seconds, 1, count)
+        Duration.of_seconds(self.changes.get(count + 1 + index) ?? 0)
+    }
+
+    fun equals(other: Zone) -> Bool {
+        self.name == other.name
+    }
+
+    fun to_string() -> String {
+        self.name
+    }
+}
+
+// A date and time in a zone, with the offset in force there.
+class ZonedDateTime {
+    date_time: DateTime
+    offset: Duration
+    zone: Zone
+
+    fun to_instant() -> Instant {
+        Instant(nanoseconds = self.date_time.nanoseconds_since_epoch() - self.offset.nanoseconds)
+    }
+
+    fun date() -> Date {
+        self.date_time.date
+    }
+
+    fun time() -> Time {
+        self.date_time.time
+    }
+
+    // "2026-12-13T16:04:01+01:00".
+    fun to_string() -> String {
+        "{self.date_time}{offset_text(self.offset)}"
+    }
+}
+
+// ----- Helpers ---------------------------------------------------------------
+
+// The number of offset changes at or before `seconds`, by binary search
+// over positions low ..= high of the moments.
+private fun last_change_before(changes: List<Int>, seconds: Int, low: Int, high: Int) -> Int {
+    if low > high {
+        return low - 1
+    }
+    middle = low + (high - low) / 2
+    if changes.get(middle) ?? 0 <= seconds {
+        last_change_before(changes, seconds, middle + 1, high)
+    } else {
+        last_change_before(changes, seconds, low, middle - 1)
+    }
+}
+
+private fun parse_offset_date_time(text: String) -> ZonedDateTime ! TimeError {
+    if text.ends_with("Z") || text.ends_with("z") {
+        date_time = DateTime.parse(text.slice(0, text.length() - 1))?
+        return ZonedDateTime(
+            date_time = date_time,
+            offset = Duration.of_seconds(0),
+            zone = Zone.utc(),
+        )
+    }
+    sign_at = text.length() - 6
+    sign = text.slice(sign_at, sign_at + 1)
+    if sign_at < 10 || sign != "+" && sign != "-" || text.slice(sign_at + 3, sign_at + 4) != ":" {
+        fail TimeError(message = "`{text}` has no offset like Z or +01:00")
+    }
+    date_time = DateTime.parse(text.slice(0, sign_at))?
+    hours = number(text.slice(sign_at + 1, sign_at + 3), text)?
+    minutes = number(text.slice(sign_at + 4, sign_at + 6), text)?
+    magnitude = hours * 3600 + minutes * 60
+    offset = Duration.of_seconds(if sign == "-" { -magnitude } else { magnitude })
+    ZonedDateTime(date_time = date_time, offset = offset, zone = Zone.fixed(offset))
+}
+
+private fun number(text: String, whole: String) -> Int ! TimeError {
+    if text.is_empty() || !text.characters().all(is_digit) {
+        fail TimeError(message = "`{whole}` has `{text}` where a number should be")
+    }
+    text.to_int() ?? fail TimeError(message = "`{whole}` has `{text}` where a number should be")
+}
+
+private fun is_digit(character: String) -> Bool {
+    "0123456789".contains(character)
+}
+
+private fun is_not_empty(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// `text` with zeros added in front to make it `width` characters long.
+private fun zeros_before(text: String, width: Int) -> String {
+    "0".repeat(width - text.length()) + text
+}
+
+private fun without_trailing_zeros(text: String) -> String {
+    if text.ends_with("0") {
+        without_trailing_zeros(text.slice(0, text.length() - 1))
+    } else {
+        text
+    }
+}
+
+private fun two_digits(number: Int) -> String {
+    zeros_before("{number}", 2)
+}
+
+// "+01:00", "-05:30" or "+00:00".
+private fun offset_text(offset: Duration) -> String {
+    seconds = offset.whole_seconds()
+    sign = if seconds < 0 { "-" } else { "+" }
+    magnitude = seconds.absolute()
+    "{sign}{two_digits(magnitude / 3600)}:{two_digits(magnitude / 60 % 60)}"
+}
+
+// "3", "3.5" or "0.000001": seconds from nanoseconds.
+private fun seconds_text(nanoseconds: Int) -> String {
+    whole = nanoseconds / 1000000000
+    rest = nanoseconds % 1000000000
+    if rest == 0 {
+        "{whole}"
+    } else {
+        "{whole}." + without_trailing_zeros(zeros_before("{rest}", 9))
+    }
+}
+
+private fun floor_divide(number: Int, divisor: Int) -> Int {
+    quotient = match number / divisor {
+        Failure(_) => 0
+        quotient => quotient
+    }
+    if quotient * divisor > number { quotient - 1 } else { quotient }
+}
+
+private fun floor_remainder(number: Int, divisor: Int) -> Int {
+    number - floor_divide(number, divisor) * divisor
+}
+
+private fun is_leap(year: Int) -> Bool {
+    year % 4 == 0 && year % 100 != 0 || year % 400 == 0
+}
+
+private fun days_in_month(year: Int, month: Int) -> Int {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 }
+        4 => 30
+        6 => 30
+        9 => 30
+        11 => 30
+        _ => 31
+    }
+}
+
+// Days since 1970-01-01 (Howard Hinnant's algorithm).
+private fun days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    shifted = if month <= 2 { year - 1 } else { year }
+    era = floor_divide(shifted, 400)
+    of_era = shifted - era * 400
+    of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year
+    era * 146097 + of_cycle - 719468
+}
+
+private fun date_of(days: Int) -> Date {
+    shifted = days + 719468
+    era = floor_divide(shifted, 146097)
+    of_era = shifted - era * 146097
+    year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    month_index = (5 * of_year + 2) / 153
+    day = of_year - (153 * month_index + 2) / 5 + 1
+    month = if month_index < 10 { month_index + 3 } else { month_index - 9 }
+    year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    Date(year = year, month = month, day = day)
+}
+
+// The date and time `nanoseconds` after 1970-01-01T00:00:00 (no zone).
+private fun date_time_of(nanoseconds: Int) -> DateTime {
+    days = floor_divide(nanoseconds, 86400000000000)
+    of_day = nanoseconds - days * 86400000000000
+    second_of_day = of_day / 1000000000
+    time = Time(
+        hour = second_of_day / 3600,
+        minute = second_of_day / 60 % 60,
+        second = second_of_day % 60,
+        nanosecond = of_day % 1000000000,
+    )
+    DateTime(date = date_of(days), time = time)
+}
