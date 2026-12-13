@@ -1,0 +1,95 @@
+// Random numbers as plain values: a generator never changes, and each draw
+// gives the value and the generator to draw the next one from.
+
+// What a draw gives: the value and the generator for the next draw.
+class Draw<T> {
+    value: T
+    next: Random
+}
+
+// A 48-bit linear congruential generator (the constants of java.util.Random).
+class Random {
+    state: Int
+
+    // A generator that always gives the same values for the same seed.
+    fun seeded(seed: Int) -> Random {
+        Random(state = (seed + 25214903917) % 281474976710656)
+    }
+
+    // A generator seeded by the system, different on every run.
+    fun from_system() -> Random {
+        Random.seeded(system_seed())
+    }
+
+    // The generator after this one.
+    fun step() -> Random {
+        Random(state = (self.state * 25214903917 + 11) % 281474976710656)
+    }
+
+    // A whole number from `low` to `high`, both included.
+    fun int_between(low: Int, high: Int) -> Draw<Int> {
+        size = high - low + 1
+        if size < 1 {
+            panic("int_between({low}, {high}): `low` is above `high`")
+        }
+        // At least 32 more random bits than the range needs, so that the
+        // remainder below is all but even.
+        wide = wide_bits(self, size * 4294967296, 0, 1)
+        offset = match wide.value % size {
+            Failure(_) => 0
+            offset => offset
+        }
+        Draw(value = low + offset, next = wide.next)
+    }
+
+    // A number from 0.0 (included) to 1.0 (not included).
+    fun float() -> Draw<Float> {
+        first = self.step()
+        second = first.step()
+        // 53 random bits: 26 from the first step and 27 from the second.
+        bits = first.state / 4194304 * 134217728 + second.state / 2097152
+        Draw(value = bits.to_float() / 9007199254740992.0, next = second)
+    }
+
+    // true or false, equally likely.
+    fun bool() -> Draw<Bool> {
+        next = self.step()
+        Draw(value = next.state / 140737488355328 == 1, next = next)
+    }
+
+    // One of the items, each equally likely; none for an empty list.
+    fun pick<T>(items: List<T>) -> Draw<T?> {
+        if items.is_empty() {
+            Draw(value = items.first(), next = self)
+        } else {
+            index = self.int_between(0, items.length() - 1)
+            Draw(value = items.get(index.value), next = index.next)
+        }
+    }
+
+    // The items in a random order, each order equally likely.
+    fun shuffled<T>(items: List<T>) -> Draw<List<T>> {
+        fun tag(drawn: Draw<List<Pair<Float, T>>>, item: T) -> Draw<List<Pair<Float, T>>> {
+            key = drawn.next.float()
+            Draw(value = drawn.value.append(key.value -> item), next = key.next)
+        }
+        fun key(tagged: Pair<Float, T>) -> Float {
+            tagged.first
+        }
+        fun item(tagged: Pair<Float, T>) -> T {
+            tagged.second
+        }
+        empty: List<Pair<Float, T>> = []
+        tagged = items.fold(Draw(value = empty, next = self), tag)
+        Draw(value = tagged.value.sorted_by(key).map(item), next = tagged.next)
+    }
+}
+
+// Random bits, 32 per step, until they can stand for `limit` values.
+private fun wide_bits(generator: Random, limit: Int, bits: Int, values: Int) -> Draw<Int> {
+    if values >= limit {
+        return Draw(value = bits, next = generator)
+    }
+    next = generator.step()
+    wide_bits(next, limit, bits * 4294967296 + next.state / 65536, values * 4294967296)
+}

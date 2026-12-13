@@ -367,3 +367,62 @@ Build step 5 (the thread pool) needed these.
     - Effects: `read_file`, `file_exists` and `list_folder` read their path; the others write it. A folder is the same target as anything inside it, so `list_folder("logs")` waits for an earlier write of `logs/today.txt`, and `create_folder("logs")` comes before it; a file in another folder is a different target. The same rule applies at run time to paths held in bindings and parameters.
     - Inside `atomic { }`: `append_file` and `delete_file` are staged like `write_file` and only happen when the whole group succeeds; the group reads its own changes (`read_file`, `file_exists`, `list_folder` see staged files and deletions, never the temporary files). `create_folder` creates folders at once, since later writes inside the group need them, and a failed group removes the folders it created when they are still empty.
     - `path` works on text only, with `/` separators: `join(a, b)` (an absolute `b` replaces `a`), `parts`, `name` and `parent` (`String?`), `extension` and `stem` (a leading dot is not an extension: `.profile` has none), `is_absolute`, `normalize` (removes `.` and empty parts and resolves `..` without looking at the disk; `..` above `/` stays at `/`).
+
+67. **Random numbers (decided in part).** Decided by Maxime on 2026-12-12: random numbers are pure generator values that the program passes along itself (rejected: drawing as an effect like `print`; both), and a draw gives a `Draw<T>` with fields `value` and `next` (rejected: a `Pair`, a `match` on a pair).
+
+    ```murmur
+    from random import Random
+
+    generator = Random.seeded(42)          // or Random.from_system()
+    roll = generator.int_between(1, 6)     // Draw<Int>
+    coin = roll.next.bool()                // Draw<Bool>
+    print("{roll.value} {coin.value}")
+    ```
+
+    How the library reads the rest:
+    - `Random.seeded(seed)` is pure: the same seed gives the same draws on every machine and every run, with any number of threads. `Random.from_system()` seeds from the operating system; it is an effect that reads `/dev/urandom` (so it is ordered like a read of that file, and runs at most once per call).
+    - Methods: `int_between(low, high)` (both included, any size of `Int`; `low` above `high` is a panic, a bug like a bad index), `float()` (from 0.0 included to 1.0 excluded, 53 random bits), `bool()`, `pick(items) -> Draw<T?>` (none for an empty list), `shuffled(items) -> Draw<List<T>>`.
+    - The generator is a 48-bit linear congruential generator (the constants of `java.util.Random`), written in Murmur in `library/random.mur`. It is fine for games and simulations and NOT for secrets (keys, tokens, passwords).
+    - `int_between` draws 32 more bits than the range needs and takes the remainder, so the bias is below one in four billion.
+    - The graph now treats a value whose type is a class as exactly that class even when it comes from a parameter (classes have no subclasses), so calling a method on it is no longer left to the caller. This made `shuffled`, whose local function receives a `Draw` through `fold`, pure instead of "any target".
+
+68. **Time (decided in part).** Decided by Maxime on 2026-12-12 and 13: the `time` module covers instants, durations, calendar dates and time zones read from the system's zone database (rejected: instants only; dates in UTC only). Clock reads follow the target rule strictly: `now()` acts on a `clock` target and is ordered only with other clock reads, so `finish = now()` may run before pure work written above it is done (rejected: a clock read waiting for everything above it; a `measure` helper). `sleep(duration)` is a pause: it waits for every statement above it in its block, and every statement below it waits for it (rejected: ordering it only with clock reads; leaving it out).
+
+    ```murmur
+    from time import now, sleep, Instant, Duration, Date, Zone
+
+    paris = Zone.named("Europe/Paris")?
+    meeting = Instant.parse("2026-12-13T15:00:00Z")?
+    print(meeting.in_zone(paris))           // 2026-12-13T16:00:00+01:00
+    print(Date.of(2024, 2, 29)?.plus_years(1))   // 2025-02-28
+    sleep(Duration.of_milliseconds(500))
+    ```
+
+    How the library reads the rest:
+    - Types (all plain classes; written in Murmur in `library/time.mur`):
+      - `Instant`: nanoseconds since 1970-01-01T00:00:00Z.
+      - `Duration`: nanoseconds, may be negative.
+      - `Date`: year, month, day.
+      - `Time`: a time of day.
+      - `DateTime`: a date and a time with no zone.
+      - `Zone`: a name and its offset changes.
+      - `ZonedDateTime`: the date and time with the offset in force.
+      - `Weekday`: an enum, Monday to Sunday.
+      - `TimeError`: what parsing, `Date.of`, `Time.of` and `Zone.named` fail with.
+    - Making values: `Date.of(year, month, day)` and `Time.of(hour, minute, second)` give `T ! TimeError` for days and times that do not exist. The plain constructors `Date(year = ..)` still exist (Murmur has no private fields), and are trusted as given.
+    - Methods in place of operators: `plus`, `minus`, `since`, `is_before`, `is_after`, `equals`. Durations are made by `Duration.of_seconds(5)` and its siblings. `plus_months` and `plus_years` keep the day when the month has it and otherwise use the month's last day (Jan 31 plus one month is Feb 28 or 29).
+    - Text is ISO 8601:
+      - `Instant` prints in UTC with `Z`; `ZonedDateTime` prints with its offset (`+01:00`).
+      - Fractions of a second appear only when there are some.
+      - `Instant.parse` needs an offset or `Z`; `DateTime.parse` takes none and accepts a space for the `T`.
+      - `Duration` prints like `1h 2m 5.5s`, `250ms` or `-1h`.
+    - Zones:
+      - `Zone.named("Europe/Paris")` reads `/usr/share/zoneinfo/Europe/Paris` (an effect, a file read) and keeps every offset change. Years after the file's last change follow the rule at the end of the file, up to 2200.
+      - `Zone.local()` uses `TZ`, else where `/etc/localtime` points.
+      - `Zone.utc()` and `Zone.fixed(offset)` need no file.
+      - Once loaded, offsets are pure.
+      - Names with `..` or a leading `/` are refused.
+      - The database is the system's, so results can differ between machines with older zone data. A missing database is a `TimeError`.
+    - Wall clock times in a zone (`DateTime.in_zone`): a time skipped when clocks go forward uses the offset before the change (02:30 on a spring-forward night is read as 03:30); a time that happens twice when clocks go back is the first one.
+    - `sleep` in a `for` loop body pauses each iteration, but pure bindings computed ahead for later iterations (item 49) are not held back: only their timing could tell. A function that sleeps is not pure, so `map` with it runs in order.
+    - `mur graph` no longer prints the functions of library modules, only the program's own.

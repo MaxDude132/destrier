@@ -1,0 +1,41 @@
+// Random numbers are values: the same seed gives the same draws, and each
+// draw hands over the generator for the next one.
+from random import Random, Draw
+
+fun text(number: Int) -> String {
+    number.to_string()
+}
+
+fun roll(drawn: Draw<List<Int>>, turn: Int) -> Draw<List<Int>> {
+    die = drawn.next.int_between(1, 6)
+    Draw(value = drawn.value.append(die.value), next = die.next)
+}
+
+start = Random.seeded(2026)
+empty: List<Int> = []
+rolls = (1..=10).fold(Draw(value = empty, next = start), roll)
+print(rolls.value.map(text).join(" "))
+again = (1..=10).fold(Draw(value = empty, next = Random.seeded(2026)), roll)
+print(again.value.map(text).join(" ") == rolls.value.map(text).join(" "))
+print(rolls.value.all(on_a_die))
+
+fun on_a_die(value: Int) -> Bool {
+    value >= 1 && value <= 6
+}
+
+fraction = rolls.next.float()
+print(fraction.value >= 0.0 && fraction.value < 1.0)
+coin = fraction.next.bool()
+print(coin.value)
+big = coin.next.int_between(-1000000000000000000000, 1000000000000000000000)
+print(big.value)
+color = big.next.pick(["red", "green", "blue"])
+print(color.value ?? "nothing")
+no_colors: List<String> = []
+print(color.next.pick(no_colors).value ?? "nothing")
+order = color.next.shuffled([1, 2, 3, 4, 5, 6, 7, 8])
+print(order.value.map(text).join(" "))
+print(order.value.sorted().map(text).join(" "))
+
+system = Random.from_system().int_between(1, 100)
+print(system.value >= 1 && system.value <= 100)

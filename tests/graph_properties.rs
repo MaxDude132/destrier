@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Concrete {
     Console,
+    Clock,
+    Pause,
     File(String),
 }
 
@@ -65,6 +67,8 @@ impl Simulation<'_> {
     fn concretize(&mut self, target: &Target) -> BTreeSet<Effect> {
         match target {
             Target::Console => BTreeSet::from([(Concrete::Console, false)]),
+            Target::Clock => BTreeSet::from([(Concrete::Clock, false)]),
+            Target::Pause => BTreeSet::from([(Concrete::Pause, false)]),
             Target::File(path, file_use) => {
                 let file = match path {
                     FilePath::Literal(path) => Concrete::File(path.clone()),

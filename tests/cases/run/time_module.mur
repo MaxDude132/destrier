@@ -1,0 +1,74 @@
+// The time module: instants, durations, dates, times and zones.
+from time import now, sleep, Instant, Duration, Date, Time, DateTime, Zone, Weekday
+
+start = now()
+print(start.is_after(Instant.of_unix_seconds(1700000000)))
+moment = Instant.parse("2026-12-13T15:04:01.25Z")?
+print(moment)
+print(moment.unix_seconds())
+print(Instant.of_unix_seconds(-1))
+print(Instant.parse("2026-12-13T16:04:01+01:00")?.equals(Instant.parse("2026-12-13T15:04:01Z")?))
+
+// Zones, with summer time and the rule for years after the last listed
+// change.
+paris = Zone.named("Europe/Paris")?
+york = Zone.named("America/New_York")?
+sydney = Zone.named("Australia/Sydney")?
+print(moment.in_zone(paris))
+summer = Instant.parse("2026-07-01T12:00:00Z")?
+print(summer.in_zone(paris))
+print(summer.in_zone(york))
+print(summer.in_zone(sydney))
+print(Instant.parse("2090-07-01T12:00:00Z")?.in_zone(york))
+print(Instant.parse("1950-07-01T12:00:00Z")?.in_zone(paris))
+print(moment.in_zone(Zone.utc()))
+print(moment.in_zone(Zone.fixed(Duration.of_minutes(-330))))
+
+// Wall clock times: skipped ones move forward, repeated ones take the first.
+print(DateTime.parse("2026-03-29 02:30")?.in_zone(paris))
+print(DateTime.parse("2026-10-25T02:30:00")?.in_zone(paris))
+print(DateTime.parse("2026-12-24T18:00:00")?.in_zone(york).in_zone(paris))
+
+// Dates.
+leap = Date.of(2024, 2, 29)?
+print(leap.plus_years(1))
+print(leap.plus_months(-3))
+print(leap.plus_days(366))
+print(leap.weekday() is Weekday.Thursday)
+print(leap.day_of_year())
+print(leap.days_until(Date.of(2025, 1, 1)?))
+print(Date.parse("1969-12-31")?.days_since_epoch())
+print(Date.of(-44, 3, 15)?)
+print(match Date.of(2026, 2, 30) {
+    Failure(error) => error.to_string()
+    valid => valid.to_string()
+})
+print(match Date.parse("13/12/2026") {
+    Failure(error) => error.to_string()
+    valid => valid.to_string()
+})
+print(Time.parse("07:05:09.120")?)
+print(Date.of(2026, 12, 13)?.at(Time.of(9, 30, 0)?))
+
+// Durations.
+print(Duration.of_seconds(3725).plus(Duration.of_milliseconds(500)))
+print(Duration.of_milliseconds(250))
+print(Duration.of_hours(2).minus(Duration.of_hours(3)))
+print(Duration.of_days(1).whole_hours())
+print(Duration.of_seconds(0))
+
+// A failure for an unknown zone, and the local zone.
+print(match Zone.named("Mars/Olympus") {
+    Failure(error) => error.to_string()
+    zone => zone.to_string()
+})
+print(match Zone.named("../etc/passwd") {
+    Failure(error) => error.to_string()
+    zone => zone.to_string()
+})
+local = Zone.local()?
+print(local.to_string().is_empty() == false)
+
+// `sleep` waits for everything above it and holds back everything below.
+sleep(Duration.of_milliseconds(20))
+print(now().since(start).whole_milliseconds() >= 20)

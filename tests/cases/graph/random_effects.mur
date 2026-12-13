@@ -1,0 +1,7 @@
+// Drawing from a generator is pure; only seeding from the system reads it.
+from random import Random
+
+seeded = Random.seeded(7).int_between(1, 6)
+system = Random.from_system()
+print(seeded.value)
+print(system.int_between(1, 6).value)

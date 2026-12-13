@@ -1,0 +1,11 @@
+top level
+  effects: console, file "/dev/urandom" (read)
+  4: seeded = Random.seeded(7).int_between(1, 6)
+  5: system = Random.from_system()
+     effects: file "/dev/urandom" (read)
+  6: print(seeded.value)
+     effects: console
+     after: 4 (seeded)
+  7: print(system.int_between(1, 6).value)
+     effects: console
+     after: 5 (system), 6 (console)

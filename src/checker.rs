@@ -3668,6 +3668,17 @@ impl Checker {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
             "file_exists" => (vec![path()], Type::Bool),
+            "system_seed" => (Vec::new(), Type::Int),
+            "local_zone" => (Vec::new(), Type::String),
+            "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
+            "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
+            "now" => {
+                let instant = match self.declarations.get("time.Instant") {
+                    Some(Declaration::Class(id)) => Type::Class(*id),
+                    _ => Type::Error,
+                };
+                (Vec::new(), instant)
+            }
             "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
             "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),

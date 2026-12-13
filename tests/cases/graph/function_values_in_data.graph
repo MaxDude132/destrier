@@ -13,9 +13,9 @@ fun quiet
   16: ()
 
 fun press
-  effects: effects of <button>.click
+  effects: effects of <button.on_click>
   20: button.click()
-      effects: effects of <button>.click
+      effects: effects of <button.on_click>
 
 fun call_first
   effects: effects of <actions[]>

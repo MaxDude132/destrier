@@ -1,0 +1,16 @@
+// Clock reads are ordered only with each other; `sleep` is a pause that
+// everything before it comes before, and everything after it after.
+from time import now, sleep, Duration, Zone
+
+fun busy(n: Int) -> Int {
+    n * n
+}
+
+start = now()
+work = busy(10)
+finish = now()
+paris = Zone.named("Europe/Paris")?
+print(finish.since(start))
+sleep(Duration.of_seconds(1))
+after = busy(20)
+print(work + after)

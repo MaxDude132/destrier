@@ -37,7 +37,21 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 1] = [("path", include_str!("../library/path.mur"))];
+const LIBRARY: [(&str, &str); 3] = [
+    ("path", include_str!("../library/path.mur")),
+    ("random", include_str!("../library/random.mur")),
+    ("time", include_str!("../library/time.mur")),
+];
+
+/// Functions of library modules that the compiler provides itself, by
+/// module, and whether they are private to the module (used by its Murmur
+/// code only).
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 4] = [
+    ("files", &FILE_FUNCTIONS, false),
+    ("random", &["system_seed"], true),
+    ("time", &["now"], false),
+    ("time", &["local_zone", "zone_data", "pause"], true),
+];
 
 /// The source of a library module.
 pub fn library_module(name: &str) -> Option<&'static str> {
@@ -64,10 +78,11 @@ pub const FILE_FUNCTIONS: [&str; 7] = [
 /// short name: `print`, `read_line` and `panic` are always there; the file
 /// functions come from `files`.
 pub fn built_in_function(name: &str) -> Option<&'static str> {
-    if let Some(short) = name.strip_prefix("files.") {
-        return FILE_FUNCTIONS
+    if let Some((module, short)) = name.rsplit_once('.') {
+        return COMPILER_FUNCTIONS
             .iter()
-            .copied()
+            .filter(|(owner, _, _)| *owner == module)
+            .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
     ["print", "read_line", "panic"]
@@ -218,16 +233,23 @@ pub fn load_with(
             sources.files.push(SourceFile::new(shown, text).at(base));
             index_of.insert(name.clone(), modules.len());
             let mut module = Module::new(name, program);
-            if module.name == "files"
-                && import.level == 0
+            if import.level == 0
                 && sources
                     .files
                     .last()
                     .is_some_and(|file| file.name.starts_with("<library>"))
             {
                 // Declared by the compiler, not in Murmur.
-                for function in FILE_FUNCTIONS {
-                    module.declared.insert(function.to_string(), Span::at(base));
+                for (owner, functions, private) in COMPILER_FUNCTIONS {
+                    if owner != module.name {
+                        continue;
+                    }
+                    for function in functions {
+                        module.declared.insert(function.to_string(), Span::at(base));
+                        if private {
+                            module.private.insert(function.to_string());
+                        }
+                    }
                 }
             }
             modules.push(module);
