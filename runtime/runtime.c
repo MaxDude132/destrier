@@ -2365,6 +2365,27 @@ String *murmur_local_zone(void) {
     return string_from_c("local");
 }
 
+// The code point of the first character of a string; -1 for "".
+int64_t murmur_string_code(String *string) {
+    if (string->length == 0) {
+        return -1;
+    }
+    int64_t length;
+    return decode_character(string->bytes, string->length, &length);
+}
+
+// The character with a code point (an Int); U+FFFD for one that is not a
+// character.
+String *murmur_string_of_code(int64_t word) {
+    int64_t code = is_small(word) ? word >> 1 : -1;
+    if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000)) {
+        code = 0xFFFD;
+    }
+    char bytes[4];
+    int64_t length = encode_character((uint32_t)code, bytes);
+    return murmur_string_new(bytes, length);
+}
+
 // ----- Library: lists --------------------------------------------------------
 
 typedef bool (*EqualFunction)(void *left, void *right);

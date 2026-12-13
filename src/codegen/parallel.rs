@@ -1315,6 +1315,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
         | ExpressionKind::None
         | ExpressionKind::Unit
         | ExpressionKind::Name(_)
+        | ExpressionKind::TypeApplied { .. }
         | ExpressionKind::SelfValue => {}
     }
 }

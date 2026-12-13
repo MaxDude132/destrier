@@ -3,7 +3,7 @@
 use murmur::diagnostic::render_all;
 use murmur::driver::{self, BuildError};
 use murmur::source::{SourceFile, SourceMap};
-use murmur::{checker, format, graph, lexer, lift, modules, parser, tree};
+use murmur::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -72,7 +72,7 @@ fn main() -> ExitCode {
 
     // The other commands work on the whole program: the entry script and
     // the files it imports.
-    let (mut program, source) = match modules::load(path, text) {
+    let (mut program, mut source) = match modules::load(path, text) {
         Ok(loaded) => (loaded.program, loaded.sources),
         Err((diagnostics, sources)) => {
             eprint!("{}", render_all(&diagnostics, &sources));
@@ -80,7 +80,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut checked, diagnostics) = checker::check_program(&program);
+    let (mut checked, diagnostics) = json::check(&mut program, &mut source);
     if !diagnostics.is_empty() {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;

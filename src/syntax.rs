@@ -243,6 +243,12 @@ pub enum ExpressionKind {
         callee: Box<Expression>,
         arguments: Vec<Argument>,
     },
+    /// `name<Type, ...>`, only as the callee of a call: `parse<User>(text)`.
+    /// Type checking replaces the call before the later phases run.
+    TypeApplied {
+        name: Identifier,
+        types: Vec<TypeExpression>,
+    },
     /// `object.field`
     Field {
         object: Box<Expression>,
@@ -327,7 +333,8 @@ impl Expression {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit
-            | ExpressionKind::Name(_) => false,
+            | ExpressionKind::Name(_)
+            | ExpressionKind::TypeApplied { .. } => false,
             ExpressionKind::String(parts) => parts.iter().any(|part| match part {
                 StringPart::Text(_) => false,
                 StringPart::Interpolation(expression) => expression.mentions_self(),

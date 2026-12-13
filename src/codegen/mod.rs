@@ -1057,6 +1057,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_file_exists" => bool_type.fn_type(&[pointer], false),
             "murmur_system_seed" | "murmur_now" => self.context.i64_type().fn_type(&[], false),
             "murmur_local_zone" => pointer_return.fn_type(&[], false),
+            "murmur_string_code" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_string_of_code" => {
+                pointer_return.fn_type(&[self.context.i64_type().into()], false)
+            }
             "murmur_pause" => void.fn_type(&[self.context.i64_type().into()], false),
             "murmur_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),

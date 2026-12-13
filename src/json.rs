@@ -1,0 +1,334 @@
+//! `parse<T>(text)` and `to_json(value)` of the `json` module.
+//!
+//! The type checker records each such call with its type. For each type this
+//! module writes Murmur functions that read it from a `Json` value and write
+//! it as one, from the fields of its classes, then points the calls at them.
+//! The program is then checked again with the new functions. Generated code
+//! names the program's classes and the `json` module's helpers through
+//! placeholders (`Name3`), renamed to their full names after parsing.
+
+use crate::checker::{self, Checked};
+use crate::diagnostic::Diagnostic;
+use crate::parser;
+use crate::source::{SourceFile, SourceMap, Span};
+use crate::syntax::Program;
+use crate::types::{Type, Types};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// Where the generated functions are shown to come from.
+pub const GENERATED_FILE: &str = "<json>";
+
+/// Checks the program, generating the JSON code its `parse<T>` and
+/// `to_json` calls need first.
+pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = checker::check_program(program);
+    if !diagnostics.is_empty() || checked.json_requests.is_empty() {
+        return (checked, diagnostics);
+    }
+    let mut generator = Generator {
+        types: &checked.types,
+        source: String::new(),
+        names: HashMap::new(),
+        readers: HashMap::new(),
+        writers: HashMap::new(),
+        count: 0,
+    };
+    let mut calls = HashMap::new();
+    for request in &checked.json_requests {
+        let entry = if request.reads {
+            generator.parse_entry(&request.ty)
+        } else {
+            generator.write_entry(&request.ty)
+        };
+        calls.insert(request.span, generator.full_name(&entry));
+    }
+    let base = sources.end() + 1;
+    let (mut generated, errors) = parser::parse_program_at(&generator.source, base);
+    sources
+        .files
+        .push(SourceFile::new(GENERATED_FILE, generator.source.clone()).at(base));
+    if !errors.is_empty() {
+        return (checked, errors);
+    }
+    let names = generator.names.clone();
+    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut program.items, HashMap::new(), calls);
+    program.items.extend(generated.items);
+    crate::enums::resolve(program);
+    checker::check_program(program)
+}
+
+struct Generator<'a> {
+    types: &'a Types,
+    source: String,
+    /// Placeholder -> full name.
+    names: HashMap<String, String>,
+    /// Functions already written, by the type's text.
+    readers: HashMap<String, String>,
+    writers: HashMap<String, String>,
+    count: usize,
+}
+
+impl Generator<'_> {
+    /// A placeholder standing for a full name in generated code.
+    fn name(&mut self, full: &str) -> String {
+        if let Some((placeholder, _)) = self.names.iter().find(|(_, name)| *name == full) {
+            return placeholder.clone();
+        }
+        let placeholder = format!("Name{}", self.names.len());
+        self.names.insert(placeholder.clone(), full.to_string());
+        placeholder
+    }
+
+    fn full_name(&self, placeholder: &str) -> String {
+        self.names[placeholder].clone()
+    }
+
+    /// A placeholder for a new generated function.
+    fn function(&mut self, kind: &str) -> String {
+        self.count += 1;
+        let full = format!("json.generated.{kind}{}", self.count);
+        self.name(&full)
+    }
+
+    fn helper(&mut self, name: &str) -> String {
+        self.name(&format!("json.{name}"))
+    }
+
+    /// `ty` as written in Murmur, with placeholders for class names.
+    fn type_text(&mut self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            Type::List(item) => format!("List<{}>", self.type_text(item)),
+            Type::Set(item) => format!("Set<{}>", self.type_text(item)),
+            Type::Map(key, value) => {
+                format!("Map<{}, {}>", self.type_text(key), self.type_text(value))
+            }
+            Type::Optional(inner) => format!("{}?", self.type_text(inner)),
+            Type::Class(id) => {
+                let info = &self.types.classes[*id];
+                match info.instance_of.clone() {
+                    Some((template, arguments)) => {
+                        let name = self.types.classes[template].name.clone();
+                        let arguments: Vec<String> =
+                            arguments.iter().map(|ty| self.type_text(ty)).collect();
+                        format!("{}<{}>", self.name(&name), arguments.join(", "))
+                    }
+                    None => {
+                        let name = info.name.clone();
+                        self.name(&name)
+                    }
+                }
+            }
+            Type::Enum(id) => {
+                let name = self.types.enums[*id].name.clone();
+                self.name(&name)
+            }
+            other => unreachable!("the checker refuses JSON for {other:?}"),
+        }
+    }
+
+    /// The name that builds a class: a generic class's own name, whose type
+    /// arguments the fields give.
+    fn constructor(&mut self, id: crate::types::ClassId) -> String {
+        let info = &self.types.classes[id];
+        let name = match &info.instance_of {
+            Some((template, _)) => self.types.classes[*template].name.clone(),
+            None => info.name.clone(),
+        };
+        self.name(&name)
+    }
+
+    /// The key of a type for the tables of written functions.
+    fn key(&mut self, ty: &Type) -> String {
+        self.type_text(ty)
+    }
+
+    fn parse_entry(&mut self, ty: &Type) -> String {
+        let entry = self.function("parse");
+        let text = self.type_text(ty);
+        let error = self.helper("JsonError");
+        let parse = self.helper("parse");
+        let read = self.reader(ty);
+        let _ = writeln!(
+            self.source,
+            "fun {entry}(text: String) -> {text} ! {error} {{\n    value = {parse}(text)?\n    {read}(value, \"$\")\n}}\n"
+        );
+        entry
+    }
+
+    fn write_entry(&mut self, ty: &Type) -> String {
+        let entry = self.function("to_json");
+        let text = self.type_text(ty);
+        let write = self.writer(ty);
+        let _ = writeln!(
+            self.source,
+            "fun {entry}(value: {text}) -> String {{\n    {write}(value).to_string()\n}}\n"
+        );
+        entry
+    }
+
+    /// A function `(value: Json, path: String) -> T ! JsonError`.
+    fn reader(&mut self, ty: &Type) -> String {
+        let primitive = match ty {
+            Type::Int => Some("read_int"),
+            Type::Float => Some("read_float"),
+            Type::Bool => Some("read_bool"),
+            Type::String => Some("read_text"),
+            Type::Enum(_) => Some("read_json"),
+            _ => None,
+        };
+        if let Some(helper) = primitive {
+            return self.helper(helper);
+        }
+        let key = self.key(ty);
+        if let Some(name) = self.readers.get(&key) {
+            return name.clone();
+        }
+        let name = self.function("read");
+        self.readers.insert(key, name.clone());
+        let json = self.helper("Json");
+        let error = self.helper("JsonError");
+        let text = self.type_text(ty);
+        let header = format!("fun {name}(value: {json}, path: String) -> {text} ! {error} {{");
+        let body = match ty {
+            Type::Optional(inner) => {
+                let read = self.reader(inner);
+                format!(
+                    "    if value.is_null() {{\n        return none\n    }}\n    {read}(value, path)?"
+                )
+            }
+            Type::List(item) | Type::Set(item) => {
+                let items = self.helper("read_items");
+                let each = self.function("items");
+                let read = self.reader(item);
+                let item_text = self.type_text(item);
+                let _ = writeln!(
+                    self.source,
+                    "fun {each}(items: List<{json}>, index: Int, done: List<{item_text}>, path: String) -> List<{item_text}> ! {error} {{\n    item = items.get(index) ?? return done\n    read = {read}(item, \"{{path}}[{{index}}]\")?\n    {each}(items, index + 1, done.append(read), path)\n}}\n"
+                );
+                let finish = if matches!(ty, Type::Set(_)) {
+                    ".to_set()"
+                } else {
+                    ""
+                };
+                format!(
+                    "    items = {items}(value, path)?\n    empty: List<{item_text}> = []\n    read = {each}(items, 0, empty, path)?\n    read{finish}"
+                )
+            }
+            Type::Map(_, item) => {
+                let fields = self.helper("read_fields");
+                let each = self.function("entries");
+                let read = self.reader(item);
+                let item_text = self.type_text(item);
+                let _ = writeln!(
+                    self.source,
+                    "fun {each}(fields: List<Pair<String, {json}>>, index: Int, done: Map<String, {item_text}>, path: String) -> Map<String, {item_text}> ! {error} {{\n    field = fields.get(index) ?? return done\n    read = {read}(field.second, \"{{path}}.{{field.first}}\")?\n    {each}(fields, index + 1, done.with(field.first, read), path)\n}}\n"
+                );
+                format!(
+                    "    fields = {fields}(value, path)?\n    empty: Map<String, {item_text}> = Map()\n    {each}(fields, 0, empty, path)"
+                )
+            }
+            Type::Class(id) => {
+                let fields = self.helper("read_fields");
+                let field_of = self.helper("field_of");
+                let class_fields = self.types.classes[*id].fields.clone();
+                let mut body = format!("    fields = {fields}(value, path)?\n");
+                let mut arguments = Vec::new();
+                for (index, (field, field_type)) in class_fields.iter().enumerate() {
+                    let read = self.reader(field_type);
+                    let _ = writeln!(
+                        body,
+                        "    field{index} = {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")?"
+                    );
+                    arguments.push(format!("{field} = field{index}"));
+                }
+                let constructor = self.constructor(*id);
+                let _ = write!(body, "    {constructor}({})", arguments.join(", "));
+                body
+            }
+            other => unreachable!("the checker refuses JSON for {other:?}"),
+        };
+        let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
+        name
+    }
+
+    /// A function `(value: T) -> Json`.
+    fn writer(&mut self, ty: &Type) -> String {
+        let primitive = match ty {
+            Type::Int => Some("write_int"),
+            Type::Float => Some("write_float"),
+            Type::Bool => Some("write_bool"),
+            Type::String => Some("write_text"),
+            Type::Enum(_) => Some("write_json"),
+            _ => None,
+        };
+        if let Some(helper) = primitive {
+            return self.helper(helper);
+        }
+        let key = self.key(ty);
+        if let Some(name) = self.writers.get(&key) {
+            return name.clone();
+        }
+        let name = self.function("write");
+        self.writers.insert(key, name.clone());
+        let json = self.helper("Json");
+        let text = self.type_text(ty);
+        let header = format!("fun {name}(value: {text}) -> {json} {{");
+        let body = match ty {
+            Type::Optional(inner) => {
+                let write = self.writer(inner);
+                let null = self.helper("write_null");
+                format!(
+                    "    match value {{\n        none => {null}()\n        present => {write}(present)\n    }}"
+                )
+            }
+            Type::List(item) | Type::Set(item) => {
+                let write = self.writer(item);
+                let array = self.helper("write_array");
+                let list = if matches!(ty, Type::Set(_)) {
+                    ".to_list()"
+                } else {
+                    ""
+                };
+                format!("    {array}(value{list}.map({write}))")
+            }
+            Type::Map(_, item) => {
+                let write = self.writer(item);
+                let object = self.helper("write_object");
+                let each = self.function("entry");
+                let item_text = self.type_text(item);
+                let _ = writeln!(
+                    self.source,
+                    "fun {each}(entry: Pair<String, {item_text}>) -> Pair<String, {json}> {{\n    entry.first -> {write}(entry.second)\n}}\n"
+                );
+                format!("    {object}(value.entries().map({each}))")
+            }
+            Type::Class(id) => {
+                let object = self.helper("write_object");
+                let class_fields = self.types.classes[*id].fields.clone();
+                let mut entries = Vec::new();
+                for (field, field_type) in &class_fields {
+                    let write = self.writer(field_type);
+                    entries.push(format!("\"{field}\" -> {write}(value.{field})"));
+                }
+                format!(
+                    "    fields: List<Pair<String, {json}>> = [{}]\n    {object}(fields)",
+                    entries.join(", ")
+                )
+            }
+            other => unreachable!("the checker refuses JSON for {other:?}"),
+        };
+        let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
+        name
+    }
+}
+
+/// Whether a span is in generated code.
+pub fn is_generated(sources: &SourceMap, span: Span) -> bool {
+    sources.file(span.start).name == GENERATED_FILE
+}

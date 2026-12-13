@@ -1,0 +1,37 @@
+{"name":"Ada","age":36,"tags":["x",true,null,1500,-0.25],"nested":{"a":{}},"text":"café 😀 \"q\" \n"}
+Ada
+1500
+true
+{
+  "name": "Ada",
+  "age": 36,
+  "tags": [
+    "x",
+    true,
+    null,
+    1500,
+    -0.25
+  ],
+  "nested": {
+    "a": {}
+  },
+  "text": "café 😀 \"q\" \n"
+}
+$: expected a value, found `]` at character 7
+$: expected `:`, found `1` at character 6
+$: expected a value, found `0` at character 1
+Ada
+Paris
+no nickname
+{"name":"Ada","age":36,"score":9.5,"admin":true,"tags":["a","b"],"address":{"city":"Paris","zip":null},"nickname":null,"extra":{"x":1},"raw":[1,{"y":null}]}
+[1,2,3]
+$.name: expected text, found the number 3
+$[1]: expected a whole number, found the number 2.5
+{"label":"root","children":[{"label":"leaf","children":[]}]}
+{"content":5,"labels":["a","b"]}
+5
+"tab\there \"quoted\" back\\slash"
+[null,null,1.2345678901234567e+19,0.1]
+{"a":[false,true],"b":[true]}
+[]
+null

@@ -652,6 +652,12 @@ impl<'p> Index<'p> {
     fn expression(&mut self, expression: &Expression, scope: Span) {
         match &expression.kind {
             ExpressionKind::Name(name) => self.names.push((expression.span, name.clone())),
+            ExpressionKind::TypeApplied { name, types } => {
+                self.names.push((name.span, name.name.clone()));
+                for type_expression in types {
+                    self.type_expression(type_expression);
+                }
+            }
             ExpressionKind::Integer(_)
             | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)

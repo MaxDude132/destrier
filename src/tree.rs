@@ -172,6 +172,10 @@ impl Printer {
             ExpressionKind::None => self.line("None"),
             ExpressionKind::Unit => self.line("Unit"),
             ExpressionKind::Name(name) => self.line(format!("Name {name}")),
+            ExpressionKind::TypeApplied { name, types } => {
+                let types: Vec<String> = types.iter().map(type_text).collect();
+                self.line(format!("Name {}<{}>", name.name, types.join(", ")));
+            }
             ExpressionKind::SelfValue => self.line("Self"),
             ExpressionKind::String(parts) => {
                 if let [StringPart::Text(text)] = parts.as_slice() {

@@ -268,6 +268,7 @@ impl Lifter<'_> {
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::Name(_)
+            | ExpressionKind::TypeApplied { .. }
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}
             ExpressionKind::String(parts) => {
