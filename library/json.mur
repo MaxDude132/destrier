@@ -1,0 +1,519 @@
+// JSON: a `Json` value for any JSON text, and (built into the compiler)
+// `parse<T>(text)` and `to_json(value)` for the program's own classes.
+
+// Any JSON value. Objects keep their keys in the order of the text.
+enum Json {
+    Null
+    Boolean { value: Bool }
+    Number { value: Float }
+    Text { value: String }
+    Array { items: List<Json> }
+    Object { fields: List<Pair<String, Json>> }
+
+    // The value of a key of an object; `Json.Null` for a missing key or
+    // another kind of value, so that lookups chain:
+    // `user.get("address").get("city").as_text()`.
+    fun get(key: String) -> Json {
+        match self {
+            Json.Object { fields } => value_of(fields, key, 0) ?? Json.Null
+            _ => Json.Null
+        }
+    }
+
+    // An item of an array; `Json.Null` past its end or for another kind of
+    // value.
+    fun at(index: Int) -> Json {
+        match self {
+            Json.Array { items } => items.get(index) ?? Json.Null
+            _ => Json.Null
+        }
+    }
+
+    fun as_text() -> String? {
+        match self {
+            Json.Text { value } => value
+            _ => none
+        }
+    }
+
+    fun as_number() -> Float? {
+        match self {
+            Json.Number { value } => value
+            _ => none
+        }
+    }
+
+    // A number without a fraction, as an Int.
+    fun as_int() -> Int? {
+        match self {
+            Json.Number { value } => whole(value)
+            _ => none
+        }
+    }
+
+    fun as_bool() -> Bool? {
+        match self {
+            Json.Boolean { value } => value
+            _ => none
+        }
+    }
+
+    fun as_array() -> List<Json>? {
+        match self {
+            Json.Array { items } => items
+            _ => none
+        }
+    }
+
+    fun as_object() -> List<Pair<String, Json>>? {
+        match self {
+            Json.Object { fields } => fields
+            _ => none
+        }
+    }
+
+    fun is_null() -> Bool {
+        match self {
+            Json.Null => true
+            _ => false
+        }
+    }
+
+    // Compact JSON text: no spaces, keys in their order.
+    fun to_string() -> String {
+        write(self)
+    }
+
+    // JSON text spread over lines, indented by `indent` spaces a level.
+    fun pretty(indent: Int) -> String {
+        write_pretty(self, " ".repeat(indent), "")
+    }
+}
+
+// Where and why a text is not the JSON that was expected.
+class JsonError {
+    // Where: "$" for the whole value, then ".key" and "[index]" steps.
+    path: String
+    message: String
+
+    fun to_string() -> String {
+        "{self.path}: {self.message}"
+    }
+}
+
+// The JSON value in `text`, which must hold exactly one value (white space
+// around it is fine).
+fun parse(text: String) -> Json ! JsonError {
+    characters = text.characters()
+    start = skip_space(characters, 0)
+    parsed = value_at(characters, start)?
+    end = skip_space(characters, parsed.next)
+    if end < characters.length() {
+        fail JsonError(
+            path = "$",
+            message = "unexpected `{characters.get(end) ?? ""}` after the value, at character {end + 1}",
+        )
+    }
+    parsed.value
+}
+
+// ----- Reading ----------------------------------------------------------------
+
+private class Parsed<T> {
+    value: T
+    next: Int
+}
+
+private fun parsed(value: Json, next: Int) -> Parsed<Json> {
+    Parsed(value = value, next = next)
+}
+
+private fun failure(characters: List<String>, position: Int, expected: String) -> JsonError {
+    found = match characters.get(position) {
+        none => "the end of the text"
+        character => "`{character}`"
+    }
+    JsonError(
+        path = "$",
+        message = "expected {expected}, found {found} at character {position + 1}",
+    )
+}
+
+private fun is_space(character: String) -> Bool {
+    character == " " || character == "\n" || character == "\t" || code_of(character) == 13
+}
+
+private fun skip_space(characters: List<String>, position: Int) -> Int {
+    character = characters.get(position) ?? return position
+    if is_space(character) { skip_space(characters, position + 1) } else { position }
+}
+
+private fun value_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
+    character = characters.get(position) ?? fail failure(characters, position, "a value")
+    match character {
+        "\{" => object_at(characters, skip_space(characters, position + 1), [])
+        "[" => array_at(characters, skip_space(characters, position + 1), [])
+        "\"" => {
+            text = text_at(characters, position + 1, [])?
+            parsed(Json.Text(text.value), text.next)
+        }
+        "t" => word_at(characters, position, "true", Json.Boolean(true))
+        "f" => word_at(characters, position, "false", Json.Boolean(false))
+        "n" => word_at(characters, position, "null", Json.Null)
+        _ => number_at(characters, position)
+    }
+}
+
+private fun word_at(
+    characters: List<String>,
+    position: Int,
+    word: String,
+    value: Json,
+) -> Parsed<Json> ! JsonError {
+    found = characters.slice(position, position + word.length()).join("")
+    if found != word {
+        fail failure(characters, position, "a value")
+    }
+    Parsed(value = value, next = position + word.length())
+}
+
+private fun is_number_character(character: String) -> Bool {
+    "0123456789+-.eE".contains(character)
+}
+
+private fun number_end(characters: List<String>, position: Int) -> Int {
+    character = characters.get(position) ?? return position
+    if is_number_character(character) { number_end(characters, position + 1) } else { position }
+}
+
+private fun number_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
+    end = number_end(characters, position)
+    text = characters.slice(position, end).join("")
+    if !is_json_number(text) {
+        fail failure(characters, position, "a value")
+    }
+    number = text.to_float() ?? fail failure(characters, position, "a value")
+    parsed(Json.Number(number), end)
+}
+
+// JSON's number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+private fun is_json_number(text: String) -> Bool {
+    unsigned = if text.starts_with("-") { text.slice(1, text.length()) } else { text }
+    exponent_at = unsigned.replace("E", "e").index_of("e")
+    mantissa = match exponent_at {
+        none => unsigned
+        at => unsigned.slice(0, at)
+    }
+    exponent = match exponent_at {
+        none => "0"
+        at => unsigned.slice(at + 1, unsigned.length())
+    }
+    pieces = mantissa.split(".")
+    integer = pieces.get(0) ?? ""
+    fraction = pieces.get(1) ?? "0"
+    digits = if exponent.starts_with("+") || exponent.starts_with("-") {
+        exponent.slice(1, exponent.length())
+    } else {
+        exponent
+    }
+    pieces.length() <= 2 &&
+        all_digits(integer) &&
+        (integer == "0" || !integer.starts_with("0")) &&
+        all_digits(fraction) &&
+        all_digits(digits)
+}
+
+private fun is_digit(character: String) -> Bool {
+    "0123456789".contains(character)
+}
+
+private fun all_digits(text: String) -> Bool {
+    !text.is_empty() && text.characters().all(is_digit)
+}
+
+// The text of a string whose opening quote is just before `position`.
+private fun text_at(
+    characters: List<String>,
+    position: Int,
+    pieces: List<String>,
+) -> Parsed<String> ! JsonError {
+    character = characters.get(position) ?? fail failure(characters, position, "a closing `\"`")
+    if character == "\"" {
+        return Parsed(value = pieces.join(""), next = position + 1)
+    }
+    if code_of(character) < 32 {
+        fail JsonError(
+            path = "$",
+            message = "a line break or control character inside a string, at character {position + 1}",
+        )
+    }
+    if character != "\\" {
+        return text_at(characters, position + 1, pieces.append(character))
+    }
+    escaped = characters.get(position + 1) ?? fail failure(characters, position + 1, "an escape")
+    simple = match escaped {
+        "\"" => "\""
+        "\\" => "\\"
+        "/" => "/"
+        "n" => "\n"
+        "t" => "\t"
+        "b" => character_of(8)
+        "f" => character_of(12)
+        "r" => character_of(13)
+        _ => ""
+    }
+    if !simple.is_empty() {
+        return text_at(characters, position + 2, pieces.append(simple))
+    }
+    if escaped != "u" {
+        fail failure(characters, position + 1, "an escape like \\n or \\u00e9")
+    }
+    code = hexadecimal(characters, position + 2)?
+    if code >= 55296 &&
+        code < 56320 &&
+        characters.get(position + 6) ?? "" == "\\" &&
+        characters.get(position + 7) ?? "" == "u" {
+        // A surrogate pair: two escapes for one character.
+        low = hexadecimal(characters, position + 8)?
+        if low >= 56320 && low < 57344 {
+            joined = 65536 + (code - 55296) * 1024 + (low - 56320)
+            return text_at(characters, position + 12, pieces.append(character_of(joined)))
+        }
+    }
+    text_at(characters, position + 6, pieces.append(character_of(code)))
+}
+
+private fun hexadecimal(characters: List<String>, position: Int) -> Int ! JsonError {
+    digits = characters.slice(position, position + 4)
+    values = digits.map(hexadecimal_digit)
+    if digits.length() < 4 || values.any(is_negative) {
+        fail failure(characters, position, "four hexadecimal digits")
+    }
+    values.fold(0, add_digit)
+}
+
+private fun hexadecimal_digit(character: String) -> Int {
+    "0123456789abcdef".index_of(character.lowercase()) ?? -1
+}
+
+private fun is_negative(number: Int) -> Bool {
+    number < 0
+}
+
+private fun add_digit(total: Int, digit: Int) -> Int {
+    total * 16 + digit
+}
+
+private fun array_at(
+    characters: List<String>,
+    position: Int,
+    items: List<Json>,
+) -> Parsed<Json> ! JsonError {
+    if characters.get(position) ?? "" == "]" && items.is_empty() {
+        return parsed(Json.Array(items), position + 1)
+    }
+    item = value_at(characters, position)?
+    after = skip_space(characters, item.next)
+    match characters.get(after) ?? "" {
+        "," => array_at(characters, skip_space(characters, after + 1), items.append(item.value))
+        "]" => parsed(Json.Array(items.append(item.value)), after + 1)
+        _ => fail failure(characters, after, "`,` or `]`")
+    }
+}
+
+private fun object_at(
+    characters: List<String>,
+    position: Int,
+    fields: List<Pair<String, Json>>,
+) -> Parsed<Json> ! JsonError {
+    if characters.get(position) ?? "" == "}" && fields.is_empty() {
+        return parsed(Json.Object(fields), position + 1)
+    }
+    if characters.get(position) ?? "" != "\"" {
+        fail failure(characters, position, "a key in quotes")
+    }
+    key = text_at(characters, position + 1, [])?
+    colon = skip_space(characters, key.next)
+    if characters.get(colon) ?? "" != ":" {
+        fail failure(characters, colon, "`:`")
+    }
+    value = value_at(characters, skip_space(characters, colon + 1))?
+    after = skip_space(characters, value.next)
+    entry = key.value -> value.value
+    match characters.get(after) ?? "" {
+        "," => object_at(characters, skip_space(characters, after + 1), fields.append(entry))
+        "}" => parsed(Json.Object(fields.append(entry)), after + 1)
+        _ => fail failure(characters, after, "`,` or `}`")
+    }
+}
+
+// ----- Writing ----------------------------------------------------------------
+
+private fun write(json: Json) -> String {
+    match json {
+        Json.Null => "null"
+        Json.Boolean { value } => if value { "true" } else { "false" }
+        Json.Number { value } => number_text(value)
+        Json.Text { value } => quoted(value)
+        Json.Array { items } => "[" + items.map(write).join(",") + "]"
+        Json.Object { fields } => "\{" + fields.map(write_field).join(",") + "}"
+    }
+}
+
+private fun write_field(field: Pair<String, Json>) -> String {
+    quoted(field.first) + ":" + write(field.second)
+}
+
+private fun write_pretty(value: Json, indent: String, outer: String) -> String {
+    inner = outer + indent
+    fun item(each: Json) -> String {
+        inner + write_pretty(each, indent, inner)
+    }
+    fun field(each: Pair<String, Json>) -> String {
+        inner + quoted(each.first) + ": " + write_pretty(each.second, indent, inner)
+    }
+    match value {
+        Json.Array { items } => if items.is_empty() {
+            "[]"
+        } else {
+            "[\n" + items.map(item).join(",\n") + "\n" + outer + "]"
+        }
+        Json.Object { fields } => if fields.is_empty() {
+            "\{}"
+        } else {
+            "\{\n" + fields.map(field).join(",\n") + "\n" + outer + "}"
+        }
+        _ => write(value)
+    }
+}
+
+// Whole numbers print without a fraction: 3, not 3.0.
+private fun number_text(value: Float) -> String {
+    if value - value != 0.0 {
+        // Infinity and NaN have no JSON form.
+        return "null"
+    }
+    match whole(value) {
+        none => "{value}"
+        number => "{number}"
+    }
+}
+
+private fun whole(value: Float) -> Int? {
+    if value.floor() == value && value.absolute() < 9007199254740992.0 {
+        value.to_int() ?? none
+    } else {
+        none
+    }
+}
+
+private fun quoted(text: String) -> String {
+    "\"" + text.characters().map(escaped).join("") + "\""
+}
+
+private fun escaped(character: String) -> String {
+    code = code_of(character)
+    match character {
+        "\"" => "\\\""
+        "\\" => "\\\\"
+        "\n" => "\\n"
+        "\t" => "\\t"
+        _ => if code < 32 {
+            "\\u00" +
+                (if code < 16 { "0" } else { "1" }) +
+                "0123456789abcdef".slice(code % 16, code % 16 + 1)
+        } else {
+            character
+        }
+    }
+}
+
+private fun value_of(fields: List<Pair<String, Json>>, key: String, index: Int) -> Json? {
+    field = fields.get(index) ?? return none
+    if field.first == key { field.second } else { value_of(fields, key, index + 1) }
+}
+
+// ----- For parse<T> and to_json ----------------------------------------------
+//
+// The compiler writes a reading and a writing function for each type given
+// to `parse<T>` and `to_json`, made of these.
+
+private fun kind_of(json: Json) -> String {
+    match json {
+        Json.Null => "null or nothing"
+        Json.Boolean { value } => "`{value}`"
+        Json.Number { value } => "the number {number_text(value)}"
+        Json.Text { value } => "text"
+        Json.Array { items } => "an array"
+        Json.Object { fields } => "an object"
+    }
+}
+
+private fun mismatch(value: Json, path: String, expected: String) -> JsonError {
+    JsonError(path = path, message = "expected {expected}, found {kind_of(value)}")
+}
+
+private fun read_int(value: Json, path: String) -> Int ! JsonError {
+    value.as_int() ?? fail mismatch(value, path, "a whole number")
+}
+
+private fun read_float(value: Json, path: String) -> Float ! JsonError {
+    value.as_number() ?? fail mismatch(value, path, "a number")
+}
+
+private fun read_bool(value: Json, path: String) -> Bool ! JsonError {
+    value.as_bool() ?? fail mismatch(value, path, "true or false")
+}
+
+private fun read_text(value: Json, path: String) -> String ! JsonError {
+    value.as_text() ?? fail mismatch(value, path, "text")
+}
+
+private fun read_json(value: Json, path: String) -> Json ! JsonError {
+    value
+}
+
+private fun read_items(value: Json, path: String) -> List<Json> ! JsonError {
+    value.as_array() ?? fail mismatch(value, path, "an array")
+}
+
+private fun read_fields(value: Json, path: String) -> List<Pair<String, Json>> ! JsonError {
+    value.as_object() ?? fail mismatch(value, path, "an object")
+}
+
+// The value of a key; `Json.Null` when the object does not have it.
+private fun field_of(fields: List<Pair<String, Json>>, key: String) -> Json {
+    value_of(fields, key, 0) ?? Json.Null
+}
+
+private fun write_int(value: Int) -> Json {
+    Json.Number(value.to_float())
+}
+
+private fun write_float(value: Float) -> Json {
+    Json.Number(value)
+}
+
+private fun write_bool(value: Bool) -> Json {
+    Json.Boolean(value)
+}
+
+private fun write_text(value: String) -> Json {
+    Json.Text(value)
+}
+
+private fun write_json(value: Json) -> Json {
+    value
+}
+
+private fun write_array(items: List<Json>) -> Json {
+    Json.Array(items)
+}
+
+private fun write_object(fields: List<Pair<String, Json>>) -> Json {
+    Json.Object(fields)
+}
+
+private fun write_null() -> Json {
+    Json.Null
+}

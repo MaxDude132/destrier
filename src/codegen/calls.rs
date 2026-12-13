@@ -915,6 +915,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "pause" => vec!["nanoseconds".into()],
+            "code_of" => vec!["character".into()],
+            "character_of" => vec!["code".into()],
             _ => return Ok(None),
         };
         let hints = vec![None; names.len()];
@@ -983,6 +985,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     }],
                     span,
                 )?
+            }
+            "code_of" => {
+                let text = values[0].clone();
+                let code = self
+                    .call_runtime_value("murmur_string_code", &[text.value])?
+                    .into_int_value();
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: self.int_from_count(code)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "character_of" => {
+                let code = values[0].clone();
+                let text = self.call_runtime_value("murmur_string_of_code", &[code.value])?;
+                self.release(code.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
             }
             "pause" => {
                 let nanoseconds = values[0].clone();

@@ -42,6 +42,19 @@ pub struct Checked {
     /// Every function declared inside a function body, by the span of its
     /// name.
     pub local_functions: HashMap<Span, LocalFunction>,
+    /// The calls `parse<T>(text)` and `to_json(value)` of the `json` module,
+    /// for which code is generated (see [`crate::json`]).
+    pub json_requests: Vec<JsonRequest>,
+}
+
+/// One call needing JSON code generated for a type.
+#[derive(Clone, Debug)]
+pub struct JsonRequest {
+    /// The span of the whole call.
+    pub span: Span,
+    pub ty: Type,
+    /// `parse<T>`: reads `ty` from text; otherwise `to_json`: writes it.
+    pub reads: bool,
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
@@ -52,7 +65,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
     checker
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.span.start);
-    let summary = checker.summary(program);
+    let summary = without_library(&checker.summary(program));
     let checked = Checked {
         summary,
         types: std::mem::take(&mut checker.types),
@@ -60,8 +73,30 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         annotations: std::mem::take(&mut checker.annotations),
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
+        json_requests: std::mem::take(&mut checker.json_requests),
     };
     (checked, checker.diagnostics)
+}
+
+/// The summary without the declarations of library modules (`json.Json`,
+/// `time.Date`, ...), which are not the program's own.
+fn without_library(summary: &str) -> String {
+    let mut out = String::new();
+    let mut hidden = false;
+    for line in summary.lines() {
+        if !line.starts_with(' ') {
+            let name = line
+                .split_once(' ')
+                .map_or("", |(_, rest)| rest)
+                .trim_start();
+            hidden = crate::modules::is_library_name(name);
+        }
+        if !hidden {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Binding names and their inferred types, in order.
@@ -270,6 +305,7 @@ struct Checker {
     exit_narrowing: Option<(Span, String, Type)>,
     annotations: HashMap<Span, Type>,
     expression_types: HashMap<Span, Type>,
+    json_requests: Vec<JsonRequest>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -2072,6 +2108,16 @@ impl Checker {
                 Type::String
             }
             ExpressionKind::Name(name) => self.name(name, span),
+            ExpressionKind::TypeApplied { name, .. } => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{}` with type arguments must be called", name.name),
+                        span,
+                    )
+                    .with_label("not called"),
+                );
+                Type::Error
+            }
             ExpressionKind::SelfValue => match self.context().self_class {
                 Some(class) => {
                     for frame in &mut self.capture_frames {
@@ -3331,6 +3377,9 @@ impl Checker {
     }
 
     fn call(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
+        if let ExpressionKind::TypeApplied { name, types } = &callee.kind {
+            return self.type_applied_call(name, types, arguments, span);
+        }
         // Built-in functions, top-level functions and constructors.
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
@@ -3657,6 +3706,121 @@ impl Checker {
     }
 
     /// `print`, `read_line`, `panic`, and the functions of `files`.
+    /// `parse<User>(text)`: the only call that takes type arguments.
+    fn type_applied_call(
+        &mut self,
+        name: &Identifier,
+        types: &[TypeExpression],
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        if name.name != "json.parse" || self.lookup(&name.name).is_some() {
+            self.error(
+                Diagnostic::error(
+                    format!("`{}` takes no type arguments", name.name),
+                    name.span,
+                )
+                .with_label("type arguments given here")
+                .with_help("only `parse` of the `json` module takes one: `parse<User>(text)`"),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let [type_expression] = types else {
+            self.error(
+                Diagnostic::error("`parse` takes one type argument", name.span)
+                    .with_label("expected one type")
+                    .with_help("write the type to read, as in `parse<User>(text)`"),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        };
+        let ty = self.resolve_type(type_expression, &[]);
+        let error = match self.declarations.get("json.JsonError") {
+            Some(Declaration::Class(id)) => Type::Class(*id),
+            _ => Type::Error,
+        };
+        let signature = Signature {
+            name: "parse".to_string(),
+            parameters: vec![("text".to_string(), Type::String)],
+            return_type: Type::Fallible(Box::new(ty.clone()), Box::new(error)),
+        };
+        let result = self.call_signature(&signature, arguments, span, "`parse`");
+        if !ty.is_error() && self.require_json(&ty, type_expression.span) {
+            self.json_requests.push(JsonRequest {
+                span,
+                ty,
+                reads: true,
+            });
+        }
+        result
+    }
+
+    /// Whether values of `ty` can be read from and written as JSON;
+    /// reports why not.
+    fn require_json(&mut self, ty: &Type, span: Span) -> bool {
+        match self.json_problem(ty, &mut Vec::new()) {
+            None => true,
+            Some(problem) => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "`{}` cannot be read from or written as JSON",
+                            self.display(ty)
+                        ),
+                        span,
+                    )
+                    .with_label("not JSON")
+                    .with_help(problem),
+                );
+                false
+            }
+        }
+    }
+
+    fn json_problem(&self, ty: &Type, seen: &mut Vec<ClassId>) -> Option<String> {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Error => None,
+            Type::List(item) | Type::Set(item) => self.json_problem(item, seen),
+            Type::Optional(inner) => self.json_problem(inner, seen),
+            Type::Map(key, value) => {
+                if **key != Type::String {
+                    return Some(format!(
+                        "JSON object keys are text, so a map needs `String` keys, not `{}`",
+                        self.display(key)
+                    ));
+                }
+                self.json_problem(value, seen)
+            }
+            Type::Class(id) => {
+                if seen.contains(id) {
+                    return None;
+                }
+                seen.push(*id);
+                let info = &self.types.classes[*id];
+                if info.enumeration.is_some() {
+                    return Some(
+                        "enums are not read from JSON yet: use a class, or read a `Json` value"
+                            .to_string(),
+                    );
+                }
+                let fields = info.fields.clone();
+                fields.iter().find_map(|(name, field)| {
+                    self.json_problem(field, seen)
+                        .map(|problem| format!("field `{name}`: {problem}"))
+                })
+            }
+            Type::Enum(id) if self.types.enums[*id].name == "json.Json" => None,
+            Type::Enum(_) => Some(
+                "enums are not read from JSON yet: use a class, or read a `Json` value".to_string(),
+            ),
+            other => Some(format!(
+                "JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values and classes made of those, not `{}`",
+                self.display(other)
+            )),
+        }
+    }
+
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
         let file_error = self.file_error();
@@ -3670,6 +3834,27 @@ impl Checker {
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "local_zone" => (Vec::new(), Type::String),
+            "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
+            "to_json" => {
+                let matched = self.match_arguments(
+                    &[("value".to_string(), Type::Error)],
+                    arguments,
+                    span,
+                    "`to_json`",
+                );
+                if let Some(Some((ty, value_span))) = matched.first() {
+                    let (ty, value_span) = (ty.clone(), *value_span);
+                    if self.require_json(&ty, value_span) {
+                        self.json_requests.push(JsonRequest {
+                            span,
+                            ty,
+                            reads: false,
+                        });
+                    }
+                }
+                return Some(Type::String);
+            }
+            "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
             "now" => {

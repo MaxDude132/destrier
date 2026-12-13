@@ -1,0 +1,89 @@
+// The json module: Json values for any JSON, and parse<T> and to_json for
+// the program's own classes.
+from json import parse, to_json, Json, JsonError
+
+value = parse(
+    "\{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"x\", true, null, 1.5e3, -0.25], \"nested\": \{\"a\": \{}}, \"text\": \"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\n\"}",
+)?
+print(value)
+print(value.get("name").as_text() ?? "?")
+print(value.get("tags").at(3).as_int() ?? -1)
+print(value.get("missing").get("deeper").is_null())
+print(value.pretty(2))
+print(match parse("[1, 2,]") {
+    Failure(error) => error.to_string()
+    ok => ok.to_string()
+})
+print(match parse("\{\"a\" 1}") {
+    Failure(error) => error.to_string()
+    ok => ok.to_string()
+})
+print(match parse("01") {
+    Failure(error) => error.to_string()
+    ok => ok.to_string()
+})
+
+// Classes read and written by their fields.
+
+class Address {
+    city: String
+    zip: String?
+}
+
+class User {
+    name: String
+    age: Int
+    score: Float
+    admin: Bool
+    tags: List<String>
+    address: Address
+    nickname: String?
+    extra: Map<String, Int>
+    raw: Json
+}
+
+user = parse<User>(
+    "\{\"name\": \"Ada\", \"age\": 36, \"score\": 9.5, \"admin\": true, \"tags\": [\"a\", \"b\"], \"address\": \{\"city\": \"Paris\"}, \"extra\": \{\"x\": 1}, \"raw\": [1, \{\"y\": null}]}",
+)?
+print(user.name)
+print(user.address.city)
+print(user.nickname ?? "no nickname")
+print(to_json(user))
+print(to_json([1, 2, 3]))
+print(match parse<User>("\{\"name\": 3}") {
+    Failure(error) => error.to_string()
+    ok => ok.name
+})
+print(match parse<List<Int>>("[1, 2.5]") {
+    Failure(error) => error.to_string()
+    ok => "ok"
+})
+
+// Recursive and generic classes, sets.
+
+class Node {
+    label: String
+    children: List<Node>
+}
+
+class Box<T> {
+    content: T
+    labels: Set<String>
+}
+
+tree = parse<Node>(
+    "\{\"label\": \"root\", \"children\": [\{\"label\": \"leaf\", \"children\": []}]}",
+)?
+print(to_json(tree))
+box = Box(content = 5, labels = Set("b", "a"))
+print(to_json(box))
+back = parse<Box<Int>>(to_json(box))?
+print(back.content)
+
+// Escapes, numbers without a JSON form, and a map at the top.
+print(to_json("tab\there \"quoted\" back\\slash"))
+print(to_json([0.0 / 0.0, 1.0 / 0.0, 12345678901234567890.0, 0.1]))
+print(to_json(Map("b" -> [true], "a" -> [false, true])))
+print(to_json(parse("  [ ]  ")?))
+optional: Int? = none
+print(to_json(optional))

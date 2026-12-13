@@ -118,6 +118,7 @@ impl Resolver {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit
+            | ExpressionKind::TypeApplied { .. }
             | ExpressionKind::Name(_)
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}

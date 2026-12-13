@@ -37,7 +37,8 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 3] = [
+const LIBRARY: [(&str, &str); 4] = [
+    ("json", include_str!("../library/json.mur")),
     ("path", include_str!("../library/path.mur")),
     ("random", include_str!("../library/random.mur")),
     ("time", include_str!("../library/time.mur")),
@@ -46,12 +47,23 @@ const LIBRARY: [(&str, &str); 3] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 4] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 6] = [
+    ("json", &["to_json"], false),
+    ("json", &["code_of", "character_of"], true),
     ("files", &FILE_FUNCTIONS, false),
     ("random", &["system_seed"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
+
+/// Whether a full name (`json.Json`, `time.Date.of`) belongs to a library
+/// module.
+pub fn is_library_name(name: &str) -> bool {
+    LIBRARY.iter().any(|(module, _)| {
+        name.strip_prefix(module)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
 
 /// The source of a library module.
 pub fn library_module(name: &str) -> Option<&'static str> {
@@ -379,6 +391,7 @@ pub fn load_with(
             names,
             locals: Vec::new(),
             type_parameters: Vec::new(),
+            calls: HashMap::new(),
         };
         for mut item in module.program.items {
             if matches!(item, Item::Import(_)) {
@@ -528,6 +541,26 @@ struct Renamer {
     locals: Vec<HashSet<String>>,
     /// The type parameters in scope.
     type_parameters: Vec<HashSet<String>>,
+    /// Calls, by their span, whose callee becomes this name.
+    calls: HashMap<Span, String>,
+}
+
+/// Renames the names of generated declarations (`names`: name as written ->
+/// full name) and points the calls at `calls` (by span) to new functions.
+pub fn rename_items(
+    items: &mut [Item],
+    names: HashMap<String, String>,
+    calls: HashMap<Span, String>,
+) {
+    let mut renamer = Renamer {
+        names,
+        locals: Vec::new(),
+        type_parameters: Vec::new(),
+        calls,
+    };
+    for item in items {
+        renamer.item(item);
+    }
 }
 
 impl Renamer {
@@ -786,6 +819,14 @@ impl Renamer {
                     *name = full;
                 }
             }
+            ExpressionKind::TypeApplied { name, types } => {
+                if !self.is_local(&name.name) {
+                    self.rename(name);
+                }
+                for type_expression in types {
+                    self.type_expression(type_expression);
+                }
+            }
             ExpressionKind::Integer(_)
             | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_)
@@ -816,6 +857,9 @@ impl Renamer {
                 self.expression(right);
             }
             ExpressionKind::Call { callee, arguments } => {
+                if let Some(name) = self.calls.get(&expression.span) {
+                    callee.kind = ExpressionKind::Name(name.clone());
+                }
                 self.expression(callee);
                 for argument in arguments {
                     self.expression(&mut argument.value);

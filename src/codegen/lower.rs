@@ -359,6 +359,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }),
             ExpressionKind::String(parts) => self.lower_string(parts),
             ExpressionKind::Name(name) => self.lower_name(name, span),
+            ExpressionKind::TypeApplied { .. } => Err(CodegenError::new(
+                "internal error: type arguments left after type checking",
+                span,
+            )),
             ExpressionKind::SelfValue => self.lower_name("self", span),
             ExpressionKind::List(items) => self.lower_list(items, span),
             ExpressionKind::Unary { operator, operand } => {
@@ -2048,6 +2052,7 @@ fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
 pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
     match &expression.kind {
         ExpressionKind::Name(name) => names.push(name.clone()),
+        ExpressionKind::TypeApplied { .. } => {}
         ExpressionKind::SelfValue => names.push("self".to_string()),
         ExpressionKind::String(parts) => {
             for part in parts {

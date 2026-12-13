@@ -1,0 +1,25 @@
+// What parse<T> and to_json refuse.
+from json import parse, to_json
+
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float }
+}
+
+class Scores {
+    by_player: Map<Int, Int>
+}
+
+fun twice(number: Int) -> Int {
+    number * 2
+}
+
+fun first<T>(items: List<T>) -> T? {
+    items.first()
+}
+
+shape = parse<Shape>("\{}")?
+print(to_json(twice))
+scores = parse<Scores>("\{}")?
+both = parse<Int, String>("1")?
+other = first<Int>([1])

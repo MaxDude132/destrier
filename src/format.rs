@@ -359,6 +359,7 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::Unit
         | ExpressionKind::String(_)
         | ExpressionKind::Name(_)
+        | ExpressionKind::TypeApplied { .. }
         | ExpressionKind::SelfValue
         | ExpressionKind::List(_)
         | ExpressionKind::Call { .. }
@@ -989,6 +990,17 @@ impl Formatter<'_> {
             ExpressionKind::Unit => text("()"),
             ExpressionKind::String(parts) => self.string(expression.span, parts),
             ExpressionKind::Name(name) => text(name),
+            ExpressionKind::TypeApplied { name, types } => {
+                let mut parts = vec![text(&name.name), text("<")];
+                for (index, type_expression) in types.iter().enumerate() {
+                    if index > 0 {
+                        parts.push(text(", "));
+                    }
+                    parts.push(self.type_expression(type_expression));
+                }
+                parts.push(text(">"));
+                concat(parts)
+            }
             ExpressionKind::SelfValue => text("self"),
             ExpressionKind::List(items) => bracketed(
                 "[",

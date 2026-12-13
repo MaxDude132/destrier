@@ -1118,6 +1118,7 @@ impl<'a> Analyzer<'a> {
                 }
             }
             ExpressionKind::Name(name) => value.value = self.name_value(name, expression),
+            ExpressionKind::TypeApplied { .. } => {}
             ExpressionKind::List(items) => {
                 let mut element: Option<Abstract> = None;
                 for item in items {
@@ -1613,6 +1614,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
+                "code_of" | "character_of" => return value,
                 "system_seed" => {
                     // Reads the system's source of randomness.
                     let path = FilePath::Literal("/dev/urandom".to_string());
@@ -2508,6 +2510,7 @@ fn block_names(block: &Block, names: &mut BTreeSet<String>) {
 /// that matches a binding of the enclosing block is that binding.
 fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
     match &expression.kind {
+        ExpressionKind::TypeApplied { .. } => {}
         ExpressionKind::Name(name) => {
             names.insert(name.clone());
         }
@@ -2616,11 +2619,7 @@ pub fn print(graph: &ProgramGraph, source: &SourceMap) -> String {
     // Functions of library modules are left out: they are not the
     // program's own code.
     let shown = graph.functions.iter().filter(|function| {
-        function.name == "top level"
-            || !source
-                .file(function.body.span.start)
-                .name
-                .starts_with("<library>")
+        function.name == "top level" || !source.file(function.body.span.start).name.starts_with('<')
     });
     for (index, function) in shown.enumerate() {
         if index > 0 {

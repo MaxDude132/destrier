@@ -426,3 +426,46 @@ Build step 5 (the thread pool) needed these.
     - Wall clock times in a zone (`DateTime.in_zone`): a time skipped when clocks go forward uses the offset before the change (02:30 on a spring-forward night is read as 03:30); a time that happens twice when clocks go back is the first one.
     - `sleep` in a `for` loop body pauses each iteration, but pure bindings computed ahead for later iterations (item 49) are not held back: only their timing could tell. A function that sleeps is not pure, so `map` with it runs in order.
     - `mur graph` no longer prints the functions of library modules, only the program's own.
+
+69. **JSON (decided in part).** Decided by Maxime on 2026-12-13: both a `Json` value for any JSON and reading and writing the program's own classes, which the compiler generates from their fields (rejected: only one of the two). A field matches the key spelled exactly like it (rejected: also accepting camelCase; choosing a key style per call); JSON with other spellings goes through `Json`.
+
+    ```murmur
+    from json import parse, to_json, Json
+
+    class User {
+        name: String
+        age: Int
+        email: String?
+    }
+
+    user = parse<User>(text)?          // User ! JsonError
+    print(to_json(user))                // {"name":"Ada","age":36,"email":null}
+    data = parse(text)?                 // Json
+    print(data.get("address").get("city").as_text() ?? "unknown")
+    ```
+
+    How the compiler reads the rest:
+    - `Json` is an enum: `Null`, `Boolean { value }`, `Number { value: Float }`, `Text { value }`, `Array { items }`, `Object { fields: List<Pair<String, Json>> }`. Objects keep their keys in the order of the text, and repeated keys are kept (`get` finds the first).
+    - `get(key)` and `at(index)` give `Json.Null` for something missing, so lookups chain. `as_text`, `as_number`, `as_int` (only for a whole number), `as_bool`, `as_array` and `as_object` give `T?`. `to_string()` gives compact JSON and `pretty(indent)` gives indented JSON.
+    - `parse<T>(text)` is the one call in the language that takes type arguments; other functions still get theirs inferred, and `first<Int>(items)` is an error. Types that can be read and written are:
+      - `Int`, `Float`, `Bool`, `String`;
+      - `T?` (null or a missing key reads as `none`, and `none` writes as `null`);
+      - `List<T>` and `Set<T>` (arrays);
+      - `Map<String, T>` (objects);
+      - classes, including generic and recursive ones, made of these, read and written field by field in declaration order;
+      - `Json` itself.
+
+      Enums, functions, generators and maps with other keys are a compile error at the call, which names the field at fault.
+    - Reading is strict:
+      - Extra keys are ignored.
+      - A missing key is an error unless the field is optional.
+      - An `Int` field needs a whole number (`2.0` is fine, `2.5` is not).
+      - A `Float` field takes any number.
+    - Errors are a `JsonError { path, message }`, where the path starts at `$` and adds `.key` and `[index]`: `$.items[2].name: expected text, found the number 3`.
+    - Writing:
+      - Whole numbers print without a fraction.
+      - NaN and infinity print as `null`, since JSON has no form for them.
+      - Text escapes `"`, `\` and control characters.
+      - `Int`s beyond 2^53 lose precision, because JSON numbers are read as `Float`.
+    - The parser follows RFC 8259: one value, with white space around it; no trailing commas; no leading zeros; `\u` escapes including surrogate pairs.
+    - How it works: the checker records each `parse<T>` and `to_json` call with its type; `src/json.rs` writes Murmur functions for each type (in a generated file `<json>`), points the calls at them and checks the program again. `mur check` and `mur graph` leave out library and generated code.

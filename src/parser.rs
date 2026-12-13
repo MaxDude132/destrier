@@ -1229,6 +1229,21 @@ impl Parser {
             if self.at(&TokenKind::Newline) && self.nth_kind(1) == &TokenKind::Dot {
                 self.skip_newlines();
             }
+            if let ExpressionKind::Name(name) = &expression.kind
+                && self.at(&TokenKind::Less)
+                && !self.peek().space_before
+                && let Some(types) = self.type_arguments_before_call()
+            {
+                let name = Identifier {
+                    name: name.clone(),
+                    span: expression.span,
+                };
+                let span = self.span_from(expression.span.start);
+                expression = Expression {
+                    kind: ExpressionKind::TypeApplied { name, types },
+                    span,
+                };
+            }
             match self.peek_kind() {
                 TokenKind::LeftParenthesis => {
                     let arguments = self.arguments()?;
@@ -1297,6 +1312,33 @@ impl Parser {
                 _ => return Ok(expression),
             }
         }
+    }
+
+    /// `<Type, ...>` right before `(`: the type arguments of a call such as
+    /// `parse<User>(text)`. Anything else leaves the parser where it was, so
+    /// that `a<b` stays a comparison.
+    fn type_arguments_before_call(&mut self) -> Option<Vec<TypeExpression>> {
+        let position = self.position;
+        let diagnostics = self.diagnostics.len();
+        let mut parse = || -> Option<Vec<TypeExpression>> {
+            self.advance();
+            let mut types = vec![self.type_expression().ok()?];
+            while self.at(&TokenKind::Comma) {
+                self.advance();
+                types.push(self.type_expression().ok()?);
+            }
+            if !self.at(&TokenKind::Greater) {
+                return None;
+            }
+            self.advance();
+            (self.at(&TokenKind::LeftParenthesis) && !self.peek().space_before).then_some(types)
+        };
+        let found = parse();
+        if found.is_none() {
+            self.position = position;
+            self.diagnostics.truncate(diagnostics);
+        }
+        found
     }
 
     fn presence_block(&mut self, subject: Expression) -> Result<Expression> {

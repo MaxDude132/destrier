@@ -219,6 +219,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | --- | --- |
 | `files` | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`, `create_folder` |
 | `path` | `join`, `parts`, `name`, `parent`, `extension`, `stem`, `is_absolute`, `normalize` |
+| `json` | `parse`, `parse<T>`, `to_json`, `Json`, `JsonError` |
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 
@@ -234,6 +235,23 @@ for name in list_folder("logs")? {                // names, sorted
 ```
 
 Every file function that can fail gives `T ! FileError`; `file_exists` gives a `Bool`. Their effects are ordered by path, and a folder counts as the same target as the files inside it, so `list_folder("logs")` waits for an earlier `append_file("logs/today.txt", ...)`. Inside `atomic { }`, appends and deletions are staged like writes and the group sees its own changes; folders a failed group created are removed again when empty. `path` is written in Murmur ([library/path.mur](library/path.mur)) and only works on text: `normalize("a/../b")` is `b` without looking at the disk. The details are in item 66 of [docs/spec-questions.md](docs/spec-questions.md).
+
+JSON comes two ways: `parse(text)` gives a `Json` value for any JSON, and `parse<User>(text)` and `to_json(user)` read and write your own classes field by field, with names matched exactly. See item 69.
+
+```murmur
+from json import parse, to_json
+
+class User {
+    name: String
+    tags: List<String>
+    email: String?
+}
+
+user = parse<User>("\{\"name\": \"Ada\", \"tags\": [\"admin\"]}")?
+print(user.email ?? "no email")                       // no email
+print(to_json(user))                                  // {"name":"Ada","tags":["admin"],"email":null}
+print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
+```
 
 Times are values as well. `now()` reads the clock, an effect ordered only with other clock reads, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See item 68.
 
