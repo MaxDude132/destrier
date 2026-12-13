@@ -24,6 +24,16 @@ use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Declarations every program has, written in Murmur. They keep their
+/// plain names, like the entry script's.
+pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n";
+
+/// The name shown for the file of built-in declarations.
+pub const BUILT_IN_FILE: &str = "<built-in>";
+
+/// The names `BUILT_IN` declares, left out of summaries and outlines.
+pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
+
 /// The extension of Murmur files.
 pub const EXTENSION: &str = "mur";
 
@@ -273,6 +283,14 @@ pub fn load_with(
         }
         private.extend(module.program.private);
     }
+    // The built-in declarations written in Murmur, after the program's own.
+    let base = sources.end() + 1;
+    let (built_in, errors) = parser::parse_program_at(BUILT_IN, base);
+    debug_assert!(errors.is_empty(), "the built-in declarations parse");
+    sources
+        .files
+        .push(SourceFile::new(BUILT_IN_FILE, BUILT_IN.to_string()).at(base));
+    items.extend(built_in.items);
     let mut program = Program { items, private };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);

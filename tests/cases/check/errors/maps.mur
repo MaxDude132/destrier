@@ -1,0 +1,17 @@
+class Point {
+    x: Int
+}
+
+by_point: Map<Point, Int> = Map()
+points = Set(Point(x = 1))
+mixed = Map("a" -> 1, 2 -> 3)
+not_pairs = Map("a", "b")
+nothing = Map()
+ages = Map("Ada" -> 36)
+print(ages[1] ?? 0)
+print([1, 2].to_map().length())
+print([Point(x = 1)].to_set().length())
+print(Map.make())
+
+// The old `of` form is gone.
+old = Map.of("a" -> 1)

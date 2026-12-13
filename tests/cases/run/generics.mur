@@ -17,12 +17,12 @@ class Box<T> {
     }
 }
 
-class Pair<A, B> {
+class Couple<A, B> {
     left: A
     right: B
 
-    fun swap() -> Pair<B, A> {
-        Pair(self.right, self.left)
+    fun swap() -> Couple<B, A> {
+        Couple(self.right, self.left)
     }
 }
 
@@ -89,7 +89,7 @@ word: Box<String> = Box("hi")
 print(number.get() + 1)
 print(word.replace("yo").value)
 print(wrap(3.5).value)
-swapped = Pair(1, "one").swap()
+swapped = Couple(1, "one").swap()
 print(swapped.left)
 print(swapped.right + 1)
 match number {

@@ -236,6 +236,7 @@ pub struct Generator<'ctx, 'program> {
     class_names: HashMap<String, ClassId>,
     file_error: ClassId,
     index_error: ClassId,
+    key_error: ClassId,
     division_by_zero: ClassId,
     float_error: ClassId,
 
@@ -319,6 +320,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let index_error = class_items.len();
         class_names.insert("IndexError".to_string(), index_error);
         class_items.push(None);
+        let key_error = class_items.len();
+        class_names.insert("KeyError".to_string(), key_error);
+        class_items.push(None);
         let division_by_zero = class_items.len();
         class_names.insert("DivisionByZero".to_string(), division_by_zero);
         class_items.push(None);
@@ -347,6 +351,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             class_names,
             file_error,
             index_error,
+            key_error,
             division_by_zero,
             float_error,
             instances: Vec::new(),
@@ -572,6 +577,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::String
             | CType::List(_)
             | CType::Generator(_)
+            | CType::Map(_, _)
+            | CType::Set(_)
             | CType::Class(_)
             | CType::Function(_) => self.pointer_type().into(),
             CType::Dynamic(_) => self
@@ -776,6 +783,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Dynamic(target), CType::Class(_) | CType::Dynamic(_)) => {
                 self.make_dynamic(value, *target, span)
             }
+            (CType::Map(..), CType::Map(key, _)) | (CType::Set(_), CType::Set(key))
+                if **key == CType::Never =>
+            {
+                self.retype_empty_collection(value, target, span)
+            }
             (CType::Unit, _) => {
                 // A value thrown away where Unit is expected.
                 self.release(value.value, &value.ty)?;
@@ -892,6 +904,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::String
             | CType::List(_)
             | CType::Generator(_)
+            | CType::Map(_, _)
+            | CType::Set(_)
             | CType::Class(_)
             | CType::Function(_) => out.push(Counted::Pointer(value.into_pointer_value())),
             CType::Int => out.push(Counted::Int(value.into_int_value())),
@@ -975,6 +989,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "murmur_script_failed" => void.fn_type(&[pointer], false),
             "murmur_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
             "murmur_float_error_text" => pointer_return.fn_type(&[f64_type], false),
+            "murmur_key_error_text" => pointer_return.fn_type(&[pointer], false),
             "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
@@ -1104,6 +1119,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, i64_type], false),
+            "murmur_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "murmur_map_length" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_map_find" | "murmur_map_without" | "murmur_map_with_all" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "murmur_map_with" | "murmur_map_from_list" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer], false)
+            }
+            "murmur_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "murmur_map_filter_keys" => {
+                pointer_return.fn_type(&[pointer, pointer, i64_type], false)
+            }
+            "murmur_list_zip" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
+            }
+            "murmur_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
             "murmur_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
             "murmur_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
             other => panic!("unknown runtime function `{other}`"),
@@ -1382,6 +1413,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Unit => CType::Unit,
             Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
             Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),
+            Type::Set(element) => CType::Set(Rc::new(self.concretize(element)?)),
+            Type::Map(key, value) => CType::Map(
+                Rc::new(self.concretize(key)?),
+                Rc::new(self.concretize(value)?),
+            ),
             Type::Optional(inner) => CType::optional(self.concretize(inner)?),
             Type::Fallible(success, error) => {
                 CType::fallible(self.concretize(success)?, self.concretize(error)?)

@@ -2,14 +2,14 @@ class Point {
     x: Int
 }
 
-class Pair {
+class Couple {
     left: Int
 
-    fun equals(other: Pair) -> Int {
+    fun equals(other: Couple) -> Int {
         1
     }
 }
 
 a = Point(1) == Point(1)
-b = Pair(1) == Pair(2)
+b = Couple(1) == Couple(2)
 c = [1] == [1]

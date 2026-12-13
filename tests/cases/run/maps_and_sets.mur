@@ -1,0 +1,77 @@
+// Map, Set and Pair (spec-questions item 65).
+
+class User {
+    name: String
+    age: Int
+}
+
+fun by_name(user: User) -> Pair<String, User> {
+    user.name -> user
+}
+
+fun describe(entry: Pair<String, Int>) -> String {
+    "{entry.first}={entry.second}"
+}
+
+fun lookup(ages: Map<String, Int>, name: String) -> Int ! KeyError {
+    ages[name]?
+}
+
+// Pairs
+pair = "answer" -> 42
+print("{pair.first} {pair.second}")
+built = Pair("x", 1.5)
+print(built.second)
+
+// Maps
+ages = Map("Zoé" -> 30, "Ada" -> 36, "Max" -> 12)
+print(ages.length())
+print(ages.get("Ada") ?? 0)
+print(ages.get("Bob") ?? -1)
+print(ages.contains_key("Max"))
+print(ages["Zoé"] ?? 0)
+older = ages.with("Max", 13).with("Bob", 50)
+print(older.keys().join(", "))
+print(older.values().map(text).join(", "))
+print(ages.get("Max") ?? 0)
+print(older.without("Ada").without("Nobody").keys().join(", "))
+print(older.entries().map(describe).join(" "))
+print(ages.with_all(Map("Ada" -> 1, "Eve" -> 2)).entries().map(describe).join(" "))
+empty: Map<String, Int> = Map()
+print(empty.is_empty())
+print(empty.with("one", 1).length())
+match lookup(ages, "Nobody") {
+    Failure(error) => print(error)
+    age => print(age)
+}
+users = [User(name = "Lin", age = 40), User(name = "Kai", age = 7)]
+by_names = users.map(by_name).to_map()
+kai = by_names.get("Kai")
+print(kai ? kai.age : 0)
+numbers = Map(3 -> "three", 1 -> "one", 2 -> "two")
+print(numbers.values().join(" "))
+flags = Map(true -> "yes", false -> "no")
+print(flags.keys().map(flag).join(" "))
+
+// Sets
+colors = Set("red", "green", "blue", "red")
+print(colors.length())
+print(colors.to_list().join(" "))
+print(colors.contains("green"))
+print(colors.contains("pink"))
+warm = Set("red", "orange", "yellow")
+print(colors.union(warm).to_list().join(" "))
+print(colors.intersection(warm).to_list().join(" "))
+print(colors.difference(warm).to_list().join(" "))
+print(colors.with("pink").without("red").to_list().join(" "))
+print([3, 1, 3, 2, 1].to_set().to_list().map(text).join(","))
+no_numbers: Set<Int> = Set()
+print(no_numbers.with(5).length())
+
+fun text(number: Int) -> String {
+    number.to_string()
+}
+
+fun flag(value: Bool) -> String {
+    value.to_string()
+}

@@ -1,0 +1,9 @@
+// A function kept in a pair keeps its effects.
+fun shout() -> Unit {
+    print("hi")
+}
+
+pair = 1 -> shout
+action = pair.second
+write_file("a.txt", "x")?
+action()

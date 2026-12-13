@@ -776,6 +776,18 @@ String *murmur_float_error_text(double value) {
     return murmur_string_new(message, (int64_t)strlen(message));
 }
 
+// The text of a `KeyError`, from the key's text.
+String *murmur_key_error_text(String *key) {
+    const char *prefix = "key not found: ";
+    size_t prefix_length = strlen(prefix);
+    String *text = murmur_allocate((int64_t)sizeof(String) + (int64_t)prefix_length + key->length + 1, NULL);
+    text->length = (int64_t)prefix_length + key->length;
+    memcpy(text->bytes, prefix, prefix_length);
+    memcpy(text->bytes + prefix_length, key->bytes, (size_t)key->length);
+    text->bytes[text->length] = '\0';
+    return text;
+}
+
 // The text of an `IndexError`; both are Int words.
 String *murmur_index_error_text(int64_t index, int64_t length) {
     String *index_text = murmur_int_to_string(index);
@@ -1921,6 +1933,364 @@ int64_t murmur_compare_float(void *left, void *right) {
 
 int64_t murmur_compare_string(void *left, void *right) {
     return murmur_string_compare(*(String **)left, *(String **)right);
+}
+
+// ----- Library: maps and sets ------------------------------------------------
+//
+// `Map<K, V>` and `Set<T>` are persistent balanced (AVL) trees ordered by key,
+// so a copy with one more entry shares all but one path with the original,
+// and keys come out in order. Nodes are shared between maps and counted like
+// any object. A set is a map whose values take no room.
+
+typedef struct MapNode {
+    Object header;
+    const TypeInfo *key_type;
+    const TypeInfo *value_type;
+    struct MapNode *left;
+    struct MapNode *right;
+    int64_t height;
+    // The key, then the value at `value_offset`.
+    _Alignas(8) char entry[];
+} MapNode;
+
+typedef struct Map {
+    Object header;
+    const TypeInfo *key_type;
+    const TypeInfo *value_type;
+    CompareFunction compare;
+    MapNode *root;
+    int64_t length;
+} Map;
+
+static const TypeInfo no_value = {0, NULL, NULL};
+
+static inline int64_t value_offset(const TypeInfo *key_type) {
+    return (key_type->size + 7) / 8 * 8;
+}
+
+static inline int64_t entry_size(const TypeInfo *key_type, const TypeInfo *value_type) {
+    return value_offset(key_type) + value_type->size;
+}
+
+static void retain_entry(const TypeInfo *key_type, const TypeInfo *value_type, char *entry) {
+    retain_element(key_type, entry);
+    if (value_type->size > 0) {
+        retain_element(value_type, entry + value_offset(key_type));
+    }
+}
+
+static void release_entry(const TypeInfo *key_type, const TypeInfo *value_type, char *entry) {
+    if (key_type->release != NULL) {
+        key_type->release(entry);
+    }
+    if (value_type->size > 0 && value_type->release != NULL) {
+        value_type->release(entry + value_offset(key_type));
+    }
+}
+
+static void map_node_drop(Object *object) {
+    MapNode *node = (MapNode *)object;
+    release_entry(node->key_type, node->value_type, node->entry);
+    murmur_release(node->left);
+    murmur_release(node->right);
+}
+
+static void map_drop(Object *object) {
+    murmur_release(((Map *)object)->root);
+}
+
+static inline int64_t node_height(const MapNode *node) {
+    return node == NULL ? 0 : node->height;
+}
+
+static inline MapNode *share(MapNode *node) {
+    if (node != NULL) {
+        murmur_retain(node);
+    }
+    return node;
+}
+
+// A node over two owned subtrees. The entry is copied: retained when
+// `retain`, else its references move in.
+static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char *entry,
+                      bool retain) {
+    int64_t size = entry_size(map->key_type, map->value_type);
+    MapNode *node = murmur_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
+    node->key_type = map->key_type;
+    node->value_type = map->value_type;
+    node->left = left;
+    node->right = right;
+    int64_t left_height = node_height(left);
+    int64_t right_height = node_height(right);
+    node->height = 1 + (left_height > right_height ? left_height : right_height);
+    memcpy(node->entry, entry, (size_t)size);
+    if (retain) {
+        retain_entry(map->key_type, map->value_type, node->entry);
+    }
+    return node;
+}
+
+// `build`, rotating when one side is more than one level taller.
+static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const char *entry,
+                        bool retain) {
+    int64_t left_height = node_height(left);
+    int64_t right_height = node_height(right);
+    if (left_height > right_height + 1) {
+        MapNode *result;
+        if (node_height(left->left) >= node_height(left->right)) {
+            result = build(map, share(left->left),
+                           build(map, share(left->right), right, entry, retain), left->entry, true);
+        } else {
+            MapNode *middle = left->right;
+            result = build(map, build(map, share(left->left), share(middle->left), left->entry, true),
+                           build(map, share(middle->right), right, entry, retain), middle->entry,
+                           true);
+        }
+        murmur_release(left);
+        return result;
+    }
+    if (right_height > left_height + 1) {
+        MapNode *result;
+        if (node_height(right->right) >= node_height(right->left)) {
+            result = build(map, build(map, left, share(right->left), entry, retain),
+                           share(right->right), right->entry, true);
+        } else {
+            MapNode *middle = right->left;
+            result = build(map, build(map, left, share(middle->left), entry, retain),
+                           build(map, share(middle->right), share(right->right), right->entry, true),
+                           middle->entry, true);
+        }
+        murmur_release(right);
+        return result;
+    }
+    return build(map, left, right, entry, retain);
+}
+
+// The tree with an owned entry added or replacing the one with its key.
+static MapNode *map_insert(const Map *map, MapNode *node, char *entry, bool *added) {
+    if (node == NULL) {
+        *added = true;
+        return build(map, NULL, NULL, entry, false);
+    }
+    int64_t order = map->compare(entry, node->entry);
+    if (order < 0) {
+        return balance(map, map_insert(map, node->left, entry, added), share(node->right),
+                       node->entry, true);
+    }
+    if (order > 0) {
+        return balance(map, share(node->left), map_insert(map, node->right, entry, added),
+                       node->entry, true);
+    }
+    *added = false;
+    return build(map, share(node->left), share(node->right), entry, false);
+}
+
+// The tree without its smallest entry, which is copied (retained) to `out`.
+static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out) {
+    if (node->left == NULL) {
+        memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
+        retain_entry(map->key_type, map->value_type, out);
+        return share(node->right);
+    }
+    return balance(map, map_remove_smallest(map, node->left, out), share(node->right),
+                   node->entry, true);
+}
+
+// The tree without the entry for `key`, which must be in it.
+static MapNode *map_remove(const Map *map, MapNode *node, void *key) {
+    int64_t order = map->compare(key, node->entry);
+    if (order < 0) {
+        return balance(map, map_remove(map, node->left, key), share(node->right), node->entry,
+                       true);
+    }
+    if (order > 0) {
+        return balance(map, share(node->left), map_remove(map, node->right, key), node->entry,
+                       true);
+    }
+    if (node->left == NULL) {
+        return share(node->right);
+    }
+    if (node->right == NULL) {
+        return share(node->left);
+    }
+    char entry[entry_size(map->key_type, map->value_type)];
+    MapNode *right = map_remove_smallest(map, node->right, entry);
+    return balance(map, share(node->left), right, entry, false);
+}
+
+static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
+    Map *result = murmur_allocate((int64_t)sizeof(Map), map_drop);
+    result->key_type = map->key_type;
+    result->value_type = map->value_type;
+    result->compare = map->compare;
+    result->root = root;
+    result->length = length;
+    return result;
+}
+
+// An empty map. `value_type` is NULL for a set.
+Map *murmur_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
+                    CompareFunction compare) {
+    Map *map = murmur_allocate((int64_t)sizeof(Map), map_drop);
+    map->key_type = key_type;
+    map->value_type = value_type == NULL ? &no_value : value_type;
+    map->compare = compare;
+    map->root = NULL;
+    map->length = 0;
+    return map;
+}
+
+int64_t murmur_map_length(Map *map) {
+    return map->length;
+}
+
+// The value slot for `key` (borrowed) inside the map, or NULL.
+void *murmur_map_find(Map *map, void *key) {
+    MapNode *node = map->root;
+    while (node != NULL) {
+        int64_t order = map->compare(key, node->entry);
+        if (order == 0) {
+            return node->entry + value_offset(map->key_type);
+        }
+        node = order < 0 ? node->left : node->right;
+    }
+    return NULL;
+}
+
+// A copy with `key` set to `value`; both are owned and move in. `value` is
+// ignored for a set.
+Map *murmur_map_with(Map *map, void *key, void *value) {
+    char entry[entry_size(map->key_type, map->value_type)];
+    memcpy(entry, key, (size_t)map->key_type->size);
+    if (map->value_type->size > 0) {
+        memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
+    }
+    bool added = false;
+    MapNode *root = map_insert(map, map->root, entry, &added);
+    return map_with_root(map, root, map->length + (added ? 1 : 0));
+}
+
+// A copy without `key` (borrowed); the same map when it is not there.
+Map *murmur_map_without(Map *map, void *key) {
+    if (murmur_map_find(map, key) == NULL) {
+        murmur_retain(map);
+        return map;
+    }
+    return map_with_root(map, map_remove(map, map->root, key), map->length - 1);
+}
+
+static void collect_entries(const Map *map, const MapNode *node, List *list, bool keys) {
+    if (node == NULL) {
+        return;
+    }
+    collect_entries(map, node->left, list, keys);
+    const TypeInfo *type = keys ? map->key_type : map->value_type;
+    const char *source = keys ? node->entry : node->entry + value_offset(map->key_type);
+    char *slot = list->data + list->length * type->size;
+    memcpy(slot, source, (size_t)type->size);
+    retain_element(type, slot);
+    list->length++;
+    collect_entries(map, node->right, list, keys);
+}
+
+// The keys (or values) in key order.
+List *murmur_map_list(Map *map, int64_t keys) {
+    const TypeInfo *type = keys ? map->key_type : map->value_type;
+    List *list = murmur_list_new(type, map->length);
+    list->length = 0;
+    collect_entries(map, map->root, list, keys != 0);
+    return list;
+}
+
+static Map *insert_all(Map *map, const MapNode *node) {
+    if (node == NULL) {
+        return map;
+    }
+    map = insert_all(map, node->left);
+    char entry[entry_size(map->key_type, map->value_type)];
+    memcpy(entry, node->entry, sizeof entry);
+    retain_entry(map->key_type, map->value_type, entry);
+    Map *next = murmur_map_with(map, entry, entry + value_offset(map->key_type));
+    murmur_release(map);
+    return insert_all(next, node->right);
+}
+
+// `map` with every entry of `other`, whose values win.
+Map *murmur_map_with_all(Map *map, Map *other) {
+    murmur_retain(map);
+    return insert_all(map, other->root);
+}
+
+static Map *keep_entries(Map *map, const Map *source, const MapNode *node, Map *other,
+                         bool in_other) {
+    if (node == NULL) {
+        return map;
+    }
+    map = keep_entries(map, source, node->left, other, in_other);
+    if ((murmur_map_find(other, (void *)node->entry) != NULL) == in_other) {
+        char entry[entry_size(source->key_type, source->value_type)];
+        memcpy(entry, node->entry, sizeof entry);
+        retain_entry(source->key_type, source->value_type, entry);
+        Map *next = murmur_map_with(map, entry, entry + value_offset(source->key_type));
+        murmur_release(map);
+        map = next;
+    }
+    return keep_entries(map, source, node->right, other, in_other);
+}
+
+// The entries of `map` whose keys are (`in_other`) or are not in `other`.
+Map *murmur_map_filter_keys(Map *map, Map *other, int64_t in_other) {
+    Map *empty = murmur_map_new(map->key_type, map->value_type, map->compare);
+    return keep_entries(empty, map, map->root, other, in_other != 0);
+}
+
+typedef void (*PairBuilder)(void *first, void *second, void *out);
+typedef void (*PairSplitter)(void *pair, void *key, void *value);
+
+// Pairs of the items at the same positions, as long as the shorter list.
+List *murmur_list_zip(List *first, List *second, const TypeInfo *pair_type, PairBuilder build) {
+    int64_t length = first->length < second->length ? first->length : second->length;
+    List *pairs = murmur_list_new(pair_type, length);
+    for (int64_t index = 0; index < length; index++) {
+        char left[first->element->size > 0 ? first->element->size : 1];
+        char right[second->element->size > 0 ? second->element->size : 1];
+        memcpy(left, element_at(first, index), (size_t)first->element->size);
+        memcpy(right, element_at(second, index), (size_t)second->element->size);
+        retain_element(first->element, left);
+        retain_element(second->element, right);
+        build(left, right, pairs->data + index * pair_type->size);
+    }
+    return pairs;
+}
+
+// Adds every item of a list to `map` (owned): pairs split into key and value
+// by `split`, or, for a set (`split` NULL), the items themselves.
+Map *murmur_map_from_list(Map *map, List *list, PairSplitter split) {
+    for (int64_t index = 0; index < list->length; index++) {
+        char *slot = element_at(list, index);
+        Map *next;
+        if (split != NULL) {
+            char key[map->key_type->size];
+            char value[map->value_type->size > 0 ? map->value_type->size : 1];
+            split(slot, key, value);
+            next = murmur_map_with(map, key, value);
+        } else {
+            char item[map->key_type->size];
+            memcpy(item, slot, (size_t)map->key_type->size);
+            retain_element(map->key_type, item);
+            next = murmur_map_with(map, item, NULL);
+        }
+        murmur_release(map);
+        map = next;
+    }
+    return map;
+}
+
+// Keys of a map: Bool compares false before true.
+int64_t murmur_compare_bool(void *left, void *right) {
+    bool a = *(bool *)left;
+    bool b = *(bool *)right;
+    return (int64_t)a - (int64_t)b;
 }
 
 // ----- Generators ------------------------------------------------------------

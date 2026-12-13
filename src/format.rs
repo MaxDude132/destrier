@@ -322,12 +322,13 @@ mod level {
     pub const OR: u8 = 2;
     pub const AND: u8 = 3;
     pub const COMPARISON: u8 = 4;
-    pub const DEFAULT: u8 = 5;
-    pub const RANGE: u8 = 6;
-    pub const ADDITIVE: u8 = 7;
-    pub const MULTIPLICATIVE: u8 = 8;
-    pub const UNARY: u8 = 9;
-    pub const POSTFIX: u8 = 10;
+    pub const PAIR: u8 = 5;
+    pub const DEFAULT: u8 = 6;
+    pub const RANGE: u8 = 7;
+    pub const ADDITIVE: u8 = 8;
+    pub const MULTIPLICATIVE: u8 = 9;
+    pub const UNARY: u8 = 10;
+    pub const POSTFIX: u8 = 11;
 }
 
 fn binary_level(operator: BinaryOperator) -> u8 {
@@ -336,6 +337,7 @@ fn binary_level(operator: BinaryOperator) -> u8 {
         Or => level::OR,
         And => level::AND,
         Equal | NotEqual | Less | LessOrEqual | Greater | GreaterOrEqual => level::COMPARISON,
+        Pair => level::PAIR,
         Default => level::DEFAULT,
         RangeExclusive | RangeInclusive => level::RANGE,
         Add | Subtract => level::ADDITIVE,
@@ -1180,7 +1182,8 @@ impl Formatter<'_> {
             | BinaryOperator::Greater
             | BinaryOperator::GreaterOrEqual
             | BinaryOperator::RangeExclusive
-            | BinaryOperator::RangeInclusive => (own + 1, own + 1),
+            | BinaryOperator::RangeInclusive
+            | BinaryOperator::Pair => (own + 1, own + 1),
             _ => (own, own + 1),
         };
         // `(n - 1)..n`: arithmetic inside a range keeps parentheses, for

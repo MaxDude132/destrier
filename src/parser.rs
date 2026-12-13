@@ -1112,8 +1112,26 @@ impl Parser {
         Ok(left)
     }
 
-    fn comparison(&mut self) -> Result<Expression> {
+    /// `a -> b`, which builds a `Pair`. It does not chain.
+    fn pair(&mut self) -> Result<Expression> {
         let left = self.default()?;
+        if !self.eat(&TokenKind::Arrow) {
+            return Ok(left);
+        }
+        self.skip_newlines();
+        let right = self.default()?;
+        if self.at(&TokenKind::Arrow) {
+            return Err(
+                Diagnostic::error("pairs cannot be chained", self.peek().span)
+                    .with_label("second `->`")
+                    .with_help("group them with parentheses, as in `(a -> b) -> c`"),
+            );
+        }
+        Ok(binary(BinaryOperator::Pair, left, right))
+    }
+
+    fn comparison(&mut self) -> Result<Expression> {
+        let left = self.pair()?;
         let result = if self.eat(&TokenKind::Is) {
             self.skip_newlines();
             let pattern = self.pattern()?;
@@ -1128,7 +1146,7 @@ impl Parser {
         } else if let Some(operator) = comparison_operator(self.peek_kind()) {
             self.advance();
             self.skip_newlines();
-            let right = self.default()?;
+            let right = self.pair()?;
             binary(operator, left, right)
         } else {
             return Ok(left);

@@ -232,6 +232,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (_, Some(CType::Function(function))) => {
                 self.lower_function_value(expression, Some(&function.parameters))
             }
+            (_, Some(target @ (CType::Map(..) | CType::Set(_)))) => {
+                let value = self.lower(expression)?;
+                let empty = match &value.ty {
+                    CType::Map(key, _) | CType::Set(key) => **key == CType::Never,
+                    _ => false,
+                };
+                if !empty || value.ty == *target {
+                    return Ok(value);
+                }
+                let target = target.clone();
+                let retyped = self.retype_empty_collection(value, &target, expression.span)?;
+                Ok(Value {
+                    value: retyped,
+                    ty: target,
+                })
+            }
             _ => self.lower(expression),
         }
     }
@@ -382,6 +398,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Index { object, index } => {
                 let (list, owned) = self.lower_operand(object)?;
                 let index = self.lower(index)?;
+                if list.ty == CType::Never {
+                    return Ok(list);
+                }
+                if index.ty == CType::Never {
+                    self.done_with(&list, owned)?;
+                    return Ok(index);
+                }
+                if let CType::Map(..) = list.ty {
+                    let result = self.map_index(&list, index, expression.span)?;
+                    self.done_with(&list, owned)?;
+                    return Ok(result);
+                }
                 let CType::List(element) = list.ty.clone() else {
                     unreachable!("checked index on a list")
                 };
@@ -671,6 +699,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- Operators ---------------------------------------------------------
 
+    /// `a -> b`: a `Pair` object.
+    fn lower_pair(
+        &mut self,
+        left: &Expression,
+        right: &Expression,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let Some(CType::Class(instance)) = checked.as_ref().and_then(|ty| self.concretize(ty))
+        else {
+            return Err(CodegenError::new(
+                "code generation cannot pick concrete types for this pair",
+                span,
+            )
+            .with_help("give the pair a concrete type where it is created"));
+        };
+        let first = self.lower(left)?;
+        if first.ty == CType::Never {
+            return Ok(first);
+        }
+        let second = self.lower(right)?;
+        if second.ty == CType::Never {
+            self.discard(first)?;
+            return Ok(second);
+        }
+        self.build_object(instance, vec![first, second], span)
+    }
+
     fn lower_binary(
         &mut self,
         operator: BinaryOperator,
@@ -680,6 +736,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Value<'ctx>> {
         match operator {
             BinaryOperator::Default => return self.lower_default(left, right, span),
+            BinaryOperator::Pair => return self.lower_pair(left, right, span),
             BinaryOperator::And | BinaryOperator::Or => {
                 return self.lower_logic(operator, left, right);
             }

@@ -187,7 +187,9 @@ Strings, lists and numbers have these methods built in (no import needed). Nothi
 | Type | Methods |
 | --- | --- |
 | `String` | `length`, `is_empty`, `to_int`, `to_float`, `contains`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `characters`, `trim`, `trim_start`, `trim_end`, `uppercase`, `lowercase`, `replace`, `repeat`, `slice` |
-| `List<T>` | `length`, `is_empty`, `get`, `first`, `last`, `append`, `append_all`, `reversed`, `slice`, `take`, `skip`, `map`, `filter`, `fold`, `find`, `any`, `all`, `count`, `sorted_by`; for some items: `contains`, `index_of`, `sorted`, `minimum`, `maximum`, `join`, `sum` |
+| `List<T>` | `length`, `is_empty`, `get`, `first`, `last`, `append`, `append_all`, `reversed`, `slice`, `take`, `skip`, `map`, `filter`, `fold`, `find`, `any`, `all`, `count`, `sorted_by`; for some items: `contains`, `index_of`, `sorted`, `minimum`, `maximum`, `join`, `sum`, `to_set`, `to_map` |
+| `Map<K, V>` | `length`, `is_empty`, `get`, `contains_key`, `with`, `without`, `with_all`, `keys`, `values`, `entries`; `map[key]` gives the value or a `KeyError` |
+| `Set<T>` | `length`, `is_empty`, `contains`, `with`, `without`, `union`, `intersection`, `difference`, `to_list` |
 | `Int` | `to_string`, `to_float`, `absolute`, `minimum`, `maximum` |
 | `Float` | `to_string`, `to_int`, `absolute`, `square_root`, `floor`, `ceiling`, `round`, `power`, `minimum`, `maximum` |
 
@@ -197,7 +199,17 @@ print(words.sorted().join(" "))          // apple fig pear
 print(words.any(is_short))               // true, with fun is_short(word: String) -> Bool
 ```
 
-The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in item 64 of [docs/spec-questions.md](docs/spec-questions.md).
+Maps and sets are built by passing their contents to `Map(...)` and `Set(...)`, and `a -> b` makes a `Pair` (fields `first` and `second`). Keys are `Int`, `Float`, `String` or `Bool`, and come out in sorted order:
+
+```murmur
+ages = Map("Zoé" -> 30, "Ada" -> 36)
+print(ages.get("Ada") ?? 0)               // 36
+print(ages.with("Max", 12).keys().join(", "))   // Ada, Max, Zoé
+colors = Set("red", "green", "red")
+print(colors.length())                    // 2
+```
+
+The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64 and 65 of [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Building
 

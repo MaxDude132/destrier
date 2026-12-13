@@ -16,12 +16,12 @@ class Box<T> {
     }
 }
 
-class Pair<A, B> {
+class Couple<A, B> {
     left: A
     right: B
 
-    fun swap() -> Pair<B, A> {
-        Pair(self.right, self.left)
+    fun swap() -> Couple<B, A> {
+        Couple(self.right, self.left)
     }
 }
 
@@ -68,7 +68,7 @@ annotated: Box<String> = Box("hi")
 value = box.get()
 replaced = annotated.replace("yo")
 wrapped = wrap(2.5)
-swapped = Pair(1, "one").swap()
+swapped = Couple(1, "one").swap()
 chain = push(Node(1, none), 2)
 shelf = Shelf([User("Ana")])
 tagged = Labeled("boss", User("Max"))

@@ -22,6 +22,10 @@ pub enum CType {
     Unit,
     List(Rc<CType>),
     Generator(Rc<CType>),
+    /// `Map<K, V>`, a pointer to the runtime's map.
+    Map(Rc<CType>, Rc<CType>),
+    /// `Set<T>`, a runtime map without values.
+    Set(Rc<CType>),
     /// `T?`. Never nested, and never around `Unit`.
     Optional(Rc<CType>),
     /// `T ! E`. The success type may be optional.
@@ -65,6 +69,8 @@ impl CType {
             | CType::Int
             | CType::List(_)
             | CType::Generator(_)
+            | CType::Map(_, _)
+            | CType::Set(_)
             | CType::Class(_)
             | CType::Dynamic(_)
             | CType::Function(_) => true,
@@ -117,6 +123,8 @@ impl fmt::Display for CType {
             CType::String => write!(formatter, "String"),
             CType::Unit => write!(formatter, "Unit"),
             CType::List(element) => write!(formatter, "List<{element}>"),
+            CType::Map(key, value) => write!(formatter, "Map<{key}, {value}>"),
+            CType::Set(element) => write!(formatter, "Set<{element}>"),
             CType::Generator(element) => write!(formatter, "Generator<{element}>"),
             CType::Optional(inner) => write!(formatter, "{inner}?"),
             CType::Fallible(success, error) => write!(formatter, "{success} ! {error}"),
