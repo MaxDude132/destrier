@@ -367,3 +367,21 @@ Build step 5 (the thread pool) needed these.
     - Effects: `read_file`, `file_exists` and `list_folder` read their path; the others write it. A folder is the same target as anything inside it, so `list_folder("logs")` waits for an earlier write of `logs/today.txt`, and `create_folder("logs")` comes before it; a file in another folder is a different target. The same rule applies at run time to paths held in bindings and parameters.
     - Inside `atomic { }`: `append_file` and `delete_file` are staged like `write_file` and only happen when the whole group succeeds; the group reads its own changes (`read_file`, `file_exists`, `list_folder` see staged files and deletions, never the temporary files). `create_folder` creates folders at once, since later writes inside the group need them, and a failed group removes the folders it created when they are still empty.
     - `path` works on text only, with `/` separators: `join(a, b)` (an absolute `b` replaces `a`), `parts`, `name` and `parent` (`String?`), `extension` and `stem` (a leading dot is not an extension: `.profile` has none), `is_absolute`, `normalize` (removes `.` and empty parts and resolves `..` without looking at the disk; `..` above `/` stays at `/`).
+
+67. **Random numbers (decided in part).** Decided by Maxime on 2026-12-12: random numbers are pure generator values that the program passes along itself (rejected: drawing as an effect like `print`; both), and a draw gives a `Draw<T>` with fields `value` and `next` (rejected: a `Pair`, a `match` on a pair).
+
+    ```murmur
+    from random import Random
+
+    generator = Random.seeded(42)          // or Random.from_system()
+    roll = generator.int_between(1, 6)     // Draw<Int>
+    coin = roll.next.bool()                // Draw<Bool>
+    print("{roll.value} {coin.value}")
+    ```
+
+    How the library reads the rest:
+    - `Random.seeded(seed)` is pure: the same seed gives the same draws on every machine and every run, with any number of threads. `Random.from_system()` seeds from the operating system; it is an effect that reads `/dev/urandom` (so it is ordered like a read of that file, and runs at most once per call).
+    - Methods: `int_between(low, high)` (both included, any size of `Int`; `low` above `high` is a panic, a bug like a bad index), `float()` (from 0.0 included to 1.0 excluded, 53 random bits), `bool()`, `pick(items) -> Draw<T?>` (none for an empty list), `shuffled(items) -> Draw<List<T>>`.
+    - The generator is a 48-bit linear congruential generator (the constants of `java.util.Random`), written in Murmur in `library/random.mur`. It is fine for games and simulations and NOT for secrets (keys, tokens, passwords).
+    - `int_between` draws 32 more bits than the range needs and takes the remainder, so the bias is below one in four billion.
+    - The graph now treats a value whose type is a class as exactly that class even when it comes from a parameter (classes have no subclasses), so calling a method on it is no longer left to the caller. This made `shuffled`, whose local function receives a `Draw` through `fold`, pure instead of "any target".

@@ -219,6 +219,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | --- | --- |
 | `files` | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`, `create_folder` |
 | `path` | `join`, `parts`, `name`, `parent`, `extension`, `stem`, `is_absolute`, `normalize` |
+| `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 
 ```murmur
 from files import append_file, list_folder, create_folder
@@ -232,6 +233,16 @@ for name in list_folder("logs")? {                // names, sorted
 ```
 
 Every file function that can fail gives `T ! FileError`; `file_exists` gives a `Bool`. Their effects are ordered by path, and a folder counts as the same target as the files inside it, so `list_folder("logs")` waits for an earlier `append_file("logs/today.txt", ...)`. Inside `atomic { }`, appends and deletions are staged like writes and the group sees its own changes; folders a failed group created are removed again when empty. `path` is written in Murmur ([library/path.mur](library/path.mur)) and only works on text: `normalize("a/../b")` is `b` without looking at the disk. The details are in item 66 of [docs/spec-questions.md](docs/spec-questions.md).
+
+Random numbers are values too: a generator never changes, and each draw gives a `Draw` holding the `value` and the generator to draw from `next`. The same seed gives the same numbers on every run, whatever the number of threads; `Random.from_system()` seeds from the operating system. The generator is not meant for secrets. See item 67.
+
+```murmur
+from random import Random
+
+roll = Random.seeded(42).int_between(1, 6)
+again = roll.next.int_between(1, 6)
+print("{roll.value} then {again.value}")
+```
 
 ## Building
 

@@ -1055,6 +1055,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer], false)
             }
             "murmur_file_exists" => bool_type.fn_type(&[pointer], false),
+            "murmur_system_seed" => self.context.i64_type().fn_type(&[], false),
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {

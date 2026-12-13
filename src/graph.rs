@@ -1550,6 +1550,12 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Console);
                     return value;
                 }
+                "system_seed" => {
+                    // Reads the system's source of randomness.
+                    let path = FilePath::Literal("/dev/urandom".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Read));
+                    return value;
+                }
                 short @ ("read_file" | "write_file" | "append_file" | "delete_file"
                 | "file_exists" | "list_folder" | "create_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
@@ -1911,6 +1917,14 @@ impl<'a> Analyzer<'a> {
                 return (Targets::new(), unknown_result());
             }
             return self.run_method(class, method, &call_site, result);
+        }
+        // A value whose type is a class is of that very class (classes
+        // have no subclasses), even when it comes from a parameter.
+        if let Some(Type::Class(class)) = receiver_type {
+            let class = self.checked.types.template(*class);
+            if self.method(class, method).is_some() {
+                return self.run_method(class, method, &call_site, result);
+            }
         }
         if let Some(origin) = &receiver.origin {
             return (

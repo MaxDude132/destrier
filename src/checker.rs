@@ -3668,6 +3668,7 @@ impl Checker {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
             "file_exists" => (vec![path()], Type::Bool),
+            "system_seed" => (Vec::new(), Type::Int),
             "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
             "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),

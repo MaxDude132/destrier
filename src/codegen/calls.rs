@@ -907,7 +907,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let names: Vec<String> = match name {
             "print" => vec!["value".into()],
-            "read_line" => Vec::new(),
+            "read_line" | "system_seed" => Vec::new(),
             "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder" => {
                 vec!["path".into()]
             }
@@ -964,6 +964,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(names, "")?;
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(path, ty, names.into(), failed, slot, span)?
+            }
+            "system_seed" => {
+                let seed = self
+                    .call_runtime_value("murmur_system_seed", &[])?
+                    .into_int_value();
+                Value {
+                    value: self.int_from_count(seed)?.into(),
+                    ty: CType::Int,
+                }
             }
             "file_exists" => {
                 let path = values[0].clone();
