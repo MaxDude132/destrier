@@ -23,6 +23,9 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -842,12 +845,18 @@ typedef struct Staged {
     char *target;
     char *normalized;
     char *temporary;
+    // Deleted inside the group: the temporary file does not exist, and
+    // the target is removed when the outermost group succeeds.
+    bool deleted;
     struct Staged *next;
 } Staged;
 
 typedef struct Group {
     struct Group *parent;
     Staged *files;
+    // Folders the group created, removed again (when empty) if it fails.
+    char **folders;
+    size_t folder_count;
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
@@ -947,6 +956,14 @@ void murmur_atomic_begin(void) {
     current_group = group;
 }
 
+static void add_folder(Group *group, char *folder) {
+    group->folders = realloc(group->folders, (group->folder_count + 1) * sizeof(char *));
+    if (group->folders == NULL) {
+        out_of_memory();
+    }
+    group->folders[group->folder_count++] = folder;
+}
+
 void murmur_atomic_commit(void) {
     Group *group = current_group;
     current_group = group->parent;
@@ -962,24 +979,51 @@ void murmur_atomic_commit(void) {
                 }
             }
             if (existing != NULL) {
-                rename(staged->temporary, existing->temporary);
-                forget_temporary(staged->temporary);
+                if (staged->deleted) {
+                    if (!existing->deleted) {
+                        unlink(existing->temporary);
+                        forget_temporary(existing->temporary);
+                    }
+                } else {
+                    rename(staged->temporary, existing->temporary);
+                    forget_temporary(staged->temporary);
+                    if (existing->deleted) {
+                        remember_temporary(existing->temporary);
+                    }
+                }
+                existing->deleted = staged->deleted;
                 free_staged(staged);
             } else {
                 append_staged(parent, staged);
             }
         } else {
-            if (rename(staged->temporary, staged->target) != 0) {
+            if (staged->deleted) {
+                if (unlink(staged->target) != 0 && errno != ENOENT) {
+                    char message[512];
+                    snprintf(message, sizeof message, "an atomic group could not delete %s: %s",
+                             staged->target, strerror(errno));
+                    raise_panic(copy_text(message));
+                }
+            } else if (rename(staged->temporary, staged->target) != 0) {
                 char message[512];
                 snprintf(message, sizeof message, "an atomic group could not put %s in place: %s",
                          staged->target, strerror(errno));
                 raise_panic(copy_text(message));
+            } else {
+                forget_temporary(staged->temporary);
             }
-            forget_temporary(staged->temporary);
             free_staged(staged);
         }
         staged = next;
     }
+    for (size_t index = 0; index < group->folder_count; index++) {
+        if (parent != NULL) {
+            add_folder(parent, group->folders[index]);
+        } else {
+            free(group->folders[index]);
+        }
+    }
+    free(group->folders);
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
@@ -995,11 +1039,19 @@ void murmur_atomic_abort(void) {
     Staged *staged = group->files;
     while (staged != NULL) {
         Staged *next = staged->next;
-        unlink(staged->temporary);
-        forget_temporary(staged->temporary);
+        if (!staged->deleted) {
+            unlink(staged->temporary);
+            forget_temporary(staged->temporary);
+        }
         free_staged(staged);
         staged = next;
     }
+    // Newest first, so that a folder created inside another goes first.
+    for (size_t index = group->folder_count; index > 0; index--) {
+        rmdir(group->folders[index - 1]);
+        free(group->folders[index - 1]);
+    }
+    free(group->folders);
     free(group->printed);
     free(group);
 }
@@ -1061,6 +1113,10 @@ String *murmur_read_file(String *path, String **error) {
         char *normalized = normalized_path(path->bytes);
         Staged *staged = find_staged(current_group, normalized);
         free(normalized);
+        if (staged != NULL && staged->deleted) {
+            *error = string_from_c(strerror(ENOENT));
+            return NULL;
+        }
         if (staged != NULL) {
             opened = staged->temporary;
         }
@@ -1120,6 +1176,7 @@ String *murmur_write_file(String *path, String *contents) {
             staged->temporary = allocate_bytes(length);
             snprintf(staged->temporary, length, "%s.murmur-%ld-%" PRId64, path->bytes,
                      (long)getpid(), atomic_fetch_add(&temporary_counter, 1));
+            staged->deleted = false;
             staged->next = NULL;
         }
         opened = staged->temporary;
@@ -1135,12 +1192,153 @@ String *murmur_write_file(String *path, String *contents) {
     if (staged != NULL && find_staged(current_group, staged->normalized) != staged) {
         remember_temporary(staged->temporary);
         append_staged(current_group, staged);
+    } else if (staged != NULL && staged->deleted) {
+        staged->deleted = false;
+        remember_temporary(staged->temporary);
     }
     size_t written = fwrite(contents->bytes, 1, (size_t)contents->length, file);
     int saved = errno;
     if (fclose(file) != 0 || written != (size_t)contents->length) {
         return string_from_c(strerror(saved != 0 ? saved : errno));
     }
+    return NULL;
+}
+
+// The staged entry of a path in the innermost group that has one, or NULL.
+static Staged *staged_file(const char *path) {
+    if (current_group == NULL) {
+        return NULL;
+    }
+    char *normalized = normalized_path(path);
+    Staged *staged = find_staged(current_group, normalized);
+    free(normalized);
+    return staged;
+}
+
+// Whether a file (or folder) exists, as the current group sees it.
+bool murmur_file_exists(String *path) {
+    Staged *staged = staged_file(path->bytes);
+    if (staged != NULL) {
+        return !staged->deleted;
+    }
+    struct stat information;
+    return stat(path->bytes, &information) == 0;
+}
+
+// NULL on success, or an error message. Creates the file when missing.
+String *murmur_append_file(String *path, String *contents) {
+    if (current_group == NULL) {
+        FILE *file = fopen(path->bytes, "ab");
+        if (file == NULL) {
+            return string_from_c(strerror(errno));
+        }
+        size_t written = fwrite(contents->bytes, 1, (size_t)contents->length, file);
+        int saved = errno;
+        if (fclose(file) != 0 || written != (size_t)contents->length) {
+            return string_from_c(strerror(saved != 0 ? saved : errno));
+        }
+        return NULL;
+    }
+    // Inside a group: the file as the group sees it, plus the new text,
+    // written to the group's temporary file.
+    String *error = NULL;
+    String *old = murmur_read_file(path, &error);
+    if (old == NULL) {
+        bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
+                       memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
+        if (!missing) {
+            return error;
+        }
+        murmur_release(error);
+        old = murmur_string_new("", 0);
+    }
+    char *bytes = allocate_bytes((size_t)(old->length + contents->length) + 1);
+    memcpy(bytes, old->bytes, (size_t)old->length);
+    memcpy(bytes + old->length, contents->bytes, (size_t)contents->length);
+    String *joined = murmur_string_new(bytes, old->length + contents->length);
+    free(bytes);
+    murmur_release(old);
+    String *message = murmur_write_file(path, joined);
+    murmur_release(joined);
+    return message;
+}
+
+// NULL on success, or an error message.
+String *murmur_delete_file(String *path) {
+    if (current_group == NULL) {
+        if (unlink(path->bytes) != 0) {
+            return string_from_c(strerror(errno));
+        }
+        return NULL;
+    }
+    char *normalized = normalized_path(path->bytes);
+    Staged *seen = find_staged(current_group, normalized);
+    struct stat information;
+    if (seen != NULL ? seen->deleted : stat(path->bytes, &information) != 0) {
+        int error = seen != NULL ? ENOENT : errno;
+        free(normalized);
+        return string_from_c(strerror(error));
+    }
+    if (seen == NULL && S_ISDIR(information.st_mode)) {
+        // As `unlink` outside a group: only files are deleted.
+        free(normalized);
+        return string_from_c(strerror(EISDIR));
+    }
+    Staged *own = NULL;
+    for (Staged *staged = current_group->files; staged != NULL; staged = staged->next) {
+        if (strcmp(staged->normalized, normalized) == 0) {
+            own = staged;
+        }
+    }
+    if (own != NULL) {
+        free(normalized);
+        unlink(own->temporary);
+        forget_temporary(own->temporary);
+        own->deleted = true;
+        return NULL;
+    }
+    // Not written by this group: stage the deletion here.
+    Staged *deletion = allocate_bytes(sizeof(Staged));
+    deletion->target = copy_text(path->bytes);
+    deletion->normalized = normalized;
+    size_t length = strlen(path->bytes) + 64;
+    deletion->temporary = allocate_bytes(length);
+    snprintf(deletion->temporary, length, "%s.murmur-%ld-%" PRId64, path->bytes,
+             (long)getpid(), atomic_fetch_add(&temporary_counter, 1));
+    deletion->deleted = true;
+    append_staged(current_group, deletion);
+    return NULL;
+}
+
+// NULL on success, or an error message. Creates the missing folders on the
+// way, like `mkdir -p`; a folder that is already there is fine.
+String *murmur_create_folder(String *path) {
+    char *copy = copy_text(path->bytes);
+    size_t length = strlen(copy);
+    for (size_t index = 1; index <= length; index++) {
+        if (copy[index] != '/' && copy[index] != '\0') {
+            continue;
+        }
+        char saved = copy[index];
+        copy[index] = '\0';
+        if (mkdir(copy, 0777) == 0) {
+            if (current_group != NULL) {
+                add_folder(current_group, copy_text(copy));
+            }
+        } else if (errno != EEXIST) {
+            int error = errno;
+            free(copy);
+            return string_from_c(strerror(error));
+        } else if (saved == '\0') {
+            struct stat information;
+            if (stat(copy, &information) == 0 && !S_ISDIR(information.st_mode)) {
+                free(copy);
+                return string_from_c(strerror(ENOTDIR));
+            }
+        }
+        copy[index] = saved;
+    }
+    free(copy);
     return NULL;
 }
 
@@ -1660,6 +1858,111 @@ double murmur_float_pick(double a, double b, int64_t want_larger) {
         return NAN;
     }
     return want_larger ? (a >= b ? a : b) : (a <= b ? a : b);
+}
+
+// ----- Library: folders -----------------------------------------------------
+
+static int compare_names(const void *first, const void *second) {
+    return strcmp(*(char *const *)first, *(char *const *)second);
+}
+
+static void add_name(char ***names, size_t *count, size_t *capacity, char *name) {
+    for (size_t index = 0; index < *count; index++) {
+        if (strcmp((*names)[index], name) == 0) {
+            free(name);
+            return;
+        }
+    }
+    if (*count == *capacity) {
+        *capacity = *capacity == 0 ? 16 : *capacity * 2;
+        *names = realloc(*names, *capacity * sizeof(char *));
+        if (*names == NULL) {
+            out_of_memory();
+        }
+    }
+    (*names)[(*count)++] = name;
+}
+
+static void remove_name(char **names, size_t *count, const char *name) {
+    for (size_t index = 0; index < *count; index++) {
+        if (strcmp(names[index], name) == 0) {
+            free(names[index]);
+            names[index] = names[--*count];
+            return;
+        }
+    }
+}
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash == NULL ? path : slash + 1;
+}
+
+// Whether a normalized path is directly inside a normalized folder.
+static bool directly_inside(const char *path, const char *folder) {
+    size_t length = strlen(folder);
+    if (strncmp(path, folder, length) != 0) {
+        return false;
+    }
+    const char *rest = path + length;
+    if (length > 1 || folder[0] != '/') {
+        if (*rest != '/') {
+            return false;
+        }
+        rest++;
+    }
+    return *rest != '\0' && strchr(rest, '/') == NULL;
+}
+
+// The names in a folder, sorted, or NULL with `*error` set. Inside a group,
+// files the group wrote or deleted show as the group sees them.
+List *murmur_list_folder(String *path, const TypeInfo *info, String **error) {
+    DIR *folder = opendir(path->bytes);
+    if (folder == NULL) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    char **names = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    struct dirent *entry;
+    while ((entry = readdir(folder)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        add_name(&names, &count, &capacity, copy_text(entry->d_name));
+    }
+    closedir(folder);
+    if (current_group != NULL) {
+        char *normalized = normalized_path(path->bytes);
+        for (Group *group = current_group; group != NULL; group = group->parent) {
+            for (Staged *staged = group->files; staged != NULL; staged = staged->next) {
+                if (!directly_inside(staged->normalized, normalized)) {
+                    continue;
+                }
+                remove_name(names, &count, base_name(staged->temporary));
+                // The innermost group decides.
+                if (find_staged(current_group, staged->normalized) != staged) {
+                    continue;
+                }
+                if (staged->deleted) {
+                    remove_name(names, &count, base_name(staged->normalized));
+                } else {
+                    add_name(&names, &count, &capacity, copy_text(base_name(staged->normalized)));
+                }
+            }
+        }
+        free(normalized);
+    }
+    qsort(names, count, sizeof(char *), compare_names);
+    List *list = murmur_list_new(info, (int64_t)count);
+    for (size_t index = 0; index < count; index++) {
+        String *name = string_from_c(names[index]);
+        memcpy(list->data + index * sizeof(String *), &name, sizeof(String *));
+        free(names[index]);
+    }
+    free(names);
+    return list;
 }
 
 // ----- Library: lists --------------------------------------------------------
@@ -3189,6 +3492,15 @@ static char *normalized_path(const char *path) {
     return result;
 }
 
+// Whether the normalized path `inner` is inside the normalized folder `outer`.
+static bool path_inside(const char *inner, const char *outer) {
+    size_t length = strlen(outer);
+    if (strcmp(outer, "/") == 0) {
+        return strcmp(inner, "/") != 0;
+    }
+    return strncmp(inner, outer, length) == 0 && inner[length] == '/';
+}
+
 // Whether two paths name the same file, for a `maybe` edge between two
 // effects on files whose paths are only known at run time.
 bool murmur_same_file(const String *first, const String *second) {
@@ -3197,7 +3509,8 @@ bool murmur_same_file(const String *first, const String *second) {
     }
     char *a = normalized_path(first->bytes);
     char *b = normalized_path(second->bytes);
-    bool same = strcmp(a, b) == 0;
+    // A folder and a file in it count as the same target.
+    bool same = strcmp(a, b) == 0 || path_inside(a, b) || path_inside(b, a);
     free(a);
     free(b);
     return same;

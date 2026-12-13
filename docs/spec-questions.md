@@ -350,3 +350,20 @@ Build step 5 (the thread pool) needed these.
     - `Map()` and `Set()` with nothing in them need a written type, like `[]`: `scores: Map<String, Int> = Map()`.
     - Maps and sets are persistent balanced trees: `with` and `without` copy one path (log n nodes) and share the rest, so building a map one entry at a time is not quadratic.
     - Not yet: `for` directly over a map or set (use `entries()` or `to_list()`), `==` on maps, sets and lists, printing them directly, and map keys of other types (a class would need an ordering).
+
+66. **Files and paths (decided in part).** Decided by Maxime on 2026-12-12: every file function lives in a `files` module, including `read_file` and `write_file`, which stop being global (existing programs add `from files import read_file`); the new ones are `append_file`, `delete_file`, `file_exists`, `list_folder` and `create_folder`. Path helpers are in a `path` module written in Murmur. A project file with the same name as a library module (`path.mur`, `files.mur`) makes the import an error until one is renamed (rejected: the project file wins; the library wins).
+
+    ```murmur
+    from files import read_file, append_file, list_folder
+    from path import join, extension
+
+    append_file(join("logs", "today.txt"), "started\n")?
+    names = list_folder("logs")?       // List<String> ! FileError, sorted
+    ```
+
+    How the compiler reads the rest:
+    - `append_file(path, contents)`, `delete_file(path)` and `create_folder(path)` give `Unit ! FileError`; `list_folder(path)` gives `List<String> ! FileError`; `file_exists(path)` gives a plain `Bool` (true for a folder too). `append_file` creates a missing file; `create_folder` makes missing parent folders and accepts a folder that is already there (like `mkdir -p`), and fails if a file is in the way. `delete_file` deletes files only; a folder is a `FileError` ("Is a directory"). There is no folder deletion yet.
+    - `list_folder` gives names, not paths, sorted by their bytes, without `.` and `..`.
+    - Effects: `read_file`, `file_exists` and `list_folder` read their path; the others write it. A folder is the same target as anything inside it, so `list_folder("logs")` waits for an earlier write of `logs/today.txt`, and `create_folder("logs")` comes before it; a file in another folder is a different target. The same rule applies at run time to paths held in bindings and parameters.
+    - Inside `atomic { }`: `append_file` and `delete_file` are staged like `write_file` and only happen when the whole group succeeds; the group reads its own changes (`read_file`, `file_exists`, `list_folder` see staged files and deletions, never the temporary files). `create_folder` creates folders at once, since later writes inside the group need them, and a failed group removes the folders it created when they are still empty.
+    - `path` works on text only, with `/` separators: `join(a, b)` (an absolute `b` replaces `a`), `parts`, `name` and `parent` (`String?`), `extension` and `stem` (a leading dot is not an extension: `.profile` has none), `is_absolute`, `normalize` (removes `.` and empty parts and resolves `..` without looking at the disk; `..` above `/` stays at `/`).

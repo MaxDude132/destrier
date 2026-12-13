@@ -1,4 +1,6 @@
 // Effects of enum methods: the function Enum.method runs for each call.
+from files import write_file
+
 enum Job {
     Print { text: String }
     Save { path: String, text: String }

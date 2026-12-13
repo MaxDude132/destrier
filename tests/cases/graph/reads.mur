@@ -1,5 +1,7 @@
 // Reads of one file may run together; a write waits for every earlier
 // read and write of that file.
+from files import read_file, write_file
+
 first = read_file("data.txt")?
 second = read_file("data.txt")?             // may run with the first read
 write_file("data.txt", first + second)?     // waits for both reads

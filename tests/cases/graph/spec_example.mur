@@ -1,5 +1,7 @@
 // The example from the spec's Execution model section, with the targets
 // and waits given in its comments.
+from files import read_file, write_file
+
 fun fibonacci(n: Int) -> Int {
     if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
 }

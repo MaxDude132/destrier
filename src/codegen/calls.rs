@@ -902,11 +902,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         arguments: &[Argument],
         span: Span,
     ) -> Result<Option<Value<'ctx>>> {
+        let Some(name) = crate::modules::built_in_function(name) else {
+            return Ok(None);
+        };
         let names: Vec<String> = match name {
             "print" => vec!["value".into()],
             "read_line" => Vec::new(),
-            "read_file" => vec!["path".into()],
-            "write_file" => vec!["path".into(), "contents".into()],
+            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder" => {
+                vec!["path".into()]
+            }
+            "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             _ => return Ok(None),
         };
@@ -946,11 +951,54 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
             }
-            "write_file" => {
+            "list_folder" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let info = self.type_info(&CType::String)?;
+                let names = self
+                    .call_runtime_value(
+                        "murmur_list_folder",
+                        &[path.value, info.into(), slot.into()],
+                    )?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(names, "")?;
+                let ty = CType::List(Rc::new(CType::String));
+                self.file_result(path, ty, names.into(), failed, slot, span)?
+            }
+            "file_exists" => {
+                let path = values[0].clone();
+                let exists = self.call_runtime_value("murmur_file_exists", &[path.value])?;
+                self.release(path.value, &CType::String)?;
+                Value {
+                    value: exists,
+                    ty: CType::Bool,
+                }
+            }
+            "delete_file" | "create_folder" => {
+                let path = values[0].clone();
+                let function = if name == "delete_file" {
+                    "murmur_delete_file"
+                } else {
+                    "murmur_create_folder"
+                };
+                let message = self
+                    .call_runtime_value(function, &[path.value])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_not_null(message, "")?;
+                let slot = self.entry_alloca(&CType::String)?;
+                self.builder.build_store(slot, message)?;
+                self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            "write_file" | "append_file" => {
                 let path = values[0].clone();
                 let contents = values[1].clone();
+                let function = if name == "write_file" {
+                    "murmur_write_file"
+                } else {
+                    "murmur_append_file"
+                };
                 let message = self
-                    .call_runtime_value("murmur_write_file", &[path.value, contents.value])?
+                    .call_runtime_value(function, &[path.value, contents.value])?
                     .into_pointer_value();
                 self.release(contents.value, &CType::String)?;
                 let failed = self.builder.build_is_not_null(message, "")?;

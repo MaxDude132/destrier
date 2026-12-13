@@ -1,4 +1,6 @@
 // A function kept in a pair keeps its effects.
+from files import write_file
+
 fun shout() -> Unit {
     print("hi")
 }

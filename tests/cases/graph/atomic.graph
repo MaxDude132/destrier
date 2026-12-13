@@ -1,23 +1,23 @@
 fun save
   effects: console, file "a.txt", file "b.txt"
-  2: atomic { …
+  4: atomic { …
      effects: console, file "a.txt"
      may leave early
      atomic:
-       3: write_file("a.txt", text)?
+       5: write_file("a.txt", text)?
           effects: file "a.txt"
           may leave early
-       4: print("saved")
+       6: print("saved")
           effects: console
-  6: print("after")
+  8: print("after")
      effects: console
-     after: 2 (console)
-  7: write_file("b.txt", text)?
+     after: 4 (console)
+  9: write_file("b.txt", text)?
      effects: file "b.txt"
      may leave early
 
 top level
   effects: console, file "a.txt", file "b.txt"
-  10: save("x")?
+  12: save("x")?
       effects: console, file "a.txt", file "b.txt"
       may leave early

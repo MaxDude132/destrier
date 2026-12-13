@@ -1,3 +1,5 @@
+from files import write_file
+
 type Counter = { fun get() -> Int }
 
 class Box<T> {

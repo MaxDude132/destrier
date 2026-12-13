@@ -1,22 +1,22 @@
 fun Job.run
   effects: console, file <computed>
-  7: match self { …
+  9: match self { …
      effects: console, file <computed>
      may leave early
 
 fun go
   effects: console, file <computed>
-  13: job.run()
+  15: job.run()
       effects: console, file <computed>
 
 top level
   effects: console, file <computed>
-  14: job = Job.Print(text = "hi")
-  15: job.run()?
+  16: job = Job.Print(text = "hi")
+  17: job.run()?
       effects: console, file <computed>
-      after: 14 (job)
+      after: 16 (job)
       may leave early
-  16: go(Job.Save(path = "enums.txt", text = "x"))?
+  18: go(Job.Save(path = "enums.txt", text = "x"))?
       effects: console, file <computed>
-      after: 15 (console, maybe file <computed>)
+      after: 17 (console, maybe file <computed>)
       may leave early

@@ -1,5 +1,7 @@
 // A method called on a value runs the method of that value's class, and
 // each copy of a function knows the classes it was given.
+from files import write_file
+
 type Saver = { fun save(path: String) -> Unit ! FileError }
 
 class DiskSaver {

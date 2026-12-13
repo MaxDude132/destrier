@@ -783,6 +783,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Dynamic(target), CType::Class(_) | CType::Dynamic(_)) => {
                 self.make_dynamic(value, *target, span)
             }
+            (CType::List(element), CType::List(actual)) if **actual == CType::Never => {
+                // An empty list literal: a new empty list that knows its
+                // items' type, which later copies rely on.
+                let element = (**element).clone();
+                let list = self.new_list(&element, 0)?;
+                self.release(value.value, &value.ty)?;
+                Ok(list.into())
+            }
             (CType::Map(..), CType::Map(key, _)) | (CType::Set(_), CType::Set(key))
                 if **key == CType::Never =>
             {
@@ -1040,9 +1048,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "murmur_finish" => self.context.i32_type().fn_type(&[], false),
             "murmur_main" => self.context.i32_type().fn_type(&[pointer], false),
-            "murmur_read_file" | "murmur_write_file" => {
+            "murmur_read_file" | "murmur_write_file" | "murmur_append_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
+            "murmur_delete_file" | "murmur_create_folder" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
+            "murmur_file_exists" => bool_type.fn_type(&[pointer], false),
+            "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)

@@ -266,8 +266,5 @@ fn callees_of(
 }
 
 fn is_built_in(name: &str) -> bool {
-    matches!(
-        name,
-        "print" | "panic" | "read_file" | "write_file" | "read_line"
-    )
+    crate::modules::built_in_function(name).is_some()
 }
