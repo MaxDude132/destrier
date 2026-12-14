@@ -72,7 +72,7 @@
     },
     "numbers": {
       "patterns": [
-        { "name": "constant.numeric.float.murmur", "match": "\\b[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?\\b" },
+        { "name": "constant.numeric.float.murmur", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)\\b|\\b[0-9]+\\.[0-9]+\\b" },
         { "name": "constant.numeric.integer.murmur", "match": "\\b[0-9]+\\b" }
       ]
     },

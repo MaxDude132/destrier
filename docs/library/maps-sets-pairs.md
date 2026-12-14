@@ -2,6 +2,20 @@
 
 `Map`, `Set` and `Pair` are built in and need no import. Like every Murmur value they never change: `with`, `without` and the other methods return a new map or set.
 
+They print the way they are written, when their parts can be printed: `Map("a" -> 1, "b" -> 2)`, `Set(1, 2)`, `"Ada" -> 36`. Strings inside are quoted, and a pair inside a pair is put in parentheses.
+
+```murmur
+print(Map("b" -> 2, "a" -> 1))
+print(Set(3, 1))
+print("Ada" -> 36)
+```
+
+```text output
+Map("a" -> 1, "b" -> 2)
+Set(1, 3)
+"Ada" -> 36
+```
+
 ## `Pair<A, B>`
 
 `a -> b` makes a `Pair` with the fields `first` and `second`. It works anywhere, not only in maps. `Pair(a, b)` builds one too.

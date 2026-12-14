@@ -40,7 +40,7 @@ pub fn is_helper(name: &str) -> bool {
 
 /// Checks the program, first writing the helpers its calls need.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = crate::values::check(program, sources);
     if !diagnostics.is_empty() || checked.default_requests.is_empty() {
         return (checked, diagnostics);
     }

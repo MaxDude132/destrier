@@ -287,6 +287,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 continue;
             }
+            // The checker knows which arms above cover absence and failure
+            // (`Failure(FileError { .. })` covers every failure).
+            if let Some(&(none, failure)) = self.checked.match_covers.get(&arm.pattern.span) {
+                covered = (covered.0 || none, covered.1 || failure);
+            }
             let next = self.append_block("match.next");
             self.push_scope();
             let mut bindings = Vec::new();

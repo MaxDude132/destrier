@@ -1,0 +1,15 @@
+error: `List<Secret>` cannot be printed as text
+ --> check/unprintable_items.mur:5:7
+  |
+5 | print([Secret(1)])
+  |       ^^^^^^^^^^^ no `to_string` method
+  = help: a list, map or set prints when every item has a `fun to_string() -> String` method
+
+error: `Map<Int, Secret>` cannot be printed as text
+ --> check/unprintable_items.mur:6:7
+  |
+6 | print(Map(1 -> Secret(2)))
+  |       ^^^^^^^^^^^^^^^^^^^ no `to_string` method
+  = help: a list, map or set prints when every item has a `fun to_string() -> String` method
+
+2 errors found in check/unprintable_items.mur

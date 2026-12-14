@@ -51,6 +51,21 @@ pub struct FunctionType {
 }
 
 impl CType {
+    /// Whether `Never` appears anywhere inside, as in the type of an empty
+    /// list literal (`List<Never>`).
+    pub fn holds_never(&self) -> bool {
+        match self {
+            CType::Never => true,
+            CType::List(inner)
+            | CType::Generator(inner)
+            | CType::Set(inner)
+            | CType::Optional(inner) => inner.holds_never(),
+            CType::Map(key, value) | CType::Fallible(key, value) => {
+                key.holds_never() || value.holds_never()
+            }
+            _ => false,
+        }
+    }
     pub fn optional(inner: CType) -> CType {
         match inner {
             CType::Unit | CType::Never | CType::None | CType::Optional(_) => inner,

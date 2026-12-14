@@ -145,7 +145,7 @@ negative
 
 `if` is an expression, and so are `match`, `for` and blocks. Calls may name their arguments; positional ones come first.
 
-Functions are values. Pass one by name where a function type such as `(Int) -> Int` is expected. There are no anonymous lambdas: declare a small function inside the body instead. A local function can read the bindings around it, so it works as a closure.
+Functions are values. Pass one by name where a function type such as `(Int) -> Int` is expected. Built-in functions and methods are values too: `[1, 2].map(print)`, `words.filter("murmur".contains)`. There are no anonymous lambdas: declare a small function inside the body instead. A local function can read the bindings around it, so it works as a closure.
 
 ```murmur
 fun square(number: Int) -> Int {
@@ -178,29 +178,27 @@ Tail calls never grow the stack, so recursion works as a loop of any length.
 
 ## Lists and loops
 
-Lists are written `[1, 2, 3]`. Like everything else they never change: methods such as `append` and `sorted` return a new list. A list cannot be printed directly; `join` turns a list of strings into one string, so the examples map numbers to text first.
+Lists are written `[1, 2, 3]`. Like everything else they never change: methods such as `append` and `sorted` return a new list. A list prints the way it is written, `[1, 3, 4, 5, 8]`, as long as its items can be printed; `join` turns a list of strings into one string when you want other separators.
 
 ```murmur
 fun is_even(number: Int) -> Bool { number % 2 == 0 }
 fun double(number: Int) -> Int { number * 2 }
 fun add(total: Int, number: Int) -> Int { total + number }
-fun text(number: Int) -> String { "{number}" }
-fun show(numbers: List<Int>) -> String { numbers.map(text).join(", ") }
 
 numbers = [5, 3, 8, 1]
 more = numbers.append(4)
-print(show(numbers))                    // unchanged
-print(show(more.sorted()))
-print(show(more.filter(is_even).map(double)))
+print(numbers)                          // unchanged
+print(more.sorted())
+print(more.filter(is_even).map(double))
 print(more.fold(0, add))
 print(more.length())
 print(["pear", "fig"].join(" and "))
 ```
 
 ```text output
-5, 3, 8, 1
-1, 3, 4, 5, 8
-16, 8
+[5, 3, 8, 1]
+[1, 3, 4, 5, 8]
+[16, 8]
 21
 5
 pear and fig
