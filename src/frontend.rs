@@ -18,6 +18,8 @@ pub struct Built {
     pub name: String,
     /// Every file of the program, for `mur dev` to watch.
     pub files: Vec<PathBuf>,
+    /// The paths of the page's routes (`@app.route(path)`), if it has any.
+    pub paths: Vec<String>,
 }
 
 /// The folder `mur build --target web app.mur` writes: `app-web` beside it.
@@ -70,7 +72,11 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     })?;
-    Ok(Built { name, files })
+    Ok(Built {
+        name,
+        files,
+        paths: program.page_paths.clone(),
+    })
 }
 
 /// The program's own files (not the library's), as paths.
@@ -137,7 +143,9 @@ pub fn frontends(
 }
 
 /// Builds each frontend and gives the files a server serves from memory:
-/// `/` and `/index.html`, `/murmur.js` and `/<name>.wasm`. `reload` is the
+/// `/` and `/index.html`, `/murmur.js` and `/<name>.wasm`, and, for a page
+/// with routes, `#routes`: their paths, one per line, at which the server
+/// serves the page too. `reload` is the
 /// port of `mur dev`'s reloads, when it runs the server.
 pub fn embedded_files(
     pages: &[PathBuf],
@@ -163,6 +171,9 @@ pub fn embedded_files(
                 format!("error: cannot read the built frontend's `{file}`: {error}\n")
             })?;
             files.push((served, bytes));
+        }
+        if !built.paths.is_empty() {
+            files.push(("#routes".to_string(), built.paths.join("\n").into_bytes()));
         }
     }
     Ok(files)

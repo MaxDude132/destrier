@@ -17,6 +17,10 @@ pub struct Program {
     /// The OpenAPI document of each web server app (`app = Server(...)`),
     /// by the app's name, once the apps are expanded.
     pub openapi: Vec<(String, String)>,
+    /// The paths of the routes of the page apps (`app = Page(...)` with
+    /// `@app.route("/blog/{slug}")`), once the apps are expanded: a server
+    /// that builds the page in serves it at these paths.
+    pub page_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +71,9 @@ pub struct Annotated {
 pub enum AppKind {
     Server,
     Router,
+    /// `app = Page(...)` of the `browser` module: a page whose routes are
+    /// functions annotated `@app.route(path)`.
+    Page,
 }
 
 /// `name = Server(arguments)` or `name = Router(arguments)` at the top

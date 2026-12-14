@@ -122,6 +122,13 @@ fun a<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
     Html.Element("a", attributes, children)
 }
 
+// A link to another page of the site: `link(url_for(post, slug = "x"),
+// [text("Read")])`. Like any `a` with a same-site `href`, a click changes
+// the page without loading it again.
+fun link<M>(to: String, children: List<Html<M>>) -> Html<M> {
+    Html.Element("a", [Attribute.Property("href", to)], children)
+}
+
 // ----- Attributes ------------------------------------------------------------
 
 // Any attribute: `attribute("data-id", "7")`.
@@ -229,6 +236,9 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     Remove { key: String }
     Title { text: String }
+    Go { url: String }
+    Replace { url: String }
+    Back
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -268,6 +278,24 @@ fun title<M>(text: String) -> Command<M> {
     Command.Title(text)
 }
 
+// Opens another page of the site: the URL becomes `url` (a new entry in
+// the history, so Back returns here) and `update` gets the page's `opened`
+// message. `go(url_for(post, slug = "x"))`.
+fun go<M>(url: String) -> Command<M> {
+    Command.Go(url)
+}
+
+// Like `go`, without a new history entry: for a URL that only records the
+// state (a search box's text, a tab).
+fun replace<M>(url: String) -> Command<M> {
+    Command.Replace(url)
+}
+
+// What the browser's Back button does.
+fun back<M>() -> Command<M> {
+    Command.Back
+}
+
 // What `update` gives: the next state, and commands for the page to run.
 class Step<S, M> {
     state: S
@@ -283,18 +311,187 @@ class Page<S, M> {
     view: (S) -> Html<M>
     update: (S, M) -> Step<S, M>
     run: List<Command<M>> = []
+    // The message `update` gets when the page opens at a URL, and each time
+    // the URL changes (a link, `go`, Back and Forward): `opened = Msg.Opened`
+    // with `Opened { at: Location }`.
+    opened: ((Location) -> M)? = none
+    // The page's routes: written by the compiler from the functions
+    // annotated `@app.route(path)`, where `app` is this page. With routes,
+    // `view` shows the URLs that none of them matches.
+    routes: List<PageRoute<S, M>> = []
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
     fun start() -> () {
-        browser_next(page_handler(Running(self, self.state, [], Map(), 0)))
+        browser_next(page_handler(Running(self, self.state, [], Map(), 0, locate(self.routes, "/"))))
     }
 
     // The page without a browser, for tests: send it messages and look at
-    // its state and HTML.
+    // its state and HTML. It starts at `/`; `open` goes to another URL.
     fun test() -> PageTest<S, M> {
-        PageTest(self, self.state, [])
+        PageTest(self, self.state, [], locate(self.routes, "/"))
     }
+}
+
+// A route of a page: a path like `/blog/{slug}`, and its view, given the
+// state and the URL (none when the URL's values don't fit the view's
+// parameters, as `abc` for an `Int`).
+class PageRoute<S, M> {
+    path: String
+    show: (S, Location) -> Html<M>?
+}
+
+// Where the page is: `/blog/hello?tab=2#top`.
+class Location {
+    // Percent-decoded: `/blog/my post`.
+    path: String
+    // The query's values, decoded; for a name given twice, the last.
+    query: Map<String, String> = Map()
+    // After `#`, without it.
+    fragment: String = ""
+    // The path of the page's route that matches, as written in its
+    // annotation (`/blog/{slug}`); empty when none does.
+    route: String = ""
+    // The route's `{name}` values: `"slug" -> "hello"`.
+    params: Map<String, String> = Map()
+
+    // The location as a URL: `/blog/hello?tab=2#top`.
+    fun url() -> String {
+        fun pair(each: Pair<String, String>) -> String {
+            "{url_part(each.first)}={url_part(each.second)}"
+        }
+        fun segment(each: String) -> String {
+            url_part(each)
+        }
+        path = self.path.split("/").map(segment).join("/")
+        query = if self.query.is_empty() { "" } else { "?" + self.query.entries().map(pair).join("&") }
+        fragment = if self.fragment.is_empty() { "" } else { "#" + self.fragment }
+        "{path}{query}{fragment}"
+    }
+}
+
+// The location of `url` among `routes`: its route and the route's values.
+fun locate<S, M>(routes: List<PageRoute<S, M>>, url: String) -> Location {
+    at = location_of(url)
+    // The path as written, so that an encoded `/` stays inside its part.
+    raw = url.split("#").first() ?? ""
+    path = raw.split("?").first() ?? ""
+    fun fits(route: PageRoute<S, M>) -> Bool {
+        !(route_params(route.path, path) is none)
+    }
+    match routes.filter(fits).first() {
+        none => at
+        route => at.with(route = route.path, params = route_params(route.path, path) ?? Map())
+    }
+}
+
+// A URL (`/a/b?x=1#top`) read into a location, without a route.
+fun location_of(url: String) -> Location {
+    hash = url.index_of("#")
+    before_hash = match hash {
+        none => url
+        at => url.slice(0, at)
+    }
+    fragment = match hash {
+        none => ""
+        at => url_decode(url.slice(at + 1, url.length()))
+    }
+    question = before_hash.index_of("?")
+    path = match question {
+        none => before_hash
+        at => before_hash.slice(0, at)
+    }
+    query_text = match question {
+        none => ""
+        at => before_hash.slice(at + 1, before_hash.length())
+    }
+    fun add(found: Map<String, String>, each: String) -> Map<String, String> {
+        if each.is_empty() {
+            return found
+        }
+        match each.index_of("=") {
+            none => found.with(url_decode(each), "")
+            at => found.with(url_decode(each.slice(0, at)), url_decode(each.slice(at + 1, each.length())))
+        }
+    }
+    fun segment(each: String) -> String {
+        url_decode(each)
+    }
+    shown_path = if path.is_empty() { "/" } else { path }
+    empty: Map<String, String> = Map()
+    Location(shown_path.split("/").map(segment).join("/"), query_text.split("&").fold(empty, add), fragment)
+}
+
+// The `{name}` values of a URL's path (percent-encoded, as in a URL) that
+// fits a route's path, decoded; none when it does not fit. Empty segments
+// (`//`, a final `/`) are ignored.
+fun route_params(route: String, path: String) -> Map<String, String>? {
+    wanted = route.split("/").filter(has_text)
+    given = path.split("/").filter(has_text)
+    if wanted.length() != given.length() {
+        return none
+    }
+    fill(wanted, given, 0, Map())
+}
+
+// The values of `wanted`'s `{name}` parts from `index` on, added to `found`.
+private fun fill(wanted: List<String>, given: List<String>, index: Int, found: Map<String, String>) -> Map<String, String>? {
+    if index >= wanted.length() {
+        return found
+    }
+    part = url_decode(given.get(index) ?? "")
+    pattern = wanted.get(index) ?? ""
+    if pattern.starts_with("\{") && pattern.ends_with("}") {
+        fill(wanted, given, index + 1, found.with(pattern.slice(1, pattern.length() - 1), part))
+    } else if pattern == part {
+        fill(wanted, given, index + 1, found)
+    } else {
+        none
+    }
+}
+
+private fun has_text(part: String) -> Bool {
+    !part.is_empty()
+}
+
+// A value made safe for a URL's path segment or query: `%`, `/`, `?`, `#`,
+// `&`, `=`, `+`, `"` and spaces are percent-encoded (other characters go
+// as they are; the browser encodes them).
+fun url_part(text: String) -> String {
+    text.replace("%", "%25").replace(" ", "%20").replace("/", "%2F").replace("?", "%3F")
+        .replace("#", "%23").replace("&", "%26").replace("=", "%3D").replace("+", "%2B").replace("\"", "%22")
+}
+
+// A query from names and values (`?page=2&tag=go`), leaving out the
+// values that are none; empty when all are.
+fun url_query(pairs: List<Pair<String, String?>>) -> String {
+    fun shown(each: Pair<String, String?>) -> String? {
+        match each.second {
+            none => none
+            value => "{url_part(each.first)}={url_part(value)}"
+        }
+    }
+    parts = pairs.map(shown).present()
+    if parts.is_empty() { "" } else { "?" + parts.join("&") }
+}
+
+// The other way: what `url_part` encodes, decoded.
+fun url_decode(text: String) -> String {
+    if !text.contains("%") {
+        return text
+    }
+    text.replace("%20", " ").replace("%2F", "/").replace("%2f", "/").replace("%3F", "?").replace("%3f", "?")
+        .replace("%23", "#").replace("%26", "&").replace("%3D", "=").replace("%3d", "=").replace("%2B", "+")
+        .replace("%2b", "+").replace("%22", "\"").replace("%25", "%")
+}
+
+// The URL of a route function: `url_for(post, slug = "hello")` gives
+// `/blog/hello` for `@app.route("/blog/{slug}") fun post(...)`. The
+// compiler writes each call: a name that is no route, or a `{name}` left
+// out, is an error when the program is built. Other parameters of the
+// route become the query.
+fun url_for(route: String) -> String {
+    route
 }
 
 // A page under test: `Page(...).test().send(Msg.Add).html()`.
@@ -303,16 +500,42 @@ class PageTest<S, M> {
     state: S
     // The commands the last update gave.
     run: List<Command<M>>
+    // Where the page is.
+    location: Location
 
     // The page after `update` handled `message`.
     fun send(message: M) -> PageTest<S, M> {
         step = self.page.update(self.state, message)
-        PageTest(self.page, step.state, step.run)
+        PageTest(self.page, step.state, step.run, self.location)
+    }
+
+    // The page after it went to `url`, as after a click on a link: its
+    // `opened` message handled, if it has one.
+    fun open(url: String) -> PageTest<S, M> {
+        at = locate(self.page.routes, url)
+        match self.page.opened {
+            none => PageTest(self.page, self.state, [], at)
+            make => {
+                step = self.page.update(self.state, make(at))
+                PageTest(self.page, step.state, step.run, at)
+            }
+        }
     }
 
     // The view of the current state as HTML text.
     fun html() -> String {
-        html_text(self.page.view(self.state))
+        html_text(page_view(self.page, self.state, self.location))
+    }
+}
+
+// The view of `state` at `location`: its route's, or the page's own.
+private fun page_view<S, M>(page: Page<S, M>, state: S, location: Location) -> Html<M> {
+    fun matching(route: PageRoute<S, M>) -> Bool {
+        route.path == location.route
+    }
+    match page.routes.filter(matching).first() {
+        none => page.view(state)
+        route => route.show(state, location) ?? page.view(state)
     }
 }
 
@@ -346,8 +569,9 @@ private fun escape(text: String) -> String {
 // ----- Running in a page ---------------------------------------------------------
 //
 // The page's script and the program talk in text. The script sends an event
-// as lines: `start`, `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`,
-// `timer <id>`, `loaded <id>\n<0 or 1>\n<value>`. The program answers with
+// as lines: `start\n<url>`, `url\n<url>` (the URL changed),
+// `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`, `timer <id>`,
+// `loaded <id>\n<0 or 1>\n<value>`. The program answers with
 // JSON: `{"view": <node>, "run": [<command>...]}` where a node is a string
 // (text) or `[tag, {attributes}, [children]]`, and an event attribute
 // `"on:click": 3` names handler 3 of this view.
@@ -361,6 +585,8 @@ private class Running<S, M> {
     // Commands waiting for the page, by id.
     waiting: Map<Int, Command<M>>
     next_id: Int
+    // Where the page is.
+    location: Location
 }
 
 // What one event gives: the page after it, and the answer for the script.
@@ -384,8 +610,19 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     kind = head.get(0) ?? ""
     number = (head.get(1) ?? "").to_int() ?? -1
     rest = lines.skip(1)
-    if kind == "start" {
-        return render(running, running.state, running.page.run, number)
+    if kind == "start" || kind == "url" {
+        // The page's URL, as the script gives it (a new one: a link,
+        // `go`, Back or Forward).
+        at = locate(running.page.routes, rest.get(0) ?? "/")
+        moved = running.with(location = at)
+        first = if kind == "start" { running.page.run } else { [] }
+        return match running.page.opened {
+            none => render(moved, running.state, first, kind == "start")
+            make => {
+                step = running.page.update(running.state, make(at))
+                render(moved, step.state, first.append_all(step.run), kind == "start")
+            }
+        }
     }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
@@ -425,14 +662,17 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         none => Reacted(running.with(waiting = waiting), "")
         given => {
             step = running.page.update(running.state, given)
-            render(running.with(waiting = waiting), step.state, step.run, -1)
+            render(running.with(waiting = waiting), step.state, step.run, false)
         }
     }
 }
 
 // The answer for a new state: its view, its handlers, the new commands.
-private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>, unused: Int) -> Reacted<S, M> {
-    html = running.page.view(state)
+// The first answer also tells the script which URLs the page shows itself
+// (a click on a link to one changes the page without loading it): the
+// paths of its routes, or every URL when it has `opened` and no routes.
+private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>, starting: Bool) -> Reacted<S, M> {
+    html = page_view(running.page, state, running.location)
     handlers = handlers_of(html)
     view = node(html, 0).json
     numbered = run.with_index()
@@ -443,12 +683,28 @@ private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>
     fun command(each: Pair<Int, Command<M>>) -> Json {
         command_json(running.next_id + each.first, each.second)
     }
-    answer = object([
-        "view" -> view,
-        "run" -> array_json(numbered.map(command)),
-    ])
+    fun route_path(each: PageRoute<S, M>) -> Json {
+        text_json(each.path)
+    }
+    every = match running.page.opened {
+        none => false
+        _ => running.page.routes.is_empty()
+    }
+    answer = if starting {
+        object([
+            "view" -> view,
+            "run" -> array_json(numbered.map(command)),
+            "routes" -> array_json(running.page.routes.map(route_path)),
+            "every" -> bool_json(every),
+        ])
+    } else {
+        object([
+            "view" -> view,
+            "run" -> array_json(numbered.map(command)),
+        ])
+    }
     Reacted(
-        Running(running.page, state, handlers, waiting, running.next_id + run.length()),
+        Running(running.page, state, handlers, waiting, running.next_id + run.length(), running.location),
         answer.to_string(),
     )
 }
@@ -539,6 +795,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         ])
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
+        Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
+        Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])
+        Command.Back => object(["do" -> text_json("back")])
     }
 }
 

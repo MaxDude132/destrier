@@ -251,8 +251,20 @@ fn answer(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
         && std::fs::File::open(&file)
             .and_then(|mut opened| opened.read_to_end(&mut body))
             .is_ok();
+    // A path with no file (`/blog/hello`): 404.html, the page itself for a
+    // page with routes, as static hosts do.
+    let fallback = root.join("404.html");
     let (status, kind) = if found {
         ("200 OK", media_type(&file))
+    } else if !relative.contains('.')
+        && std::fs::File::open(&fallback)
+            .and_then(|mut opened| {
+                body.clear();
+                opened.read_to_end(&mut body)
+            })
+            .is_ok()
+    {
+        ("200 OK", media_type(&fallback))
     } else {
         body = b"not found".to_vec();
         ("404 Not Found", "text/plain")

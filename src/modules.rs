@@ -132,7 +132,8 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
 }
 
 /// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
-/// file that imports `Server` or `Router` from the `server` module into an
+/// file that imports `Server` or `Router` from the `server` module (and
+/// `name = Page(...)`, with `Page` from `browser`) into an
 /// [`Item::App`]: a declaration, which any file may have and import.
 fn make_apps(program: &mut Program) {
     let mut imported = Vec::new();
@@ -147,6 +148,14 @@ fn make_apps(program: &mut Program) {
                     imported.push(name.name.clone());
                 }
             }
+        }
+        if let Item::Import(import) = item
+            && import.level == 0
+            && import.path.len() == 1
+            && import.path[0].name == "browser"
+            && import.names.iter().any(|name| name.name == "Page")
+        {
+            imported.push("Page".to_string());
         }
     }
     if imported.is_empty() {
@@ -171,10 +180,10 @@ fn make_apps(program: &mut Program) {
         if !imported.contains(called) {
             continue;
         }
-        let kind = if called == "Server" {
-            AppKind::Server
-        } else {
-            AppKind::Router
+        let kind = match called.as_str() {
+            "Server" => AppKind::Server,
+            "Page" => AppKind::Page,
+            _ => AppKind::Router,
         };
         *item = Item::App(App {
             name: name.clone(),
@@ -601,6 +610,7 @@ pub fn load_with(
         private,
         migrations,
         openapi: Vec::new(),
+        page_paths: Vec::new(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);

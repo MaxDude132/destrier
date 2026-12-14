@@ -307,8 +307,11 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/murmur.js");
 pub const NOT_IN_BROWSER: [&str; 6] = ["files", "system", "sql", "server", "http", "security"];
 
 /// The page that loads a program built for the browser. `reload` adds the
-/// script `mur dev` uses to reload the page when the program changes.
-pub fn page_html(name: &str, reload: Option<u16>) -> String {
+/// script `mur dev` uses to reload the page when the program changes. A
+/// page with routes is served at many paths (`/blog/hello`), so it loads
+/// its files from the site's root (`/murmur.js`), not from beside it.
+pub fn page_html(name: &str, reload: Option<u16>, rooted: bool) -> String {
+    let (script, wasm) = if rooted { ("/", "/") } else { ("./", "") };
     let reload = match reload {
         Some(port) => format!(
             "\n    <script>new EventSource(\"http://\" + location.hostname + \":{port}/\").onmessage = () => location.reload();</script>"
@@ -326,8 +329,8 @@ pub fn page_html(name: &str, reload: Option<u16>) -> String {
   <body>
     <div id="app"></div>
     <script type="module">
-      import {{ run }} from "./murmur.js";
-      run("{name}.wasm", document.getElementById("app"));
+      import {{ run }} from "{script}murmur.js";
+      run("{wasm}{name}.wasm", document.getElementById("app"));
     </script>{reload}
   </body>
 </html>
@@ -434,6 +437,13 @@ pub fn build_web(
         })
     };
     write("murmur.js", PAGE_SCRIPT)?;
-    write("index.html", &page_html(name, reload))?;
+    let rooted = !program.page_paths.is_empty();
+    let page = page_html(name, reload, rooted);
+    write("index.html", &page)?;
+    if rooted {
+        // Static hosts (GitHub Pages and others) answer a path they have no
+        // file for with 404.html: the page, which shows the route's view.
+        write("404.html", &page)?;
+    }
     Ok(())
 }

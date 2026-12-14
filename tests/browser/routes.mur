@@ -1,0 +1,61 @@
+// A page with routes, for tests/browser.rs: links, `go`, Back and Forward,
+// a deep link, `opened` and a URL no route matches.
+from browser import Page, Html, Step, Location, div, h1, p, a, button, text, href, id, link, url_for, go, back, on_click
+
+enum Msg {
+    Opened { at: Location }
+    Open { slug: String }
+    Back
+}
+
+class Blog {
+    // How many times the URL changed, and the last route.
+    visits: Int = 0
+    route: String = ""
+}
+
+app = Page(Blog(), missing, update, opened = Msg.Opened)
+
+@app.route("/")
+fun home(blog: Blog) -> Html<Msg> {
+    div([], [
+        h1([], [text("Home")]),
+        p([], [text("visits {blog.visits} at {blog.route}")]),
+        link(url_for(post, slug = "hello world"), [text("Hello")]),
+        link(url_for(archive, year = 2024, page = 2), [text("2024")]),
+        a([href("/elsewhere")], [text("Elsewhere")]),
+        a([href("https://example.com/")], [text("Outside")]),
+        a([href("#notes")], [text("Notes")]),
+        button([on_click(Msg.Open("by-code"))], [text("Open")]),
+        p([id("notes")], [text("notes")]),
+    ])
+}
+
+@app.route("/blog/{slug}")
+fun post(blog: Blog, slug: String) -> Html<Msg> {
+    div([], [
+        h1([], [text("Post: {slug}")]),
+        p([], [text("visits {blog.visits} at {blog.route}")]),
+        link(url_for(home), [text("Home")]),
+        button([on_click(Msg.Back)], [text("Back")]),
+    ])
+}
+
+@app.route("/archive/{year}")
+fun archive(blog: Blog, year: Int, page: Int = 1) -> Html<Msg> {
+    div([], [h1([], [text("Archive {year}, page {page}")]), link(url_for(home), [text("Home")])])
+}
+
+fun missing(blog: Blog) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
+    match message {
+        Msg.Opened { at } => Step(blog.with(visits = blog.visits + 1, route = at.route))
+        Msg.Open { slug } => Step(blog, [go(url_for(post, slug = slug))])
+        Msg.Back => Step(blog, [back()])
+    }
+}
+
+app.start()

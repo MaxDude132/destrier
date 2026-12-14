@@ -343,6 +343,7 @@ impl Parser {
             private,
             migrations: Vec::new(),
             openapi: Vec::new(),
+            page_paths: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);

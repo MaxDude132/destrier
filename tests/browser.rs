@@ -70,6 +70,11 @@ fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
 /// Builds `file` (in `folder`) for the web and runs the steps on its page;
 /// the page's HTML after the start and after each step.
 fn page(folder: &Path, file: &str, steps: &str) -> Vec<String> {
+    page_at(folder, file, steps, "/")
+}
+
+/// Like [`page`], with the page opened at `url`.
+fn page_at(folder: &Path, file: &str, steps: &str, url: &str) -> Vec<String> {
     let built = mur(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
@@ -84,6 +89,7 @@ fn page(folder: &Path, file: &str, steps: &str) -> Vec<String> {
         .arg(&output)
         .arg(&stem)
         .arg(steps)
+        .arg(url)
         .output()
         .expect("node runs");
     assert!(
@@ -321,6 +327,162 @@ fn a_server_serves_the_page_it_was_built_with() {
     let (status, _, body) = get(port, "/api/notes");
     assert!(status.contains("200"), "{status}");
     assert_eq!(body, b"[]");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn links_and_back_change_the_page_without_loading_it() {
+    if !tools() {
+        return;
+    }
+    let work = work("routes");
+    copy(&root().join("tests/browser/routes.mur"), &work.join("routes.mur"));
+    let shown = page(
+        &work,
+        "routes.mur",
+        r#"[{"link":"Hello"},{"link":"Home"},{"link":"2024"},{"back":true},{"back":true},{"forward":true},
+            {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Elsewhere"},{"link":"Outside"}]"#,
+    );
+    let heading = |html: &String| {
+        html.split("<h1>")
+            .nth(1)
+            .and_then(|rest| rest.split("</h1>").next())
+            .unwrap_or(html)
+            .to_string()
+    };
+    let headings: Vec<String> = shown.iter().map(heading).collect();
+    assert_eq!(
+        headings,
+        [
+            "Home",
+            "at /blog/hello%20world",
+            "Post: hello world",
+            "at /",
+            "Home",
+            "at /archive/2024?page=2",
+            "Archive 2024, page 2",
+            "at /",
+            "Home",
+            "at /blog/hello%20world",
+            "Post: hello world",
+            "at /",
+            "Home",
+            // `go` from update, then `back()`.
+            "Post: by-code",
+            "Home",
+            // A fragment of the same page: no new view, the browser scrolls.
+            "at /#notes",
+            "Home",
+            // Not one of the page's URLs: the browser loads it.
+            "load http://localhost:8000/elsewhere",
+            "Home",
+            "load https://example.com/",
+            "Home",
+        ],
+        "{shown:#?}"
+    );
+    // `opened` ran at the start and for each change of URL.
+    assert!(shown[0].contains("visits 1 at /<"), "{}", shown[0]);
+    assert!(shown[2].contains("visits 2 at /blog/{slug}"), "{}", shown[2]);
+    // The built folder loads its files from the root, and has a 404.html.
+    let folder = work.join("routes-web");
+    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    assert!(index.contains("from \"/murmur.js\"") && index.contains("run(\"/routes.wasm\""), "{index}");
+    assert_eq!(std::fs::read_to_string(folder.join("404.html")).unwrap(), index);
+}
+
+#[test]
+fn a_page_opened_at_a_deep_link_shows_that_route() {
+    if !tools() {
+        return;
+    }
+    let work = work("deep-link");
+    copy(&root().join("tests/browser/routes.mur"), &work.join("routes.mur"));
+    let shown = page_at(&work, "routes.mur", r#"[{"link":"Home"}]"#, "/blog/a%2Fb?x=1");
+    assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
+    assert_eq!(shown[1], "at /");
+    let shown = page_at(&work, "routes.mur", "[]", "/archive/abc");
+    assert_eq!(shown[0], "<h1>Not found</h1>");
+}
+
+/// A GET asking for HTML, as a browser's.
+fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\naccept: text/html,*/*;q=0.8\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a head");
+    let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+    (head.lines().next().unwrap_or("").to_string(), answer[split + 4..].to_vec())
+}
+
+#[test]
+fn a_server_serves_a_page_with_routes_at_each_route() {
+    if !tools() {
+        return;
+    }
+    let work = work("routes-server");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    copy(&root().join("tests/browser/routes.mur"), &work.join("web/routes.mur"));
+    std::fs::write(
+        work.join("site.mur"),
+        "from server import Server\n\napp = Server(frontend = \"web/routes.mur\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)?\n",
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "site.mur"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    // The page at its routes, a final `/` or not.
+    for path in ["/", "/blog/hello", "/blog/hello/", "/archive/2024?page=2"] {
+        let (status, body) = get_html(port, path);
+        assert!(status.contains("200"), "{path}: {status}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("run(\"/routes.wasm\""),
+            "{path}"
+        );
+    }
+    // Elsewhere, the page with a 404: it shows its view for unknown URLs.
+    let (status, body) = get_html(port, "/nowhere/at/all");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("routes.wasm"));
+    // The server's own routes come first, and clients that don't ask for
+    // HTML get the server's answers.
+    let (status, body) = get_html(port, "/api/hello");
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, b"\"hi\"");
+    let (status, _, body) = get(port, "/blog/hello");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("detail"));
+    let (status, _, _) = get(port, "/#routes");
+    assert!(status.contains("404"), "{status}");
     let _ = child.kill();
     let _ = child.wait();
 }
