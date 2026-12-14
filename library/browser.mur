@@ -137,6 +137,99 @@ fun a<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
     Html.Element("a", attributes, children)
 }
 
+// ----- SVG -------------------------------------------------------------------
+//
+// Drawings and icons in the page. Everything inside `svg` is made as an SVG
+// element, so the browser draws it:
+//
+//     svg([view_box("0 0 24 24"), width("24"), height("24")], [
+//         path([d("M12 2 L22 22 L2 22 Z"), fill("currentColor")]),
+//     ])
+//
+// Other SVG elements go through `element` (`element("linearGradient", ...)`)
+// and other attributes through `attribute` (`attribute("cx", "12")`); names
+// keep their case.
+
+fun svg<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("svg", attributes, children)
+}
+
+// A group: its attributes (`fill`, `transform`) apply to its children.
+fun g<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("g", attributes, children)
+}
+
+fun defs<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("defs", attributes, children)
+}
+
+// A shape drawn by `d`.
+fun path<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("path", attributes, [])
+}
+
+fun circle<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("circle", attributes, [])
+}
+
+fun ellipse<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("ellipse", attributes, [])
+}
+
+fun rect<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("rect", attributes, [])
+}
+
+fun line<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("line", attributes, [])
+}
+
+fun polyline<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("polyline", attributes, [])
+}
+
+fun polygon<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("polygon", attributes, [])
+}
+
+// SVG's `<text>`: words drawn at `x`, `y`.
+fun svg_text<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("text", attributes, children)
+}
+
+// The drawing's own coordinates: `view_box("0 0 24 24")`.
+fun view_box<M>(value: String) -> Attribute<M> {
+    Attribute.Property("viewBox", value)
+}
+
+// A path's shape: `d("M4 12 L20 12")`.
+fun d<M>(value: String) -> Attribute<M> {
+    Attribute.Property("d", value)
+}
+
+// The color inside a shape: "none", "red", "currentColor" (the text's color).
+fun fill<M>(value: String) -> Attribute<M> {
+    Attribute.Property("fill", value)
+}
+
+// The color of a shape's outline.
+fun stroke<M>(value: String) -> Attribute<M> {
+    Attribute.Property("stroke", value)
+}
+
+fun stroke_width<M>(value: String) -> Attribute<M> {
+    Attribute.Property("stroke-width", value)
+}
+
+// An `svg`'s (or `img`'s) size on the page: "24", "2em", "100%".
+fun width<M>(value: String) -> Attribute<M> {
+    Attribute.Property("width", value)
+}
+
+fun height<M>(value: String) -> Attribute<M> {
+    Attribute.Property("height", value)
+}
+
 // ----- Attributes ------------------------------------------------------------
 
 // Any attribute: `attribute("data-id", "7")`.

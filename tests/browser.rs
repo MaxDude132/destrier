@@ -37,7 +37,13 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// Whether the browser build's tools are here; says what is missing if not.
+/// Checked once: the tests run at the same time and would share its folder.
 fn tools() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HERE.get_or_init(check_tools)
+}
+
+fn check_tools() -> bool {
     let node = Command::new("node")
         .arg("--version")
         .output()
@@ -302,6 +308,64 @@ Page(Blog(), view, update).start()
     assert_eq!(
         post(&shown[4]),
         "<h2>Second</h2><p>a <a href=\"/x\">link</a></p>"
+    );
+}
+
+#[test]
+fn svg_elements_are_made_in_the_svg_namespace() {
+    if !tools() {
+        return;
+    }
+    let work = work("svg");
+    std::fs::write(
+        work.join("icon.mur"),
+        r#"from browser import Page, Html, Step, div, button, text, on_click, element, attribute
+from browser import svg, g, path, circle, rect, svg_text, view_box, d, fill, stroke_width, width, height
+
+enum Msg {
+    Toggle
+}
+
+fun icon(round: Bool) -> Html<Msg> {
+    shape = if round { circle([attribute("cx", "12"), attribute("r", "10")]) } else { path([d("M2 2 L22 22")]) }
+    svg([view_box("0 0 24 24"), width("24")], [
+        g([fill("currentColor"), stroke_width("2")], [shape, rect([height("4")])]),
+        svg_text([], [text("hi")]),
+        element("foreignObject", [], [div([], [text("html")])]),
+    ])
+}
+
+fun view(round: Bool) -> Html<Msg> {
+    div([], [icon(round), button([on_click(Msg.Toggle)], [text("toggle")])])
+}
+
+fun update(round: Bool, message: Msg) -> Step<Bool, Msg> {
+    Step(!round)
+}
+
+Page(false, view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(&work, "icon.mur", r#"[{"click":"toggle"}]"#);
+    // The fake DOM writes `xmlns` where an element's namespace is not its
+    // parent's: the `svg` and all inside it are SVG, the `foreignObject`'s
+    // children HTML again, and attribute names keep their case.
+    let svg = "http://www.w3.org/2000/svg";
+    let html = "http://www.w3.org/1999/xhtml";
+    assert_eq!(
+        shown[0],
+        format!(
+            r#"<div><svg xmlns="{svg}" viewBox="0 0 24 24" width="24"><g fill="currentColor" stroke-width="2"><path d="M2 2 L22 22"></path><rect height="4"></rect></g><text>hi</text><foreignObject><div xmlns="{html}">html</div></foreignObject></svg><button>toggle</button></div>"#
+        )
+    );
+    // A shape that replaces another inside the drawing is SVG too.
+    assert!(
+        shown[1].contains(
+            r#"<g fill="currentColor" stroke-width="2"><circle cx="12" r="10"></circle>"#
+        ),
+        "{}",
+        shown[1]
     );
 }
 

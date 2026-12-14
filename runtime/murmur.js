@@ -113,15 +113,35 @@ function wasi(memory, out) {
 // `on:<event>` holds the number of the program's handler for that event.
 // Children given as {html: markup} (from `unsafe_html`) are markup the
 // program trusts, put in with innerHTML as it is.
+//
+// `<svg>` and everything in it are SVG elements: made in the SVG namespace,
+// or the browser does not draw them. A `<foreignObject>`'s children are HTML
+// again.
 
-function create(node, send) {
+const SVG = "http://www.w3.org/2000/svg";
+
+// Whether a child of `parent` named `tag` is an SVG element.
+function inSvg(parent, tag) {
+  if (tag === "svg") return true;
+  return (
+    parent != null &&
+    parent.namespaceURI === SVG &&
+    parent.localName !== "foreignObject"
+  );
+}
+
+function create(node, send, svg) {
   if (typeof node === "string") return document.createTextNode(node);
   const [tag, attributes, children] = node;
-  const element = document.createElement(tag);
+  const element =
+    svg || tag === "svg"
+      ? document.createElementNS(SVG, tag)
+      : document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
   if (Array.isArray(children)) {
-    for (const child of children) element.appendChild(create(child, send));
+    const inside = element.namespaceURI === SVG && tag !== "foreignObject";
+    for (const child of children) element.appendChild(create(child, send, inside));
   } else {
     element.innerHTML = children.html;
   }
@@ -172,8 +192,9 @@ function setAttributes(element, old, attributes, send) {
 }
 
 function patch(parent, element, old, node, send) {
+  const svg = typeof node !== "string" && inSvg(parent, node[0]);
   if (old === undefined) {
-    parent.appendChild(create(node, send));
+    parent.appendChild(create(node, send, svg));
     return;
   }
   // An element whose children are markup and one whose children are nodes
@@ -183,7 +204,7 @@ function patch(parent, element, old, node, send) {
     (typeof node === "string" ||
       (old[0] === node[0] && Array.isArray(old[2]) === Array.isArray(node[2])));
   if (!sameKind) {
-    parent.replaceChild(create(node, send), element);
+    parent.replaceChild(create(node, send, svg), element);
     return;
   }
   if (typeof node === "string") {

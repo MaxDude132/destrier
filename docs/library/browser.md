@@ -160,6 +160,44 @@ The element (`article` here) is made like any other, with its attributes and eve
 
 Events inside the markup (a link's click, say) do not send messages: links and forms in it behave as plain HTML. `html_text` includes the markup unescaped, as the page shows it.
 
+## Drawings and icons (SVG)
+
+`svg` draws in the page: icons, charts, shapes. The page makes the `svg` element and everything inside it as SVG elements, so the browser draws them like an `<svg>` written in an HTML file. Inside a `foreignObject`, children are HTML again.
+
+```murmur
+from browser import Html, div, text, html_text, svg, path, circle, view_box, d, fill, stroke, stroke_width, width, height
+
+fun check<M>() -> Html<M> {
+    svg([view_box("0 0 24 24"), width("24"), height("24"), fill("none"), stroke("currentColor"), stroke_width("2")], [
+        circle([]),
+        path([d("M5 12 l5 5 l9 -9")]),
+    ])
+}
+
+print(html_text(div([], [check(), text("Saved")])))
+```
+
+```text output
+<div><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle></circle><path d="M5 12 l5 5 l9 -9"></path></svg>Saved</div>
+```
+
+| Function | Gives |
+| --- | --- |
+| `svg`, `g`, `defs` | `(attributes, children)`: a drawing, a group, definitions |
+| `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon` | `(attributes)`: that shape |
+| `svg_text(attributes, children)` | SVG's `<text>`: words drawn in the picture |
+| `element(tag, attributes, children)` | Any other SVG element (`"linearGradient"`, `"use"`, `"foreignObject"`) |
+
+| Attribute | |
+| --- | --- |
+| `view_box("0 0 24 24")` | The drawing's own coordinates (`viewBox`) |
+| `width`, `height` | Its size on the page |
+| `d(shape)` | A path's shape |
+| `fill`, `stroke`, `stroke_width` | Colors and outline; `"currentColor"` takes the text's color, so an icon follows the text around it |
+| `attribute(name, value)` | Any other (`attribute("cx", "12")`, `attribute("points", "0,0 4,4")`); names keep their case |
+
+An icon copied from an icon set is its `<path d="...">` lines written as `path([d("...")])`, in an `svg` with the same `viewBox`.
+
 ## Commands
 
 `update` gives a `Step`: the next state, and commands for the page to run (none by default). `Page(state, view, update, run = [...])` runs commands as the page starts, typically to load data.

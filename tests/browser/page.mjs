@@ -79,10 +79,14 @@ class Markup extends Node {
   }
 }
 
+const HTML = "http://www.w3.org/1999/xhtml";
+
 class Element extends Node {
-  constructor(tag) {
-    super(tag.toUpperCase());
+  constructor(tag, namespace = HTML) {
+    super(namespace === HTML ? tag.toUpperCase() : tag);
     this.tagName = tag;
+    this.localName = tag;
+    this.namespaceURI = namespace;
     this.attributes = new Map();
     this.listeners = {};
     this.style = {};
@@ -116,12 +120,17 @@ class Element extends Node {
   get html() {
     const attributes = [...this.attributes].map(([name, value]) => ` ${name}="${value}"`).join("");
     const properties = this.tagName === "input" ? ` value="${this.value}"${this.checked ? " checked" : ""}` : "";
-    return `<${this.tagName}${attributes}${properties}>${this.childNodes.map((child) => child.html).join("")}</${this.tagName}>`;
+    // Like XMLSerializer: an element in another namespace than its parent's
+    // says which, so a test sees where the page made it.
+    const parent = this.parentNode?.namespaceURI ?? HTML;
+    const namespace = this.namespaceURI !== parent ? ` xmlns="${this.namespaceURI}"` : "";
+    return `<${this.tagName}${namespace}${attributes}${properties}>${this.childNodes.map((child) => child.html).join("")}</${this.tagName}>`;
   }
 }
 
 globalThis.document = {
   createElement: (tag) => new Element(tag),
+  createElementNS: (namespace, tag) => new Element(tag, namespace),
   createTextNode: (value) => new Text(value),
   body: null,
   title: "",
