@@ -840,7 +840,7 @@ saved both
 12
 ```
 
-The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back.
+The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back. Email is held instead: a message is delivered only when the block succeeds (see [Mail](library/mail.md#in-atomic-blocks-and-server-handlers)).
 
 ## Annotations
 

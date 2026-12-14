@@ -1263,7 +1263,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 void.fn_type(&[pointer, pointer], false)
             }
             "murmur_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_server_state" | "murmur_security_run" => {
+            "murmur_server_state" | "murmur_security_run" | "murmur_mail_run" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
             "murmur_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
