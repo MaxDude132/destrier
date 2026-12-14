@@ -1,0 +1,47 @@
+// Reference-count-heavy code: many short-lived strings, objects and lists,
+// shared values copied into new ones, maps rebuilt one key at a time.
+class Point {
+    x: Int
+    y: Int
+    label: String
+}
+
+fun moved(point: Point, step: Int) -> Point {
+    point.with(x = point.x + step, y = point.y - step)
+}
+
+fun walk(point: Point, steps: Int) -> Point {
+    (for step in 0..steps { step }).fold(point, moved)
+}
+
+fun label(n: Int) -> String {
+    "point {n}"
+}
+
+fun make(n: Int) -> Point {
+    Point(n, n * 2, label(n))
+}
+
+fun name_of(point: Point) -> String {
+    point.label
+}
+
+fun total(sum: Int, point: Point) -> Int {
+    sum + point.x + point.y + point.label.length()
+}
+
+fun is_even(point: Point) -> Bool {
+    point.x % 2 == 0
+}
+
+fun keep(map: Map<Int, String>, n: Int) -> Map<Int, String> {
+    map.with(n % 5000, "value {n}")
+}
+
+points = (for n in 0..300000 { make(n) }).to_list()
+evens = points.filter(is_even)
+walked = walk(Point(0, 0, "start"), 2000000)
+names = points.map(name_of).join(",")
+empty: Map<Int, String> = Map()
+map = (for n in 0..200000 { n }).fold(empty, keep)
+print(points.fold(0, total) + evens.length() + walked.x + names.length() + map.length())
