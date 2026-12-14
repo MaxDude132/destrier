@@ -1,0 +1,36 @@
+# The documentation site, built with mdBook (https://rust-lang.github.io/mdBook/)
+# from the Markdown files in docs/. `mdbook serve` previews it locally;
+# .github/workflows/docs.yml publishes it to GitHub Pages.
+
+[book]
+title = "The Murmur Programming Language"
+description = "Documentation for Murmur: a compiled language where code reads sequentially but runs in parallel."
+authors = ["Maxime"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+create-missing = false
+
+# Links from docs/ to files elsewhere in the repository (../deploy/Dockerfile)
+# point to GitHub on the site, since only docs/ is published.
+[preprocessor.repository-links]
+command = "python3 scripts/docs-links.py"
+
+[output.html]
+git-repository-url = "https://github.com/MaxDude132/murmurlang"
+edit-url-template = "https://github.com/MaxDude132/murmurlang/edit/main/{path}"
+site-url = "/murmurlang/"
+additional-js = ["theme/murmur-highlight.js"]
+additional-css = ["theme/murmur.css"]
+no-section-label = true
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+limit-results = 30

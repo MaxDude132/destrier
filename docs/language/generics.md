@@ -1,0 +1,145 @@
+# Generics
+
+Functions, classes and enums can take type parameters. They are declared in angle brackets after the name, and calls never write them: the compiler works them out from the arguments.
+
+```murmur
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+class Box<T> {
+    value: T
+}
+
+fun map_box<T, R>(box: Box<T>, transform: (T) -> R) -> Box<R> {
+    Box(transform(box.value))
+}
+
+fun shout(text: String) -> String { text.uppercase() }
+fun double(number: Int) -> Int { number * 2 }
+
+print(first([3, 1, 2]) ?? 0)
+print(first(["pear", "fig"]) ?? "none")
+print(map_box(Box(21), double).value)
+print(map_box(Box("hi"), shout).value)
+```
+
+```text output
+3
+pear
+42
+HI
+```
+
+A type parameter is usually a single capital letter, `T`, `K`, `V`, `R`: the one exception to the rule that names are full words. Full names work too (`<Item>`).
+
+## Types write their arguments
+
+Where a type is written, its arguments are written too: `Box<Int>`, `Map<String, Int>`, `List<Pair<String, Int>>`. `Box` alone as a type is an error that names the missing parameters. Inside its own class, `Box<T>` means the class itself.
+
+```murmur
+class Box<T> {
+    value: T
+}
+
+fun unbox(box: Box<Int>) -> Int {
+    box.value
+}
+
+empty: List<Int> = []
+print(unbox(Box(7)) + empty.length())
+```
+
+```text output
+7
+```
+
+## Bounds are shapes
+
+Inside a generic function, an unbounded `T` has no members: it cannot be printed, compared or have its fields read, since it could be anything. A bound, written as a shape, gives it the bound's members, and every type argument must fit it.
+
+```murmur
+type Named = {
+    name: String
+}
+
+class User {
+    name: String
+    age: Int
+}
+
+class City {
+    name: String
+}
+
+fun names<T: Named>(things: List<T>) -> String {
+    fun name_of(thing: T) -> String { thing.name }
+    things.map(name_of).join(", ")
+}
+
+fun show<T: { fun to_string() -> String }>(value: T) -> String {
+    "<{value}>"
+}
+
+print(names([User("Ada", 36), User("Max", 30)]))
+print(names([City("Montreal")]))
+print(show(42))
+print(show("text"))
+```
+
+```text output
+Ada, Max
+Montreal
+<42>
+<text>
+```
+
+A type argument that does not fit the bound is an error at the call that gives it:
+
+```murmur error
+type Named = {
+    name: String
+}
+
+fun greet<T: Named>(thing: T) -> String {
+    "Hello, {thing.name}"
+}
+
+print(greet(42))
+```
+
+## Generic enums
+
+An enum's type parameters belong to every variant. A variant whose fields do not use a parameter leaves it open, so it fits any version of the enum:
+
+```murmur
+enum Tree<T> {
+    Leaf { value: T }
+    Branch { left: Tree<T>, right: Tree<T> }
+    Empty
+
+    fun total_size() -> Int {
+        match self {
+            Tree.Leaf { .. } => 1
+            Tree.Branch { left, right } => left.total_size() + right.total_size()
+            Tree.Empty => 0
+        }
+    }
+}
+
+tree = Tree.Branch(Tree.Leaf(1), Tree.Branch(Tree.Leaf(2), Tree.Empty))
+print(tree.total_size())
+nothing: Tree<String> = Tree.Empty
+print(nothing.total_size())
+```
+
+```text output
+2
+0
+```
+
+## How it compiles
+
+Generic code costs nothing at run time: the compiler makes one copy of a generic function for each set of concrete types it is called with, and one copy of a generic class for each set of type arguments (monomorphization). `Box<Int>` and `Box<String>` are different classes once compiled, and both still fit any shape their members fit.
+
+Not available yet: writing type arguments at a call (`first<Int>([])`), a method with type parameters of its own inferring them from a function argument (`box.map(double)` with `fun map<R>(transform: (T) -> R)`: write a generic function instead, as above), and a bound meaning "can be compared with `==`" that basic types also fit. The reasons behind explicit type parameters are in [the rationale](../rationale/shapes.md#generics).
