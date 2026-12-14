@@ -251,11 +251,17 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 Some("Float") => Some(Kind::Float),
                 Some("String") => Some(Kind::String),
                 Some("Bool") => Some(Kind::Bool),
+                // The `time` module's, whether imported by name or not.
+                Some("Date" | "time.Date") => Some(Kind::Date),
+                Some("Instant" | "time.Instant") => Some(Kind::Instant),
                 _ => None,
             };
             let referenced = type_name
                 .as_deref()
                 .and_then(|name| table_index.get(name).copied());
+            // A table of the database named `Date` or `Instant` wins.
+            let kind = kind
+                .filter(|kind| !matches!(kind, Kind::Date | Kind::Instant) || referenced.is_none());
             match (kind, referenced) {
                 (Some(kind), _) => {
                     if let Some((_, span)) = column.on_delete {
@@ -329,7 +335,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 }
                 (None, None) => errors.push(
                     Diagnostic::error(
-                        "a column holds an Int, Float, String, Bool or enum, or refers to a table",
+                        "a column holds an Int, Float, String, Bool, Date, Instant or enum, or refers to a table",
                         base.span,
                     )
                     .with_label("not a column type")
@@ -826,6 +832,8 @@ impl Schema {
                     Kind::Float => "double precision",
                     Kind::String => "text",
                     Kind::Bool => "boolean",
+                    Kind::Date => "date",
+                    Kind::Instant => "timestamp with time zone",
                 };
                 let not_null = if column.optional { "" } else { " not null" };
                 lines.push(format!(
@@ -942,6 +950,9 @@ pub fn column_type(kind: Kind, postgres: bool) -> &'static str {
         (Kind::String, _) => "TEXT",
         (Kind::Bool, false) => "INTEGER",
         (Kind::Bool, true) => "BOOLEAN",
+        (Kind::Date, false) | (Kind::Instant, false) => "TEXT",
+        (Kind::Date, true) => "DATE",
+        (Kind::Instant, true) => "TIMESTAMPTZ",
     }
 }
 
