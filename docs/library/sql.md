@@ -320,7 +320,7 @@ Tolkien: 2 books, 675 pages
 1 changed
 ```
 
-- The SQL must be a string literal: the compiler reads it. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
+- The SQL must be a string literal: the compiler reads it. Like any string, it may span lines. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
 - `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there.
 - `execute` gives the number of rows changed.
 - The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.

@@ -117,9 +117,12 @@ fun report(today: Int) -> Unit ! SqlError {
         late = if loan.due_day < today { " (late)" } else { "" }
         print("  {loan.book?.title} with {loan.member?.name}, due day {loan.due_day}{late}")
     }
-    shelf = Library.query(
-        "SELECT b.title, b.copies - count(l.id) AS available FROM book b LEFT JOIN loan l ON l.book_id = b.id AND NOT l.returned GROUP BY b.id ORDER BY b.title",
-    )?
+    shelf = Library.query("
+        SELECT b.title, b.copies - count(l.id) AS available
+        FROM book b LEFT JOIN loan l ON l.book_id = b.id AND NOT l.returned
+        GROUP BY b.id
+        ORDER BY b.title
+    ")?
     print("On the shelf:")
     for row in shelf {
         print("  {row.title}: {row.available}")

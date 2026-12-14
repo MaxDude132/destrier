@@ -1,0 +1,11 @@
+// A string may span lines: it holds its line breaks and indentation as
+// written, and interpolations work on any of its lines.
+name = "Ana"
+letter = "Dear {name},
+    thank you.
+Bye"
+print(letter)
+print("one\ntwo")
+print("
+first and last lines are empty
+".lines().length())

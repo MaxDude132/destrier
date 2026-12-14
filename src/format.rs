@@ -205,7 +205,11 @@ fn render(doc: &Doc) -> String {
         match doc {
             Doc::Text(value) => {
                 out.push_str(value);
-                column += value.chars().count();
+                // A string written over several lines ends a line inside.
+                match value.rsplit_once('\n') {
+                    Some((_, last)) => column = last.chars().count(),
+                    None => column += value.chars().count(),
+                }
             }
             Doc::Line => match mode {
                 Mode::Flat => {
@@ -268,7 +272,11 @@ fn fits(mut width: isize, next: (usize, Mode, &Doc), rest: &[(usize, Mode, &Doc)
             }
         };
         match doc {
-            Doc::Text(value) => width -= value.chars().count() as isize,
+            Doc::Text(value) => match value.split_once('\n') {
+                // Only its first line counts; the line ends inside it.
+                Some((first, _)) => return width - first.chars().count() as isize >= 0,
+                None => width -= value.chars().count() as isize,
+            },
             Doc::Line => match mode {
                 Mode::Flat => width -= 1,
                 Mode::Break => return true,
@@ -1534,6 +1542,8 @@ impl Formatter<'_> {
         if parts.iter().all(|part| matches!(part, StringPart::Text(_))) {
             return text(self.slice(span));
         }
+        // A string written over several lines keeps its line breaks.
+        let spans_lines = self.slice(span).contains('\n');
         let mut out = vec![text("\"")];
         for part in parts {
             match part {
@@ -1541,6 +1551,7 @@ impl Formatter<'_> {
                     let mut escaped = String::new();
                     for character in value.chars() {
                         match character {
+                            '\n' if spans_lines => escaped.push('\n'),
                             '\n' => escaped.push_str("\\n"),
                             '\t' => escaped.push_str("\\t"),
                             '"' => escaped.push_str("\\\""),
@@ -1552,7 +1563,7 @@ impl Formatter<'_> {
                     out.push(text(escaped));
                 }
                 StringPart::Interpolation(inner) => {
-                    // Never broken: a string cannot span lines.
+                    // Never broken across lines.
                     let inner = render_flat(&self.expression(inner));
                     out.push(text(format!("{{{inner}}}")));
                 }

@@ -519,10 +519,8 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     break;
                 }
-                '\n' => {
-                    self.unterminated_string(start);
-                    break;
-                }
+                // A string may span lines; it holds its line breaks and
+                // indentation as written.
                 '\\' => {
                     let escape_start = self.position;
                     self.bump();
@@ -532,7 +530,7 @@ impl<'a> Lexer<'a> {
                         Some('"') => text.push('"'),
                         Some('\\') => text.push('\\'),
                         Some('{') => text.push('{'),
-                        Some('\n') | None => {
+                        None => {
                             self.unterminated_string(start);
                             break;
                         }
@@ -607,7 +605,7 @@ impl<'a> Lexer<'a> {
         self.error(
             Diagnostic::error("unterminated string", Span::new(start, start + 1))
                 .with_label("this string is never closed")
-                .with_help("close it with `\"` on the same line; write \\n for a line break"),
+                .with_help("close it with `\"`: a string may span lines, so this one runs to the end of the file"),
         );
     }
 

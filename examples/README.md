@@ -12,7 +12,7 @@ its library. Run them from the repository root:
 | [dice.mur](dice.mur) | random numbers as plain values | `mur run examples/dice.mur` |
 | [note_index.mur](note_index.mur) | folders, `path`, an all-or-nothing `atomic` block | `mur run examples/note_index.mur` |
 | [todo.mur](todo.mur) | commands read from standard input, a class that never changes | `mur run examples/todo.mur < examples/data/todo-commands.txt` |
-| [library.mur](library.mur) | a SQLite `database` block, table functions, references, `atomic` transactions, raw SQL, and the [migrations](migrations/Library/) that built its schema | `mur run examples/library.mur` |
+| [library.mur](library.mur) | a `database` block (SQLite, or Postgres by its URL), table functions, references, `atomic` transactions, raw SQL over several lines, and the [migrations](migrations/Library/) that built its schema | `mur run examples/library.mur` |
 | [fetch_status.mur](fetch_status.mur) | HTTP requests and their failures | `printf 'https://example.com/\n' \| mur run examples/fetch_status.mur` |
 
 `cargo test --test examples` runs them all and checks what they print against
