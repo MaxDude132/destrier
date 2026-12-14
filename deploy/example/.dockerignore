@@ -1,0 +1,9 @@
+# Keeps files out of the image build. Copy it next to your Dockerfile.
+.git
+*.db
+*.db-shm
+*.db-wal
+*.pem
+.env
+# Programs built by `mur build` on the host.
+/app

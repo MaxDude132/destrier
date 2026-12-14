@@ -1,0 +1,37 @@
+# Runs the example app with Postgres:
+#
+#     docker compose up --build
+#     curl -X POST localhost:8000/notes -d '{"text": "hello"}'
+#
+# See docs/deployment.md.
+services:
+  app:
+    build:
+      context: example
+      dockerfile: ../Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgres://notes:notes@db:5432/notes
+    depends_on:
+      db:
+        condition: service_healthy
+    # The server finishes its requests for up to 10 seconds after SIGTERM.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: notes
+      POSTGRES_PASSWORD: notes
+      POSTGRES_DB: notes
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "notes"]
+      interval: 2s
+      retries: 15
+
+volumes:
+  db-data:

@@ -256,7 +256,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 | `sql` | `sqlite`, `postgres`, `SqlError`, with `database` declarations |
-| `server` | `Server`, `Router`, `Header`, `Cookie`, `Query`, `depends`, `Invalid`, `Reply`, `Tls`, `publish`, `ServerError`: web APIs from annotated functions (`@app.get("/users/{id}")`), see [docs/library/server.md](docs/library/server.md) |
+| `server` | `Server`, `Router`, `Header`, `Cookie`, `Query`, `depends`, `Invalid`, `Reply`, `Tls`, `publish`, `ServerError`: web APIs from annotated functions (`@app.get("/users/{id}")`), see [docs/library/server.md](docs/library/server.md), and [docs/deployment.md](docs/deployment.md) to deploy one (Dockerfile in [deploy/](deploy)) |
 
 ```murmur
 from files import append_file, list_folder, create_folder

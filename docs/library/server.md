@@ -294,7 +294,7 @@ server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
 server: 127.0.0.1 GET /items/1 200 0.2 ms
 ```
 
-`host = "0.0.0.0"` listens on every network interface. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.
+`host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.
 
 Each connection is answered on a thread of its own; HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to 32 MB, and websocket messages up to 16 MB.
 

@@ -1,0 +1,43 @@
+name: Deploy image
+
+# Builds deploy/Dockerfile with the example app and checks the image
+# (deploy/test-docker.sh), then runs deploy/compose.yaml with Postgres.
+# The Dockerfile installs mur from the nightly release, so this also runs
+# each time a new nightly is published.
+
+on:
+  pull_request:
+    paths:
+      - deploy/**
+      - install.sh
+      - .github/workflows/deploy.yml
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  image:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the nightly release exists
+        # The Dockerfile installs mur from it; say so plainly when it is not
+        # there yet, rather than failing inside the image build.
+        run: |
+          if ! curl -fsSLI -o /dev/null "https://github.com/${{ github.repository }}/releases/download/nightly/SHA256SUMS"; then
+            echo "::error::No nightly release of mur is published yet, so the Dockerfile has nothing to install. Re-run this job once the Release workflow on main has published one."
+            exit 1
+          fi
+      - name: Build and check the image
+        run: deploy/test-docker.sh
+      - name: Run the example with Postgres
+        working-directory: deploy
+        run: |
+          docker compose up --build --detach --wait --wait-timeout 120
+          curl -fsS -X POST localhost:8000/notes -d '{"text": "hello"}'
+          curl -fsS localhost:8000/notes | grep hello
+          docker compose logs app
+          docker compose down --volumes
