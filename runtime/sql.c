@@ -283,6 +283,12 @@ typedef struct Database {
     bool single;
     bool single_busy;
     pthread_cond_t single_free;
+    // SQLite: whether an atomic group of this program is in a writing
+    // transaction (`BEGIN IMMEDIATE` to its end). Others wait for it here,
+    // woken as soon as it ends, rather than in SQLite's busy handler, which
+    // sleeps up to 100 ms between tries (see `writer_take`).
+    bool writing;
+    pthread_cond_t writer_free;
     Connection *idle;
     // How many statements of this program wrote each table, so that rows
     // fetched ahead for a loop are fetched again once their table changed.
@@ -320,6 +326,7 @@ static Database *database_for(const char *name, const char *driver, const char *
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
         pthread_cond_init(&database->single_free, NULL);
+        pthread_cond_init(&database->writer_free, NULL);
         pthread_mutex_init(&database->migration_lock, NULL);
         database->next = databases;
         databases = database;
@@ -504,6 +511,34 @@ static void connection_give_back(Database *database, Connection *connection, boo
 
 // ----- Transactions of atomic groups -----------------------------------------------
 
+// SQLite runs one writing transaction at a time. The atomic groups of this
+// program take turns here first: a group waits for the one before it to end
+// and starts at once after, where SQLite alone would have it sleep and try
+// again. As long as SQLite's busy timeout, then it goes on to SQLite, which
+// decides as before (another program may hold the database too).
+#define WRITER_PATIENCE_SECONDS 30
+
+static void writer_take(Database *database) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += WRITER_PATIENCE_SECONDS;
+    pthread_mutex_lock(&database->lock);
+    while (database->writing) {
+        if (pthread_cond_timedwait(&database->writer_free, &database->lock, &limit) != 0) {
+            break;
+        }
+    }
+    database->writing = true;
+    pthread_mutex_unlock(&database->lock);
+}
+
+static void writer_give_back(Database *database) {
+    pthread_mutex_lock(&database->lock);
+    database->writing = false;
+    pthread_cond_signal(&database->writer_free);
+    pthread_mutex_unlock(&database->lock);
+}
+
 typedef struct Transaction {
     Database *database;
     Connection *connection;
@@ -513,19 +548,59 @@ typedef struct Transaction {
     struct Transaction *next;
     // Holds the session lock that makes a try again run alone.
     bool alone;
+    // Holds the database's turn to write (SQLite, see `writer_take`).
+    bool writer;
 } Transaction;
 
 #define ATOMIC_LOCK "1836413549"
 
-// Ends a transaction's connection: gives back the lock it ran alone with.
+// Ends a transaction's connection: gives back the lock it ran alone with,
+// and its turn to write.
 static void transaction_unlock(Transaction *transaction) {
     if (transaction->alone) {
         free(driver_command(transaction->connection,
                             "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
     }
+    if (transaction->writer) {
+        writer_give_back(transaction->database);
+        transaction->writer = false;
+    }
 }
 
 static _Atomic int savepoint_count = 0;
+
+// `MURMUR_SQL_LOG=1` prints each statement to stderr as it runs, and the
+// statement that begins each atomic block's transaction.
+static bool sql_log(void) {
+    static _Atomic int log_statements = -1;
+    int setting = atomic_load_explicit(&log_statements, memory_order_relaxed);
+    if (setting < 0) {
+        const char *value = getenv("MURMUR_SQL_LOG");
+        setting = value != NULL && strcmp(value, "1") == 0;
+        atomic_store_explicit(&log_statements, setting, memory_order_relaxed);
+    }
+    return setting == 1;
+}
+
+// Whether the compiler found that `group`'s block cannot write `database`.
+static bool group_reads_only(Group *group, const char *database) {
+    const String *writes = group->writes;
+    if (writes == NULL || strcmp(writes->bytes, "*") == 0) {
+        return false;
+    }
+    size_t length = strlen(database);
+    for (const char *line = writes->bytes; *line != '\0';) {
+        const char *end = strchr(line, '\n');
+        if (end == NULL) {
+            return false;
+        }
+        if ((size_t)(end - line) == length && strncmp(line, database, length) == 0) {
+            return false;
+        }
+        line = end + 1;
+    }
+    return true;
+}
 
 // The connection a group's statements on `database` use, beginning the
 // transaction (in the outermost group) and a savepoint for each group inside
@@ -556,15 +631,28 @@ static char *group_connection(Database *database, const char *schema, Connection
     }
     int first = depth - 1;
     if (found_in == NULL) {
+        // The transaction belongs to the outermost of these groups, whose
+        // block holds the others. When it only reads the database, a SQLite
+        // transaction is a plain `BEGIN`: it reads one snapshot, as if it
+        // ran alone, and lets others read and write meanwhile.
+        bool reads_only = database->driver == DRIVER_SQLITE &&
+                          group_reads_only(chain[first], database->name);
+        bool writer = database->driver == DRIVER_SQLITE && !reads_only;
+        if (writer) {
+            writer_take(database);
+        }
         char *error = connection_take(database, schema, &connection);
         if (error != NULL) {
+            if (writer) {
+                writer_give_back(database);
+            }
             return error;
         }
         // SQLite lets one writing transaction run at a time; Postgres checks
         // that the transactions running together give what one after the
         // other would, and fails one that does not (it then runs again).
         const char *begin = database->driver == DRIVER_SQLITE
-                                ? "BEGIN IMMEDIATE"
+                                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
                                 : "BEGIN ISOLATION LEVEL SERIALIZABLE";
         // Every atomic transaction on Postgres first takes a lock shared
         // with the others. One running again after a conflict takes the
@@ -574,6 +662,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
         error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
                       : NULL;
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: %s\n", database->name, begin);
+        }
         if (error == NULL) {
             error = driver_command(connection, begin);
         }
@@ -582,11 +673,15 @@ static char *group_connection(Database *database, const char *schema, Connection
                                    "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
         }
         if (error != NULL) {
+            if (writer) {
+                writer_give_back(database);
+            }
             connection_give_back(database, connection, true);
             return error;
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
-        *transaction = (Transaction){database, connection, 0, chain[first]->transactions, alone};
+        *transaction =
+            (Transaction){database, connection, 0, chain[first]->transactions, alone, writer};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -600,7 +695,7 @@ static char *group_connection(Database *database, const char *schema, Connection
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
         *transaction =
-            (Transaction){database, connection, number, chain[index]->transactions, false};
+            (Transaction){database, connection, number, chain[index]->transactions, false, false};
         chain[index]->transactions = transaction;
     }
     *out = connection;
@@ -719,19 +814,13 @@ List *murmur_sql_run(String *name, String *driver, String *address, String *sche
         cells_add(&cells, tagged('i', number, strlen(number)));
         return cells_list(&cells, 1, 0, info);
     }
-    // `MURMUR_SQL_LOG=1` prints each statement to stderr as it runs.
-    static int log_statements = -1;
-    if (log_statements < 0) {
-        const char *setting = getenv("MURMUR_SQL_LOG");
-        log_statements = setting != NULL && strcmp(setting, "1") == 0;
-    }
-    if (log_statements) {
-        fprintf(stderr, "sql %s: %s\n", name->bytes, statement->bytes);
-    }
     bool grouped = current_group != NULL;
     Connection *connection = NULL;
     char *failure = grouped ? group_connection(database, schema->bytes, &connection)
                             : connection_take(database, schema->bytes, &connection);
+    if (sql_log()) {
+        fprintf(stderr, "sql %s: %s\n", name->bytes, statement->bytes);
+    }
     if (failure != NULL) {
         *error = string_from_c(failure);
         free(failure);

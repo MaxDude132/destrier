@@ -24,6 +24,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
 #include <stdarg.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -45,7 +48,7 @@ void murmur_sha1(const unsigned char *input, size_t length, unsigned char out[20
 void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room);
 
 #define WEB_HEAD_LIMIT (64 * 1024)
-#define WEB_BODY_LIMIT (32 * 1024 * 1024)
+#define WEB_BODY_LIMIT (32 * 1024 * 1024)  // unless `Server(body_limit = ...)` says
 #define WEB_MESSAGE_LIMIT (16 * 1024 * 1024)
 #define WEB_IDLE_MILLISECONDS 60000
 #define WEB_READ_MILLISECONDS 30000
@@ -147,27 +150,86 @@ static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
 }
 
 // Adds text as a field: its length in characters, `:`, then the text, with
-// each byte that is not part of well-formed UTF-8 replaced by U+FFFD.
+// each byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs
+// of well-formed text are copied whole.
 static void web_field(WebText *text, const char *bytes, size_t length) {
-    WebText clean = {0};
-    size_t characters = 0;
+    const unsigned char *at = (const unsigned char *)bytes;
     size_t index = 0;
+    // The usual case, well-formed text, is counted and copied at once.
     while (index < length) {
-        size_t sequence = web_utf8_sequence((const unsigned char *)bytes + index, length - index);
+        if (at[index] < 0x80) {
+            index++;
+            continue;
+        }
+        size_t sequence = web_utf8_sequence(at + index, length - index);
         if (sequence == 0) {
+            break;
+        }
+        index += sequence;
+    }
+    if (index == length) {
+        web_add_format(text, "%lld:", (long long)utf8_characters(bytes, (int64_t)length));
+        web_add(text, bytes, length);
+        return;
+    }
+    WebText clean = {0};
+    web_add(&clean, bytes, index);
+    size_t characters = (size_t)utf8_characters(bytes, (int64_t)index);
+    while (index < length) {
+        size_t start = index;
+        while (index < length) {
+            size_t sequence = at[index] < 0x80 ? 1 : web_utf8_sequence(at + index, length - index);
+            if (sequence == 0) {
+                break;
+            }
+            index += sequence;
+            characters++;
+        }
+        web_add(&clean, bytes + start, index - start);
+        if (index < length) {
             web_add(&clean, "\xEF\xBF\xBD", 3);
             index++;
-        } else {
-            web_add(&clean, bytes + index, sequence);
-            index += sequence;
+            characters++;
         }
-        characters++;
     }
     web_add_format(text, "%zu:", characters);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
     }
     free(clean.bytes);
+}
+
+// The byte just past `characters` characters of UTF-8 from `cursor`, or NULL
+// when the text ends first.
+static const char *web_skip_characters(const char *cursor, const char *end, size_t characters) {
+    // Whole words of 8 bytes while the field ends after them.
+    while (characters > 8 && end - cursor >= 16) {
+        uint64_t word;
+        memcpy(&word, cursor, 8);
+        size_t starts = (size_t)starts_in_word(word);
+        if (starts >= characters) {
+            break;
+        }
+        // The word's first byte starts a character (`cursor` always does).
+        // Its last characters may go on past it: they are counted once
+        // the continuation bytes after it are skipped below.
+        characters -= starts;
+        cursor += 8;
+        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+            cursor++;
+        }
+    }
+    while (characters > 0) {
+        if (cursor >= end) {
+            return NULL;
+        }
+        cursor++;
+        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+            cursor++;
+        }
+        characters--;
+    }
+    return cursor;
 }
 
 static void web_field_c(WebText *text, const char *bytes) {
@@ -192,20 +254,29 @@ static bool web_read_field(const char **at, const char *end, const char **bytes,
     }
     cursor++;
     const char *start = cursor;
-    while (characters > 0) {
-        if (cursor >= end) {
-            return false;
-        }
-        cursor++;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-        characters--;
+    cursor = web_skip_characters(cursor, end, characters);
+    if (cursor == NULL) {
+        return false;
     }
     *bytes = start;
     *length = (size_t)(cursor - start);
     *at = cursor;
     return true;
+}
+
+// `server_fields(text)`: the fields of a text made of fields, as a list of
+// strings (library/server.mur reads requests with it). Stops at the first
+// part that is not a field.
+List *murmur_server_fields(String *text, const TypeInfo *info) {
+    Pieces pieces = {0};
+    const char *at = text->bytes;
+    const char *end = text->bytes + text->length;
+    const char *item;
+    size_t item_length;
+    while (web_read_field(&at, end, &item, &item_length)) {
+        pieces_add(&pieces, info, item, (int64_t)item_length);
+    }
+    return pieces_finish(&pieces, info);
 }
 
 // The fields of a text, as copies.
@@ -259,6 +330,7 @@ static MurmurTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
 static WebFields web_mounts;   // alternating: path, folder
 static WebFields web_sockets;  // websocket paths, by index
+static size_t web_body_limit = WEB_BODY_LIMIT;
 
 // Connections still open, so that stopping waits for them.
 static pthread_mutex_t web_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -287,6 +359,9 @@ typedef struct WebConnection {
     bool http10;
     bool head_only;
     bool stream_started;
+    // The files of the request's uploads, deleted once it is answered.
+    char **uploads;
+    size_t upload_count;
     // Websocket: topic messages waiting, and a pipe that wakes the thread.
     pthread_mutex_t queue_lock;
     WebMessage *messages;
@@ -667,7 +742,7 @@ static int web_wait(WebConnection *connection, int milliseconds, bool watch_stop
 // Receives more bytes into the buffer. False when the connection ended,
 // failed, timed out or the server stops (if `watch_stop`).
 static bool web_fill(WebConnection *connection, int milliseconds, bool watch_stop) {
-    if (connection->failed || web_wait(connection, milliseconds, watch_stop) != 1) {
+    if (connection->failed) {
         return false;
     }
     if (connection->start > 0) {
@@ -686,12 +761,27 @@ static bool web_fill(WebConnection *connection, int milliseconds, bool watch_sto
     long received;
     size_t room = connection->capacity - connection->end;
     if (connection->tls != NULL) {
+        if (web_wait(connection, milliseconds, watch_stop) != 1) {
+            return false;
+        }
         received = murmur_tls_receive(connection->tls,
                                       (unsigned char *)connection->buffer + connection->end, room);
     } else {
+        // What has already arrived is taken without a poll first: with
+        // keep-alive, the next request is often there.
         do {
-            received = (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
+            received = (long)recv(connection->socket, connection->buffer + connection->end, room,
+                                  MSG_DONTWAIT);
         } while (received < 0 && errno == EINTR);
+        if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (web_wait(connection, milliseconds, watch_stop) != 1) {
+                return false;
+            }
+            do {
+                received =
+                    (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
+            } while (received < 0 && errno == EINTR);
+        }
     }
     if (received <= 0) {
         connection->failed = true;
@@ -850,7 +940,7 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
         for (char *at = line; at < line_end && web_hex(*at) >= 0; at++) {
             size = size * 16 + (size_t)web_hex(*at);
             digits = true;
-            if (size > WEB_BODY_LIMIT) {
+            if (size > web_body_limit) {
                 *status = 413;
                 return false;
             }
@@ -879,7 +969,7 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
                 }
             }
         }
-        if (body->length + size > WEB_BODY_LIMIT) {
+        if (body->length + size > web_body_limit) {
             *status = 413;
             return false;
         }
@@ -1011,7 +1101,7 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
         if (errno != 0 || *end != '\0' || end == length_text || !isdigit((unsigned char)*length_text)) {
             return 400;
         }
-        if (parsed > WEB_BODY_LIMIT) {
+        if (parsed > web_body_limit) {
             return 413;
         }
         length = (size_t)parsed;
@@ -1159,7 +1249,20 @@ static int web_send_response(WebConnection *connection, String *response, bool k
         if (name_length == 6 && strncasecmp(name, "server", 6) == 0) {
             has_server = true;
         }
-        web_add_header(&text, name, name_length, value, value_length);
+        // Several values of one header (cookies) come joined by newlines.
+        const char *piece = value;
+        const char *value_end = value + value_length;
+        for (;;) {
+            const char *newline = memchr(piece, '\n', (size_t)(value_end - piece));
+            const char *stop = newline == NULL ? value_end : newline;
+            if (stop > piece) {
+                web_add_header(&text, name, name_length, piece, (size_t)(stop - piece));
+            }
+            if (newline == NULL) {
+                break;
+            }
+            piece = newline + 1;
+        }
     }
     char date[64];
     web_date(date, sizeof date);
@@ -1180,6 +1283,9 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     free(text.bytes);
     return status;
 }
+
+static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
+                          char ***files, size_t *file_count);
 
 // The Murmur text of a request.
 static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
@@ -1223,7 +1329,506 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
     }
     web_field(text, headers.bytes == NULL ? "" : headers.bytes, headers.length);
     free(headers.bytes);
-    web_field(text, request->body, request->body_length);
+    // A multipart form is read here, where its files' bytes are still
+    // bytes: its fields go apart, its files to temporary files.
+    WebText parts = {0};
+    const char *type = web_header(request, "content-type");
+    bool multipart = type != NULL && strncasecmp(type, "multipart/form-data", 19) == 0 &&
+                     web_multipart(type, request->body, request->body_length, &parts,
+                                   &connection->uploads, &connection->upload_count);
+    if (multipart) {
+        web_field(text, "", 0);
+    } else {
+        web_field(text, request->body, request->body_length);
+    }
+    web_field_c(text, connection->address);
+    web_field_c(text, web_tls != NULL ? "https" : "http");
+    web_field_c(text, multipart ? "1" : "");
+    web_field(text, parts.bytes == NULL ? "" : parts.bytes, parts.length);
+    free(parts.bytes);
+}
+
+static void web_delete_uploads(WebConnection *connection) {
+    for (size_t index = 0; index < connection->upload_count; index++) {
+        unlink(connection->uploads[index]);
+        free(connection->uploads[index]);
+    }
+    free(connection->uploads);
+    connection->uploads = NULL;
+    connection->upload_count = 0;
+}
+
+// ----- Forms ----------------------------------------------------------------------------
+
+// The value of a parameter in a header (`boundary=...`, `name="..."`), as a
+// copy; NULL when it is not there.
+static char *web_parameter(const char *header, size_t length, const char *name) {
+    size_t name_length = strlen(name);
+    const char *end = header + length;
+    const char *at = header;
+    while (at < end) {
+        const char *semicolon = memchr(at, ';', (size_t)(end - at));
+        if (semicolon == NULL) {
+            break;
+        }
+        at = semicolon + 1;
+        while (at < end && (*at == ' ' || *at == '\t')) {
+            at++;
+        }
+        if ((size_t)(end - at) > name_length && strncasecmp(at, name, name_length) == 0 &&
+            at[name_length] == '=') {
+            const char *value = at + name_length + 1;
+            if (value < end && *value == '"') {
+                value++;
+                const char *close = value;
+                while (close < end && *close != '"') {
+                    if (*close == '\\' && close + 1 < end) {
+                        close++;
+                    }
+                    close++;
+                }
+                return web_copy(value, (size_t)(close - value));
+            }
+            const char *stop = value;
+            while (stop < end && *stop != ';' && *stop != ' ' && *stop != '\t') {
+                stop++;
+            }
+            return web_copy(value, (size_t)(stop - value));
+        }
+    }
+    return NULL;
+}
+
+// A part's file, written to a new temporary file; its path, or NULL.
+static char *web_save_upload(const char *bytes, size_t length) {
+    const char *folder = getenv("TMPDIR");
+    if (folder == NULL || folder[0] == '\0') {
+        folder = "/tmp";
+    }
+    size_t room = strlen(folder) + 32;
+    char *path = allocate_bytes(room);
+    snprintf(path, room, "%s/murmur-upload-XXXXXX", folder);
+    int descriptor = mkstemp(path);
+    if (descriptor < 0) {
+        free(path);
+        return NULL;
+    }
+    size_t written = 0;
+    while (written < length) {
+        ssize_t count = write(descriptor, bytes + written, length - written);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            close(descriptor);
+            unlink(path);
+            free(path);
+            return NULL;
+        }
+        written += (size_t)count;
+    }
+    close(descriptor);
+    return path;
+}
+
+// Reads a multipart/form-data body into fields: for each part its name,
+// "text" or "file", and its text, or for a file its name, media type, size
+// and the temporary file holding it (added to `files`). False when the body
+// is not one.
+static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
+                          char ***files, size_t *file_count) {
+    char *boundary = web_parameter(type, strlen(type), "boundary");
+    if (boundary == NULL || boundary[0] == '\0' || strlen(boundary) > 200) {
+        free(boundary);
+        return false;
+    }
+    char delimiter[256];
+    int delimiter_length = snprintf(delimiter, sizeof delimiter, "\r\n--%s", boundary);
+    free(boundary);
+    const char *end = body + length;
+    // The first delimiter may start the body, without its line break.
+    const char *at = NULL;
+    if (length >= (size_t)delimiter_length - 2 &&
+        memcmp(body, delimiter + 2, (size_t)delimiter_length - 2) == 0) {
+        at = body + delimiter_length - 2;
+    } else {
+        const char *found = memmem(body, length, delimiter, (size_t)delimiter_length);
+        if (found == NULL) {
+            return false;
+        }
+        at = found + delimiter_length;
+    }
+    for (;;) {
+        if (end - at >= 2 && memcmp(at, "--", 2) == 0) {
+            return true;
+        }
+        if (end - at < 2 || memcmp(at, "\r\n", 2) != 0) {
+            return false;
+        }
+        at += 2;
+        const char *head_end = memmem(at, (size_t)(end - at), "\r\n\r\n", 4);
+        if (head_end == NULL) {
+            return false;
+        }
+        char *name = NULL;
+        char *file_name = NULL;
+        char *media_type = NULL;
+        const char *line = at;
+        while (line < head_end + 2) {
+            const char *line_end = memmem(line, (size_t)(head_end + 2 - line), "\r\n", 2);
+            if (line_end == NULL) {
+                break;
+            }
+            const char *colon = memchr(line, ':', (size_t)(line_end - line));
+            if (colon != NULL) {
+                size_t header_length = (size_t)(colon - line);
+                const char *value = colon + 1;
+                while (value < line_end && (*value == ' ' || *value == '\t')) {
+                    value++;
+                }
+                if (header_length == 19 && strncasecmp(line, "content-disposition", 19) == 0) {
+                    free(name);
+                    free(file_name);
+                    name = web_parameter(value, (size_t)(line_end - value), "name");
+                    file_name = web_parameter(value, (size_t)(line_end - value), "filename");
+                } else if (header_length == 12 && strncasecmp(line, "content-type", 12) == 0) {
+                    free(media_type);
+                    media_type = web_copy(value, (size_t)(line_end - value));
+                }
+            }
+            line = line_end + 2;
+        }
+        const char *content = head_end + 4;
+        const char *next = memmem(content, (size_t)(end - content), delimiter, (size_t)delimiter_length);
+        if (next == NULL) {
+            free(name);
+            free(file_name);
+            free(media_type);
+            return false;
+        }
+        size_t content_length = (size_t)(next - content);
+        if (name != NULL && file_name == NULL) {
+            web_field_c(parts, name);
+            web_field_c(parts, "text");
+            web_field(parts, content, content_length);
+        } else if (name != NULL && (file_name[0] != '\0' || content_length > 0)) {
+            // A file input left empty sends a part with no name and no bytes.
+            char *path = web_save_upload(content, content_length);
+            if (path != NULL) {
+                *files = realloc(*files, (*file_count + 1) * sizeof(char *));
+                if (*files == NULL) {
+                    out_of_memory();
+                }
+                (*files)[(*file_count)++] = path;
+                WebText upload = {0};
+                web_field_c(&upload, file_name);
+                web_field_c(&upload, media_type != NULL ? media_type : "application/octet-stream");
+                char size[32];
+                snprintf(size, sizeof size, "%zu", content_length);
+                web_field_c(&upload, size);
+                web_field_c(&upload, path);
+                web_field_c(parts, name);
+                web_field_c(parts, "file");
+                web_field(parts, upload.bytes, upload.length);
+                free(upload.bytes);
+            }
+        }
+        free(name);
+        free(file_name);
+        free(media_type);
+        at = next + delimiter_length;
+    }
+}
+
+// ----- Shared state: rate limits and stored sessions ------------------------------------
+
+typedef struct WebState {
+    char *key;
+    char *value;          // a stored session
+    int64_t expires;      // Unix seconds; 0 for a rate limit
+    double tokens;        // a rate limit's bucket
+    int64_t last;         // nanoseconds, when the bucket was last filled
+    int64_t window;       // nanoseconds
+    struct WebState *next;
+} WebState;
+
+#define WEB_STATE_BUCKETS 4096
+static pthread_mutex_t web_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static WebState *web_states[WEB_STATE_BUCKETS];
+static int64_t web_state_uses = 0;
+
+static size_t web_state_bucket(const char *key) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char *at = (const unsigned char *)key; *at != '\0'; at++) {
+        hash = (hash ^ *at) * 1099511628211ULL;
+    }
+    return (size_t)(hash % WEB_STATE_BUCKETS);
+}
+
+static WebState *web_state_find(const char *key, bool create) {
+    size_t bucket = web_state_bucket(key);
+    for (WebState *state = web_states[bucket]; state != NULL; state = state->next) {
+        if (strcmp(state->key, key) == 0) {
+            return state;
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    WebState *state = allocate_bytes(sizeof(WebState));
+    memset(state, 0, sizeof *state);
+    state->key = copy_text(key);
+    state->next = web_states[bucket];
+    web_states[bucket] = state;
+    return state;
+}
+
+// Forgets expired sessions and rate limits left alone long enough to be
+// full again. Called with the lock held, now and then.
+static void web_state_prune(int64_t nanoseconds) {
+    time_t seconds = time(NULL);
+    for (size_t bucket = 0; bucket < WEB_STATE_BUCKETS; bucket++) {
+        WebState **link = &web_states[bucket];
+        while (*link != NULL) {
+            WebState *state = *link;
+            bool stale = state->value != NULL ? state->expires != 0 && state->expires <= seconds
+                                              : nanoseconds - state->last > state->window;
+            if (stale) {
+                *link = state->next;
+                free(state->key);
+                free(state->value);
+                free(state);
+            } else {
+                link = &state->next;
+            }
+        }
+    }
+}
+
+// The fields of a Murmur text, as up to `room` copies; gives how many.
+static size_t web_state_arguments(String *text, char **items, size_t *lengths, size_t room) {
+    const char *at = text->bytes;
+    const char *end = text->bytes + text->length;
+    size_t count = 0;
+    const char *bytes;
+    size_t length;
+    while (count < room && web_read_field(&at, end, &bytes, &length)) {
+        items[count] = web_copy(bytes, length);
+        lengths[count] = length;
+        count++;
+    }
+    for (size_t index = count; index < room; index++) {
+        items[index] = copy_text("");
+        lengths[index] = 0;
+    }
+    return count;
+}
+
+// The files of `app.test`'s uploads, deleted when the program ends.
+static char **web_test_uploads = NULL;
+static size_t web_test_upload_count = 0;
+static bool web_test_cleanup = false;
+
+static void web_delete_test_uploads(void) {
+    for (size_t index = 0; index < web_test_upload_count; index++) {
+        unlink(web_test_uploads[index]);
+    }
+}
+
+// What the `server` module asks of the runtime, by operation: rate limits,
+// the memory session store, and reading forms and basic auth for `app.test`.
+// Arguments and results are fields.
+String *murmur_server_state(String *operation, String *arguments) {
+    char *items[3];
+    size_t lengths[3];
+    web_state_arguments(arguments, items, lengths, 3);
+    WebText out = {0};
+    const char *name = operation->bytes;
+    if (strcmp(name, "rate") == 0) {
+        // A bucket of `limit` requests, filling again over `window`
+        // milliseconds. Gives whether this one may go, how many are left,
+        // the seconds until it is full and until the next may go.
+        double limit = atof(items[1]);
+        int64_t window = (int64_t)(atof(items[2]) * 1e6);
+        if (limit < 1) {
+            limit = 1;
+        }
+        if (window < 1) {
+            window = 1;
+        }
+        int64_t nanoseconds = now();
+        pthread_mutex_lock(&web_state_lock);
+        if (++web_state_uses % 4096 == 0) {
+            web_state_prune(nanoseconds);
+        }
+        WebState *state = web_state_find(items[0], false);
+        if (state == NULL) {
+            state = web_state_find(items[0], true);
+            state->tokens = limit;
+            state->last = nanoseconds;
+        }
+        state->window = window;
+        double rate = limit / (double)window;  // per nanosecond
+        state->tokens += (double)(nanoseconds - state->last) * rate;
+        if (state->tokens > limit) {
+            state->tokens = limit;
+        }
+        state->last = nanoseconds;
+        bool allowed = state->tokens >= 1;
+        if (allowed) {
+            state->tokens -= 1;
+        }
+        double tokens = state->tokens;
+        pthread_mutex_unlock(&web_state_lock);
+        char number[64];
+        web_field_c(&out, allowed ? "1" : "");
+        snprintf(number, sizeof number, "%lld", (long long)tokens);
+        web_field_c(&out, number);
+        snprintf(number, sizeof number, "%lld", (long long)ceil((limit - tokens) / rate / 1e9));
+        web_field_c(&out, number);
+        snprintf(number, sizeof number, "%lld",
+                 allowed ? 0LL : (long long)ceil((1 - tokens) / rate / 1e9));
+        web_field_c(&out, number);
+    } else if (strcmp(name, "store_get") == 0) {
+        pthread_mutex_lock(&web_state_lock);
+        char key[512];
+        snprintf(key, sizeof key, "session %s", items[0]);
+        WebState *state = web_state_find(key, false);
+        if (state != NULL && state->value != NULL &&
+            (state->expires == 0 || state->expires > time(NULL))) {
+            web_field_c(&out, state->value);
+        }
+        pthread_mutex_unlock(&web_state_lock);
+    } else if (strcmp(name, "store_put") == 0) {
+        pthread_mutex_lock(&web_state_lock);
+        if (++web_state_uses % 4096 == 0) {
+            web_state_prune(now());
+        }
+        char key[512];
+        snprintf(key, sizeof key, "session %s", items[0]);
+        WebState *state = web_state_find(key, true);
+        free(state->value);
+        state->value = copy_text(items[1]);
+        state->expires = atoll(items[2]);
+        pthread_mutex_unlock(&web_state_lock);
+    } else if (strcmp(name, "store_delete") == 0) {
+        pthread_mutex_lock(&web_state_lock);
+        char key[512];
+        snprintf(key, sizeof key, "session %s", items[0]);
+        WebState *state = web_state_find(key, false);
+        if (state != NULL && state->value != NULL) {
+            state->expires = 1;  // pruned later
+        }
+        pthread_mutex_unlock(&web_state_lock);
+    } else if (strcmp(name, "multipart") == 0) {
+        // For `app.test`: the parts of a multipart body given as text. Its
+        // files are deleted when the program ends.
+        char **files = NULL;
+        size_t file_count = 0;
+        // Murmur strings have no `\r`: a test's body may break its lines
+        // with `\n` alone.
+        char *body = items[1];
+        size_t body_length = lengths[1];
+        if (memmem(body, body_length, "\r\n", 2) == NULL) {
+            WebText crlf = {0};
+            for (size_t index = 0; index < body_length; index++) {
+                if (body[index] == '\n') {
+                    web_add(&crlf, "\r\n", 2);
+                } else {
+                    web_add(&crlf, body + index, 1);
+                }
+            }
+            free(items[1]);
+            items[1] = crlf.bytes == NULL ? copy_text("") : crlf.bytes;
+            body = items[1];
+            body_length = crlf.length;
+        }
+        bool read = web_multipart(items[0], body, body_length, &out, &files, &file_count);
+        pthread_mutex_lock(&web_state_lock);
+        for (size_t index = 0; index < file_count; index++) {
+            web_test_uploads = realloc(web_test_uploads, (web_test_upload_count + 1) * sizeof(char *));
+            if (web_test_uploads == NULL) {
+                out_of_memory();
+            }
+            web_test_uploads[web_test_upload_count++] = files[index];
+        }
+        if (!web_test_cleanup) {
+            web_test_cleanup = true;
+            atexit(web_delete_test_uploads);
+        }
+        pthread_mutex_unlock(&web_state_lock);
+        if (!read) {
+            free(out.bytes);
+            out = (WebText){0};
+        }
+        free(files);
+    } else if (strcmp(name, "form") == 0) {
+        // An application/x-www-form-urlencoded body: names and values.
+        const char *at = items[0];
+        while (*at != '\0') {
+            const char *stop = strchr(at, '&');
+            if (stop == NULL) {
+                stop = at + strlen(at);
+            }
+            if (stop > at) {
+                const char *equal = memchr(at, '=', (size_t)(stop - at));
+                const char *name_end = equal == NULL ? stop : equal;
+                size_t length;
+                char *decoded = web_decode(at, (size_t)(name_end - at), true, &length);
+                web_field(&out, decoded, length);
+                free(decoded);
+                if (equal == NULL) {
+                    web_field(&out, "", 0);
+                } else {
+                    decoded = web_decode(equal + 1, (size_t)(stop - equal - 1), true, &length);
+                    web_field(&out, decoded, length);
+                    free(decoded);
+                }
+            }
+            at = *stop == '\0' ? stop : stop + 1;
+        }
+    } else if (strcmp(name, "unbase64") == 0) {
+        // Basic auth's `user:password`.
+        size_t length = lengths[0];
+        unsigned char *decoded = allocate_bytes(length + 1);
+        size_t written = 0;
+        uint32_t group = 0;
+        int bits = 0;
+        bool fits = true;
+        for (size_t index = 0; index < length && fits; index++) {
+            char c = items[0][index];
+            int value = c >= 'A' && c <= 'Z'   ? c - 'A'
+                        : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                        : c >= '0' && c <= '9' ? c - '0' + 52
+                        : c == '+'             ? 62
+                        : c == '/'             ? 63
+                        : c == '='             ? -2
+                                               : -1;
+            if (value == -2) {
+                break;
+            }
+            if (value < 0) {
+                fits = false;
+                break;
+            }
+            group = (group << 6) | (uint32_t)value;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                decoded[written++] = (unsigned char)(group >> bits);
+            }
+        }
+        if (fits) {
+            web_field(&out, (const char *)decoded, written);
+        }
+        free(decoded);
+    }
+    for (size_t index = 0; index < 3; index++) {
+        free(items[index]);
+    }
+    String *result = murmur_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
+    free(out.bytes);
+    return result;
 }
 
 // ----- Static files ---------------------------------------------------------------------
@@ -1794,11 +2399,46 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
 
 // ----- A connection's thread ------------------------------------------------------------
 
+// One line on standard error per request, written with one call: no lock
+// on `stderr` for the connections' threads to wait on.
 static void web_log(WebConnection *connection, const char *method, const char *path, int status,
                     int64_t started) {
     double milliseconds = (double)(now() - started) / 1e6;
-    fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
-            milliseconds);
+    char line[1024];
+    int length = snprintf(line, sizeof line, "server: %s %s %s %d %.1f ms\n", connection->address,
+                          method, path, status, milliseconds);
+    if (length < 0) {
+        return;
+    }
+    if ((size_t)length >= sizeof line) {
+        // A long path: as before, through stdio.
+        fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
+                milliseconds);
+        return;
+    }
+    const char *at = line;
+    while (length > 0) {
+        ssize_t written = write(STDERR_FILENO, at, (size_t)length);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return;
+        }
+        at += written;
+        length -= (int)written;
+    }
+}
+
+// Writes out what the handler printed. Only when there is something:
+// `fflush` takes the lock on `stdout`, which every connection would wait on.
+static void web_flush_output(void) {
+#ifdef __GLIBC__
+    if (__fpending(stdout) == 0) {
+        return;
+    }
+#endif
+    fflush(stdout);
 }
 
 static void *web_connection_main(void *argument) {
@@ -1872,9 +2512,10 @@ static void *web_connection_main(void *argument) {
                 murmur_release(response);
             }
             web_turn_end();
+            web_delete_uploads(connection);
         }
         web_log(connection, request.method, request.path, status, started);
-        fflush(stdout);
+        web_flush_output();
         web_request_free(&request);
         if (!keep_alive) {
             break;
@@ -1890,6 +2531,7 @@ static void *web_connection_main(void *argument) {
     pthread_mutex_destroy(&connection->queue_lock);
     free(connection->buffer);
     free(connection);
+    serial_thread_end();
     pthread_mutex_lock(&web_lock);
     web_active--;
     pthread_cond_broadcast(&web_changed);
@@ -1972,11 +2614,16 @@ static void web_address(struct sockaddr_storage *peer, char *out, size_t room) {
 // Serves until SIGINT or SIGTERM, then waits (a while) for the requests
 // already started. Gives "" or why the server could not start.
 String *murmur_server_run(String *host, int64_t port_word, String *certificate, String *key,
-                          String *files, String *sockets, Closure *answer, Adapter1 adapter) {
+                          String *files, String *sockets, int64_t body_limit_word,
+                          Closure *answer, Adapter1 adapter) {
     if (!is_small(port_word) || small_value(port_word) < 0 || small_value(port_word) > 65535) {
         return web_problem("the port must be between 0 and 65535");
     }
     int port = (int)small_value(port_word);
+    if (!is_small(body_limit_word) || small_value(body_limit_word) < 0) {
+        return web_problem("the body limit must be a number of bytes, 0 or more");
+    }
+    web_body_limit = (size_t)small_value(body_limit_word);
     pthread_mutex_lock(&web_running_lock);
     if (web_running) {
         pthread_mutex_unlock(&web_running_lock);

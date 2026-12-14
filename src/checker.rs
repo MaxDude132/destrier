@@ -4526,11 +4526,23 @@ impl Checker {
                         text("key"),
                         text("files"),
                         text("sockets"),
+                        ("body_limit".to_string(), Type::Int),
                         ("answer".to_string(), answer),
                     ],
                     Type::String,
                 )
             }
+            "server_fields" => (
+                vec![("text".to_string(), Type::String)],
+                Type::List(Box::new(Type::String)),
+            ),
+            "server_state" | "security_run" => (
+                vec![
+                    ("operation".to_string(), Type::String),
+                    ("arguments".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
             "server_publish" => (
                 vec![
                     ("topic".to_string(), Type::String),

@@ -284,10 +284,7 @@ impl Generator<'_> {
                     [only] => only.clone(),
                     [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
                 };
-                let _ = write!(
-                    body,
-                    "    fail {unknown}(path, variant, \"{listed}\")"
-                );
+                let _ = write!(body, "    fail {unknown}(path, variant, \"{listed}\")");
                 body
             }
             Type::Class(id) => {
@@ -310,7 +307,8 @@ impl Generator<'_> {
                 let mut checks = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     let read = self.reader(field_type);
-                    let read = format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
+                    let read =
+                        format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
                     if index < required {
                         let _ = writeln!(body, "    read{index} = {read}");
                         checks.push(format!("{errors}(read{index})"));

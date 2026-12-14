@@ -7,8 +7,7 @@
 #
 # It picks the archive for this system, checks it against the release's
 # SHA256SUMS, and puts `mur` in ~/.local/bin unless --dir says otherwise.
-# While the repository is private, it downloads through the GitHub CLI (`gh`,
-# signed in with `gh auth login`).
+# If a plain download fails, it tries the GitHub CLI (`gh`) instead.
 set -eu
 
 repository=MaxDude132/murmurlang
@@ -62,8 +61,7 @@ platform=$system-$machine
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Downloads release files: plain HTTPS works once the repository is public;
-# until then, the GitHub CLI does.
+# Downloads release files over plain HTTPS, or through the GitHub CLI.
 download() { # tag, files...
     tag=$1
     shift
@@ -89,7 +87,7 @@ if [ "$version" = latest ]; then
     if [ -z "$tag" ] && command -v gh > /dev/null; then
         tag=$(gh release view --repo "$repository" --json tagName --jq .tagName 2>/dev/null || true)
     fi
-    [ -n "$tag" ] || fail "cannot find the latest release of $repository (while the repository is private, install the GitHub CLI and run \`gh auth login\` first)"
+    [ -n "$tag" ] || fail "cannot find a release of $repository: if none is tagged yet, install the nightly build with --nightly"
     version=${tag#v}
 elif [ "$version" = nightly ]; then
     tag=nightly
@@ -101,7 +99,7 @@ archive=mur-$version-$platform.tar.gz
 echo "Downloading $archive"
 download "$tag" "$archive" SHA256SUMS 2> /dev/null ||
     download_with_gh "$tag" "$archive" SHA256SUMS ||
-    fail "cannot download $archive from release $tag of $repository (while the repository is private, install the GitHub CLI and run \`gh auth login\` first)"
+    fail "cannot download $archive from release $tag of $repository"
 
 expected=$(grep " $archive\$" "$work/SHA256SUMS" | cut -d ' ' -f 1)
 [ -n "$expected" ] || fail "SHA256SUMS has no line for $archive"

@@ -1247,7 +1247,10 @@ impl<'a> Analyzer<'a> {
                         if matches!(self.type_of(expression), Some(Type::List(_))) =>
                     {
                         value.value = list_of(
-                            left_value.value.element().join(&right_value.value.element()),
+                            left_value
+                                .value
+                                .element()
+                                .join(&right_value.value.element()),
                         );
                     }
                     _ => {}
@@ -1699,7 +1702,9 @@ impl<'a> Analyzer<'a> {
                 }
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
-                "code_of" | "character_of" | "arguments" | "environment" => return value,
+                "code_of" | "character_of" | "arguments" | "environment" | "server_fields" => {
+                    return value;
+                }
                 "sql_run" => {
                     // The database's name and the tables the compiler
                     // worked out, as `user:r order:w`, are literals in the
@@ -1740,6 +1745,22 @@ impl<'a> Analyzer<'a> {
                 "server_run" => {
                     // Serving runs until the program is stopped.
                     value.effects.insert(Target::Pause);
+                    return value;
+                }
+                "server_state" => {
+                    // Rate limits and stored sessions: shared state, used in
+                    // order.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#state".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
+                "security_run" => {
+                    // Salts, nonces and tokens read the system's source of
+                    // randomness; reads may overlap.
+                    let path = FilePath::Literal("/dev/urandom".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
                 short @ ("server_publish" | "server_stream") => {

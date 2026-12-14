@@ -883,7 +883,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 // Both lists stay borrowed; the joined list is new.
-                let (left_list, left_converted) = self.list_operand(&left_value, &list_type, span)?;
+                let (left_list, left_converted) =
+                    self.list_operand(&left_value, &list_type, span)?;
                 let (right_list, right_converted) =
                     self.list_operand(&right_value, &list_type, span)?;
                 let joined =
@@ -1199,7 +1200,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let compare = self.append_block("equal.present");
         let other = self.append_block("equal.absent");
         let merge = self.append_block("equal.done");
-        self.builder.build_conditional_branch(both, compare, other)?;
+        self.builder
+            .build_conditional_branch(both, compare, other)?;
 
         self.builder.position_at_end(compare);
         let left_part = self.present_part(left.value, &left.ty)?;
@@ -1594,6 +1596,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// database transaction conflicts with another one (Postgres runs it
     /// `SERIALIZABLE`): nothing it did is visible yet, so a new try cannot be
     /// told from a first one. The runtime decides, up to five tries.
+    /// The databases an atomic block may write, for the runtime: their
+    /// names, one per line, or `*` when the analysis cannot tell (a call it
+    /// cannot follow). A SQLite transaction of a block that only reads a
+    /// database need not hold the database's write lock (sql.c).
+    fn atomic_writes(&self, block: &Block) -> String {
+        use crate::graph::{FileUse, Target};
+        let Some(plan) = self.plans.get(&block.span) else {
+            return "*".to_string();
+        };
+        let mut databases = std::collections::BTreeSet::new();
+        for node in &plan.nodes {
+            for target in &node.effects {
+                match target {
+                    Target::Any | Target::Argument(_) => return "*".to_string(),
+                    Target::Table(database, _, FileUse::Write) => {
+                        databases.insert(database.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        databases
+            .into_iter()
+            .map(|name| format!("{name}\n"))
+            .collect()
+    }
+
     fn lower_atomic(&mut self, block: &Block, used: bool) -> Result<Value<'ctx>> {
         let i64_type = self.context.i64_type();
         let outermost = self.state().atomic_retry.is_none();
@@ -1602,7 +1631,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let start = self.append_block("atomic.start");
         self.builder.build_unconditional_branch(start)?;
         self.builder.position_at_end(start);
-        self.call_runtime("murmur_atomic_begin", &[])?;
+        let writes = self.atomic_writes(block);
+        let writes = self.string_literal(&writes);
+        self.call_runtime("murmur_atomic_begin", &[writes.into()])?;
         self.state().atomic_depth += 1;
         if outermost {
             let scopes = self.state().scopes.len();

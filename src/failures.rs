@@ -42,9 +42,10 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     if !diagnostics.is_empty() || checked.failure_requests.is_empty() {
         return (checked, diagnostics);
     }
-    let written = program.items.iter().any(|item| {
-        matches!(item, Item::Function(function) if function.name.name == HELPER)
-    });
+    let written = program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Function(function) if function.name.name == HELPER));
     let mut next = sources.end() + 1;
     if !written {
         let (mut generated, errors) = parser::parse_program_at(SOURCE, next);
@@ -83,7 +84,11 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         }
     }
     sources.files.push(
-        SourceFile::new(format!("{GENERATED_FILE} calls"), " ".repeat(next - base + 1)).at(base),
+        SourceFile::new(
+            format!("{GENERATED_FILE} calls"),
+            " ".repeat(next - base + 1),
+        )
+        .at(base),
     );
     crate::modules::replace_expressions(&mut program.items, &replacements);
     checker::check_program(program)

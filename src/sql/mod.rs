@@ -2463,7 +2463,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 continue;
             }
             assignments.push(format!("{} = ?", quote(&column.name)));
-            values.push(encode_column(value, &info.class, column, kind, column.optional));
+            values.push(encode_column(
+                value,
+                &info.class,
+                column,
+                kind,
+                column.optional,
+            ));
         }
         let span = expression.span;
         let receiver = match &receiver.kind {

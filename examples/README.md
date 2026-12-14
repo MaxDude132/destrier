@@ -20,4 +20,4 @@ its library. Run them from the repository root:
 `tests/examples/`. What writing them taught us about the language is item 71
 of [docs/spec-questions.md](../docs/spec-questions.md), what the library
 program taught us about databases is item 83, and what the task board taught
-us about web servers is item 86.
+us about web servers is item 88.

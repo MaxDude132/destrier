@@ -21,22 +21,14 @@ Murmur's ideas in one paragraph: code reads top to bottom, but it runs in parall
 
 ## Install the compiler
 
-The compiler, `mur`, is written in Rust and generates native code through LLVM 18. You need:
-
-- Rust 1.88 or newer, from [rustup.rs](https://rustup.rs).
-- LLVM 18 with its development files. On Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev`. On macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`.
-- A C compiler (`cc`), which builds the small runtime linked into every program.
-- Optionally libcurl, which programs load when they make their first web request.
-
-Then build it from a clone of the repository and put it on your `PATH`:
+Install `mur` with the install script, or build it from source: [Installing Murmur](getting-started/installing.md) has both. The short version:
 
 ```sh
-git clone https://github.com/maxdude132/maxlang.git
-cd maxlang
-cargo build --release
-export PATH="$PWD/target/release:$PATH"
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh -s -- --nightly
 mur --help
 ```
+
+`mur` needs a C compiler (`cc`), which it uses to link every program.
 
 ## Hello, world
 
@@ -61,7 +53,7 @@ The other commands you will use while learning:
 | `mur check file.mur` | Type checks the program and prints the type inferred for every binding |
 | `mur graph file.mur` | Prints what each statement waits for (see [Automatic concurrency](#automatic-concurrency)) |
 | `mur format file.mur` | Rewrites the file in the one Murmur style |
-| `mur lsp` | The language server, for editors (see the main README) |
+| `mur lsp` | The language server, for editors (see [Editors](tools/editors.md)) |
 
 ## Bindings
 
@@ -927,5 +919,6 @@ Only the entry script has statements that run; imported files only declare funct
 
 - The [standard library reference](library/README.md) describes every built-in method and every library module.
 - [Web servers](library/server.md) builds an HTTP API from annotated functions.
-- [spec-questions.md](spec-questions.md) records every design decision in detail, with the reasoning.
+- [Generics](language/generics.md), [default values](language/defaults.md) and [effects and concurrency in depth](language/effects.md) go further than this tour.
+- The [design rationale](rationale/README.md) explains why Murmur works this way, and [spec-questions.md](spec-questions.md) records every design decision in detail.
 - The programs under [tests/cases/run](../tests/cases/run) are small examples with their expected output.

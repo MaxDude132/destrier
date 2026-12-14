@@ -2,6 +2,8 @@
 
 Murmur is a compiled language where code reads sequentially but runs in parallel. Every pure computation starts as soon as its inputs exist, and effects on the same target (the console, one file) happen in source order. Types are structural and checked at compile time, nothing can be mutated, absence is written `T?`, and failure is written `T ! E`. There is no null and there are no exceptions.
 
+**Documentation: <https://maxdude132.github.io/murmurlang/>** (built from [docs/](docs) with mdBook): installing, a tour of the language, the standard library, databases, web servers, tooling, and the reasons behind each design decision.
+
 The language is defined by the Murmur V1 spec. This repository holds the compiler, written in Rust, which will generate native code through LLVM.
 
 ```murmur

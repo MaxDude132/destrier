@@ -1,0 +1,75 @@
+# The mur command
+
+`mur` is the whole toolchain: compiler, formatter, language server, migration tool and OpenAPI writer. Every command that takes a file loads the files it imports too.
+
+## Running and building
+
+| Command | What it does |
+| --- | --- |
+| `mur run file.mur [arguments]` | Compiles the program to a temporary native executable and runs it. Arguments after the file go to the program (`arguments()` in the [`system`](../library/system.md) module) |
+| `mur build file.mur` | Writes the native executable next to the file, named after it (`./file`) |
+| `mur --version` | The version; nightly builds add their commit and date |
+
+`mur` needs a C compiler (`cc`, or the one `CC` names) to compile its runtime and link programs. The programs it builds need only the C library.
+
+## Checking
+
+| Command | What it does |
+| --- | --- |
+| `mur check file.mur` | Type checks the program and prints the type inferred for every binding and the signature of every declaration. Exits with code 1 on errors |
+| `mur graph file.mur` | Prints each function's effects and the dependency graph of every block: what each statement acts on and what it waits for (see [Effects and concurrency in depth](../language/effects.md#seeing-the-graph)) |
+| `mur format [--check] files or folders` | Rewrites files in the one Murmur style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
+| `mur lsp` | The language server, for editors (see [Editors](editors.md)) |
+
+`mur check` is the quickest way to see what the compiler thinks of a program:
+
+```murmur check
+fun greet(name: String) -> String {
+    "Hello, {name}"
+}
+
+greeting = greet("Ada")
+print(greeting)
+```
+
+```text
+$ mur check hello.mur
+fun greet(name: String) -> String
+script
+  greeting: String
+```
+
+## Databases and servers
+
+| Command | What it does |
+| --- | --- |
+| `mur migrations make [--name label] app.mur` | Compares each database declared in the program with what its migrations lead to, and writes the next migration file under `migrations/<Database>/`. Asks about renames on the terminal |
+| `mur migrate app.mur` | Applies the pending migrations of the program's databases, each file in one transaction |
+| `mur openapi app.mur` | Prints the OpenAPI document of the program's web server, as served at `/openapi.json` |
+
+See [Databases and migrations](../library/sql.md#migrations) and [Web servers](../library/server.md#api-docs).
+
+## Looking inside the compiler
+
+| Command | What it does |
+| --- | --- |
+| `mur tokens file.mur` | Prints the tokens of the one file given |
+| `mur parse file.mur` | Prints the syntax tree of the one file given |
+| `mur llvm file.mur` | Prints the LLVM IR generated for the program |
+
+## Environment variables
+
+For programs built by `mur`:
+
+| Variable | Effect |
+| --- | --- |
+| `MURMUR_THREADS=n` | Number of threads in the pool (default: one per core) |
+| `MURMUR_STATS=1` | Prints, when the program ends, how much ran on the pool and the most objects alive at once |
+| `MURMUR_SQL_LOG=1` | Prints every SQL statement on standard error |
+| `MURMUR_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
+
+For `mur` itself:
+
+| Variable | Effect |
+| --- | --- |
+| `CC` | The C compiler used to link programs |

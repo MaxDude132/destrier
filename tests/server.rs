@@ -458,7 +458,11 @@ fn upgrade(served: &Served, target: &str, headers: &str) -> (TcpStream, String) 
 fn refusal_body(stream: &mut TcpStream, head: &str) -> String {
     let length: usize = head
         .lines()
-        .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|rest| rest.trim().parse().unwrap()))
+        .find_map(|line| {
+            line.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|rest| rest.trim().parse().unwrap())
+        })
         .unwrap_or(0);
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body).unwrap();

@@ -1,0 +1,106 @@
+# Decision log
+
+Every design decision, newest areas last, with the date it was made and a link to the full record: the reasoning, the details and the alternatives rejected. The [design rationale](rationale/README.md) pages explain the larger ones in prose.
+
+## Foundations (V1 spec)
+
+| Decision | Date | Rejected | Record |
+| --- | --- | --- | --- |
+| No `async`/`await`: statements run when their inputs exist, on a thread pool | 2026-12-11 | explicit async, threads | [rationale](rationale/concurrency.md) |
+| Effects ordered per target (console, file, URL); different targets run concurrently | 2026-12-11 | one global order, no order | [rationale](rationale/effects.md) |
+| No mutation, no binding keyword, no rebinding | 2026-12-11 | `let`/`var`, shadowing | [rationale](rationale/immutability.md) |
+| Structural types checked at compile time, stricter than TypeScript | 2026-12-11 | run-time duck typing | [rationale](rationale/shapes.md) |
+| `T?` and `T ! E` with no visible wrappers; `fail error`; `Failure(e)` only in patterns | 2026-12-11 | `Option`/`Result` wrappers, exceptions | [rationale](rationale/absence-and-failure.md) |
+| `?` is only a presence check; `if` needs a `Bool` or `to_bool()` | 2026-12-11 | truthiness | [rationale](rationale/shapes.md#no-truthiness) |
+| Braces, no semicolons; full words except `fun`, `Int`, `Bool` | 2026-12-11 | | [rationale](rationale/syntax.md) |
+| Python-style classes, composition only | 2026-12-11 | inheritance | [rationale](rationale/objects.md) |
+| Partial failure across targets accepted for V1 | 2026-12-11 | | [rationale](rationale/effects.md#what-is-not-guaranteed) |
+| Reference counting; cycles impossible | 2026-12-11 | tracing GC, arenas, ownership | [rationale](rationale/memory.md) |
+| Compiler in Rust with inkwell (LLVM 18) | 2026-12-11 | | [item 14](spec-questions.md#item-14) |
+
+## Syntax and type checking
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| Function types `(Int) -> Int`, shorthand for a `call` method | 2026-12-11 | [item 2](spec-questions.md#item-2) |
+| Operator precedence; `??` binds tighter than comparisons | 2026-12-11 | [item 3](spec-questions.md#item-3) |
+| Top-level statements are the program; no `main` | 2026-12-11 | [item 4](spec-questions.md#item-4) |
+| Positional arguments first, then named ones | 2026-12-11 | [item 7](spec-questions.md#item-7) |
+| Ranges and `for` expressions are lazy generators | 2026-12-12 | [item 15](spec-questions.md#item-15) |
+| `==` built in for basic types; other types define `equals` | 2026-12-12 | [item 16](spec-questions.md#item-16) |
+| Narrowing in presence blocks, `match` arms and after exits | 2026-12-12 | [item 23](spec-questions.md#item-23) |
+| Unused failures are errors | 2026-12-12 | [item 24](spec-questions.md#item-24) |
+| Methods as values are bound to their object | 2026-12-12 | [item 25](spec-questions.md#item-25) |
+| Lists may mix classes (runtime dispatch, shared shape inferred) | 2026-12-12 | [item 28](spec-questions.md#item-28), [item 52](spec-questions.md#item-52) |
+
+## Code generation and runtime
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| `return`, `fail`, `?` inside a lazy `for` expression are errors | 2026-12-12 | [item 29](spec-questions.md#item-29) |
+| Floats print as the shortest text that reads back the same | 2026-12-12 | [item 30](spec-questions.md#item-30) |
+| Top-level failure exits 1, panic exits 101 | 2026-12-12 | [item 31](spec-questions.md#item-31) |
+| `Int` never overflows (big integers); `Int` division by zero is a failure | 2026-12-12 | [item 32](spec-questions.md#item-32), [item 59](spec-questions.md#item-59) |
+| `String.length` counts code points | 2026-12-12 | [item 33](spec-questions.md#item-33) |
+| Effects inferred per compiled copy; functions followed into fields and lists | 2026-12-12 | [item 36](spec-questions.md#item-36), [item 37](spec-questions.md#item-37) |
+| A generator can be consumed only once | 2026-12-12 | [item 39](spec-questions.md#item-39) |
+| Reads of one file overlap; writes wait | 2026-12-12 | [item 41](spec-questions.md#item-41) |
+| Only the branch that runs holds later effects back | 2026-12-12 | [item 42](spec-questions.md#item-42) |
+| Early exit cancels only effects written after it | 2026-12-12 | [item 43](spec-questions.md#item-43) |
+| Effects do not wait for earlier lines that may fail | 2026-12-12 | [item 44](spec-questions.md#item-44) |
+| Nothing runs ahead of an early exit when it could recurse | 2026-12-12 | [item 48](spec-questions.md#item-48) |
+
+## Language features after V1
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| `expose` fields: composition with the convenience of inheritance | 2026-12-12 | [item 53](spec-questions.md#item-53) |
+| Enums whose variants are classes, scoped names | 2026-12-12 | [item 54](spec-questions.md#item-54) |
+| Explicit generics with shape bounds | 2026-12-12 | [item 55](spec-questions.md#item-55) |
+| Local named functions instead of lambdas | 2026-12-12 | [item 57](spec-questions.md#item-57) |
+| `atomic { }` blocks: all or nothing | 2026-12-12 | [item 58](spec-questions.md#item-58) |
+| Panics reviewed: indexing fails with `IndexError`, `Int` grows | 2026-12-12 | [item 59](spec-questions.md#item-59) |
+| Implicit `self`; class functions inferred from the body | 2026-12-12 | [item 60](spec-questions.md#item-60) |
+| Modules: `from a.b import x`, `private`, paths from the entry script | 2026-12-12 | [item 61](spec-questions.md#item-61) |
+| Default values for parameters and fields | 2026-12-14 | [item 72](spec-questions.md#item-72) |
+| Paths of fields narrow like names | 2026-12-14 | [item 75](spec-questions.md#item-75) |
+| `?` in `for` expressions consumed at once; `all_or_failure()` | 2026-12-14 | [item 77](spec-questions.md#item-77) |
+| `now()` waits for the work above it | 2026-12-14 | [item 78](spec-questions.md#item-78) |
+| Items with effects run together when targets differ | 2026-12-14 | [item 79](spec-questions.md#item-79) |
+| Optional chaining left out for now; strings may span lines | 2026-12-14 | [item 80](spec-questions.md#item-80), [item 83](spec-questions.md#item-83) |
+
+## Tooling
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| One formatter style, no options | 2026-12-12 | [item 62](spec-questions.md#item-62) |
+| Language server plus a VS Code extension | 2026-12-12 | [item 63](spec-questions.md#item-63) |
+| Releases for four platforms, nightly builds, install script | 2026-12-14 | [Releasing](releasing.md) |
+| Documentation site built with mdBook, published on GitHub Pages | 2026-12-14 | [Writing these docs](contributing/docs.md) |
+
+## Standard library
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| Methods built in; modules imported by plain name; name clashes are errors | 2026-12-12 | [item 64](spec-questions.md#item-64), [item 66](spec-questions.md#item-66) |
+| Maps and sets built from pairs `a -> b`, ordered by key | 2026-12-12 | [item 65](spec-questions.md#item-65) |
+| Every file function in the `files` module; pure `path` module | 2026-12-12 | [item 66](spec-questions.md#item-66) |
+| Random numbers are pure generator values | 2026-12-12 | [item 67](spec-questions.md#item-67) |
+| Time with zones; `sleep` is a barrier | 2026-12-13 | [item 68](spec-questions.md#item-68) |
+| JSON: both `Json` values and typed classes, exact key names | 2026-12-13 | [item 69](spec-questions.md#item-69) |
+| HTTP: exact URL targets, status 400+ fails, simple and full forms | 2026-12-13 | [item 70](spec-questions.md#item-70) |
+| Library additions from the sample programs; `system` module | 2026-12-14 | [item 73](spec-questions.md#item-73), [item 74](spec-questions.md#item-74) |
+
+## Applications
+
+| Decision | Date | Record |
+| --- | --- | --- |
+| SQLite and Postgres built in; schema declared in Murmur; conditions as expressions | 2026-12-14 | [item 81](spec-questions.md#item-81) |
+| Generated migrations, `destructive` marks, `data` blocks, expand/backfill/contract | 2026-12-14 | [item 82](spec-questions.md#item-82) |
+| Driver chosen by URL; Postgres atomic is SERIALIZABLE with retries | 2026-12-14 | [item 83](spec-questions.md#item-83) |
+| Annotations and the FastAPI-style `server` module | 2026-12-14 | [item 84](spec-questions.md#item-84) |
+| Deployment: Dockerfile on `debian:bookworm-slim` | 2026-12-14 | [item 85](spec-questions.md#item-85) |
+| Sessions, sign-in, Argon2id, forms, CORS, rate limits | 2026-12-14 | [item 87](spec-questions.md#item-87) |
+| `map_failure` plus `?` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
+
+New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

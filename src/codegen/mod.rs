@@ -1106,9 +1106,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
                 .fn_type(&[i64_type, i64_type], false),
-            "murmur_atomic_begin" | "murmur_atomic_commit" | "murmur_atomic_abort" => {
-                void.fn_type(&[], false)
-            }
+            "murmur_atomic_begin" => void.fn_type(&[pointer], false),
+            "murmur_atomic_commit" | "murmur_atomic_abort" => void.fn_type(&[], false),
             "murmur_atomic_end" | "murmur_atomic_retry" => self
                 .context
                 .i64_type()
@@ -1152,11 +1151,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "murmur_server_run" => pointer_return.fn_type(
                 &[
-                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, pointer,
+                    pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
+                    pointer,
                 ],
                 false,
             ),
             "murmur_server_publish" => void.fn_type(&[pointer, pointer], false),
+            "murmur_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_server_state" | "murmur_security_run" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
             "murmur_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {
@@ -1583,9 +1587,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             },
             Type::Enum(id) => {
                 let shape = self.checked.types.enum_shape(ty);
-                // Each enum has a concrete type of its own, even when its
-                // shape is another's, so that its methods are found.
                 let Some((template, arguments)) = self.checked.types.enum_arguments(*id) else {
+                    // Its own concrete type, even when another enum has the
+                    // same shape (no fields shared by every variant, say):
+                    // its methods are found by it.
                     return self
                         .dynamic_for_enum(&shape, *id, Vec::new())
                         .map(CType::Dynamic);
