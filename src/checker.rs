@@ -4391,14 +4391,18 @@ impl Checker {
                 if seen.contains(id) {
                     return None;
                 }
+                let info = &self.types.classes[*id];
+                if let Some(enumeration) = info.enumeration {
+                    if reads {
+                        return Some(format!(
+                            "a single variant is not read from JSON: read the enum `{}`",
+                            self.types.enums[enumeration].name
+                        ));
+                    }
+                    return self.json_problem(&Type::Enum(enumeration), seen, reads);
+                }
                 seen.push(*id);
                 let info = &self.types.classes[*id];
-                if info.enumeration.is_some() {
-                    return Some(
-                        "enums are not read from JSON yet: use a class, or read a `Json` value"
-                            .to_string(),
-                    );
-                }
                 let fields = info.fields.clone();
                 fields.iter().find_map(|(name, field)| {
                     self.json_problem(field, seen, reads)
@@ -4416,9 +4420,26 @@ impl Checker {
                     .to_string(),
             ),
             Type::Enum(id) if self.types.enums[*id].name == "json.Json" => None,
-            Type::Enum(_) => Some(
-                "enums are not read from JSON yet: use a class, or read a `Json` value".to_string(),
-            ),
+            // A variant without fields is its name; one with fields, an
+            // object with its name under "type" (spec-questions item 86).
+            Type::Enum(id) => {
+                let info = &self.types.enums[*id];
+                if !info.type_parameters.is_empty() || info.instance_of.is_some() {
+                    return Some("generic enums are not JSON yet".to_string());
+                }
+                let variants = info.variants.clone();
+                variants.iter().find_map(|variant| {
+                    if seen.contains(variant) {
+                        return None;
+                    }
+                    seen.push(*variant);
+                    let fields = self.types.classes[*variant].fields.clone();
+                    fields.iter().find_map(|(name, field)| {
+                        self.json_problem(field, seen, reads)
+                            .map(|problem| format!("field `{name}`: {problem}"))
+                    })
+                })
+            }
             other => Some(format!(
                 "JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values and classes made of those, not `{}`",
                 self.display(other)

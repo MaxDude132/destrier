@@ -1,0 +1,6 @@
+door: done, -
+roof: taken, 8 points
+sink: open, small
+done: 1
+roof, sink
+door Done null; roof Open {"type":"Custom","points":8}; sink Open {"type":"Small"}

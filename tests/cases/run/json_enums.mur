@@ -1,0 +1,35 @@
+// Enums as JSON: a variant's name when no variant has fields, otherwise an
+// object with "type"; unknown names are reported with the names allowed.
+from json import parse, to_json
+enum Status {
+    Open
+    Taken
+    Done
+}
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float, label: String = "" }
+    Empty
+}
+class Task {
+    title: String
+    status: Status
+    shape: Shape?
+}
+print(to_json(Task("a", Status.Taken, Shape.Circle(radius = 1.5))))
+print(to_json(Task("b", Status.Open, none)))
+print(to_json([Shape.Empty, Shape.Square(side = 2.0)]))
+print(to_json(Shape.Circle(radius = 3.0)))
+t = parse<Task>("\{\"title\": \"x\", \"status\": \"Done\", \"shape\": \{\"type\": \"Square\", \"side\": 2}}") ?? Task("bad", Status.Open, none)
+print(to_json(t))
+match parse<Task>("\{\"title\": \"x\", \"status\": \"Later\", \"shape\": \{\"type\": \"Blob\"}}") {
+    Failure(error) => {
+        print(error)
+        for other in error.also { print(other) }
+    }
+    _ => print("?")
+}
+match parse<Status>("\{\"type\": \"Open\"}") {
+    Failure(error) => print(error)
+    s => print(s is Status.Open)
+}

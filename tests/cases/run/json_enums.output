@@ -1,0 +1,8 @@
+{"title":"a","status":"Taken","shape":{"type":"Circle","radius":1.5}}
+{"title":"b","status":"Open","shape":null}
+[{"type":"Empty"},{"type":"Square","side":2,"label":""}]
+{"type":"Circle","radius":3}
+{"title":"x","status":"Done","shape":{"type":"Square","side":2,"label":""}}
+$.status: "Later" is not one of Open, Taken or Done
+$.shape: "Blob" is not one of Circle, Square or Empty
+true

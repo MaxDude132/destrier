@@ -14,6 +14,9 @@
 // `Shop.query("...")` and `Shop.execute("...")`. The compiler writes that
 // code from the declaration; this module holds what it shares.
 
+// Enum columns are stored as text through their JSON form.
+from json import parse, to_json
+
 // Why a statement failed: the database's name and the database's message.
 class SqlError {
     database: String

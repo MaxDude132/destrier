@@ -472,6 +472,21 @@ private fun read_text(value: Json, path: String) -> String ! JsonError {
     value.as_text() ?? fail mismatch(value, path, "text")
 }
 
+// The variant an enum's value names: its text, or the "type" of an object.
+private fun variant_of(json: Json, path: String) -> String ! JsonError {
+    text = json.as_text()
+    text? {
+        return text
+    }
+    fields = json.as_object() ?? fail mismatch(json, path, "text or an object with a \"type\"")
+    tag = value_of(fields, "type", 0) ?? fail JsonError("{path}.type", "missing")
+    tag.as_text() ?? fail mismatch(tag, "{path}.type", "text")
+}
+
+private fun unknown_variant(path: String, name: String, names: String) -> JsonError {
+    JsonError(path, "\"{name}\" is not one of {names}")
+}
+
 private fun read_json(value: Json, path: String) -> Json ! JsonError {
     value
 }
