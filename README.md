@@ -348,6 +348,8 @@ mur llvm program.mur     # print the generated LLVM IR
 mur format program.mur   # rewrite files (or every .mur file in a folder) in the Murmur style
 mur format --check src   # list the files that are not formatted; exit code 1 if any
 mur lsp                  # the language server, for editors (see Editor support)
+mur migrations make program.mur  # write the migrations of its databases' changed schemas
+mur migrate program.mur  # apply its databases' pending migrations (docs/library/sql.md)
 ```
 
 `mur format` has no options: every Murmur file is laid out the same way. Four spaces of indentation and lines up to 100 columns; brackets that do not fit put one item per line with a trailing comma; a long chain of method calls puts each call on its own line; a body written on one line stays on one line when it holds a single statement and fits. Blank lines (at most one in a row) and comments are kept, and comments after code on neighbouring lines are lined up. Parentheses are only kept where the meaning needs them, or around arithmetic inside a range. The formatter never changes what a program means: the tests check that the syntax tree and the comments of every case file survive formatting, and that formatting twice changes nothing.

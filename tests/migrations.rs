@@ -1,0 +1,477 @@
+//! Tests of migrations: `mur migrations make`, `mur migrate` and `migrate on
+//! open`, on SQLite files and, when `MURMUR_POSTGRES_URL` is set, on
+//! Postgres (whose database they empty first, like `tests/sql.rs`).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// A fresh folder for one test.
+fn work(name: &str) -> PathBuf {
+    let work =
+        std::env::temp_dir().join(format!("murmur-migrations-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("migrations/Shop")).expect("a temporary directory");
+    work
+}
+
+/// `mur arguments...` in `work`, with `input` on standard input.
+fn mur(work: &Path, arguments: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(arguments)
+        .current_dir(work)
+        .env("MURMUR_CHECK_LEAKS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the mur binary runs");
+    child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(input.as_bytes())
+        .expect("input is written");
+    child.wait_with_output().expect("mur finishes")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Runs `mur` and requires it to succeed, giving its output.
+fn succeeds(work: &Path, arguments: &[&str], input: &str) -> String {
+    let output = mur(work, arguments, input);
+    assert!(
+        output.status.success(),
+        "mur {arguments:?} failed:\n{}{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+    text(&output.stdout)
+}
+
+/// Runs `mur` and requires it to fail, giving its errors.
+fn fails(work: &Path, arguments: &[&str]) -> String {
+    let output = mur(work, arguments, "");
+    assert!(
+        !output.status.success(),
+        "mur {arguments:?} should fail:\n{}",
+        text(&output.stdout)
+    );
+    text(&output.stderr)
+}
+
+fn write(work: &Path, file: &str, source: &str) {
+    std::fs::write(work.join(file), source).expect("the file is written");
+}
+
+fn read(work: &Path, file: &str) -> String {
+    std::fs::read_to_string(work.join(file)).expect("the file exists")
+}
+
+/// The first version of the shop: users with an email and an age, orders.
+const FIRST: &str = r#"from sql import LOCATION_FUNCTION, SqlError
+
+database Shop on LOCATION {
+    table User {
+        name: String
+        email: String unique
+        age: Int
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+    table Note {
+        text: String
+    }
+    view Big { "SELECT * FROM \"order\" WHERE total > 10" }
+    trigger counted after insert on Order { "INSERT INTO note (text) VALUES ('order ' || new.id)" }
+}
+
+fun run() -> Unit ! SqlError {
+    if User.count()? == 0 {
+        ana = User.create("Ana", "ana@example.com", 31)?
+        ben = User.create("Ben", "ben@example.com", 17)?
+        Order.create(ana.id, 12.5)?
+        Order.create(ben.id, 3.0)?
+    }
+    print("{User.count()?} users, {Note.count()?} notes")
+}
+
+run()?
+"#;
+
+/// The second: the email renamed to mail, a required full name, the age as
+/// a Float, an optional nickname, orders renamed to purchases, notes
+/// dropped.
+const SECOND: &str = r#"from sql import LOCATION_FUNCTION, SqlError
+
+database Shop on LOCATION {
+    table User {
+        name: String
+        full_name: String
+        mail: String unique
+        age: Float
+        nickname: String?
+    }
+    table Purchase {
+        user: User on delete cascade
+        total: Float
+    }
+    view Big { "SELECT * FROM purchase WHERE total > 10" }
+}
+
+fun run() -> Unit ! SqlError {
+    for user in User.order_by(User.name).all()? {
+        print("{user.name} / {user.full_name} / {user.mail} / {user.age} / {user.nickname ?? "-"}")
+    }
+    for row in Shop.query("SELECT * FROM \"user\" ORDER BY name")? {
+        print("raw {row.name} {row.full_name} {row.age}")
+    }
+    big = Shop.query("SELECT * FROM big")?
+    print("{Purchase.count()?} purchases, {big.length()} big")
+}
+
+run()?
+"#;
+
+const SECOND_OUTPUT: &str = "\
+Ana / Ana Smith / ana@example.com / 31.0 / -
+Ben / Ben Smith / ben@example.com / 17.0 / -
+raw Ana Ana Smith 31.0
+raw Ben Ben Smith 17.0
+2 purchases, 1 big
+";
+
+/// The answers to `mur migrations make` for SECOND: Order became Purchase,
+/// email became mail (the questions about other pairs are answered no).
+fn second_answers(questions: &str) -> String {
+    questions.to_string()
+}
+
+fn program(source: &str, function: &str, location: &str) -> String {
+    source
+        .replace("LOCATION_FUNCTION", function)
+        .replace("LOCATION", location)
+}
+
+/// The whole life of the shop's schema on one database.
+fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    // No migrations yet: the database is created from the declaration.
+    write(work, "app.mur", &program(FIRST, function, location));
+    clear();
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "2 users, 2 notes\n"
+    );
+    assert!(
+        succeeds(work, &["migrate", "app.mur"], "").contains("has migrations"),
+        "no migrations to apply yet"
+    );
+
+    // The first migration, which the database already matches: recorded.
+    let made = succeeds(work, &["migrations", "make", "app.mur"], "");
+    assert_eq!(made, "Shop: wrote ./migrations/Shop/0001_initial.mur\n");
+    let errors = fails(work, &["run", "app.mur"]);
+    assert!(errors.contains("no record of its migrations"), "{errors}");
+    assert_eq!(
+        succeeds(work, &["migrate", "app.mur"], ""),
+        "Shop: recorded 0001_initial, which the database already had\nShop: up to date\n"
+    );
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "2 users, 2 notes\n"
+    );
+
+    // The second version: expand, backfill, contract.
+    write(work, "app.mur", &program(SECOND, function, location));
+    let errors = fails(work, &["run", "app.mur"]);
+    assert!(
+        errors.contains("is not the one its migrations in `./migrations/Shop` lead to"),
+        "{errors}"
+    );
+    let made = succeeds(
+        work,
+        &["migrations", "make", "--name", "second", "app.mur"],
+        &second_answers("y\nn\ny\n"),
+    );
+    assert_eq!(
+        made,
+        "Shop: wrote ./migrations/Shop/0002_second.mur\n\
+         Shop: wrote ./migrations/Shop/0003_second_backfill.mur\n  \
+         replace each TODO_ value in it with the value existing rows get\n\
+         Shop: wrote ./migrations/Shop/0004_second_contract.mur\n"
+    );
+    assert_eq!(
+        read(work, "migrations/Shop/0002_second.mur"),
+        "// Written by `mur migrations make`.\n\
+         // Expand: new columns start optional; the files after this one fill and tighten them.\n\
+         \n\
+         migration Shop {\n    \
+         drop view Big\n    \
+         drop trigger counted\n    \
+         rename table Order to Purchase\n    \
+         add User.full_name: String? after name\n    \
+         rename User.email to mail\n    \
+         add User.age_new: Float? after age\n    \
+         add User.nickname: String?\n\
+         }\n"
+    );
+    let backfill = read(work, "migrations/Shop/0003_second_backfill.mur");
+    assert!(
+        backfill.contains("row.with(full_name = TODO_full_name).save()?"),
+        "{backfill}"
+    );
+    assert!(
+        backfill.contains("row.with(age_new = row.age.to_float()).save()?"),
+        "{backfill}"
+    );
+    assert_eq!(
+        read(work, "migrations/Shop/0004_second_contract.mur"),
+        "// Written by `mur migrations make`.\n\
+         // Contract: makes the new columns required and drops what is no longer declared.\n\
+         \n\
+         migration Shop {\n    \
+         change User.full_name: String\n    \
+         destructive drop User.age\n    \
+         rename User.age_new to age\n    \
+         change User.age: Float\n    \
+         destructive drop table Note\n    \
+         create view Big { \"SELECT * FROM purchase WHERE total > 10\" }\n\
+         }\n"
+    );
+    // A TODO_ value stops `mur migrate` before it touches the database.
+    let errors = fails(work, &["migrate", "app.mur"]);
+    assert!(errors.contains("unknown name `TODO_full_name`"), "{errors}");
+    write(
+        work,
+        "migrations/Shop/0003_second_backfill.mur",
+        &backfill.replace("TODO_full_name", "row.name + \" Smith\""),
+    );
+    // Until it is migrated, the database fails the new program.
+    let errors = fails(work, &["run", "app.mur"]);
+    assert!(
+        errors.contains(
+            "Shop: the database has migrations to apply: 0002_second, 0003_second_backfill, \
+             0004_second_contract; run `mur migrate`"
+        ),
+        "{errors}"
+    );
+    assert_eq!(
+        succeeds(work, &["migrate", "app.mur"], ""),
+        "Shop: applied 0002_second\nShop: applied 0003_second_backfill\n\
+         Shop: applied 0004_second_contract\n"
+    );
+    assert_eq!(succeeds(work, &["run", "app.mur"], ""), SECOND_OUTPUT);
+    assert_eq!(
+        succeeds(work, &["migrate", "app.mur"], ""),
+        "Shop: up to date\n"
+    );
+    assert_eq!(
+        succeeds(work, &["migrations", "make", "app.mur"], ""),
+        "Shop: no changes\n"
+    );
+
+    // A program from before those migrations is refused.
+    std::fs::create_dir_all(work.join("old/migrations/Shop")).expect("a folder");
+    std::fs::copy(
+        work.join("migrations/Shop/0001_initial.mur"),
+        work.join("old/migrations/Shop/0001_initial.mur"),
+    )
+    .expect("copied");
+    // Run from its own folder, it names the same database.
+    let shared = location.replace("\"shop.db\"", "\"../shop.db\"");
+    write(work, "old/old.mur", &program(FIRST, function, &shared));
+    let errors = fails(&work.join("old"), &["run", "old.mur"]);
+    assert!(
+        errors.contains("has had the migration 0002_second, which this program does not have"),
+        "{errors}"
+    );
+}
+
+/// A migration whose `data` block fails leaves the database as it was.
+fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    let declaration = |columns: &str| {
+        program(
+            &format!(
+                "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                 database Shop on LOCATION {{\n    table User {{\n        name: String\n{columns}    }}\n}}\n\n\
+                 fun run() -> Unit ! SqlError {{\n    print(User.count()?)\n}}\n\nrun()?\n"
+            ),
+            function,
+            location,
+        )
+    };
+    clear();
+    write(work, "app.mur", &declaration(""));
+    write(
+        work,
+        "migrations/Shop/0001_initial.mur",
+        "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
+         User.create(\"Ana\")?\n    }\n}\n",
+    );
+    assert_eq!(
+        succeeds(work, &["migrate", "app.mur"], ""),
+        "Shop: applied 0001_initial\n"
+    );
+    write(work, "app.mur", &declaration("        age: Int?\n"));
+    write(
+        work,
+        "migrations/Shop/0002_age.mur",
+        "migration Shop {\n    add User.age: Int?\n    data {\n        \
+         User.create(\"Ben\", age = 3)?\n        User.get(User.name == \"nobody\")?\n    }\n}\n",
+    );
+    let errors = fails(work, &["migrate", "app.mur"]);
+    assert!(errors.contains("Shop: no user matches"), "{errors}");
+    // Neither the column nor Ben: the program from before still runs.
+    write(work, "before.mur", &declaration(""));
+    std::fs::rename(
+        work.join("migrations/Shop/0002_age.mur"),
+        work.join("0002_age.mur"),
+    )
+    .expect("moved");
+    assert_eq!(succeeds(work, &["run", "before.mur"], ""), "1\n");
+}
+
+/// `migrate on open`: the program applies its migrations itself.
+fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: bool) {
+    clear();
+    let source = program(
+        "from sql import LOCATION_FUNCTION, SqlError\n\n\
+         database Shop on LOCATION {\n    migrate on open\n    table User {\n        name: String\n        \
+         nickname: String?\n    }\n}\n\n\
+         fun run() -> Unit ! SqlError {\n    User.create(\"Cy\")?\n    \
+         for user in User.order_by(User.name).all()? {\n        print(\"{user.name} {user.nickname ?? \"-\"}\")\n    }\n}\n\n\
+         run()?\n",
+        function,
+        location,
+    );
+    write(work, "app.mur", &source);
+    write(
+        work,
+        "migrations/Shop/0001_initial.mur",
+        "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
+         User.create(\"Ana\")?\n    }\n}\n",
+    );
+    write(
+        work,
+        "migrations/Shop/0002_nickname.mur",
+        "migration Shop {\n    add User.nickname: String?\n    data {\n        \
+         for user in User.all()? {\n            user.with(nickname = \"little \" + user.name).save()?\n        }\n    }\n}\n",
+    );
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "Ana little Ana\nCy -\n"
+    );
+    let again = if kept {
+        "Ana little Ana\nCy -\nCy -\n"
+    } else {
+        "Ana little Ana\nCy -\n"
+    };
+    assert_eq!(succeeds(work, &["run", "app.mur"], ""), again);
+}
+
+/// Steps that throw data away must say so.
+#[test]
+fn destructive_steps_are_marked() {
+    let work = work("destructive");
+    write(
+        &work,
+        "app.mur",
+        "from sql import sqlite, SqlError\n\ndatabase Shop on sqlite(\"shop.db\") {\n    \
+         table User {\n        name: String\n    }\n}\n",
+    );
+    write(
+        &work,
+        "migrations/Shop/0001_initial.mur",
+        "migration Shop {\n    create table User {\n        name: String\n        age: Int\n    }\n}\n",
+    );
+    write(
+        &work,
+        "migrations/Shop/0002_drop.mur",
+        "migration Shop {\n    drop User.age\n}\n",
+    );
+    let errors = fails(&work, &["check", "app.mur"]);
+    assert!(errors.contains("this step throws data away"), "{errors}");
+    write(
+        &work,
+        "migrations/Shop/0002_drop.mur",
+        "migration Shop {\n    destructive drop User.age\n}\n",
+    );
+    succeeds(&work, &["check", "app.mur"], "");
+    write(
+        &work,
+        "migrations/Shop/0003_more.mur",
+        "migration Shop {\n    destructive add User.age: Int?\n}\n",
+    );
+    let errors = fails(&work, &["check", "app.mur"]);
+    assert!(
+        errors.contains("only dropping a table or a column is destructive"),
+        "{errors}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn sqlite() {
+    let work = work("sqlite");
+    let clear = || {
+        for file in ["shop.db", "shop.db-wal", "shop.db-shm", "old/shop.db"] {
+            let _ = std::fs::remove_file(work.join(file));
+        }
+    };
+    history(&work, "sqlite", "sqlite(\"shop.db\")", &clear);
+    let failing = self::work("sqlite-failing");
+    failing_migration(&failing, "sqlite", "sqlite(\"shop.db\")", &|| {
+        let _ = std::fs::remove_file(failing.join("shop.db"));
+    });
+    let open = self::work("sqlite-open");
+    on_open(
+        &open,
+        "sqlite",
+        "sqlite(\"shop.db\")",
+        &|| {
+            let _ = std::fs::remove_file(open.join("shop.db"));
+        },
+        true,
+    );
+    // A database in memory is new each run.
+    let memory = self::work("sqlite-memory");
+    on_open(&memory, "sqlite", "sqlite(\":memory:\")", &|| {}, false);
+    for work in [work, failing, open, memory] {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+#[test]
+fn postgres() {
+    let Ok(url) = std::env::var("MURMUR_POSTGRES_URL") else {
+        eprintln!("skipped: set MURMUR_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let location = format!("postgres({url:?})");
+    let reset_work = work("postgres-reset");
+    write(
+        &reset_work,
+        "reset.mur",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])?\n}}\n\nrun()?\n"
+        ),
+    );
+    let clear = || {
+        succeeds(&reset_work, &["run", "reset.mur"], "");
+    };
+    let work = work("postgres");
+    history(&work, "postgres", &location, &clear);
+    let failing = self::work("postgres-failing");
+    failing_migration(&failing, "postgres", &location, &clear);
+    let open = self::work("postgres-open");
+    on_open(&open, "postgres", &location, &clear, true);
+    clear();
+    for work in [reset_work, work, failing, open] {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}

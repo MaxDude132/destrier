@@ -21,6 +21,8 @@
 
 pub mod analyze;
 pub mod fetch;
+pub mod make;
+pub mod migrate;
 pub mod schema;
 
 use crate::diagnostic::Diagnostic;
@@ -36,6 +38,14 @@ use std::fmt::Write;
 /// [`Generator::module_names`]); no source text holds it.
 const MODULE: &str = "\u{1}";
 
+/// The schema a migration's `data` block gives its statements: they run on
+/// the migration's connection, in its transaction.
+const MIGRATING: &str = "\u{1d}";
+
+/// The tables of the statements that apply migrations, which make each of
+/// them a pause.
+pub const MIGRATE: &str = "#migrate";
+
 /// Where the generated code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql>";
 
@@ -47,6 +57,34 @@ const MODEL_NAMES: [&str; 15] = [
 
 /// Expands the program's `database` items and the calls that use them.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
+    // The code of migration files is needed only by a program that applies
+    // them.
+    let unused: Vec<String> = program
+        .migrations
+        .iter()
+        .filter(|migrations| !migrations.run)
+        .flat_map(|migrations| {
+            migrations
+                .files
+                .iter()
+                .map(|file| format!("{}.", file.module))
+        })
+        .collect();
+    if !unused.is_empty() {
+        program.items.retain(|item| {
+            let name = match item {
+                Item::Function(function) => &function.name.name,
+                Item::Class(class) => &class.name.name,
+                Item::Enum(enumeration) => &enumeration.name.name,
+                Item::TypeDeclaration(declaration) => &declaration.name.name,
+                Item::Database(database) => &database.name.name,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => return true,
+            };
+            !unused
+                .iter()
+                .any(|module| name.starts_with(module.as_str()))
+        });
+    }
     let mut databases = Vec::new();
     let mut index = 0;
     while index < program.items.len() {
@@ -107,14 +145,6 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         return errors;
     }
 
-    let mut generator = Generator {
-        schemas: &schemas,
-        source: String::new(),
-        names: HashMap::new(),
-        patches: Vec::new(),
-        count: 0,
-        raw: Vec::new(),
-    };
     let mut creations = Vec::new();
     for schema in &schemas {
         match schema.creation() {
@@ -128,6 +158,63 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     if !errors.is_empty() {
         return errors;
     }
+
+    // Databases with migrations: their schema must be where the migrations
+    // lead, and the runtime checks which of them a database has had. The
+    // database a `data` block sees runs its statements as the real one.
+    let mut keys: Vec<String> = schemas.iter().map(|schema| schema.name.clone()).collect();
+    let mut historical = vec![false; schemas.len()];
+    let mut histories: Vec<Option<migrate::DatabaseMigrations>> = vec![None; schemas.len()];
+    for found in &program.migrations {
+        for file in &found.files {
+            let Some(data) = &file.data else { continue };
+            let prefix = data.strip_suffix(migrate::DATA_FUNCTION).unwrap_or(data);
+            let full = format!("{prefix}{}", found.short);
+            if let Some(index) = schemas.iter().position(|schema| schema.name == full) {
+                keys[index] = found.database.clone();
+                historical[index] = true;
+            }
+        }
+        let Some(index) = schemas
+            .iter()
+            .position(|schema| schema.name == found.database)
+        else {
+            continue;
+        };
+        if found.files.is_empty() {
+            continue;
+        }
+        if !migrate::same_schema(&creations[index], &found.last) {
+            errors.push(migrate::difference(
+                &creations[index],
+                &found.last,
+                schemas[index].span,
+                &found.folder,
+            ));
+            continue;
+        }
+        let mut names = vec![found.short.clone()];
+        names.extend(found.files.iter().map(|file| file.name.clone()));
+        creations[index].push('\x1e');
+        creations[index].push_str(&names.join("\x1f"));
+        histories[index] = Some(found.clone());
+    }
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    let mut generator = Generator {
+        schemas: &schemas,
+        keys,
+        historical,
+        histories,
+        source: String::new(),
+        names: HashMap::new(),
+        patches: Vec::new(),
+        count: 0,
+        raw: Vec::new(),
+        top_level: Vec::new(),
+    };
 
     // The calls first: raw statements add functions to their database.
     let mut rewriter = Rewriter {
@@ -149,6 +236,10 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         }
     }
 
+    let top_level = std::mem::take(&mut generator.top_level);
+    for statement in top_level {
+        let _ = writeln!(generator.source, "{statement}\n");
+    }
     generator.module_names();
     let base = sources.end() + 1;
     let (mut generated, problems) = parser::parse_generated_at(&generator.source, base);
@@ -166,7 +257,18 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     for item in &mut generated.items {
         patch_item(item, &patches);
     }
-    program.items.extend(generated.items);
+    // Applying migrations comes before the program's own statements.
+    let (statements, items): (Vec<Item>, Vec<Item>) = generated
+        .items
+        .into_iter()
+        .partition(|item| matches!(item, Item::Statement(_)));
+    let first = program
+        .items
+        .iter()
+        .position(|item| matches!(item, Item::Statement(_)))
+        .unwrap_or(program.items.len());
+    program.items.splice(first..first, statements);
+    program.items.extend(items);
     crate::enums::resolve(program);
     Vec::new()
 }
@@ -187,6 +289,13 @@ struct RawStatement {
 
 struct Generator<'a> {
     schemas: &'a [Schema],
+    /// The name each database's statements run under: its own, or for the
+    /// database a migration's `data` block sees, the real one's.
+    keys: Vec<String>,
+    /// Whether each database is one a `data` block sees.
+    historical: Vec<bool>,
+    /// The migrations of each database that has some.
+    histories: Vec<Option<migrate::DatabaseMigrations>>,
     source: String,
     /// Placeholder -> full name.
     names: HashMap<String, String>,
@@ -194,6 +303,8 @@ struct Generator<'a> {
     patches: Vec<(String, Expression)>,
     count: usize,
     raw: Vec<RawStatement>,
+    /// Statements to run before the program's own: applying migrations.
+    top_level: Vec<String>,
 }
 
 /// A Murmur string literal holding `text`.
@@ -306,25 +417,100 @@ impl Generator<'_> {
     fn run(&mut self, schema: usize, tables: &str, statement: &str, parameters: &str) -> String {
         let database = self.name(&self.schemas[schema].name.clone());
         let sql = self.sql();
-        let key = literal(&self.schemas[schema].name);
+        let key = literal(&self.keys[schema]);
         let short = literal(&self.schemas[schema].short);
+        // A `data` block's statements say so with the schema they give.
+        let schema_text = if self.historical[schema] {
+            literal(MIGRATING)
+        } else {
+            format!("{database}.schema#()")
+        };
         format!(
-            "{sql}.rows({short}, {sql}.sql_run({key}, location.driver, location.address, {database}.schema#(), {}, {statement}, {parameters}))",
+            "{sql}.rows({short}, {sql}.sql_run({key}, location.driver, location.address, {schema_text}, {}, {statement}, {parameters}))",
             literal(tables)
         )
         .replace("location.", &format!("{database}.location()."))
     }
 
+    /// `migrate#()`, which applies the database's pending migrations: each
+    /// in a transaction of its own, skipping those it already had. Every
+    /// step is a pause, so they run in order.
+    fn migrator(&mut self, index: usize) -> String {
+        let Some(history) = self.histories[index].clone() else {
+            return String::new();
+        };
+        let sql = self.sql();
+        let list = |values: &[&str]| {
+            format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(|value| literal(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let mut names = vec![history.short.as_str()];
+        names.extend(history.files.iter().map(|file| file.name.as_str()));
+        let start = self.run(
+            index,
+            MIGRATE,
+            &literal("start"),
+            &list(&[
+                if history.report { "1" } else { "0" },
+                &names.join("\x1f"),
+                &history.first,
+            ]),
+        );
+        let mut body = format!("        {start}?\n");
+        for (position, file) in history.files.iter().enumerate() {
+            let begin = self.run(index, MIGRATE, &literal("begin"), &list(&[&file.name]));
+            let _ = writeln!(body, "        go{position} = {begin}?");
+            let _ = writeln!(body, "        if go{position}.changed == 1 {{");
+            if !file.sqlite.is_empty() || !file.postgres.is_empty() {
+                let ddl = self.run(
+                    index,
+                    MIGRATE,
+                    &literal("ddl"),
+                    &list(&[&file.sqlite.join("\x1f"), &file.postgres.join("\x1f")]),
+                );
+                let _ = writeln!(body, "            {ddl}?");
+            }
+            if let Some(data) = &file.data {
+                let function = self.name(data);
+                let _ = writeln!(body, "            {function}()?");
+            }
+            let end = self.run(index, MIGRATE, &literal("end"), &list(&[&file.name]));
+            let _ = writeln!(body, "            {end}?");
+            let _ = writeln!(body, "        }}");
+        }
+        let finish = self.run(index, MIGRATE, &literal("finish"), "[]");
+        let _ = writeln!(body, "        {finish}?");
+        format!("    fun migrate#() -> Unit ! {sql}.SqlError {{\n{body}    }}\n\n")
+    }
+
     fn database(&mut self, index: usize, creation: &str) {
         let schema = &self.schemas[index];
         let class = self.name(&schema.name);
-        let location = self.patch(&schema.location.clone());
         let sql = self.sql();
+        let location = if self.historical[index] {
+            format!("{sql}.sqlite(\"\")")
+        } else {
+            self.patch(&schema.location.clone())
+        };
         let _ = writeln!(
             self.source,
             "class {class} {{\n    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
             literal(creation)
         );
+        if self.histories[index]
+            .as_ref()
+            .is_some_and(|history| history.run)
+        {
+            let migrator = self.migrator(index);
+            self.source.push_str(&migrator);
+            self.top_level.push(format!("{class}.migrate#()?"));
+        }
         let statements: Vec<usize> = (0..self.raw.len())
             .filter(|statement| self.raw[*statement].schema == index)
             .collect();
@@ -1267,8 +1453,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             listed = Some(found);
         }
         let catalog = self.schemas()[schema].catalog();
+        let mut sent = text.clone();
         let (touches, columns, parameter_types) = match analyze::analyze(&text, &catalog) {
             Ok(analysis) => {
+                sent = analysis.rewritten(&text);
                 if listed.is_some() {
                     self.errors.push(
                         error(
@@ -1350,7 +1538,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         self.generator.raw.push(RawStatement {
             schema,
             function: function.clone(),
-            text,
+            text: sent,
             parameters: parameter_types,
             rows,
             tables,

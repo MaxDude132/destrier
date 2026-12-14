@@ -316,7 +316,7 @@ impl Parser {
                         Item::Enum(enumeration) => Some(&enumeration.name),
                         Item::TypeDeclaration(declaration) => Some(&declaration.name),
                         Item::Database(database) => Some(&database.name),
-                        Item::Statement(_) | Item::Import(_) => None,
+                        Item::Statement(_) | Item::Import(_) | Item::Migration(_) => None,
                     };
                     private.extend(name.cloned());
                 }
@@ -332,7 +332,11 @@ impl Parser {
             }
             self.declaration_into(&mut items);
         }
-        let mut program = Program { items, private };
+        let mut program = Program {
+            items,
+            private,
+            migrations: Vec::new(),
+        };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
         }
@@ -375,6 +379,13 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
             {
                 Ok(Item::Database(self.database()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "migration"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
+            {
+                Ok(Item::Migration(self.migration()?))
             }
             TokenKind::Identifier(word)
                 if word == "from"
@@ -823,16 +834,30 @@ impl Parser {
             .span;
         self.skip_newlines();
         let mut members = Vec::new();
+        let mut migrate_on_open = None;
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let word = match self.peek_kind() {
                 TokenKind::Identifier(word) => word.clone(),
                 _ => String::new(),
             };
+            if word == "migrate"
+                && matches!(self.nth_kind(1), TokenKind::Identifier(on) if on == "on")
+                && matches!(self.nth_kind(2), TokenKind::Identifier(open) if open == "open")
+            {
+                let start = self.advance().span.start;
+                self.advance();
+                self.advance();
+                migrate_on_open = Some(self.span_from(start));
+                if let Err(diagnostic) = self.end_of_statement("table, view and trigger") {
+                    self.recover(diagnostic);
+                }
+                continue;
+            }
             let member = match word.as_str() {
                 "table" => self.table().map(DatabaseMember::Table),
                 "view" => self.view().map(DatabaseMember::View),
                 "trigger" => self.trigger().map(DatabaseMember::Trigger),
-                _ => Err(self.expected("`table`, `view` or `trigger`")),
+                _ => Err(self.expected("`table`, `view`, `trigger` or `migrate on open`")),
             };
             match member.and_then(|member| {
                 self.end_of_statement("table, view and trigger")
@@ -847,6 +872,201 @@ impl Parser {
             name,
             location,
             members,
+            migrate_on_open,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `migration Database { steps, then data { ... } }`, one step per
+    /// line. None of the step words is reserved.
+    fn migration(&mut self) -> Result<Migration> {
+        let start = self.advance().span.start;
+        let database = self.identifier("a database name")?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the migration")?
+            .span;
+        self.skip_newlines();
+        let mut steps = Vec::new();
+        let mut data = None;
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            if matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "data")
+                && matches!(self.nth_kind(1), TokenKind::LeftBrace)
+            {
+                let word = self.advance().span;
+                if data.is_some() {
+                    self.recover(
+                        Diagnostic::error("a migration has one `data` block", word)
+                            .with_label("a second one"),
+                    );
+                    continue;
+                }
+                match self.block() {
+                    Ok(block) => data = Some(block),
+                    Err(diagnostic) => {
+                        self.recover(diagnostic);
+                        continue;
+                    }
+                }
+                if let Err(diagnostic) = self.end_of_statement("step") {
+                    self.recover(diagnostic);
+                }
+                continue;
+            }
+            let step = self.migration_step();
+            match step.and_then(|step| self.end_of_statement("step").map(|()| step)) {
+                Ok(step) => {
+                    if let Some(block) = &data {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "the `data` block comes after every other step",
+                                step.span,
+                            )
+                            .with_label("a step after `data`")
+                            .with_related(block.span, "the data block"),
+                        );
+                    }
+                    steps.push(step)
+                }
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the migration")?;
+        Ok(Migration {
+            database,
+            steps,
+            data,
+            span: self.span_from(start),
+        })
+    }
+
+    fn at_word(&self, wanted: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Identifier(word) if word == wanted)
+    }
+
+    fn expect_word(&mut self, wanted: &str) -> Result<()> {
+        if self.at_word(wanted) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.expected(&format!("`{wanted}`")))
+        }
+    }
+
+    /// `Table.column`, before a column step.
+    fn table_and_column(&mut self) -> Result<(Identifier, Identifier)> {
+        let table = self.identifier("a table name")?;
+        self.expect(&TokenKind::Dot, "`.` and a column name after the table")?;
+        let column = self.identifier("a column name")?;
+        Ok((table, column))
+    }
+
+    /// `Table.` before a column declaration.
+    fn table_dot(&mut self) -> Result<Identifier> {
+        let table = self.identifier("a table name")?;
+        self.expect(&TokenKind::Dot, "`.` and a column after the table")?;
+        Ok(table)
+    }
+
+    fn migration_step(&mut self) -> Result<MigrationStep> {
+        let start = self.peek().span.start;
+        let destructive = if self.at_word("destructive") {
+            Some(self.advance().span)
+        } else {
+            None
+        };
+        let word = match self.peek_kind() {
+            TokenKind::Identifier(word) => word.clone(),
+            _ => String::new(),
+        };
+        let what = "`create`, `drop`, `rename`, `add`, `move`, `change` or `data`";
+        let kind = match word.as_str() {
+            "create" => {
+                self.advance();
+                if self.at_word("table") {
+                    StepKind::CreateTable(self.table()?)
+                } else if self.at_word("view") {
+                    StepKind::CreateView(self.view()?)
+                } else if self.at_word("trigger") {
+                    StepKind::CreateTrigger(self.trigger()?)
+                } else {
+                    return Err(self.expected("`table`, `view` or `trigger`"));
+                }
+            }
+            "drop" => {
+                self.advance();
+                if self.at_word("table") && matches!(self.nth_kind(1), TokenKind::Identifier(_)) {
+                    self.advance();
+                    StepKind::DropTable(self.identifier("a table name")?)
+                } else if self.at_word("view")
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                {
+                    self.advance();
+                    StepKind::DropView(self.identifier("a view name")?)
+                } else if self.at_word("trigger")
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                {
+                    self.advance();
+                    StepKind::DropTrigger(self.identifier("a trigger name")?)
+                } else {
+                    let (table, column) = self.table_and_column()?;
+                    StepKind::DropColumn { table, column }
+                }
+            }
+            "rename" => {
+                self.advance();
+                if self.at_word("table")
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(to) if to == "to")
+                {
+                    self.advance();
+                    let from = self.identifier("a table name")?;
+                    self.expect_word("to")?;
+                    let to = self.identifier("the table's new name")?;
+                    StepKind::RenameTable { from, to }
+                } else {
+                    let (table, from) = self.table_and_column()?;
+                    self.expect_word("to")?;
+                    let to = self.identifier("the column's new name")?;
+                    StepKind::RenameColumn { table, from, to }
+                }
+            }
+            "add" => {
+                self.advance();
+                let table = self.table_dot()?;
+                let column = self.column()?;
+                let after = if self.at_word("after") {
+                    self.advance();
+                    Some(self.identifier("the column it goes after")?)
+                } else {
+                    None
+                };
+                StepKind::AddColumn {
+                    table,
+                    column,
+                    after,
+                }
+            }
+            "move" => {
+                self.advance();
+                let (table, column) = self.table_and_column()?;
+                self.expect_word("after")?;
+                let after = self.identifier("the column it goes after")?;
+                StepKind::MoveColumn {
+                    table,
+                    column,
+                    after,
+                }
+            }
+            "change" => {
+                self.advance();
+                let table = self.table_dot()?;
+                let column = self.column()?;
+                StepKind::ChangeColumn { table, column }
+            }
+            _ => return Err(self.expected(what)),
+        };
+        Ok(MigrationStep {
+            kind,
+            destructive,
             span: self.span_from(start),
         })
     }

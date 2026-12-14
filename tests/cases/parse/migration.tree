@@ -1,0 +1,30 @@
+Migration Shop
+  Create table Order (user: User, total: Float)
+  Destructive Drop table Note
+  Rename table Order to Purchase
+  Add User.nickname: String? after name
+  Destructive Drop User.age
+  Rename User.email to mail
+  Move User.mail after id
+  Change User.mail: String
+  Create view Big
+  Drop view Small
+  Create trigger counted
+  Drop trigger audit
+  Data
+    For user
+      In
+        PassUp ?
+          Call
+            Field .all
+              Name User
+      Body
+        PassUp ?
+          Call
+            Field .save
+              Call
+                Field .with
+                  Name user
+                Argument nickname
+                  Field .name
+                    Name user

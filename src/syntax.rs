@@ -11,6 +11,9 @@ pub struct Program {
     pub items: Vec<Item>,
     /// The names declared `private`: other files cannot import them.
     pub private: Vec<Identifier>,
+    /// The migrations of the declared databases, found and replayed by the
+    /// module loader.
+    pub migrations: Vec<crate::sql::migrate::DatabaseMigrations>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +34,10 @@ pub enum Item {
     /// `database Shop on sqlite("app.db") { table User { ... } ... }`. The
     /// `sql` pass turns it into classes and functions before checking.
     Database(Database),
+    /// `migration Shop { steps }`: one step of a database's schema history,
+    /// the only item of a file in `migrations/Shop/`. The module loader
+    /// replays these and removes them before checking.
+    Migration(Migration),
 }
 
 /// `database Name on location { tables, views and triggers }`: a database's
@@ -44,6 +51,9 @@ pub struct Database {
     pub location: Expression,
     /// In the order written.
     pub members: Vec<DatabaseMember>,
+    /// `migrate on open` among the members: the program applies the
+    /// database's pending migrations before it first uses it.
+    pub migrate_on_open: Option<Span>,
     pub span: Span,
 }
 
@@ -114,6 +124,79 @@ pub struct Trigger {
     pub table: Identifier,
     pub body: Expression,
     pub span: Span,
+}
+
+/// `migration Shop { ... }`: what one migration file does to the schema of
+/// the database `Shop`, in order, then an optional `data { ... }` block of
+/// Murmur run with the tables as they are after those steps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Migration {
+    pub database: Identifier,
+    pub steps: Vec<MigrationStep>,
+    pub data: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrationStep {
+    pub kind: StepKind,
+    /// `destructive` before the step: required on the steps that drop data.
+    pub destructive: Option<Span>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StepKind {
+    /// `create table Name { columns }`
+    CreateTable(Table),
+    /// `drop table Name`
+    DropTable(Identifier),
+    /// `rename table Old to New`
+    RenameTable { from: Identifier, to: Identifier },
+    /// `add Table.name: Type ... [after column]`; without `after`, the
+    /// column goes last.
+    AddColumn {
+        table: Identifier,
+        column: Column,
+        after: Option<Identifier>,
+    },
+    /// `drop Table.name`
+    DropColumn {
+        table: Identifier,
+        column: Identifier,
+    },
+    /// `rename Table.old to new`
+    RenameColumn {
+        table: Identifier,
+        from: Identifier,
+        to: Identifier,
+    },
+    /// `move Table.name after other`: puts the column after another one
+    /// (SQLite keeps columns in order; Postgres needs nothing done).
+    MoveColumn {
+        table: Identifier,
+        column: Identifier,
+        after: Identifier,
+    },
+    /// `change Table.name: Type ...`: the column's new declaration, of the
+    /// same kind of value.
+    ChangeColumn { table: Identifier, column: Column },
+    /// `create view Name { "SELECT ..." }`
+    CreateView(View),
+    /// `drop view Name`
+    DropView(Identifier),
+    /// `create trigger name after insert on Table { "SQL" }`
+    CreateTrigger(Trigger),
+    /// `drop trigger name`
+    DropTrigger(Identifier),
+}
+
+impl StepKind {
+    /// Whether the step throws data away, and so must be marked
+    /// `destructive`.
+    pub fn is_destructive(&self) -> bool {
+        matches!(self, StepKind::DropTable(_) | StepKind::DropColumn { .. })
+    }
 }
 
 /// `from path.to.module import a, b`: brings the declarations `a` and `b`

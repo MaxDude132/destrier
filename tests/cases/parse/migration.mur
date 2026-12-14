@@ -1,0 +1,22 @@
+migration Shop {
+    create table Order {
+        user: User on delete cascade
+        total: Float = 0.0
+    }
+    destructive drop table Note
+    rename table Order to Purchase
+    add User.nickname: String? after name
+    destructive drop User.age
+    rename User.email to mail
+    move User.mail after id
+    change User.mail: String unique
+    create view Big { "SELECT * FROM purchase WHERE total > 10" }
+    drop view Small
+    create trigger counted after insert on Purchase { "SELECT 1" }
+    drop trigger audit
+    data {
+        for user in User.all()? {
+            user.with(nickname = user.name).save()?
+        }
+    }
+}

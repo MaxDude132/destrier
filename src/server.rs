@@ -466,7 +466,7 @@ impl Server {
                         children,
                     ));
                 }
-                Item::Statement(_) | Item::Import(_) => {}
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => {}
             }
         }
         Value::Array(symbols)
@@ -575,7 +575,7 @@ impl<'p> Index<'p> {
                         }
                     }
                 }
-                Item::Import(_) => {}
+                Item::Import(_) | Item::Migration(_) => {}
             }
         }
         index

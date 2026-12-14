@@ -608,37 +608,32 @@ impl Formatter<'_> {
             }
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
             Item::Database(database) => self.database(database),
+            Item::Migration(migration) => self.migration(migration),
         }
     }
 
     /// `database Name on location { tables, views and triggers }`.
     fn database(&self, database: &Database) -> Doc {
-        let span_of = |member: &DatabaseMember| match member {
-            DatabaseMember::Table(table) => table.span,
-            DatabaseMember::View(view) => view.span,
-            DatabaseMember::Trigger(trigger) => trigger.span,
+        // `migrate on open` keeps its place among the members.
+        let mut entries: Vec<Option<&DatabaseMember>> = database.members.iter().map(Some).collect();
+        if let Some(span) = database.migrate_on_open {
+            let at = database
+                .members
+                .iter()
+                .position(|member| member_span(member).start > span.start)
+                .unwrap_or(database.members.len());
+            entries.insert(at, None);
+        }
+        let span_of = |entry: &Option<&DatabaseMember>| match entry {
+            Some(member) => member_span(member),
+            None => database.migrate_on_open.expect("present"),
         };
         let lines = self.lines(
-            &database.members,
+            &entries,
             span_of,
-            |member| match member {
-                DatabaseMember::Table(table) => self.table(table),
-                DatabaseMember::View(view) => concat(vec![
-                    text(format!("view {} {{ ", view.name.name)),
-                    self.expression(&view.query),
-                    text(" }"),
-                ]),
-                DatabaseMember::Trigger(trigger) => concat(vec![
-                    text(format!(
-                        "trigger {} {} {} on {} {{ ",
-                        trigger.name.name,
-                        trigger.timing.name,
-                        trigger.event.name,
-                        trigger.table.name
-                    )),
-                    self.expression(&trigger.body),
-                    text(" }"),
-                ]),
+            |entry| match entry {
+                Some(member) => self.database_member(member),
+                None => text("migrate on open"),
             },
             database.span.end,
         );
@@ -652,21 +647,131 @@ impl Formatter<'_> {
         ])
     }
 
+    fn database_member(&self, member: &DatabaseMember) -> Doc {
+        match member {
+            DatabaseMember::Table(table) => self.table(table),
+            DatabaseMember::View(view) => self.view(view),
+            DatabaseMember::Trigger(trigger) => self.trigger(trigger),
+        }
+    }
+
+    fn view(&self, view: &View) -> Doc {
+        concat(vec![
+            text(format!("view {} {{ ", view.name.name)),
+            self.expression(&view.query),
+            text(" }"),
+        ])
+    }
+
+    fn trigger(&self, trigger: &Trigger) -> Doc {
+        concat(vec![
+            text(format!(
+                "trigger {} {} {} on {} {{ ",
+                trigger.name.name, trigger.timing.name, trigger.event.name, trigger.table.name
+            )),
+            self.expression(&trigger.body),
+            text(" }"),
+        ])
+    }
+
+    /// `name: Type unique on delete cascade`.
+    fn column(&self, column: &Column) -> Doc {
+        let mut parts = vec![self.field(&column.field)];
+        if column.unique {
+            parts.push(text(" unique"));
+        }
+        if let Some((action, _)) = column.on_delete {
+            parts.push(text(format!(" on delete {}", action.word())));
+        }
+        concat(parts)
+    }
+
+    /// `migration Name { steps, data { ... } }`, one step per line.
+    fn migration(&self, migration: &Migration) -> Doc {
+        let mut entries: Vec<Option<&MigrationStep>> = migration.steps.iter().map(Some).collect();
+        if migration.data.is_some() {
+            entries.push(None);
+        }
+        let lines = self.lines(
+            &entries,
+            |entry| match entry {
+                Some(step) => step.span,
+                None => migration.data.as_ref().expect("present").span,
+            },
+            |entry| match entry {
+                Some(step) => self.migration_step(step),
+                None => concat(vec![
+                    text("data "),
+                    self.block(migration.data.as_ref().expect("present")),
+                ]),
+            },
+            migration.span.end,
+        );
+        let opening = self.opening_comment(migration.database.span.end);
+        concat(vec![
+            text(format!("migration {} ", migration.database.name)),
+            self.body(migration.span, 2, opening, lines),
+        ])
+    }
+
+    fn migration_step(&self, step: &MigrationStep) -> Doc {
+        let mut parts = Vec::new();
+        if step.destructive.is_some() {
+            parts.push(text("destructive "));
+        }
+        parts.push(match &step.kind {
+            StepKind::CreateTable(table) => concat(vec![text("create "), self.table(table)]),
+            StepKind::DropTable(name) => text(format!("drop table {}", name.name)),
+            StepKind::RenameTable { from, to } => {
+                text(format!("rename table {} to {}", from.name, to.name))
+            }
+            StepKind::AddColumn {
+                table,
+                column,
+                after,
+            } => concat(vec![
+                text(format!("add {}.", table.name)),
+                self.column(column),
+                match after {
+                    Some(after) => text(format!(" after {}", after.name)),
+                    None => concat(Vec::new()),
+                },
+            ]),
+            StepKind::DropColumn { table, column } => {
+                text(format!("drop {}.{}", table.name, column.name))
+            }
+            StepKind::RenameColumn { table, from, to } => text(format!(
+                "rename {}.{} to {}",
+                table.name, from.name, to.name
+            )),
+            StepKind::MoveColumn {
+                table,
+                column,
+                after,
+            } => text(format!(
+                "move {}.{} after {}",
+                table.name, column.name, after.name
+            )),
+            StepKind::ChangeColumn { table, column } => concat(vec![
+                text(format!("change {}.", table.name)),
+                self.column(column),
+            ]),
+            StepKind::CreateView(view) => concat(vec![text("create "), self.view(view)]),
+            StepKind::DropView(name) => text(format!("drop view {}", name.name)),
+            StepKind::CreateTrigger(trigger) => {
+                concat(vec![text("create "), self.trigger(trigger)])
+            }
+            StepKind::DropTrigger(name) => text(format!("drop trigger {}", name.name)),
+        });
+        concat(parts)
+    }
+
     /// `table Name { columns }`, one column per line.
     fn table(&self, table: &Table) -> Doc {
         let lines = self.lines(
             &table.columns,
             |column| column.field.name.span.to(column.field.type_expression.span),
-            |column| {
-                let mut parts = vec![self.field(&column.field)];
-                if column.unique {
-                    parts.push(text(" unique"));
-                }
-                if let Some((action, _)) = column.on_delete {
-                    parts.push(text(format!(" on delete {}", action.word())));
-                }
-                concat(parts)
-            },
+            |column| self.column(column),
             table.span.end,
         );
         let opening = self.opening_comment(table.name.span.end);
@@ -1557,6 +1662,7 @@ fn item_span(item: &Item) -> Span {
         Item::Statement(statement) => statement_span(statement),
         Item::Import(import) => import.span,
         Item::Database(database) => database.span,
+        Item::Migration(migration) => migration.span,
     }
 }
 
@@ -1565,5 +1671,13 @@ fn statement_span(statement: &Statement) -> Span {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
         Statement::Function(function) => function.span,
+    }
+}
+
+fn member_span(member: &DatabaseMember) -> Span {
+    match member {
+        DatabaseMember::Table(table) => table.span,
+        DatabaseMember::View(view) => view.span,
+        DatabaseMember::Trigger(trigger) => trigger.span,
     }
 }

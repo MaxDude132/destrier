@@ -123,7 +123,7 @@ The declaration is the database's schema: the compiler knows every table, refere
 - if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
 - otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there.
 
-Changing a declared schema therefore needs a database that matches it; migrations are not part of this version.
+To change a schema that a database already has, write [migrations](#migrations). Once a database has migrations, a program also checks that the database has had exactly its migrations.
 
 ## Rows: the table functions
 
@@ -341,6 +341,126 @@ refused: Bank: no account matches
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 
+## Migrations
+
+A migration changes the schema of a database that already has data. Migrations are Murmur files, written by `mur migrations make` and kept with the program's code: the files of the database `Shop` declared in `app.mur` are in the folder `migrations/Shop/` next to `app.mur`, and are applied in the order of their names.
+
+```text
+mur migrations make app.mur              # write the migrations the declaration needs
+mur migrations make --name emails app.mur
+mur migrate app.mur                      # apply the pending migrations, then stop
+```
+
+### Writing them
+
+`mur migrations make` replays the migrations that exist, compares what they lead to with the declaration, and writes the steps that take one to the other. Its first file creates everything:
+
+```murmur file=migrations/Shop/0001_initial.mur
+// Written by `mur migrations make`.
+
+migration Shop {
+    create table User {
+        name: String
+        email: String unique
+    }
+}
+```
+
+It cannot tell a renamed table or column from one dropped and another added, so it asks, on the terminal, about each table that is gone while another appeared, and each column that is gone while another of the same type appeared. The files are ordinary source: read them, change them, commit them. They are checked when the program is compiled: a declaration that is not what its migrations lead to is a compile error naming the difference, so a change of schema cannot be forgotten.
+
+A migration lists steps, then may end with a `data` block:
+
+| Step | |
+| --- | --- |
+| `create table T { fields }` | a new table, written like in the declaration |
+| `destructive drop table T` | |
+| `rename table T to U` | |
+| `add T.c: Type [= default] [unique] [after b]` | a new column, at the end of the table or after `b` |
+| `destructive drop T.c` | |
+| `rename T.c to d` | |
+| `move T.c after b` | changes only the order of the columns, which the class of rows follows |
+| `change T.c: Type [= default] [unique]` | what a column allows: optional or not, its default, `unique`, its reference's delete rule |
+| `create view V { "SQL" }`, `drop view V` | |
+| `create trigger t ... { "SQL" }`, `drop trigger t` | written like in the declaration |
+
+**Destructive steps.** A step that loses data is marked `destructive`; one that is not marked is a compile error. `mur migrations make` writes the word itself: it is there so that a reviewer sees what goes.
+
+**Data.** A `data { }` block is Murmur code that runs after the steps, in the same transaction. It sees the tables as they are at that point of the history, not as they are declared now, so an old migration keeps compiling when the schema moves on. It may use the table functions and raw SQL of its database (`Shop.query`, `Shop.execute`), and gives up the migration with a `SqlError` passed up by `?`.
+
+**Expand, then contract.** Changing a column that has rows can lock the table for a long time, or fail on rows that do not fit. So `mur migrations make` splits such a change into small files that run one after the other:
+
+1. expand: the new column is added optional (`Int?`), which needs no rewrite of the table;
+2. backfill: a `data` block gives every existing row its value;
+3. contract: the column is made required (`change User.age: Int`), and what is no longer declared is dropped.
+
+For a new required column without a default, the backfill gives each row a value it cannot guess: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
+
+```murmur file=migrations/Shop/0002_add_user_age.mur
+// Written by `mur migrations make`.
+// Expand: new columns start optional; the files after this one fill and tighten them.
+
+migration Shop {
+    add User.age: Int?
+}
+```
+
+```murmur file=migrations/Shop/0003_add_user_age_backfill.mur
+// Written by `mur migrations make`.
+// Backfill: gives the rows that exist their values. Replace each TODO_ value.
+
+migration Shop {
+    data {
+        // Give every User row its age.
+        for row in User.all()? {
+            row.with(age = 18).save()?
+        }
+    }
+}
+```
+
+```murmur file=migrations/Shop/0004_add_user_age_contract.mur
+// Written by `mur migrations make`.
+// Contract: makes the new columns required and drops what is no longer declared.
+
+migration Shop {
+    change User.age: Int
+}
+```
+
+### Applying them
+
+`mur migrate app.mur` applies, in order, the migrations each database of the program has not had, and prints each one. Each file is one transaction: when a step or its `data` block fails, that file is undone and the files after it are not applied. On Postgres a lock makes two `mur migrate` at once take turns; on SQLite the transaction does. A change SQLite cannot make in place is made by building the table again and copying its rows, with references checked at the end.
+
+A database declared with `migrate on open` applies its pending migrations itself, before the program's first statement runs:
+
+```murmur
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    migrate on open
+    table User {
+        name: String
+        email: String unique
+        age: Int
+    }
+}
+
+User.create("Ana", "ana@example.com", 31)?
+print(User.count()?)
+```
+
+```text output
+1
+```
+
+A database records the migrations it has had in a table of its own, `murmur_migration`, by name only. When a program first uses a database:
+
+- a database holding none of the declared tables is created as declared, and every migration is recorded as had (their `data` blocks do not run: there are no rows);
+- otherwise it must have had exactly the program's migrations. With some still to apply, each statement fails with a `SqlError` saying to run `mur migrate`; with a migration the program does not know (the database was migrated by a newer program), it fails too, so that an old program never writes to a newer schema;
+- a database made before its first migration existed, which matches that first migration, is given it as had by `mur migrate` rather than created again.
+
+Only names are compared: once a migration has been applied, changing its file changes nothing for that database. A migration cannot be undone; a mistake is fixed by a new one.
+
 ## Errors
 
 Every failure is a `SqlError`:
@@ -356,6 +476,6 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 
 ## Not in this version
 
-- Migrations: a changed schema needs a database that matches it.
+- Undoing a migration: a mistake is fixed by a new migration.
 - Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
