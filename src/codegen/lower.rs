@@ -16,6 +16,11 @@ pub(super) struct Branch<'ctx> {
     pub value: Value<'ctx>,
 }
 
+/// Which bindings of each open scope the function owns, at one point of
+/// the code. A branch that hands a binding's reference to the runtime (see
+/// reuse.rs) owns it no more; the branches beside it still do.
+pub(super) type Ownership = Vec<Vec<bool>>;
+
 /// A name narrowed for the rest of its block, after a branch that always
 /// exits: `if user is none { return 0 }`.
 pub(super) struct ExitNarrowing {
@@ -127,6 +132,75 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         for (value, ty) in released {
             self.release(value, &ty)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn ownership(&mut self) -> Ownership {
+        self.state()
+            .scopes
+            .iter()
+            .map(|scope| scope.iter().map(|local| local.owned).collect())
+            .collect()
+    }
+
+    pub(super) fn set_ownership(&mut self, ownership: &Ownership) {
+        for (scope, owned) in self.state().scopes.iter_mut().zip(ownership) {
+            for (local, owned) in scope.iter_mut().zip(owned) {
+                local.owned = *owned;
+            }
+        }
+    }
+
+    /// After branches that each ended with `ownership[i]`: a binding that
+    /// some branch reaching the end gave up is released at the end of the
+    /// others, and owned by no one after them. Branches that never end do
+    /// not count.
+    pub(super) fn join_ownership(
+        &mut self,
+        branches: &mut [Branch<'ctx>],
+        ownership: &[Ownership],
+    ) -> Result<()> {
+        let reaching: Vec<usize> = (0..branches.len())
+            .filter(|&index| branches[index].value.ty != CType::Never)
+            .collect();
+        let Some(&first) = reaching.first() else {
+            return Ok(());
+        };
+        let mut joined = ownership[first].clone();
+        for &index in &reaching[1..] {
+            for (scope, other) in joined.iter_mut().zip(&ownership[index]) {
+                for (owned, other) in scope.iter_mut().zip(other) {
+                    *owned = *owned && *other;
+                }
+            }
+        }
+        let after = self.current_block();
+        for &index in &reaching {
+            let mut released = Vec::new();
+            for (depth, scope) in ownership[index].iter().enumerate() {
+                for (position, owned) in scope.iter().enumerate() {
+                    let kept = joined
+                        .get(depth)
+                        .and_then(|scope| scope.get(position))
+                        .copied()
+                        .unwrap_or(true);
+                    if *owned && !kept {
+                        let local = &self.state().scopes[depth][position];
+                        released.push((local.value, local.ty.clone()));
+                    }
+                }
+            }
+            if released.is_empty() {
+                continue;
+            }
+            self.builder.position_at_end(branches[index].block);
+            for (value, ty) in released {
+                self.release(value, &ty)?;
+            }
+            branches[index].block = self.current_block();
+        }
+        self.builder.position_at_end(after);
+        self.set_ownership(&joined);
         Ok(())
     }
 
@@ -1677,6 +1751,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let then_start = self.append_block("if.then");
         let else_start = self.append_block("if.else");
         let mut narrowing = None;
+        let start_ownership;
         if let ExpressionKind::Is { value, pattern } = &condition.kind {
             // `if value is Pattern { }`: the pattern's bindings are visible in
             // the body.
@@ -1692,6 +1767,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             )?;
             self.builder.build_unconditional_branch(then_start)?;
             self.builder.position_at_end(then_start);
+            start_ownership = self.ownership();
             self.push_scope();
             for (binding, value) in bindings {
                 self.bind(&binding, value.value, value.ty, false);
@@ -1714,6 +1790,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             self.builder.position_at_end(then_start);
+            start_ownership = self.ownership();
             self.push_scope();
         }
 
@@ -1726,6 +1803,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             block: self.current_block(),
             value: then_value,
         }];
+        let mut ownership = vec![self.ownership()];
+        self.set_ownership(&start_ownership);
 
         self.builder.position_at_end(else_start);
         let else_value = match else_branch {
@@ -1748,6 +1827,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             block: self.current_block(),
             value: else_value,
         });
+        ownership.push(self.ownership());
+        self.join_ownership(&mut branches, &ownership)?;
         let mut result = self.finish_branches(branches, used, span)?;
         if else_branch.is_none() && then_never {
             // `if c { return x }` is a statement, not something that never ends.

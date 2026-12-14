@@ -126,7 +126,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(receiver);
             }
             let (receiver, owned) = self.reach_member(receiver, owned, &field.name)?;
-            if let Some(value) = self.built_in_method(&receiver, owned, field, arguments, span)? {
+            self.consumable_receiver = self.consumable(object, &receiver, owned);
+            let built_in = self.built_in_method(&receiver, owned, field, arguments, span);
+            self.consumable_receiver = None;
+            if let Some(value) = built_in? {
                 return Ok(value);
             }
             if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
@@ -1213,6 +1216,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Methods of built-in types, and `with` on classes. The receiver is as
     /// given by `lower_operand`.
+    /// The name of the binding `object` reads, when this is its last read
+    /// and the function owns its reference (see reuse.rs).
+    fn consumable(
+        &self,
+        object: &Expression,
+        receiver: &Value<'ctx>,
+        owned: bool,
+    ) -> Option<String> {
+        let ExpressionKind::Name(name) = &object.kind else {
+            return None;
+        };
+        if owned || !self.last_uses.contains(&object.span) {
+            return None;
+        }
+        let local = self.lookup(name)?;
+        (local.owned && local.value == receiver.value).then(|| name.clone())
+    }
+
+    /// Gives up the function's reference to a binding, which a runtime call
+    /// has just taken.
+    pub(super) fn consume_local(&mut self, name: &str) {
+        let state = self.state();
+        if let Some(local) = state
+            .scopes
+            .iter_mut()
+            .rev()
+            .flat_map(|scope| scope.iter_mut().rev())
+            .find(|local| local.name == name)
+        {
+            local.owned = false;
+        }
+    }
+
     fn built_in_method(
         &mut self,
         receiver: &Value<'ctx>,

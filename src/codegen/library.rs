@@ -336,6 +336,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.optional_element(list.into_pointer_value(), element, index, span)?
             }
             "append" => {
+                // Taken before the arguments, whose own calls set it again.
+                let consumed = self.consumable_receiver.take();
                 let Some(values) =
                     self.arguments_of(&["item"], std::slice::from_ref(element), arguments, span)?
                 else {
@@ -345,9 +347,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let item = self.convert(item, element, span)?;
                 let slot = self.entry_alloca(element)?;
                 self.builder.build_store(slot, item)?;
-                // The item moves into the new list.
+                // The item moves into the new list. When the receiver is a
+                // binding read for the last time, its reference moves too,
+                // and the runtime adds the item in place if it can.
+                let function = if consumed.is_some() {
+                    "murmur_list_append_owned"
+                } else {
+                    "murmur_list_append"
+                };
+                let value = self.call_runtime_value(function, &[list, slot.into()])?;
+                if let Some(name) = consumed {
+                    self.consume_local(&name);
+                }
                 Value {
-                    value: self.call_runtime_value("murmur_list_append", &[list, slot.into()])?,
+                    value,
                     ty: list_type,
                 }
             }

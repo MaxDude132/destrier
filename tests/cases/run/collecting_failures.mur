@@ -1,4 +1,4 @@
-// Collecting failures (spec-questions item 76): `?` in a `for` expression
+// Collecting failures (spec-questions item 77): `?` in a `for` expression
 // consumed at once with `.to_list()`, and `list.all_or_failure()`.
 
 from files import read_file, write_file
