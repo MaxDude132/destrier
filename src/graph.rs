@@ -142,6 +142,20 @@ fn ends_search(target: &Target, earlier: &Target) -> bool {
             earlier,
             Target::File(_, FileUse::Read) | Target::Web(_, FileUse::Read)
         )
+        && !only_part_of(earlier, target)
+}
+
+/// Whether an earlier effect acts on a file inside the target's folder, and
+/// so does not order other effects on that folder before it: writing
+/// `out/a.txt` says nothing about an earlier `create_folder("out/sub")`.
+fn only_part_of(earlier: &Target, target: &Target) -> bool {
+    match (earlier, target) {
+        (
+            Target::File(FilePath::Literal(earlier), _),
+            Target::File(FilePath::Literal(target), _),
+        ) => inside(earlier, target),
+        _ => false,
+    }
 }
 
 /// URLs are the same target only when their text is the same.
@@ -2247,6 +2261,14 @@ impl<'a> Analyzer<'a> {
         arguments: &[(Abstract, &Expression)],
     ) -> Targets {
         let ty = self.type_of(receiver);
+        if method == "to_string"
+            && let Some(ty) = ty
+            && !is_object(ty)
+        {
+            // A list, map, set or pair shows each item with its own
+            // `to_string`, which may have effects (item 38).
+            return self.items_text_effects(receiver_value, ty);
+        }
         if ty.is_some_and(|ty| !is_object(ty)) {
             return Targets::new();
         }
@@ -2262,6 +2284,39 @@ impl<'a> Analyzer<'a> {
         }
         self.method_effects(receiver_value, ty, method, CallSite { slots }, None)
             .0
+    }
+
+    /// The effects of showing the items of a list, map or set as text.
+    fn items_text_effects(&self, value: &Abstract, ty: &Type) -> Targets {
+        let mut targets = Targets::new();
+        let item = |element: &Abstract, item_type: &Type, targets: &mut Targets| {
+            if is_object(item_type) {
+                let slots = vec![Some(Slot {
+                    value: element.clone(),
+                    expression: None,
+                })];
+                let (effects, _) = self.method_effects(
+                    element,
+                    Some(item_type),
+                    "to_string",
+                    CallSite { slots },
+                    None,
+                );
+                targets.extend(effects);
+            } else {
+                targets.extend(self.items_text_effects(element, item_type));
+            }
+        };
+        match ty {
+            Type::List(element) => item(&value.element(), element, &mut targets),
+            Type::Set(element) => item(&Abstract::any(), element, &mut targets),
+            Type::Map(key, element) => {
+                item(&Abstract::any(), key, &mut targets);
+                item(&Abstract::any(), element, &mut targets);
+            }
+            _ => {}
+        }
+        targets
     }
 
     /// Replaces the callee's parameters in its targets by the arguments.

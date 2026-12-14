@@ -303,6 +303,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(element.clone()),
                 })
             }
+            (ExpressionKind::List(items), Some(CType::List(element))) => {
+                self.lower_list(items, expression.span, Some(element))
+            }
+            (
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::Pair,
+                    left,
+                    right,
+                },
+                Some(CType::Class(instance)),
+            ) if self.is_pair_instance(*instance) => {
+                // `"a" -> Shape.Circle(...)` in a list of `Pair<String, Shape>`.
+                self.lower_pair(left, right, expression.span, Some(*instance))
+            }
             (_, Some(CType::Function(function))) => {
                 self.lower_function_value(expression, Some(&function.parameters))
             }
@@ -438,7 +452,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 span,
             )),
             ExpressionKind::SelfValue => self.lower_name("self", span),
-            ExpressionKind::List(items) => self.lower_list(items, span),
+            ExpressionKind::List(items) => self.lower_list(items, span, None),
             ExpressionKind::Unary { operator, operand } => {
                 let value = self.lower(operand)?;
                 let result: BasicValueEnum = match (operator, &value.ty) {
@@ -756,11 +770,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    fn lower_list(&mut self, items: &[Expression], span: Span) -> Result<Value<'ctx>> {
+    fn lower_list(
+        &mut self,
+        items: &[Expression],
+        span: Span,
+        hint: Option<&CType>,
+    ) -> Result<Value<'ctx>> {
+        // The item type the checker found, or the one expected here, picks
+        // the type of empty items: `[[1], []]` holds two `List<Int>`.
+        let checked = self
+            .checked
+            .expression_types
+            .get(&span)
+            .cloned()
+            .and_then(|ty| self.concretize(&ty));
+        let hint = match (hint, checked) {
+            (Some(hint), _) if !hint.holds_never() => Some(hint.clone()),
+            (_, Some(CType::List(element))) if !element.holds_never() => Some((*element).clone()),
+            _ => None,
+        };
         let mut values = Vec::new();
         let mut element = CType::Never;
         for item in items {
-            let value = self.lower(item)?;
+            let value = self.lower_with_hint(item, hint.as_ref())?;
             element = self.join(&element, &value.ty, item.span)?;
             values.push((value, item.span));
         }
@@ -791,10 +823,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         left: &Expression,
         right: &Expression,
         span: Span,
+        hint: Option<usize>,
     ) -> Result<Value<'ctx>> {
         let checked = self.checked.expression_types.get(&span).cloned();
-        let Some(CType::Class(instance)) = checked.as_ref().and_then(|ty| self.concretize(ty))
-        else {
+        let concrete = match hint {
+            Some(instance) => Some(CType::Class(instance)),
+            None => checked.as_ref().and_then(|ty| self.concretize(ty)),
+        };
+        let Some(CType::Class(instance)) = concrete else {
             return Err(CodegenError::new(
                 "code generation cannot pick concrete types for this pair",
                 span,
@@ -822,7 +858,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Value<'ctx>> {
         match operator {
             BinaryOperator::Default => return self.lower_default(left, right, span),
-            BinaryOperator::Pair => return self.lower_pair(left, right, span),
+            BinaryOperator::Pair => return self.lower_pair(left, right, span, None),
             BinaryOperator::And | BinaryOperator::Or => {
                 return self.lower_logic(operator, left, right);
             }

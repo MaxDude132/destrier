@@ -9,7 +9,7 @@ top level
      may leave early
   7: names = list_folder("logs")?
      effects: file "logs" (read)
-     after: 6 (file "logs" (read))
+     after: 5 (file "logs" (read)), 6 (file "logs" (read))
      may leave early
   8: there = file_exists("logs/today.txt")
      effects: file "logs/today.txt" (read)

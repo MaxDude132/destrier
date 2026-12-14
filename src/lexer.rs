@@ -424,11 +424,27 @@ impl<'a> Lexer<'a> {
             self.bump();
         }
         // `1.5` is a float, but `1..5` is a range and `1.to_string()` a method call.
-        let is_float = self.peek() == Some('.') && matches!(self.peek_at(1), Some('0'..='9'));
+        let mut is_float = self.peek() == Some('.') && matches!(self.peek_at(1), Some('0'..='9'));
         if is_float {
             self.bump();
             while matches!(self.peek(), Some('0'..='9')) {
                 self.bump();
+            }
+        }
+        // An exponent: `1.5e3`, `2e-8`, `6.02E+23`. The number is a `Float`.
+        if matches!(self.peek(), Some('e' | 'E')) {
+            let digits_at = match self.peek_at(1) {
+                Some('+' | '-') => 2,
+                _ => 1,
+            };
+            if matches!(self.peek_at(digits_at), Some('0'..='9')) {
+                is_float = true;
+                for _ in 0..digits_at {
+                    self.bump();
+                }
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.bump();
+                }
             }
         }
         let digits = &self.text[start..self.position];
@@ -453,7 +469,14 @@ impl<'a> Lexer<'a> {
             return;
         }
         let kind = if is_float {
-            TokenKind::Float(digits.parse().expect("digits form a valid float"))
+            let value: f64 = digits.parse().expect("digits form a valid float");
+            if value.is_infinite() {
+                self.error(
+                    Diagnostic::error("number too large", Span::new(start, self.position))
+                        .with_label("this is larger than the largest `Float`"),
+                );
+            }
+            TokenKind::Float(value)
         } else {
             // An `Int` has no largest value.
             match digits.parse::<i64>() {
@@ -680,6 +703,24 @@ mod tests {
                 K::Integer(42),
                 K::Dot,
                 K::Identifier("to_string".into()),
+                K::Newline,
+                K::EndOfFile
+            ]
+        );
+    }
+
+    #[test]
+    fn floats_with_exponents() {
+        use TokenKind as K;
+        assert_eq!(
+            kinds("1.5e3 2e-8 6.02E+23 3.e"),
+            vec![
+                K::Float(1500.0),
+                K::Float(2e-8),
+                K::Float(6.02e23),
+                K::Integer(3),
+                K::Dot,
+                K::Identifier("e".into()),
                 K::Newline,
                 K::EndOfFile
             ]

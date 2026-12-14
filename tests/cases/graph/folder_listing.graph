@@ -1,0 +1,12 @@
+top level
+  effects: console, file "out" (read), file "out/a.txt", file "out/sub"
+  4: create_folder("out/sub")?
+     effects: file "out/sub"
+     may leave early
+  5: write_file("out/a.txt", "x")?
+     effects: file "out/a.txt"
+     may leave early
+  6: print(list_folder("out")?)
+     effects: console, file "out" (read)
+     after: 4 (file "out" (read)), 5 (file "out" (read))
+     may leave early

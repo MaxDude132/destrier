@@ -404,6 +404,7 @@ pub fn load_with(
             locals: Vec::new(),
             type_parameters: Vec::new(),
             calls: HashMap::new(),
+            replacements: HashMap::new(),
         };
         for mut item in module.program.items {
             if matches!(item, Item::Import(_)) {
@@ -555,6 +556,8 @@ struct Renamer {
     type_parameters: Vec<HashSet<String>>,
     /// Calls, by their span, whose callee becomes this name.
     calls: HashMap<Span, String>,
+    /// Built-ins used as values, by their span, and what they become.
+    replacements: HashMap<Span, crate::values::Replacement>,
 }
 
 /// Renames the names of generated declarations (`names`: name as written ->
@@ -569,6 +572,24 @@ pub fn rename_items(
         locals: Vec::new(),
         type_parameters: Vec::new(),
         calls,
+        replacements: HashMap::new(),
+    };
+    for item in items {
+        renamer.item(item);
+    }
+}
+
+/// Points the uses of built-ins as values (by span) at their wrappers.
+pub fn replace_expressions(
+    items: &mut [Item],
+    replacements: &HashMap<Span, crate::values::Replacement>,
+) {
+    let mut renamer = Renamer {
+        names: HashMap::new(),
+        locals: Vec::new(),
+        type_parameters: Vec::new(),
+        calls: HashMap::new(),
+        replacements: replacements.clone(),
     };
     for item in items {
         renamer.item(item);
@@ -833,6 +854,11 @@ impl Renamer {
     }
 
     fn expression(&mut self, expression: &mut Expression) {
+        if let Some(replacement) = self.replacements.get(&expression.span)
+            && let Some(kind) = crate::values::replaced(&expression.kind, replacement)
+        {
+            expression.kind = kind;
+        }
         match &mut expression.kind {
             ExpressionKind::Name(name) => {
                 let first = name.split('.').next().unwrap_or(name);

@@ -1052,7 +1052,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The fields of an owned pair object, retained, releasing the pair.
-    fn pair_fields(
+    pub(super) fn pair_fields(
         &mut self,
         instance: usize,
         pair: BasicValueEnum<'ctx>,
@@ -1636,5 +1636,160 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })?;
         let _: () = result;
         Ok(function)
+    }
+}
+
+// ----- Lists, maps, sets and pairs as text ------------------------------------
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// Whether a class instance is the built-in `Pair<A, B>`.
+    pub(super) fn is_pair_instance(&self, instance: usize) -> bool {
+        self.checked.types.is_pair(self.class_of(instance))
+    }
+
+    /// `to_string()` of an owned list, map, set or pair, or `None` for other
+    /// values. Items are shown as they are written in Murmur: strings
+    /// quoted, absent items as `none`.
+    pub(super) fn container_text(
+        &mut self,
+        value: &Value<'ctx>,
+        span: Span,
+    ) -> Result<Option<BasicValueEnum<'ctx>>> {
+        let text = match &value.ty {
+            CType::List(item) => {
+                let item = (**item).clone();
+                let function = self.text_function(&item, span)?;
+                self.call_runtime_value("murmur_list_text", &[value.value, function])?
+            }
+            CType::Map(key, item) => {
+                let (key, item) = ((**key).clone(), (**item).clone());
+                let key_function = self.text_function(&key, span)?;
+                let value_function = self.text_function(&item, span)?;
+                self.call_runtime_value(
+                    "murmur_map_text",
+                    &[value.value, key_function, value_function],
+                )?
+            }
+            CType::Set(item) => {
+                let item = (**item).clone();
+                let function = self.text_function(&item, span)?;
+                self.call_runtime_value(
+                    "murmur_map_text",
+                    &[value.value, function, self.null().into()],
+                )?
+            }
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let (first, second) = self.pair_fields(*instance, value.value)?;
+                let first = self.display_of(first, true, span)?;
+                let second = self.display_of(second, true, span)?;
+                let arrow = self.string_literal(" -> ");
+                let start =
+                    self.call_runtime_value("murmur_string_concat", &[first, arrow.into()])?;
+                self.release(first, &CType::String)?;
+                let text = self.call_runtime_value("murmur_string_concat", &[start, second])?;
+                self.release(start, &CType::String)?;
+                self.release(second, &CType::String)?;
+                // `pair_fields` released the pair.
+                return Ok(Some(text));
+            }
+            _ => return Ok(None),
+        };
+        self.release(value.value, &value.ty)?;
+        Ok(Some(text))
+    }
+
+    /// The text of an owned item inside a list, map, set or pair.
+    fn display_of(
+        &mut self,
+        value: Value<'ctx>,
+        inside_pair: bool,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        match value.ty.clone() {
+            CType::String => {
+                let text = self.call_runtime_value("murmur_string_quote", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                Ok(text)
+            }
+            CType::Optional(inner) => {
+                let present = self.is_present(value.value, &value.ty)?;
+                let present_block = self.append_block("display.present");
+                let absent_block = self.append_block("display.absent");
+                let merge = self.append_block("display.end");
+                self.builder
+                    .build_conditional_branch(present, present_block, absent_block)?;
+                self.builder.position_at_end(present_block);
+                let item = self.strip(value.value, &value.ty, true, false)?;
+                let shown = self.display_of(item, inside_pair, span)?;
+                let present_end = self.current_block();
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(absent_block);
+                let none: BasicValueEnum<'ctx> = self.string_literal("none").into();
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(merge);
+                let phi = self.builder.build_phi(self.pointer_type(), "")?;
+                phi.add_incoming(&[(&shown, present_end), (&none, absent_block)]);
+                let _ = inner;
+                Ok(phi.as_basic_value())
+            }
+            CType::Class(instance) if inside_pair && self.is_pair_instance(instance) => {
+                let text = self.text_of(value, span)?.value;
+                let open = self.string_literal("(");
+                let close = self.string_literal(")");
+                let start =
+                    self.call_runtime_value("murmur_string_concat", &[open.into(), text])?;
+                self.release(text, &CType::String)?;
+                let whole =
+                    self.call_runtime_value("murmur_string_concat", &[start, close.into()])?;
+                self.release(start, &CType::String)?;
+                Ok(whole)
+            }
+            _ => Ok(self.text_of(value, span)?.value),
+        }
+    }
+
+    /// `String *text(ptr slot)` showing one borrowed item of a type, as a
+    /// pointer for the runtime.
+    fn text_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
+        if matches!(ty, CType::Never) {
+            // Items of an empty literal: never called.
+            return self.text_function(&CType::Int, span);
+        }
+        let function = match self.text_helpers.get(ty) {
+            Some(function) => *function,
+            None => {
+                let pointer = self.pointer_type();
+                let function_type = pointer.fn_type(&[pointer.into()], false);
+                let name = self.fresh("text");
+                let function =
+                    self.module
+                        .add_function(&name, function_type, Some(Linkage::Private));
+                self.text_helpers.insert(ty.clone(), function);
+                let ty = ty.clone();
+                let (result, _) =
+                    self.with_function(function, Returns::Known(CType::String), |this| {
+                        let slot = function
+                            .get_nth_param(0)
+                            .expect("slot")
+                            .into_pointer_value();
+                        let llvm = this.llvm_type(&ty);
+                        let item = this.builder.build_load(llvm, slot, "")?;
+                        this.retain(item, &ty)?;
+                        let text = this.display_of(
+                            Value {
+                                value: item,
+                                ty: ty.clone(),
+                            },
+                            false,
+                            span,
+                        )?;
+                        this.builder.build_return(Some(&text))?;
+                        Ok(())
+                    })?;
+                let _: () = result;
+                function
+            }
+        };
+        Ok(function.as_global_value().as_pointer_value().into())
     }
 }

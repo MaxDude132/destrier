@@ -210,7 +210,9 @@ colors = Set("red", "green", "red")
 print(colors.length())                    // 2
 ```
 
-The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64, 65 and 73 of [docs/spec-questions.md](docs/spec-questions.md).
+Lists, maps, sets and pairs print the way they are written when their items can be printed (`print([1, 2])` shows `[1, 2]`, `print(Map("a" -> 1))` shows `Map("a" -> 1)`), and every method above, like `print` and the library functions, can be passed as a value: `[1, 2].map(print)`, `words.filter("murmur".contains)`.
+
+The details (positions count characters, `slice` clamps, which items `sorted` accepts, how items are shown) are in items 64, 65, 73 and 80 of [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Library modules
 

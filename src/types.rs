@@ -251,6 +251,26 @@ pub struct Types {
 }
 
 impl Types {
+    /// Whether a value of this type can be shown inside a list, map, set or
+    /// pair that is printed: it has `to_string`, or it is an optional of
+    /// such a type (an absent item shows as `none`).
+    pub fn displayable(&self, ty: &Type) -> bool {
+        let inner = match ty {
+            Type::Optional(inner) => inner,
+            other => other,
+        };
+        self.fits(inner, &Type::printable())
+    }
+
+    /// Whether a class is the built-in `Pair<A, B>` filled in.
+    pub fn is_pair(&self, class: ClassId) -> bool {
+        let class = match self.classes[class].instance_of {
+            Some((template, _)) => template,
+            None => class,
+        };
+        self.classes[class].name == "Pair"
+    }
+
     /// The fields and methods of a type, including built-in methods. `None`
     /// for types that have no members, such as optionals.
     /// `Int ! FloatError`, what `Float.to_int()` gives.
@@ -334,7 +354,7 @@ impl Types {
                 let key = (**key).clone();
                 let value = (**value).clone();
                 let map = ty.clone();
-                vec![
+                let mut methods = vec![
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     taking(
@@ -350,14 +370,19 @@ impl Types {
                     ),
                     taking("without", &[("key", key.clone())], map.clone()),
                     taking("with_all", &[("other", map.clone())], map),
-                    method("keys", Type::List(Box::new(key))),
-                    method("values", Type::List(Box::new(value))),
-                ]
+                    method("keys", Type::List(Box::new(key.clone()))),
+                    method("values", Type::List(Box::new(value.clone()))),
+                ];
+                if self.displayable(&key) && self.displayable(&value) {
+                    methods.push(method("to_string", Type::String));
+                }
+                methods
             }
             Type::Set(element) => {
                 let item = (**element).clone();
                 let set = ty.clone();
-                vec![
+                let printable = self.displayable(&item);
+                let mut methods = vec![
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     taking("contains", &[("item", item.clone())], Type::Bool),
@@ -367,12 +392,17 @@ impl Types {
                     taking("intersection", &[("other", set.clone())], set.clone()),
                     taking("difference", &[("other", set.clone())], set),
                     method("to_list", Type::List(Box::new(item))),
-                ]
+                ];
+                if printable {
+                    methods.push(method("to_string", Type::String));
+                }
+                methods
             }
             Type::List(element) => {
                 let item = (**element).clone();
                 let list = Type::List(element.clone());
-                vec![
+                let printable = self.displayable(&item);
+                let mut methods = vec![
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     taking("get", &[("index", Type::Int)], Type::optional(item.clone())),
@@ -388,7 +418,11 @@ impl Types {
                     ),
                     taking("take", &[("count", Type::Int)], list.clone()),
                     taking("skip", &[("count", Type::Int)], list),
-                ]
+                ];
+                if printable {
+                    methods.push(method("to_string", Type::String));
+                }
+                methods
             }
             Type::Class(id) => {
                 let class = &self.classes[*id];
@@ -396,6 +430,15 @@ impl Types {
                     fields: class.fields.clone(),
                     methods: class.methods.clone(),
                 };
+                // A pair prints as `first -> second` when both parts can.
+                if self.is_pair(*id)
+                    && class
+                        .fields
+                        .iter()
+                        .all(|(_, field)| self.displayable(field))
+                {
+                    members.methods.push(method("to_string", Type::String));
+                }
                 // Members of exposed fields, in the order the fields are
                 // declared. The class's own members win; a member offered
                 // by two exposed fields is an error reported where the
@@ -1213,6 +1256,52 @@ impl Types {
     }
 
     /// The common type of two branches, if there is one.
+    /// [`Types::join`], which may also fill in a generic class: two pairs
+    /// `"a" -> Shape.Circle(...)` and `"b" -> Shape.Square(...)` join to a
+    /// `Pair<String, Shape>`, argument by argument, when the arguments join
+    /// to one of the enum's variants' enum (or to one of them).
+    pub fn join_mut(&mut self, left: &Type, right: &Type) -> Option<Type> {
+        match (left, right) {
+            (Type::Class(first), Type::Class(second)) if first != second => {
+                if let (Some((template, first_arguments)), Some((other, second_arguments))) = (
+                    self.classes[*first].instance_of.clone(),
+                    self.classes[*second].instance_of.clone(),
+                ) && template == other
+                    && self.classes[template].enumeration.is_none()
+                {
+                    let mut arguments = Vec::new();
+                    for (first, second) in first_arguments.iter().zip(&second_arguments) {
+                        match self.join_mut(first, second) {
+                            // A shape made up for the two is not a type the
+                            // class can be filled in with.
+                            Some(Type::Shape(_)) | None => return self.join(left, right),
+                            Some(joined) => arguments.push(joined),
+                        }
+                    }
+                    return Some(Type::Class(self.instantiate(template, arguments)));
+                }
+                self.join(left, right)
+            }
+            (Type::List(first), Type::List(second)) if first != second => self
+                .join_mut(first, second)
+                .map(|item| Type::List(Box::new(item))),
+            (Type::Set(first), Type::Set(second)) if first != second => self
+                .join_mut(first, second)
+                .map(|item| Type::Set(Box::new(item))),
+            (Type::Map(first_key, first_value), Type::Map(second_key, second_value))
+                if left != right =>
+            {
+                let key = self.join_mut(first_key, second_key)?;
+                let value = self.join_mut(first_value, second_value)?;
+                Some(Type::Map(Box::new(key), Box::new(value)))
+            }
+            (Type::Optional(first), Type::Optional(second)) if first != second => {
+                self.join_mut(first, second).map(Type::optional)
+            }
+            _ => self.join(left, right),
+        }
+    }
+
     pub fn join(&self, left: &Type, right: &Type) -> Option<Type> {
         match (left, right) {
             (Type::Never, _) => Some(right.clone()),
