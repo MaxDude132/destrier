@@ -1576,17 +1576,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             } else {
                 "murmur_list_map"
             };
-            let profile = self.purity_profile(function_expression);
-            let value = self.call_runtime_value(
-                runtime,
-                &[
-                    sequence,
-                    function.value,
-                    adapter.into(),
-                    info.into(),
-                    profile,
-                ],
-            )?;
+            let keys = if lazy {
+                None
+            } else {
+                self.map_keys(function_expression, element)
+            };
+            let value = if let Some(keys) = keys {
+                // Items with effects, together where their targets differ.
+                let (table, count) = self.key_table(&keys)?;
+                let profile = self.new_profile();
+                self.call_runtime_value(
+                    "murmur_list_map_keyed",
+                    &[
+                        sequence,
+                        function.value,
+                        adapter.into(),
+                        info.into(),
+                        table,
+                        count,
+                        profile.into(),
+                    ],
+                )?
+            } else {
+                let profile = self.purity_profile(function_expression);
+                self.call_runtime_value(
+                    runtime,
+                    &[
+                        sequence,
+                        function.value,
+                        adapter.into(),
+                        info.into(),
+                        profile,
+                    ],
+                )?
+            };
             Value {
                 value,
                 ty: if lazy {

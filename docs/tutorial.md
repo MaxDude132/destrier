@@ -680,7 +680,7 @@ This is safe because nothing is ever mutated: two statements cannot race on the 
 - `print` and `read_line` act on the console;
 - file functions act on one file (a folder counts as the files inside it);
 - web requests act on one URL;
-- `now()` acts on the clock.
+- `now()` acts on the clock, and waits for every statement above it in its block, so that timing some work just works.
 
 Effects on the same target happen in the order they are written, so the console output and each file's contents are exactly what a one-thread run gives. Effects on different targets may happen at the same time. The compiler infers all of this; a function is effectful simply because it does something effectful.
 
@@ -737,6 +737,7 @@ Some details worth knowing:
 
 - When a statement leaves early (a `?` that fails, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after it may already have run.
 - Loops use the pool too: `map` and `filter` with a function that has no effects compute many items at once, and the output is still that of a one-thread run.
+- The items of `map` and of a `for` statement over a list also run together when they have effects on different targets. `urls.map(fetch)` sends every request at once when the URLs differ, and `for path in paths { append_file(path, "!") ?? () }` changes different files at the same time, while two items that name the same file keep their order. A body that prints runs its items one after the other, since every item shares the console.
 - `MURMUR_THREADS=1` runs a program on one thread; by default there is one thread per core. `MURMUR_STATS=1` prints how much ran in parallel.
 
 ## Atomic blocks

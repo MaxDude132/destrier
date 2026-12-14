@@ -1,5 +1,6 @@
-// Clock reads are ordered only with each other; `sleep` is a pause that
-// everything before it comes before, and everything after it after.
+// A clock read comes after every statement above it in its block (item 78);
+// `sleep` is a pause that everything before it comes before, and everything
+// after it after.
 from time import now, sleep, Duration, Zone
 
 fun busy(n: Int) -> Int {

@@ -1863,7 +1863,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         body: &Block,
     ) -> Result<Value<'ctx>> {
         let (source, owned) = self.lower_operand(iterable)?;
-        if self.lower_pipelined_for(variable, &source, owned, body)? {
+        if self.lower_keyed_for(variable, &source, owned, body)?
+            || self.lower_pipelined_for(variable, &source, owned, body)?
+        {
             return Ok(Value {
                 value: self.unit_value(),
                 ty: CType::Unit,
@@ -2139,7 +2141,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if matches!(result_type, CType::Unit | CType::Never | CType::None) {
             // A body without a value: the loop runs at once, as a statement.
             unsafe { function.delete() };
-            if self.lower_pipelined_for(variable, &source, owned, body)? {
+            if self.lower_keyed_for(variable, &source, owned, body)?
+                || self.lower_pipelined_for(variable, &source, owned, body)?
+            {
                 return Ok(Value {
                     value: self.unit_value(),
                     ty: CType::Unit,
@@ -2198,7 +2202,7 @@ fn lazy_exit(span: Span) -> CodegenError {
 }
 
 /// Every name used in a block, for working out what a closure captures.
-fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
+pub(super) fn collect_names_in_block(block: &Block, names: &mut Vec<String>) {
     for statement in &block.statements {
         match statement {
             Statement::Binding { value, .. } => collect_names(value, names),

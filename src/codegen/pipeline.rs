@@ -22,6 +22,7 @@
 
 use super::types::{CType, FunctionType};
 use super::{Generator, Result, Returns, Value};
+use crate::graph::{FilePath, FileUse, Target, Targets};
 use crate::syntax::*;
 use inkwell::values::BasicValueEnum;
 use std::rc::Rc;
@@ -267,4 +268,245 @@ pub(super) fn body_may_leave(body: &Block) -> bool {
         Statement::Expression(expression) => super::parallel::may_leave(expression),
         Statement::Function(_) => false,
     })
+}
+
+/// The targets of one item of a `map` or `for` statement, as the runtime
+/// compares them between items (spec item 79).
+pub(super) struct ItemKey {
+    web: bool,
+    write: bool,
+    /// `None`: the item itself names the file or URL. `Some(None)`: a path
+    /// computed in the body, compared as "maybe any". `Some(Some(text))`: a
+    /// path written in the source.
+    path: Option<Option<String>>,
+}
+
+/// The keys of an item acting on `targets`, where `is_item` tells which
+/// paths are the item itself. `None` when the items cannot overlap: a target
+/// every item shares and writes (the console, a file named in the source,
+/// a path computed in the body), a pause, or code the analysis cannot see.
+pub(super) fn item_keys(
+    targets: &Targets,
+    is_item: &dyn Fn(&FilePath) -> bool,
+) -> Option<Vec<ItemKey>> {
+    let mut keys = Vec::new();
+    for target in targets {
+        let (path, usage, web) = match target {
+            Target::Clock => continue,
+            // Reads of a table overlap; any item writing one makes the items
+            // run in order.
+            Target::Table(_, _, FileUse::Read) => continue,
+            Target::Table(..) => return None,
+            Target::Console | Target::Pause | Target::Argument(_) | Target::Any => return None,
+            Target::File(path, usage) => (path, usage, false),
+            Target::Web(path, usage) => (path, usage, true),
+        };
+        let write = *usage == FileUse::Write;
+        let path = if is_item(path) {
+            None
+        } else if write {
+            return None;
+        } else {
+            match path {
+                FilePath::Literal(text) => Some(Some(text.clone())),
+                _ => Some(None),
+            }
+        };
+        keys.push(ItemKey { web, write, path });
+    }
+    Some(keys)
+}
+
+impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// A constant array of item keys for `murmur_list_map_keyed`, and its
+    /// length.
+    pub(super) fn key_table(
+        &mut self,
+        keys: &[ItemKey],
+    ) -> Result<(BasicValueEnum<'ctx>, BasicValueEnum<'ctx>)> {
+        let i32_type = self.context.i32_type();
+        let pointer = self.pointer_type();
+        let key_type = self.context.struct_type(
+            &[
+                i32_type.into(),
+                i32_type.into(),
+                i32_type.into(),
+                pointer.into(),
+            ],
+            false,
+        );
+        let mut entries = Vec::new();
+        for key in keys {
+            let (source, literal) = match &key.path {
+                None => (0, pointer.const_null()),
+                Some(Some(text)) => (
+                    1,
+                    self.builder
+                        .build_global_string_ptr(text, "key")?
+                        .as_pointer_value(),
+                ),
+                Some(None) => (2, pointer.const_null()),
+            };
+            entries.push(key_type.const_named_struct(&[
+                i32_type.const_int(key.web as u64, false).into(),
+                i32_type.const_int(key.write as u64, false).into(),
+                i32_type.const_int(source, false).into(),
+                literal.into(),
+            ]));
+        }
+        let array = key_type.const_array(&entries);
+        let name = self.fresh("item.keys");
+        let global = self.module.add_global(array.get_type(), None, &name);
+        global.set_initializer(&array);
+        global.set_constant(true);
+        global.set_linkage(inkwell::module::Linkage::Private);
+        Ok((
+            global.as_pointer_value().into(),
+            i32_type.const_int(keys.len() as u64, false).into(),
+        ))
+    }
+
+    /// The keys of `map` over items of type `element` with this function,
+    /// when the items may run at the same time: a top-level function that
+    /// acts on targets the runtime can tell apart item by item.
+    pub(super) fn map_keys(&self, function: &Expression, element: &CType) -> Option<Vec<ItemKey>> {
+        let ExpressionKind::Name(name) = &function.kind else {
+            return None;
+        };
+        if self.lookup(name).is_some() {
+            return None;
+        }
+        let targets = self.function_effects.get(name)?;
+        if targets.is_empty() {
+            return None;
+        }
+        let keys = item_keys(targets, &|path| *path == FilePath::Parameter(0))?;
+        if keys.iter().any(|key| key.path.is_none()) && *element != CType::String {
+            return None;
+        }
+        Some(keys)
+    }
+
+    /// Compiles a `for` statement over a list whose items may run at the same
+    /// time (spec item 79): its body acts on targets the runtime can tell
+    /// apart item by item, and never leaves the function. Returns false,
+    /// having emitted nothing, when it does not.
+    pub(super) fn lower_keyed_for(
+        &mut self,
+        variable: &Identifier,
+        source: &Value<'ctx>,
+        owned: bool,
+        body: &Block,
+    ) -> Result<bool> {
+        let CType::List(element) = &source.ty else {
+            return Ok(false);
+        };
+        let element = (**element).clone();
+        if matches!(self.state().returns.base(), Returns::Inferring(_)) || body_may_leave(body) {
+            return Ok(false);
+        }
+        let Some(plan) = self.plans.get(&body.span).cloned() else {
+            return Ok(false);
+        };
+        if plan.nodes.len() != body.statements.len() {
+            return Ok(false);
+        }
+        let mut targets = Targets::new();
+        for node in &plan.nodes {
+            targets.extend(node.effects.iter().cloned());
+        }
+        if targets.is_empty() {
+            return Ok(false);
+        }
+        let item = FilePath::Local(variable.name.clone());
+        let Some(keys) = item_keys(&targets, &|path| *path == item) else {
+            return Ok(false);
+        };
+        if keys.iter().any(|key| key.path.is_none()) && element != CType::String {
+            return Ok(false);
+        }
+
+        // The bindings the body uses from around it.
+        let mut names = Vec::new();
+        super::lower::collect_names_in_block(body, &mut names);
+        let mut captured: Vec<(String, BasicValueEnum<'ctx>, CType)> = Vec::new();
+        for name in names {
+            if name == variable.name || captured.iter().any(|(other, _, _)| *other == name) {
+                continue;
+            }
+            if let Some(local) = self.lookup(&name) {
+                captured.push((name, local.value, local.ty.clone()));
+            }
+        }
+        let captured_types: Vec<CType> = captured.iter().map(|(_, _, ty)| ty.clone()).collect();
+        let layout = self.closure_struct(&captured_types);
+
+        // void body(closure, item slot, result slot), the shape of an adapter.
+        let pointer = self.pointer_type();
+        let body_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("for.item");
+        let function =
+            self.module
+                .add_function(&name, body_type, Some(inkwell::module::Linkage::Private));
+        let names_and_types: Vec<(String, CType)> = captured
+            .iter()
+            .map(|(name, _, ty)| (name.clone(), ty.clone()))
+            .collect();
+        let variable_name = variable.name.clone();
+        let element_type = element.clone();
+        self.with_function(function, Returns::LazyBody, |this| {
+            this.push_scope();
+            let closure = function
+                .get_nth_param(0)
+                .expect("closure")
+                .into_pointer_value();
+            for (index, (name, ty)) in names_and_types.iter().enumerate() {
+                let value = this.load_field(layout, closure, index as u32 + 3)?;
+                this.bind(name, value, ty.clone(), false);
+            }
+            let item_slot = function
+                .get_nth_param(1)
+                .expect("item")
+                .into_pointer_value();
+            let item = this
+                .builder
+                .build_load(this.llvm_type(&element_type), item_slot, "")?;
+            this.bind(&variable_name, item, element_type.clone(), true);
+            let value = this.lower_block(body, false)?;
+            this.discard(value)?;
+            this.pop_scope()?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+
+        let drop = self.closure_drop(&captured_types, layout)?;
+        let closure = self.allocate(layout, drop)?;
+        self.store_field(layout, closure, 2, self.null().into())?;
+        for (index, (_, value, ty)) in captured.iter().enumerate() {
+            self.retain(*value, ty)?;
+            self.store_field(layout, closure, index as u32 + 3, *value)?;
+        }
+        let info = self.type_info(&CType::Unit)?;
+        let (table, count) = self.key_table(&keys)?;
+        let profile = self.new_profile();
+        let results = self.call_runtime_value(
+            "murmur_list_map_keyed",
+            &[
+                source.value,
+                closure.into(),
+                function.as_global_value().as_pointer_value().into(),
+                info.into(),
+                table,
+                count,
+                profile.into(),
+            ],
+        )?;
+        self.release(results, &CType::List(Rc::new(CType::Unit)))?;
+        self.call_runtime("murmur_release", &[closure.into()])?;
+        self.done_with(source, owned)?;
+        Ok(true)
+    }
 }

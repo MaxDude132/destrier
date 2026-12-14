@@ -4907,6 +4907,183 @@ List *murmur_list_filter(List *list, Closure *function, Adapter1 adapter, BlockP
     return kept;
 }
 
+
+// ----- Items with effects ----------------------------------------------------
+//
+// `map` with a function that acts on targets, and a `for` statement whose
+// body does, run their items at the same time when the items' targets
+// differ (spec item 79). The compiler describes the targets of one item as
+// keys: a file or URL that is the item itself (the function's parameter or
+// the loop's variable), one written in the source, or one computed in the
+// body. Before any item starts, each item's keys are compared with those of
+// the items before it: two items that may act on the same file or URL, one
+// of them writing, become an edge, so the later one waits. The items then
+// run as the nodes of a block, which keeps every edge and raises a panic the
+// way a block of statements does: the items before it still finish.
+
+typedef struct ItemKey {
+    int32_t web;     // 0: a file, 1: a URL
+    int32_t write;   // the item may change it (reads may overlap)
+    int32_t source;  // 0: the item itself, 1: `literal`, 2: computed in the body
+    const char *literal;
+} ItemKey;
+
+// One key of one item, ready to compare.
+typedef struct ResolvedKey {
+    bool web;
+    bool write;
+    char *name;  // a normalized path or a URL, or NULL when not known
+} ResolvedKey;
+
+typedef struct KeyedRun {
+    Closure *function;
+    Adapter1 adapter;
+    char *arguments;  // moved into the calls
+    int64_t argument_size;
+    char *results;
+    int64_t result_size;
+} KeyedRun;
+
+static int32_t keyed_item(void *frame, Block *block, int32_t node) {
+    (void)block;
+    KeyedRun *run = frame;
+    run->adapter(run->function, run->arguments + node * run->argument_size,
+                 run->results + node * run->result_size);
+    return 0;
+}
+
+static bool keys_conflict(const ResolvedKey *first, const ResolvedKey *second) {
+    if (first->web != second->web || !(first->write || second->write)) {
+        return false;
+    }
+    if (first->name == NULL || second->name == NULL) {
+        return true;
+    }
+    if (first->web) {
+        return strcmp(first->name, second->name) == 0;
+    }
+    // A folder and a file in it count as the same target.
+    return strcmp(first->name, second->name) == 0 || path_inside(first->name, second->name) ||
+           path_inside(second->name, first->name);
+}
+
+List *murmur_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
+                            const TypeInfo *result, const ItemKey *keys, int32_t key_count,
+                            BlockProfile *profile) {
+    int64_t count = list->length;
+    if (count < 2 || count > INT32_MAX / 2) {
+        return list_map_in_order(list, function, adapter, result);
+    }
+    // Each item's keys; an item's own text is its file or URL.
+    ResolvedKey *resolved = allocate_bytes((size_t)(count * key_count) * sizeof(ResolvedKey) + 1);
+    bool *writes = allocate_bytes((size_t)count);
+    for (int64_t item = 0; item < count; item++) {
+        writes[item] = false;
+        for (int32_t index = 0; index < key_count; index++) {
+            const ItemKey *key = &keys[index];
+            ResolvedKey *slot = &resolved[item * key_count + index];
+            slot->web = key->web != 0;
+            slot->write = key->write != 0;
+            writes[item] |= slot->write;
+            const char *name = NULL;
+            if (key->source == 0) {
+                name = (*(String **)(list->data + item * list->element->size))->bytes;
+            } else if (key->source == 1) {
+                name = key->literal;
+            }
+            slot->name = name == NULL ? NULL : slot->web ? strdup(name) : normalized_path(name);
+        }
+    }
+    // The edges: each item waits for the earlier items it conflicts with.
+    int64_t edge_capacity = 16;
+    int64_t edge_count = 0;
+    int32_t(*edges)[2] = allocate_bytes((size_t)edge_capacity * sizeof(*edges));
+    // Too many edges to keep: the items run in order.
+    bool too_many = false;
+    for (int64_t later = 1; later < count && !too_many; later++) {
+        for (int64_t earlier = 0; earlier < later; earlier++) {
+            if (!writes[later] && !writes[earlier]) {
+                continue;
+            }
+            bool conflict = false;
+            for (int32_t first = 0; first < key_count && !conflict; first++) {
+                for (int32_t second = 0; second < key_count && !conflict; second++) {
+                    conflict = keys_conflict(&resolved[later * key_count + first],
+                                             &resolved[earlier * key_count + second]);
+                }
+            }
+            if (!conflict) {
+                continue;
+            }
+            if (edge_count == (int64_t)1 << 24) {
+                too_many = true;
+                break;
+            }
+            if (edge_count == edge_capacity) {
+                edge_capacity *= 2;
+                edges = realloc(edges, (size_t)edge_capacity * sizeof(*edges));
+                if (edges == NULL) {
+                    out_of_memory();
+                }
+            }
+            edges[edge_count][0] = (int32_t)earlier;
+            edges[edge_count][1] = (int32_t)later;
+            edge_count++;
+        }
+    }
+    for (int64_t index = 0; index < count * key_count; index++) {
+        free(resolved[index].name);
+    }
+    free(resolved);
+    free(writes);
+
+    // Each item waiting for the one before it: nothing can overlap.
+    bool chain = too_many || edge_count >= count - 1;
+    if (chain && !too_many) {
+        int64_t found = 0;
+        for (int64_t edge = 0; edge < edge_count; edge++) {
+            found += edges[edge][1] == edges[edge][0] + 1;
+        }
+        chain = found == count - 1;
+    }
+    if (chain) {
+        free(edges);
+        return list_map_in_order(list, function, adapter, result);
+    }
+
+    NodeInfo *nodes = allocate_bytes((size_t)count * sizeof(NodeInfo));
+    Successor *successors = allocate_bytes((size_t)edge_count * sizeof(Successor) + 1);
+    for (int64_t node = 0; node < count; node++) {
+        nodes[node] = (NodeInfo){keyed_item, 0, 0, NULL};
+    }
+    for (int64_t edge = 0; edge < edge_count; edge++) {
+        nodes[edges[edge][0]].successor_count++;
+        nodes[edges[edge][1]].predecessors++;
+    }
+    int64_t next = 0;
+    for (int64_t node = 0; node < count; node++) {
+        nodes[node].successors = successors + next;
+        next += nodes[node].successor_count;
+        nodes[node].successor_count = 0;
+    }
+    for (int64_t edge = 0; edge < edge_count; edge++) {
+        NodeInfo *earlier = &nodes[edges[edge][0]];
+        ((Successor *)earlier->successors)[earlier->successor_count++] =
+            (Successor){edges[edge][1], (int32_t)edge};
+    }
+    free(edges);
+
+    List *mapped = murmur_list_new(result, count);
+    memset(mapped->data, 0, (size_t)(count * result->size));
+    KeyedRun run = {function, adapter, retained_copies(list), list->element->size,
+                    mapped->data, result->size};
+    BlockInfo info = {(int32_t)count, (int32_t)edge_count, nodes, profile, (int32_t)count};
+    murmur_run_block(&info, &run);
+    free(run.arguments);
+    free(nodes);
+    free(successors);
+    return mapped;
+}
 typedef struct BatchIterator {
     Iterator iterator;
     Iterator *source;

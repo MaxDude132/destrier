@@ -274,7 +274,7 @@ request = Request.get("https://example.com/").with_header("Accept", "text/html")
 print(send(request)?.header("content-type") ?? "unknown")
 ```
 
-Times are values as well. `now()` reads the clock, an effect ordered only with other clock reads, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See item 68.
+Times are values as well. `now()` reads the clock once every statement above it in its block is done, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See items 68 and 78.
 
 ```murmur
 from time import now, Instant, Date, Zone
@@ -295,7 +295,7 @@ again = roll.next.int_between(1, 6)
 print("{roll.value} then {again.value}")
 ```
 
-Databases are declared with their schema. Each table becomes a class of rows with Django-like functions, conditions are Murmur expressions compiled to SQL with bound values, and raw SQL is read by the compiler, which binds each `{value}` and types the rows from the schema. Each table is an effect target (reads overlap, writes wait), `atomic { }` is a transaction, and reading a reference in a `for` loop fetches every row the loop needs in one query. SQLite and Postgres (with TLS) are compiled into `mur`, so programs need nothing installed. See [docs/library/sql.md](docs/library/sql.md) and item 78.
+Databases are declared with their schema. Each table becomes a class of rows with Django-like functions, conditions are Murmur expressions compiled to SQL with bound values, and raw SQL is read by the compiler, which binds each `{value}` and types the rows from the schema. Each table is an effect target (reads overlap, writes wait), `atomic { }` is a transaction, and reading a reference in a `for` loop fetches every row the loop needs in one query. SQLite and Postgres (with TLS) are compiled into `mur`, so programs need nothing installed. See [docs/library/sql.md](docs/library/sql.md) and item 80.
 
 ```murmur
 from sql import sqlite, SqlError
@@ -429,7 +429,7 @@ The runtime starts one thread per core (or `MURMUR_THREADS`). In a block where a
 - **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
 - **Recursion.** A statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` stops the recursion with any number of threads.
 - **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues.
-- **Loops.** `map` and `filter` with a function that acts on no target, and `for` expressions with such a body, compute many items at once on the pool (a list in chunks, a generator a window of items ahead). A `for` statement whose first lines are pure bindings doing real work (`value = fibonacci(n)`) computes them for items ahead of the loop, and runs the rest of the body (`print(value)`) item after item, in order. `fold` stays in order. A panic in an item computed ahead is raised when the loop reaches that item, so the output is the same as with one thread.
+- **Loops.** `map` and `filter` with a function that acts on no target, and `for` expressions with such a body, compute many items at once on the pool (a list in chunks, a generator a window of items ahead). A `for` statement whose first lines are pure bindings doing real work (`value = fibonacci(n)`) computes them for items ahead of the loop, and runs the rest of the body (`print(value)`) item after item, in order. `map` with a top-level function that has effects, and a `for` statement over a list whose body has effects, run their items at the same time when the items act on different files or URLs (the item itself names its file or URL), keeping the order between items that share one (spec item 79); a body that prints runs its items in order. `fold` stays in order. A panic in an item computed ahead is raised when the loop reaches that item, so the output is the same as with one thread.
 - **Memory.** Reference counts are atomic, so a value can be shared by statements running on different threads; each statement borrows what it reads from the frame. A binding's value is freed right after the last statement reading it: in a block run in order, right after that statement; on the pool, by a small task that waits for every statement reading it.
 
 The script itself runs on a thread with a 256 MB stack, as do the pool's threads, since a thread waiting for a block may run other statements on top of its own calls.
