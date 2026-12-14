@@ -1,0 +1,565 @@
+// Pages in the browser, Elm style: a state, a pure `view` giving the page's
+// HTML for a state, and a pure `update` giving the next state for a message.
+//
+//     from browser import Page, Html, Step, div, button, text, on_click
+//
+//     enum Msg {
+//         Add
+//     }
+//
+//     class Counter {
+//         count: Int = 0
+//     }
+//
+//     fun view(counter: Counter) -> Html<Msg> {
+//         div([], [text("{counter.count}"), button([on_click(Msg.Add)], [text("+")])])
+//     }
+//
+//     fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+//         Step(counter.with(count = counter.count + 1))
+//     }
+//
+//     Page(Counter(), view, update).start()
+//
+// Built with `mur build --target web`, the program runs in the page as
+// WebAssembly. Events become messages; the page's script (murmur.js) keeps
+// the DOM in step with each view. Effects are commands that `update` gives
+// back (`fetch`, `after`, `save`, `load`): the page does them and sends
+// what they give back as messages, so `update` stays pure.
+
+from json import Json, parse
+
+// ----- HTML ----------------------------------------------------------------
+
+// A piece of the page: an element with attributes and children, or text.
+// `M` is the type of the messages its events send.
+enum Html<M> {
+    Element { tag: String, attributes: List<Attribute<M>>, children: List<Html<M>> }
+    Text { text: String }
+}
+
+// What an event gives the program.
+enum Handler<M> {
+    // Always the same message.
+    Message { message: M }
+    // A message made from the element's value (`input`, `change`).
+    Value { make: (String) -> M }
+    // A message made from a checkbox's state.
+    Checked { make: (Bool) -> M }
+}
+
+// An attribute of an element, or an event it listens to.
+enum Attribute<M> {
+    Property { name: String, value: String }
+    // A property that is on or off (`checked`, `disabled`).
+    Flag { name: String, on: Bool }
+    Event { name: String, handler: Handler<M> }
+}
+
+// An element by tag name, for the ones without a function below.
+fun element<M>(tag: String, attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element(tag, attributes, children)
+}
+
+// Text, escaped: `<` shows as `<`.
+fun text<M>(value: String) -> Html<M> {
+    Html.Text(value)
+}
+
+fun div<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("div", attributes, children)
+}
+
+fun span<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("span", attributes, children)
+}
+
+fun p<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("p", attributes, children)
+}
+
+fun h1<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("h1", attributes, children)
+}
+
+fun h2<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("h2", attributes, children)
+}
+
+fun h3<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("h3", attributes, children)
+}
+
+fun button<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("button", attributes, children)
+}
+
+fun input<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("input", attributes, [])
+}
+
+fun label<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("label", attributes, children)
+}
+
+fun form<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("form", attributes, children)
+}
+
+fun ul<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("ul", attributes, children)
+}
+
+fun ol<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("ol", attributes, children)
+}
+
+fun li<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("li", attributes, children)
+}
+
+fun a<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("a", attributes, children)
+}
+
+// ----- Attributes ------------------------------------------------------------
+
+// Any attribute: `attribute("data-id", "7")`.
+fun attribute<M>(name: String, value: String) -> Attribute<M> {
+    Attribute.Property(name, value)
+}
+
+// The `class` attribute: one or more class names, separated by spaces.
+fun classes<M>(names: String) -> Attribute<M> {
+    Attribute.Property("class", names)
+}
+
+fun id<M>(value: String) -> Attribute<M> {
+    Attribute.Property("id", value)
+}
+
+fun style<M>(value: String) -> Attribute<M> {
+    Attribute.Property("style", value)
+}
+
+fun href<M>(value: String) -> Attribute<M> {
+    Attribute.Property("href", value)
+}
+
+// The value of an `input`, kept in step with the state.
+fun value<M>(text: String) -> Attribute<M> {
+    Attribute.Property("value", text)
+}
+
+fun placeholder<M>(text: String) -> Attribute<M> {
+    Attribute.Property("placeholder", text)
+}
+
+// An input's `type`: "text", "checkbox", "number", "password"...
+fun kind<M>(name: String) -> Attribute<M> {
+    Attribute.Property("type", name)
+}
+
+fun checked<M>(on: Bool) -> Attribute<M> {
+    Attribute.Flag("checked", on)
+}
+
+fun disabled<M>(on: Bool) -> Attribute<M> {
+    Attribute.Flag("disabled", on)
+}
+
+// ----- Events ----------------------------------------------------------------
+
+fun on_click<M>(message: M) -> Attribute<M> {
+    Attribute.Event("click", Handler.Message(message))
+}
+
+// Each change of an input's text, as it is typed: `on_input(Msg.Typed)`.
+fun on_input<M>(make: (String) -> M) -> Attribute<M> {
+    Attribute.Event("input", Handler.Value(make))
+}
+
+// A change committed (a select, or an input losing focus).
+fun on_change<M>(make: (String) -> M) -> Attribute<M> {
+    Attribute.Event("change", Handler.Value(make))
+}
+
+// A checkbox ticked or not.
+fun on_check<M>(make: (Bool) -> M) -> Attribute<M> {
+    Attribute.Event("change", Handler.Checked(make))
+}
+
+// A form sent (Enter in an input, or a submit button); the page stays.
+fun on_submit<M>(message: M) -> Attribute<M> {
+    Attribute.Event("submit", Handler.Message(message))
+}
+
+// Any other event, by name: `on("dblclick", Msg.Edit)`.
+fun on<M>(name: String, message: M) -> Attribute<M> {
+    Attribute.Event(name, Handler.Message(message))
+}
+
+// ----- Commands --------------------------------------------------------------
+
+// What a fetch gives: the response's status and body, or status 0 and the
+// reason when there was no response (no network, refused).
+class Fetched {
+    status: Int
+    body: String
+    // Why there is no response; empty when there is one.
+    problem: String = ""
+
+    // A 2xx status.
+    fun ok() -> Bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    // The body as JSON.
+    fun json() -> Json {
+        parse(self.body) ?? Json.Null
+    }
+}
+
+// Work for the page, given back by `update` (or the page's first `run`).
+// What it gives comes back as a message.
+enum Command<M> {
+    Fetch { method: String, url: String, body: String, headers: Map<String, String>, done: (Fetched) -> M }
+    After { milliseconds: Int, message: M }
+    Save { key: String, value: String }
+    Load { key: String, done: (String?) -> M }
+    Remove { key: String }
+    Title { text: String }
+}
+
+// An HTTP request from the page. A body is sent as JSON unless a
+// `content-type` header says otherwise. Same-origin URLs (`/api/items`)
+// reach the server that serves the page.
+fun fetch<M>(
+    url: String,
+    done: (Fetched) -> M,
+    method: String = "GET",
+    body: String = "",
+    headers: Map<String, String> = Map(),
+) -> Command<M> {
+    Command.Fetch(method, url, body, headers, done)
+}
+
+// `message` after `milliseconds`.
+fun after<M>(milliseconds: Int, message: M) -> Command<M> {
+    Command.After(milliseconds, message)
+}
+
+// Keeps `value` in the browser's local storage under `key`.
+fun save<M>(key: String, value: String) -> Command<M> {
+    Command.Save(key, value)
+}
+
+// What local storage holds under `key`, or none.
+fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
+    Command.Load(key, done)
+}
+
+fun remove<M>(key: String) -> Command<M> {
+    Command.Remove(key)
+}
+
+// Sets the page's title.
+fun title<M>(text: String) -> Command<M> {
+    Command.Title(text)
+}
+
+// What `update` gives: the next state, and commands for the page to run.
+class Step<S, M> {
+    state: S
+    run: List<Command<M>> = []
+}
+
+// ----- Pages -------------------------------------------------------------------
+
+// A program running in a page: its first state, its view and its update,
+// and commands to run as it starts.
+class Page<S, M> {
+    state: S
+    view: (S) -> Html<M>
+    update: (S, M) -> Step<S, M>
+    run: List<Command<M>> = []
+
+    // Starts the page: shows the first view, then answers events until the
+    // page is closed. Only a program built with `--target web` has a page.
+    fun start() -> () {
+        browser_next(page_handler(Running(self, self.state, [], Map(), 0)))
+    }
+
+    // The page without a browser, for tests: send it messages and look at
+    // its state and HTML.
+    fun test() -> PageTest<S, M> {
+        PageTest(self, self.state, [])
+    }
+}
+
+// A page under test: `Page(...).test().send(Msg.Add).html()`.
+class PageTest<S, M> {
+    page: Page<S, M>
+    state: S
+    // The commands the last update gave.
+    run: List<Command<M>>
+
+    // The page after `update` handled `message`.
+    fun send(message: M) -> PageTest<S, M> {
+        step = self.page.update(self.state, message)
+        PageTest(self.page, step.state, step.run)
+    }
+
+    // The view of the current state as HTML text.
+    fun html() -> String {
+        html_text(self.page.view(self.state))
+    }
+}
+
+// HTML text for a view, without its event handlers.
+fun html_text<M>(html: Html<M>) -> String {
+    match html {
+        Html.Text { text } => escape(text)
+        Html.Element { tag, attributes, children } => {
+            fun shown(found: String, each: Attribute<M>) -> String {
+                found + match each {
+                    Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
+                    Attribute.Flag { name, on } => if on { " {name}" } else { "" }
+                    Attribute.Event { name, handler } => ""
+                }
+            }
+            opened = "<{tag}{attributes.fold("", shown)}>"
+            // Void elements have no end tag.
+            if ["input", "br", "hr", "img", "meta", "link"].contains(tag) {
+                opened
+            } else {
+                "{opened}{children.map(html_text).join("")}</{tag}>"
+            }
+        }
+    }
+}
+
+private fun escape(text: String) -> String {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// ----- Running in a page ---------------------------------------------------------
+//
+// The page's script and the program talk in text. The script sends an event
+// as lines: `start`, `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`,
+// `timer <id>`, `loaded <id>\n<0 or 1>\n<value>`. The program answers with
+// JSON: `{"view": <node>, "run": [<command>...]}` where a node is a string
+// (text) or `[tag, {attributes}, [children]]`, and an event attribute
+// `"on:click": 3` names handler 3 of this view.
+
+// A page between two events.
+private class Running<S, M> {
+    page: Page<S, M>
+    state: S
+    // The handlers of the view on screen, by id.
+    handlers: List<Handler<M>>
+    // Commands waiting for the page, by id.
+    waiting: Map<Int, Command<M>>
+    next_id: Int
+}
+
+// What one event gives: the page after it, and the answer for the script.
+private class Reacted<S, M> {
+    running: Running<S, M>
+    answer: String
+}
+
+private fun page_handler<S, M>(running: Running<S, M>) -> (String) -> String {
+    fun react(event: String) -> String {
+        reacted = react_to(running, event)
+        browser_next(page_handler(reacted.running))
+        reacted.answer
+    }
+    react
+}
+
+private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, M> {
+    lines = event.split("\n")
+    head = (lines.get(0) ?? "").split(" ")
+    kind = head.get(0) ?? ""
+    number = (head.get(1) ?? "").to_int() ?? -1
+    rest = lines.skip(1)
+    if kind == "start" {
+        return render(running, running.state, running.page.run, number)
+    }
+    message: M? = match kind {
+        "event" => match running.handlers.get(number) {
+            Handler.Message { message } => message
+            Handler.Value { make } => make(rest.join("\n"))
+            Handler.Checked { make } => make(rest.get(0) ?? "" == "true")
+            none => none
+        }
+        "fetched" => match running.waiting.get(number) {
+            Command.Fetch { method, url, body, headers, done } => {
+                status = (rest.get(0) ?? "").to_int() ?? 0
+                text = rest.skip(1).join("\n")
+                if status == 0 {
+                    done(Fetched(0, "", problem = text))
+                } else {
+                    done(Fetched(status, text))
+                }
+            }
+            _ => none
+        }
+        "timer" => match running.waiting.get(number) {
+            Command.After { milliseconds, message } => message
+            _ => none
+        }
+        "loaded" => match running.waiting.get(number) {
+            Command.Load { key, done } => {
+                found = rest.get(0) ?? "" == "1"
+                value: String? = if found { rest.skip(1).join("\n") } else { none }
+                done(value)
+            }
+            _ => none
+        }
+        _ => none
+    }
+    waiting = running.waiting.without(number)
+    match message {
+        none => Reacted(running.with(waiting = waiting), "")
+        given => {
+            step = running.page.update(running.state, given)
+            render(running.with(waiting = waiting), step.state, step.run, -1)
+        }
+    }
+}
+
+// The answer for a new state: its view, its handlers, the new commands.
+private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>, unused: Int) -> Reacted<S, M> {
+    html = running.page.view(state)
+    handlers = handlers_of(html)
+    view = node(html, 0).json
+    numbered = run.with_index()
+    fun waits(found: Map<Int, Command<M>>, each: Pair<Int, Command<M>>) -> Map<Int, Command<M>> {
+        found.with(running.next_id + each.first, each.second)
+    }
+    waiting = numbered.fold(running.waiting, waits)
+    fun command(each: Pair<Int, Command<M>>) -> Json {
+        command_json(running.next_id + each.first, each.second)
+    }
+    answer = object([
+        "view" -> view,
+        "run" -> array_json(numbered.map(command)),
+    ])
+    Reacted(
+        Running(running.page, state, handlers, waiting, running.next_id + run.length()),
+        answer.to_string(),
+    )
+}
+
+// A node's JSON, its handlers numbered from `first`.
+private class Node {
+    json: Json
+    // How many handlers it holds.
+    count: Int
+}
+
+private fun node<M>(html: Html<M>, first: Int) -> Node {
+    match html {
+        Html.Text { text } => Node(text_json(text), 0)
+        Html.Element { tag, attributes, children } => {
+            fun attribute_json(found: Node, each: Attribute<M>) -> Node {
+                fields = found.json.as_object() ?? []
+                match each {
+                    Attribute.Property { name, value } => Node(object(fields.append(name -> text_json(value))), found.count)
+                    Attribute.Flag { name, on } => Node(object(fields.append(name -> bool_json(on))), found.count)
+                    Attribute.Event { name, handler } => {
+                        id = first + found.count
+                        Node(object(fields.append("on:{name}" -> number_json(id.to_float()))), found.count + 1)
+                    }
+                }
+            }
+            own = attributes.fold(Node(object([]), 0), attribute_json)
+            fun child_json(found: Pair<List<Json>, Int>, each: Html<M>) -> Pair<List<Json>, Int> {
+                inner = node(each, first + found.second)
+                found.first.append(inner.json) -> found.second + inner.count
+            }
+            empty: List<Json> = []
+            kids = children.fold(empty -> own.count, child_json)
+            Node(array_json([text_json(tag), own.json, array_json(kids.first)]), kids.second)
+        }
+    }
+}
+
+// The handlers of a view, in the order `node` numbers them.
+private fun handlers_of<M>(html: Html<M>) -> List<Handler<M>> {
+    match html {
+        Html.Text { text } => []
+        Html.Element { tag, attributes, children } => {
+            fun own(each: Attribute<M>) -> Handler<M>? {
+                match each {
+                    Attribute.Event { name, handler } => handler
+                    _ => none
+                }
+            }
+            fun join(found: List<Handler<M>>, each: Html<M>) -> List<Handler<M>> {
+                found.append_all(handlers_of(each))
+            }
+            children.fold(attributes.map(own).present(), join)
+        }
+    }
+}
+
+private fun command_json<M>(id: Int, command: Command<M>) -> Json {
+    number = number_json(id.to_float())
+    match command {
+        Command.Fetch { method, url, body, headers, done } => {
+            fun header(each: Pair<String, String>) -> Pair<String, Json> {
+                each.first -> text_json(each.second)
+            }
+            object([
+                "do" -> text_json("fetch"),
+                "id" -> number,
+                "method" -> text_json(method),
+                "url" -> text_json(url),
+                "body" -> text_json(body),
+                "headers" -> object(headers.entries().map(header)),
+            ])
+        }
+        Command.After { milliseconds, message } => object([
+            "do" -> text_json("after"),
+            "id" -> number,
+            "milliseconds" -> number_json(milliseconds.to_float()),
+        ])
+        Command.Save { key, value } => object([
+            "do" -> text_json("save"),
+            "key" -> text_json(key),
+            "value" -> text_json(value),
+        ])
+        Command.Load { key, done } => object([
+            "do" -> text_json("load"),
+            "id" -> number,
+            "key" -> text_json(key),
+        ])
+        Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
+        Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
+    }
+}
+
+// JSON values typed as `Json` (not as one of its variants), so that they
+// mix freely.
+private fun object(fields: List<Pair<String, Json>>) -> Json {
+    Json.Object(fields)
+}
+
+private fun text_json(value: String) -> Json {
+    Json.Text(value)
+}
+
+private fun number_json(value: Float) -> Json {
+    Json.Number(value)
+}
+
+private fun array_json(items: List<Json>) -> Json {
+    Json.Array(items)
+}
+
+private fun bool_json(value: Bool) -> Json {
+    Json.Boolean(value)
+}

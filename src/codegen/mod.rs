@@ -143,6 +143,10 @@ struct FunctionKey {
     callable: Callable,
     /// For methods with `self`, the first entry is the object's type.
     parameters: Vec<CType>,
+    /// Type parameters that no parameter's type tells, taken from the type
+    /// the checker gives the call (`text<M>(value: String) -> Html<M>`
+    /// called where an `Html<Msg>` is expected). Empty for most copies.
+    fixed: Vec<(String, CType)>,
 }
 
 #[derive(Clone)]
@@ -264,6 +268,12 @@ pub struct Generator<'ctx, 'program> {
     /// What the type parameters of the copy being compiled stand for,
     /// innermost copy last.
     type_arguments: Vec<Vec<(String, CType)>>,
+    /// The `fixed` bindings of the next function copy asked for (see
+    /// `FunctionKey`), set by a call just before it asks.
+    fixed_bindings: Vec<(String, CType)>,
+    /// The type expected of the call being lowered, from the place its
+    /// value goes (see `lower_with_hint`); taken by the call.
+    result_hint: Option<CType>,
     /// Functions declared but whose bodies are not compiled yet.
     pending: Vec<FunctionKey>,
     /// Functions whose return type is being inferred, to catch recursion.
@@ -389,6 +399,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             function_instances: HashMap::new(),
             pending: Vec::new(),
             type_arguments: Vec::new(),
+            fixed_bindings: Vec::new(),
+            result_hint: None,
             inferring: Vec::new(),
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
@@ -864,10 +876,43 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 Ok(list.into())
             }
+            (CType::List(element), CType::List(actual))
+                if matches!(**element, CType::Dynamic(_) | CType::Class(_))
+                    && matches!(**actual, CType::Dynamic(_) | CType::Class(_)) =>
+            {
+                let (element, actual) = ((**element).clone(), (**actual).clone());
+                let list = value.value.into_pointer_value();
+                Ok(self.convert_list(list, &actual, &element, span)?.into())
+            }
             (CType::Map(..), CType::Map(key, _)) | (CType::Set(_), CType::Set(key))
                 if **key == CType::Never =>
             {
                 self.retype_empty_collection(value, target, span)
+            }
+            (CType::Class(target_instance), CType::Class(actual_instance))
+                if self.instances[*target_instance].class
+                    == self.instances[*actual_instance].class
+                    && self.instances[*target_instance].fields.len()
+                        == self.instances[*actual_instance].fields.len() =>
+            {
+                // A generic class whose type arguments differ only where
+                // the value holds nothing (`Step<Counter, Never>`, built
+                // with no commands, returned as a `Step<Counter, Msg>`): a
+                // copy with each field converted.
+                let actual_layout = self.instances[*actual_instance].llvm;
+                let actual_fields = self.instances[*actual_instance].fields.clone();
+                let object = value.value.into_pointer_value();
+                let mut fields = Vec::new();
+                for (index, ty) in actual_fields.iter().enumerate() {
+                    let field = self.load_field(actual_layout, object, index as u32 + 2)?;
+                    self.retain(field, ty)?;
+                    fields.push(Value {
+                        value: field,
+                        ty: ty.clone(),
+                    });
+                }
+                self.release(value.value, &value.ty)?;
+                Ok(self.build_object(*target_instance, fields, span)?.value)
             }
             (CType::Unit, _) => {
                 // A value thrown away where Unit is expected.
@@ -930,6 +975,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The common type of two branches.
+    /// Whether a type has `Never` among its type arguments, however deep:
+    /// a value of it was built where a type parameter was not known.
+    fn mentions_never(&self, ty: &CType) -> bool {
+        match ty {
+            CType::Never => true,
+            CType::List(inner)
+            | CType::Generator(inner)
+            | CType::Set(inner)
+            | CType::Optional(inner) => self.mentions_never(inner),
+            CType::Map(key, value) | CType::Fallible(key, value) => {
+                self.mentions_never(key) || self.mentions_never(value)
+            }
+            CType::Class(instance) => self
+                .instance_type_arguments(*instance)
+                .iter()
+                .any(|(_, argument)| self.mentions_never(argument)),
+            CType::Dynamic(id) => self.dynamic_arguments.get(id).is_some_and(|arguments| {
+                arguments
+                    .iter()
+                    .any(|(_, argument)| self.mentions_never(argument))
+            }),
+            _ => false,
+        }
+    }
+
     fn join(&mut self, first: &CType, second: &CType, span: Span) -> Result<CType> {
         Ok(match (first, second) {
             (CType::Never, other) | (other, CType::Never) => other.clone(),
@@ -941,6 +1011,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ),
                 _ => CType::optional(other.clone()),
             },
+            // A generic value built where nothing told one of its type
+            // parameters (`Step(state)` with no commands, a
+            // `Step<Notes, Never>`) joins one that knows it.
+            (CType::Class(a), CType::Class(b))
+                if self.instances[*a].class == self.instances[*b].class
+                    && self.mentions_never(first) != self.mentions_never(second) =>
+            {
+                if self.mentions_never(first) { second.clone() } else { first.clone() }
+            }
+            (CType::Dynamic(_), CType::Dynamic(_))
+                if self.mentions_never(first) != self.mentions_never(second) =>
+            {
+                if self.mentions_never(first) { second.clone() } else { first.clone() }
+            }
+            (CType::List(a), CType::List(b))
+                if matches!(**a, CType::Class(_) | CType::Dynamic(_))
+                    && matches!(**b, CType::Class(_) | CType::Dynamic(_))
+                    && self.mentions_never(a) != self.mentions_never(b) =>
+            {
+                if self.mentions_never(a) { second.clone() } else { first.clone() }
+            }
+            // An empty collection (`[]`, `Map()`) joins any other of its
+            // kind; `convert` gives it the other's item types.
+            (CType::List(empty), other @ CType::List(_))
+            | (other @ CType::List(_), CType::List(empty))
+            | (CType::Set(empty), other @ CType::Set(_))
+            | (other @ CType::Set(_), CType::Set(empty))
+            | (CType::Map(empty, _), other @ CType::Map(..))
+            | (other @ CType::Map(..), CType::Map(empty, _))
+                if **empty == CType::Never =>
+            {
+                other.clone()
+            }
             (CType::Fallible(success, error), CType::Fallible(other_success, other_error)) => {
                 let success = self.join(success, other_success, span)?;
                 let error = self.join(error, other_error, span)?;
@@ -1156,7 +1259,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
-            "murmur_server_publish" => void.fn_type(&[pointer, pointer], false),
+            "murmur_server_publish" | "murmur_browser_next" => {
+                void.fn_type(&[pointer, pointer], false)
+            }
             "murmur_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_server_state" | "murmur_security_run" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
@@ -1689,6 +1794,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 _ => match self.concretize(declared) {
                     Some(ty) => ty,
+                    // An empty list passed for a parameter of a generic
+                    // function that nothing else pins down: the function's
+                    // copy takes it as it is (`type_bindings`).
+                    None if *actual == CType::List(Rc::new(CType::Never)) => actual.clone(),
                     None => return Err(missing(self)),
                 },
             },
@@ -1701,6 +1810,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     None => return Err(missing(self)),
                 },
             },
+            // A variant passed for a type parameter the call's type binds
+            // to its enum: `on_click(Msg.Increment)` is an `Attribute<Msg>`.
+            Type::Parameter(parameter)
+                if matches!(actual, CType::Class(_))
+                    && matches!(self.type_argument(parameter), Some(CType::Dynamic(_))) =>
+            {
+                self.type_argument(parameter).expect("bound")
+            }
             Type::Class(_) | Type::Shape(_) | Type::Function(_) => match actual {
                 CType::Never | CType::None => match self.concretize(declared) {
                     Some(ty) => ty,
@@ -2030,6 +2147,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let key = FunctionKey {
             callable,
             parameters,
+            fixed: std::mem::take(&mut self.fixed_bindings),
         };
         if let Some(instance) = self.function_instances.get(&key) {
             return Ok(instance.clone());
@@ -2075,8 +2193,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => Vec::new(),
         };
+        bindings.extend(key.fixed.iter().cloned());
         for ((_, declared), actual) in signature.parameters.iter().zip(&key.parameters[skip..]) {
             self.bind_concrete(declared, actual, &mut bindings);
+        }
+        // A parameter only empty values tell about (`div([], [])`) holds
+        // nothing: `Never`.
+        let mut mentioned = Vec::new();
+        for (_, declared) in &signature.parameters {
+            self.checked.types.parameters_in(declared, &mut mentioned);
+        }
+        self.checked
+            .types
+            .parameters_in(&signature.return_type, &mut mentioned);
+        for parameter in mentioned {
+            if !bindings.iter().any(|(name, _)| *name == parameter.name) {
+                bindings.push((parameter.name.clone(), CType::Never));
+            }
         }
         bindings
     }
@@ -2326,6 +2459,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let key = FunctionKey {
             callable,
             parameters: parameters.clone(),
+            fixed: Vec::new(),
         };
         let function_type = Rc::new(FunctionType {
             parameters: parameters.clone(),
@@ -2419,6 +2553,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let key = FunctionKey {
             callable,
             parameters: all,
+            fixed: Vec::new(),
         };
         let function_type = Rc::new(FunctionType {
             parameters: parameters.clone(),

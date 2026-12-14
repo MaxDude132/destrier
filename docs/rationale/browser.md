@@ -1,0 +1,41 @@
+# Pages in the browser
+
+The `browser` module and the WebAssembly build were designed with Maxime one question at a time on 2026-12-14, after the [server](web.md): the goal was to write a whole web app, page included, in Murmur.
+
+## The Elm architecture
+
+```text
+fun view(counter: Counter) -> Html<Msg> { ... }
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> { ... }
+Page(Counter(), view, update).start()
+```
+
+A page is a state, a pure view and a pure update; events become messages. This is the one UI model that needs nothing Murmur lacks. Reactive signals and components (Solid, Svelte) were rejected: they are cells whose contents change, and [nothing changes](immutability.md) in Murmur. Plain DOM calls were rejected too: they would be effects on one huge shared target, the document, so most of a page's code would be ordered one line after another, and every framework would have to be rebuilt on top. The same shape was already chosen for websockets on the server: event functions given the state, giving back the next state and what to send.
+
+Messages are the program's own enum, so `match` in `update` must handle each of them, and the view is typed by them: a button cannot send a message the update does not know.
+
+## Effects are commands
+
+`update` does not fetch; it returns `Step(state, [fetch(url, Msg.Loaded)])`, and the page sends `Msg.Loaded(reply)` when the answer comes. Calling `http.get` from `update` and pausing the program until the browser answers was rejected: a page's WebAssembly can only pause with Asyncify, which makes the program about half again bigger and slower, or with JSPI, which not every browser has. Running statements on Web Worker threads was rejected too: it needs `SharedArrayBuffer`, which a server only gets by sending special COOP/COEP headers, and a page has little parallel work to gain from.
+
+So a page runs on one thread. The concurrency model is unchanged: statements still run as soon as their inputs are ready, effects keep their order by target, and the runtime's pool, given no worker threads, runs each block's statements in order, as it always did when busy. A command is the browser's own concurrency: many fetches can be in flight, and each answer is one more message.
+
+## No JavaScript of your own, yet
+
+Only what the `browser` module offers reaches JavaScript: events, fetch, timers, local storage, the title. Declaring JavaScript functions (`@js("./chart.js") fun draw(...)`) was proposed and set aside for this version; a page is written in Murmur only, and what it needs most is in the module.
+
+## What a page cannot do is a build error
+
+Importing `files`, `sql`, `server`, `system`, `http` or `security` in a page stops the build, at the import. Letting the calls fail at run time would compile code that can never work; mapping files to local storage and `http` to `fetch` would make familiar functions behave in surprising ways (no folders, no synchronous answers). A page asks a server instead, and shares its classes with it.
+
+## Tools: a folder, and a dev loop
+
+`mur build --target web` writes a folder of three files that any static host serves. `mur dev` rebuilds on save and reloads the page, since that loop is most of frontend work. A single HTML file with the WebAssembly inlined was rejected: a third bigger, and the program could not be cached apart from the page.
+
+## A server can carry its page
+
+`Server(frontend = "web/app.mur")` builds the page with the server and keeps it in the program, served at `/`. One command builds and runs the whole app, the page and the API share an origin (no CORS), and the page imports the classes the server reads and writes, so both sides agree on the JSON. Serving a page built on its own as static files works too; both ways were kept.
+
+## How it is built
+
+The browser build is the same runtime, compiled by clang to `wasm32-wasi` with stand-ins for threads and signals (`runtime/web.h`), and linked with wasi-libc; the page's script gives it the few system calls it makes (the console, clocks, random bytes). The program and its script talk in text: an event is a line or two, and the answer is the new view and the new commands as JSON. The script compares each view with the one on screen and changes only what differs. Making the runtime work on 32-bit WebAssembly needed one change, the offset of a list's items, which is now the same on every target.

@@ -1,0 +1,215 @@
+# Pages in the browser
+
+```murmur check
+from browser import Page, Html, Step, div, button, h1, text, on_click
+```
+
+The `browser` module writes the page side of a web app in Murmur. The program is compiled to WebAssembly with `mur build --target web` and runs in the page. It is built the way Elm builds pages:
+
+- a **state**, any value (usually a class);
+- a **view**, a pure function from the state to the page's HTML;
+- an **update**, a pure function from the state and a **message** (something that happened) to the next state.
+
+Events on the page (a click, typing) send messages; the page calls `update`, then `view`, and changes only the parts of the page that differ. Nothing in the program changes the page directly, and nothing waits: work like fetching data is a **command** that `update` gives back, and its result comes back later as another message.
+
+## A counter
+
+```murmur fails
+from browser import Page, Html, Step, div, button, h1, text, on_click, classes
+
+enum Msg {
+    Increment
+    Decrement
+    Reset
+}
+
+class Counter {
+    count: Int = 0
+}
+
+fun view(counter: Counter) -> Html<Msg> {
+    div([classes("counter")], [
+        h1([], [text("Count: {counter.count}")]),
+        button([on_click(Msg.Decrement)], [text("-")]),
+        button([on_click(Msg.Increment)], [text("+")]),
+        button([on_click(Msg.Reset)], [text("Reset")]),
+    ])
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Increment => Step(counter.with(count = counter.count + 1))
+        Msg.Decrement => Step(counter.with(count = counter.count - 1))
+        Msg.Reset => Step(Counter())
+    }
+}
+
+Page(Counter(), view, update).start()
+```
+
+```text output
+error: a page runs in a browser: build it with `mur build --target web`, or use `page.test()` to try it here
+```
+
+`mur run` refuses to start a page, as above. Build it for the browser instead:
+
+```text
+$ mur build --target web counter.mur
+built counter-web
+$ ls counter-web
+counter.wasm  index.html  murmur.js
+```
+
+The folder is the whole app: serve it with any static file server, or put it on any static host. While writing it, `mur dev counter.mur` serves it at <http://127.0.0.1:8000/>, rebuilds it each time a file of the program is saved, and reloads the page (see [Commands](../tools/commands.md)).
+
+## Messages
+
+Messages are usually an enum, so that `update` must handle every kind (a `match` that misses one does not compile). A message can carry values: `Typed { text: String }`. A variant with fields written without parentheses, `Msg.Typed`, is a function that makes one, which is what events that give a value take:
+
+```murmur
+from browser import Page, Html, Step, div, input, text, value, on_input
+
+enum Msg {
+    Typed { text: String }
+}
+
+class Form {
+    name: String = ""
+}
+
+fun view(form: Form) -> Html<Msg> {
+    div([], [input([value(form.name), on_input(Msg.Typed)]), text("Hello, {form.name}")])
+}
+
+fun update(form: Form, message: Msg) -> Step<Form, Msg> {
+    match message {
+        Msg.Typed { text } => Step(form.with(name = text))
+    }
+}
+
+page = Page(Form(), view, update).test()
+print(page.send(Msg.Typed("Ada")).html())
+```
+
+```text output
+<div><input value="Ada">Hello, Ada</div>
+```
+
+## HTML
+
+`Html<M>` is a piece of the page whose events send messages of type `M`. Elements take a list of attributes and a list of children; `text` is text, always escaped.
+
+| Function | Gives |
+| --- | --- |
+| `div`, `span`, `p`, `h1`, `h2`, `h3`, `button`, `label`, `form`, `ul`, `ol`, `li`, `a` | `(attributes, children)`: that element |
+| `input(attributes)` | An `input` (it has no children) |
+| `element(tag, attributes, children)` | Any other element |
+| `text(value)` | Text |
+
+| Attribute | |
+| --- | --- |
+| `classes("card selected")` | The `class` attribute |
+| `id`, `style`, `href`, `placeholder` | That attribute |
+| `value(text)` | An input's value, kept in step with the state |
+| `kind("checkbox")` | An input's `type` |
+| `checked(on)`, `disabled(on)` | On or off |
+| `attribute(name, value)` | Any other attribute |
+
+| Event | Sends |
+| --- | --- |
+| `on_click(message)` | `message` |
+| `on_submit(message)` | `message` when a form is sent (Enter in one of its inputs, or a button in it); the page does not reload |
+| `on_input(make)` | `make(text)` on each change of an input's text |
+| `on_change(make)` | `make(text)` when a change is committed (a select, an input losing focus) |
+| `on_check(make)` | `make(checked)` when a checkbox changes |
+| `on(name, message)` | `message` on any other DOM event (`"dblclick"`) |
+
+`html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
+
+## Commands
+
+`update` gives a `Step`: the next state, and commands for the page to run (none by default). `Page(state, view, update, run = [...])` runs commands as the page starts, typically to load data.
+
+| Command | What it does |
+| --- | --- |
+| `fetch(url, done, method = "GET", body = "", headers = Map())` | An HTTP request; `done(reply)` is sent with a `Fetched { status, body, problem }`. A body is sent as JSON unless a `content-type` header says otherwise. |
+| `after(milliseconds, message)` | Sends `message` later |
+| `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
+| `title(text)` | Sets the page's title |
+
+`Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
+
+```murmur
+from browser import Page, Html, Step, Fetched, div, button, text, on_click, fetch
+from json import parse
+
+class Quote {
+    text: String
+}
+
+enum Msg {
+    More
+    Got { reply: Fetched }
+}
+
+class Quotes {
+    shown: String = "..."
+}
+
+fun view(quotes: Quotes) -> Html<Msg> {
+    div([], [text(quotes.shown), button([on_click(Msg.More)], [text("Another")])])
+}
+
+fun update(quotes: Quotes, message: Msg) -> Step<Quotes, Msg> {
+    match message {
+        Msg.More => Step(quotes, [fetch("/api/quote", Msg.Got)])
+        Msg.Got { reply } => match parse<Quote>(reply.body) {
+            Failure(error) => Step(quotes.with(shown = "no quote ({reply.status})"))
+            quote => Step(quotes.with(shown = quote.text))
+        }
+    }
+}
+
+page = Page(Quotes(), view, update).test()
+asked = page.send(Msg.More)
+print(asked.run.length())
+print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
+```
+
+```text output
+1
+<div>Hello<button>Another</button></div>
+```
+
+## Testing a page
+
+`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `state` is its state, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
+
+## With a Murmur server
+
+A [web server](server.md) can build a page in and serve it at `/`:
+
+```murmur check
+from server import Server
+
+app = Server(title = "Notes", frontend = "web/app.mur")
+```
+
+`mur build` (or `mur run`) of the server then also builds `web/app.mur` for the browser and keeps its three files in the program, served at `/` (and `/index.html`), `/murmur.js` and `/app.wasm`. The page and the API share an origin, so `fetch("/api/notes", ...)` reaches the server with no CORS setup, and the page can import the same classes the server reads and writes. `mur dev` on the server rebuilds and restarts it, and reloads the page, when any `.mur` file under its folder changes.
+
+A page cannot import a module above the entry script's folder, so shared classes live beside the page (`web/shared.mur`) and the server imports them as `from web.shared import Note`. [`examples/notes`](../../examples/notes) is a complete example: a notes API in `notes.mur` and its page in `web/app.mur`.
+
+A page built on its own (`mur build --target web`) can also be served as static files by any server, a Murmur one included: `Server(files = Map("/" -> "app-web"))`.
+
+## What a page can use
+
+A page runs in the browser's sandbox, on one thread, so:
+
+- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http` and `security`. Ask a server instead, with `fetch`.
+- Everything else works: text, lists, maps and sets, `json`, `random` (seeded from the browser's random source), `path`, and `time` (`now()` reads the browser's clock; named time zones are not available, since they are read from the system's files).
+- `print` writes to the browser's console, and a panic shows its message at the bottom of the page and in the console; the page keeps its last state and keeps answering events.
+- Statements still run as soon as their inputs are ready, in the same order rules as anywhere else, but on one thread: there are no worker threads in a page.
+
+## Building for the browser
+
+The browser build needs, besides `mur`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `MURMUR_WEB_CC` set to its `clang` (and `MURMUR_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression.

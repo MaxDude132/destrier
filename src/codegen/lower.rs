@@ -336,6 +336,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: target,
                 })
             }
+            (ExpressionKind::Call { .. }, Some(hint @ CType::Dynamic(_))) => {
+                // A generic call whose type parameter only the place it goes
+                // tells: `div([], [])` among `Html<Msg>` items.
+                self.result_hint = Some(hint.clone());
+                let value = self.lower(expression);
+                self.result_hint = None;
+                value
+            }
             _ => self.lower(expression),
         }
     }
@@ -675,6 +683,62 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .into_pointer_value())
     }
 
+    /// A copy of a list (owned, released here) with each item converted
+    /// to `to`: a list of `Command<Never>` given where `Command<Msg>` goes.
+    pub(super) fn convert_list(
+        &mut self,
+        list: PointerValue<'ctx>,
+        from: &CType,
+        to: &CType,
+        span: Span,
+    ) -> Result<PointerValue<'ctx>> {
+        let i64_type = self.context.i64_type();
+        let length = self.list_length(list)?;
+        let info = self.type_info(to)?;
+        let copy = self
+            .call_runtime_value("murmur_list_new", &[info.into(), length.into()])?
+            .into_pointer_value();
+        let function = self
+            .current_block()
+            .get_parent()
+            .expect("the block is in a function");
+        let entry = self.current_block();
+        let head = self.context.append_basic_block(function, "convert.head");
+        let body = self.context.append_basic_block(function, "convert.body");
+        let done = self.context.append_basic_block(function, "convert.done");
+        self.builder.build_unconditional_branch(head)?;
+        self.builder.position_at_end(head);
+        let index = self.builder.build_phi(i64_type, "index")?;
+        index.add_incoming(&[(&i64_type.const_zero(), entry)]);
+        let current = index.as_basic_value().into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, current, length, "")?;
+        self.builder.build_conditional_branch(more, body, done)?;
+        self.builder.position_at_end(body);
+        let source = self.element_pointer(list, from, current)?;
+        let item = self.builder.build_load(self.llvm_type(from), source, "")?;
+        self.retain(item, from)?;
+        let converted = self.convert(
+            Value {
+                value: item,
+                ty: from.clone(),
+            },
+            to,
+            span,
+        )?;
+        let target = self.element_pointer(copy, to, current)?;
+        self.builder.build_store(target, converted)?;
+        let next = self
+            .builder
+            .build_int_add(current, i64_type.const_int(1, false), "")?;
+        index.add_incoming(&[(&next, self.current_block())]);
+        self.builder.build_unconditional_branch(head)?;
+        self.builder.position_at_end(done);
+        self.release(list.into(), &CType::List(Rc::new(from.clone())))?;
+        Ok(copy)
+    }
+
     pub(super) fn list_length(&self, list: PointerValue<'ctx>) -> Result<IntValue<'ctx>> {
         Ok(self
             .load_field(self.list_struct(), list, 2)?
@@ -796,6 +860,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let value = self.lower_with_hint(item, hint.as_ref())?;
             element = self.join(&element, &value.ty, item.span)?;
             values.push((value, item.span));
+        }
+        // Items of an enum (or shape) expected here are stored as one: a
+        // list of `Html<Never>` texts passed where `List<Html<Msg>>` goes.
+        if let Some(hint @ CType::Dynamic(_)) = &hint
+            && element != *hint
+            && matches!(element, CType::Dynamic(_) | CType::Class(_))
+        {
+            element = hint.clone();
         }
         if element == CType::None {
             return Err(CodegenError::new(

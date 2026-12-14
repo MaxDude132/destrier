@@ -1,0 +1,55 @@
+// A page tried without a browser: `page.test()` sends messages to `update`
+// and shows the view as HTML.
+from browser import Page, Html, Step, Fetched, div, ul, li, input, button, text
+from browser import classes, value, checked, kind, on_click, on_input, on_check, fetch, after, html_text
+
+enum Msg {
+    Typed { text: String }
+    Add
+    Toggle { done: Bool }
+    Tick
+    Saved { reply: Fetched }
+}
+
+class Todo {
+    draft: String = ""
+    items: List<String> = []
+    done: Bool = false
+}
+
+fun view(todo: Todo) -> Html<Msg> {
+    fun item(name: String) -> Html<Msg> {
+        li([], [text(name)])
+    }
+    div([classes("todo")], [
+        input([value(todo.draft), on_input(Msg.Typed)]),
+        input([kind("checkbox"), checked(todo.done), on_check(Msg.Toggle)]),
+        button([on_click(Msg.Add)], [text("Add <it>")]),
+        ul([], todo.items.map(item)),
+        div([], []),
+    ])
+}
+
+fun update(todo: Todo, message: Msg) -> Step<Todo, Msg> {
+    match message {
+        Msg.Typed { text } => Step(todo.with(draft = text))
+        Msg.Add => Step(todo.with(draft = "", items = todo.items.append(todo.draft)), [after(10, Msg.Tick)])
+        Msg.Toggle { done } => Step(todo.with(done = done))
+        Msg.Tick => Step(todo, [fetch("/api/save", Msg.Saved, method = "POST")])
+        Msg.Saved { reply } => Step(todo.with(draft = "{reply.status}"))
+    }
+}
+
+page = Page(Todo(), view, update)
+start = page.test()
+print(start.html())
+typed = start.send(Msg.Typed("milk"))
+print(typed.state.draft)
+added = typed.send(Msg.Add)
+print(added.html())
+print(added.run.length())
+ticked = added.send(Msg.Toggle(true)).send(Msg.Tick)
+print(ticked.state.done)
+print(ticked.run.length())
+print(ticked.send(Msg.Saved(Fetched(201, "\{}"))).state.draft)
+print(html_text(div([], [text("a & b")])))

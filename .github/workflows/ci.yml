@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install LLVM 18
-        run: sudo apt-get update && sudo apt-get install -y llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev
+        run: sudo apt-get update && sudo apt-get install -y llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

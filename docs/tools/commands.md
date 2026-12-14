@@ -8,6 +8,8 @@
 | --- | --- |
 | `mur run file.mur [arguments]` | Compiles the program to a temporary native executable and runs it. Arguments after the file go to the program (`arguments()` in the [`system`](../library/system.md) module) |
 | `mur build file.mur` | Writes the native executable next to the file, named after it (`./file`) |
+| `mur build --target web page.mur` | Compiles a [page](../library/browser.md) to WebAssembly: writes the folder `page-web/` next to the file, with `index.html`, `page.wasm` and `murmur.js`, ready to serve as static files. Needs clang with the WebAssembly target and wasi-libc (see [Building for the browser](../library/browser.md#building-for-the-browser)) |
+| `mur dev [--port 8000] page.mur` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001) |
 | `mur --version` | The version; nightly builds add their commit and date |
 
 `mur` needs a C compiler (`cc`, or the one `CC` names) to compile its runtime and link programs. The programs it builds need only the C library.
@@ -67,6 +69,8 @@ For programs built by `mur`:
 | `MURMUR_STATS=1` | Prints, when the program ends, how much ran on the pool and the most objects alive at once |
 | `MURMUR_SQL_LOG=1` | Prints every SQL statement on standard error |
 | `MURMUR_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
+| `MURMUR_WEB_CC=path` | The clang `mur build --target web` uses (default: the first `clang`, `clang-20` ... `clang-17` that targets WebAssembly) |
+| `MURMUR_WASI_SYSROOT=path` | The wasi-libc sysroot for the browser build, when clang does not find it itself (the wasi-sdk's `share/wasi-sysroot`) |
 
 For `mur` itself:
 

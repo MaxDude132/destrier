@@ -1,0 +1,279 @@
+//! `mur dev app.mur`: builds a page, serves it, and rebuilds it and
+//! reloads the browser each time one of its files is saved.
+//!
+//! A page program is served as static files from its build folder on
+//! `--port` (8000). A server program with a frontend (`Server(frontend =
+//! ...)`) is run instead, and restarted after each rebuild; it serves its
+//! page itself. Either way the page built by `mur dev` listens for reloads
+//! on the next port (8001), as server-sent events.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+pub fn run(arguments: &[String]) -> ExitCode {
+    let mut port: u16 = 8000;
+    let mut path = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--port" => {
+                match arguments.get(index + 1).and_then(|text| text.parse().ok()) {
+                    Some(number) => port = number,
+                    None => {
+                        eprintln!("error: `--port` needs a number");
+                        return ExitCode::from(2);
+                    }
+                }
+                index += 1;
+            }
+            other if path.is_none() => path = Some(other.to_string()),
+            _ => {
+                eprintln!("usage: mur dev [--port 8000] <file.mur>");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+    let Some(path) = path else {
+        eprintln!("usage: mur dev [--port 8000] <file.mur>");
+        return ExitCode::from(2);
+    };
+    let reload_port = port.wrapping_add(1);
+    let listeners = match reload_server(reload_port) {
+        Ok(listeners) => listeners,
+        Err(error) => {
+            eprintln!("error: cannot listen on port {reload_port} for reloads: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let server = is_server(&path);
+    let folder = murmur::frontend::default_folder(&path);
+    let mut child: Option<Child> = None;
+    let mut files = build(&path, &folder, reload_port, server, port, &mut child);
+    if !server {
+        let root = folder.clone();
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                std::thread::spawn(move || serve_files(listener, root));
+            }
+            Err(error) => {
+                eprintln!("error: cannot listen on port {port}: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    println!("serving http://127.0.0.1:{port}/ (rebuilds when a file changes; Ctrl-C stops)");
+    let mut seen = stamps(&files);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = stamps(&files);
+        if now == seen {
+            continue;
+        }
+        // Let the editor finish writing.
+        std::thread::sleep(Duration::from_millis(100));
+        println!("rebuilding {path}");
+        let built = build(&path, &folder, reload_port, server, port, &mut child);
+        if !built.is_empty() {
+            files = built;
+            // Give a restarted server a moment to listen before reloading.
+            if server {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            notify(&listeners);
+        }
+        seen = stamps(&files);
+    }
+}
+
+/// Whether the program serves (a server with a frontend) rather than being a
+/// page itself.
+fn is_server(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.contains("Server("))
+}
+
+/// Builds (and, for a server, restarts) the program; the files to watch, or
+/// none when the build failed (its problems are printed).
+fn build(
+    path: &str,
+    folder: &Path,
+    reload_port: u16,
+    server: bool,
+    port: u16,
+    child: &mut Option<Child>,
+) -> Vec<PathBuf> {
+    if !server {
+        return match murmur::frontend::build(path, folder, Some(reload_port)) {
+            Ok(built) => built.files,
+            Err(report) => {
+                eprint!("{report}");
+                Vec::new()
+            }
+        };
+    }
+    // A server: built natively with its frontend, then run.
+    let executable = folder.with_extension("dev");
+    let mur = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mur"));
+    let status = Command::new(&mur)
+        .arg("build")
+        .arg(path)
+        .env("MURMUR_DEV_RELOAD", reload_port.to_string())
+        .env("MURMUR_DEV_OUTPUT", &executable)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return Vec::new();
+    }
+    if let Some(mut running) = child.take() {
+        let _ = running.kill();
+        let _ = running.wait();
+    }
+    match Command::new(&executable)
+        .env("MURMUR_PORT", port.to_string())
+        .spawn()
+    {
+        Ok(started) => *child = Some(started),
+        Err(error) => eprintln!("error: cannot start the server: {error}"),
+    }
+    watched_files(path)
+}
+
+/// The `.mur` files in the program's folder and below: a server's own files
+/// and its frontend's.
+fn watched_files(path: &str) -> Vec<PathBuf> {
+    let root = Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let mut found = Vec::new();
+    let mut folders = vec![root];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !name.starts_with('.') && !name.ends_with("-web") && name != "target" {
+                    folders.push(path);
+                }
+            } else if name.ends_with(".mur") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn stamps(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    files
+        .iter()
+        .map(|file| {
+            std::fs::metadata(file)
+                .and_then(|meta| meta.modified())
+                .ok()
+        })
+        .collect()
+}
+
+// ----- Reloads -------------------------------------------------------------------
+
+type Listeners = Arc<Mutex<Vec<TcpStream>>>;
+
+/// Pages connected for reloads (server-sent events).
+fn reload_server(port: u16) -> std::io::Result<Listeners> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listeners: Listeners = Arc::new(Mutex::new(Vec::new()));
+    let kept = listeners.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(clone) => clone,
+                Err(_) => continue,
+            });
+            // The request's head, which says nothing we need.
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        cache-control: no-cache\r\naccess-control-allow-origin: *\r\n\r\n: ready\n\n";
+            if stream.write_all(head.as_bytes()).is_ok() {
+                kept.lock().expect("listeners").push(stream);
+            }
+        }
+    });
+    Ok(listeners)
+}
+
+fn notify(listeners: &Listeners) {
+    let mut streams = listeners.lock().expect("listeners");
+    streams.retain_mut(|stream| stream.write_all(b"data: reload\n\n").is_ok());
+}
+
+// ----- Static files ------------------------------------------------------------------
+
+fn serve_files(listener: TcpListener, root: PathBuf) {
+    for stream in listener.incoming().flatten() {
+        let root = root.clone();
+        std::thread::spawn(move || {
+            let _ = answer(stream, &root);
+        });
+    }
+}
+
+fn answer(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 2 {
+        line.clear();
+    }
+    let target = request.split_whitespace().nth(1).unwrap_or("/");
+    let target = target.split('?').next().unwrap_or("/");
+    let relative = target.trim_start_matches('/');
+    let relative = if relative.is_empty() {
+        "index.html"
+    } else {
+        relative
+    };
+    let file = root.join(relative);
+    let inside = !relative.split('/').any(|part| part == "..");
+    let mut body = Vec::new();
+    let found = inside
+        && std::fs::File::open(&file)
+            .and_then(|mut opened| opened.read_to_end(&mut body))
+            .is_ok();
+    let (status, kind) = if found {
+        ("200 OK", media_type(&file))
+    } else {
+        body = b"not found".to_vec();
+        ("404 Not Found", "text/plain")
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)
+}
+
+fn media_type(file: &Path) -> &'static str {
+    match file.extension().and_then(|extension| extension.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
+}

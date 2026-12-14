@@ -6,10 +6,14 @@ use murmur::source::{SourceFile, SourceMap};
 use murmur::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
+mod dev;
+
 const USAGE: &str = "\
 Usage: mur <command> <file.mur>
        mur run <file.mur> [arguments for the program]...
        mur migrations make [--name label] <file.mur>
+       mur build --target web <file.mur>
+       mur dev [--port 8000] <file.mur>
        mur format [--check] <file.mur or folder>...
        mur lsp
        mur --version
@@ -19,7 +23,11 @@ Commands:
   graph    Print each function's effects and dependency graph
   parse    Parse the file and print its syntax tree
   tokens   Print the tokens of the file
-  build    Compile the file to a native program, named after the file
+  build    Compile the file to a native program, named after the file;
+           with --target web, to a page: a folder `<name>-web` holding
+           index.html, <name>.wasm and murmur.js (see docs/library/browser.md)
+  dev      Build a page (or a server with a frontend), serve it, and rebuild
+           and reload it each time one of its files is saved
   run      Compile the file and run it
   llvm     Print the LLVM IR generated for the file
   migrate  Apply the pending migrations of the file's databases
@@ -37,7 +45,25 @@ Commands:
 ";
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    run_with(std::env::args().skip(1).collect())
+}
+
+/// `mur build --target web app.mur`: the page in `app-web/`.
+fn build_page(path: &str) -> ExitCode {
+    let folder = murmur::frontend::default_folder(path);
+    match murmur::frontend::build(path, &folder, None) {
+        Ok(_) => {
+            println!("built {}", folder.display());
+            ExitCode::SUCCESS
+        }
+        Err(report) => {
+            eprint!("{report}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_with(arguments: Vec<String>) -> ExitCode {
     if arguments.first().is_some_and(|command| command == "lsp") {
         return match murmur::server::run() {
             Ok(()) => ExitCode::SUCCESS,
@@ -49,6 +75,35 @@ fn main() -> ExitCode {
     }
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);
+    }
+    if arguments.first().is_some_and(|command| command == "build")
+        && let Some(at) = arguments.iter().position(|argument| argument == "--target")
+    {
+        let target = arguments.get(at + 1).map(String::as_str);
+        let rest: Vec<&String> = arguments[1..]
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index + 1 != at && *index + 1 != at + 1)
+            .map(|(_, argument)| argument)
+            .collect();
+        match (target, rest.as_slice()) {
+            (Some("web"), [path]) => return build_page(path),
+            (Some("native"), [path]) => {
+                let forwarded = vec!["build".to_string(), path.to_string()];
+                return run_with(forwarded);
+            }
+            (Some(other), _) if other != "web" && other != "native" => {
+                eprintln!("error: unknown target `{other}`: use `web` or `native`");
+                return ExitCode::from(2);
+            }
+            _ => {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if arguments.first().is_some_and(|command| command == "dev") {
+        return dev::run(&arguments[1..]);
     }
     if arguments
         .first()
@@ -106,6 +161,28 @@ fn main() -> ExitCode {
             eprint!("{}", render_all(&diagnostics, &sources));
             return ExitCode::FAILURE;
         }
+    };
+
+    // Pages that servers build in (`Server(frontend = "web/app.mur")`).
+    let pages = match murmur::frontend::frontends(&program, path) {
+        Ok(pages) => pages,
+        Err(diagnostics) => {
+            eprint!("{}", render_all(&diagnostics, &source));
+            return ExitCode::FAILURE;
+        }
+    };
+    let embedded = || -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
+        if pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `mur dev` runs servers with a page that reloads itself.
+        let reload = std::env::var("MURMUR_DEV_RELOAD")
+            .ok()
+            .and_then(|port| port.parse().ok());
+        murmur::frontend::embedded_files(&pages, reload).map_err(|report| {
+            eprint!("{report}");
+            ExitCode::FAILURE
+        })
     };
 
     if command == "migrate" {
@@ -192,7 +269,12 @@ fn main() -> ExitCode {
             let stem = std::path::Path::new(path)
                 .file_stem()
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            match driver::build(&program, &checked, std::path::Path::new(&stem)) {
+            let files = match embedded() {
+                Ok(files) => files,
+                Err(code) => return code,
+            };
+            let output = std::env::var_os("MURMUR_DEV_OUTPUT").unwrap_or(stem);
+            match driver::build_with(&program, &checked, std::path::Path::new(&output), &files) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => report(error),
             }
@@ -204,7 +286,11 @@ fn main() -> ExitCode {
                 Err(error) => return report(error),
             };
             let executable = work.path.join("program");
-            if let Err(error) = driver::build(&program, &checked, &executable) {
+            let files = match embedded() {
+                Ok(files) => files,
+                Err(code) => return code,
+            };
+            if let Err(error) = driver::build_with(&program, &checked, &executable, &files) {
                 return report(error);
             }
             match std::process::Command::new(&executable)

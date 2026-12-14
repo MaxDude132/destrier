@@ -41,6 +41,7 @@ On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.app
 
 - **`mur` itself** needs only the system's C library: LLVM, SQLite and Mbed TLS are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer.
 - **A C compiler.** `mur` uses one to compile its small runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc`). `CC` names another one.
+- **For pages** (`mur build --target web`, see [Pages in the browser](../library/browser.md)), clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `sudo apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `MURMUR_WEB_CC` naming its `clang`.
 - **The programs `mur` builds** need only the C library too, including those that use SQLite or Postgres. Programs using the `http` module load libcurl when they make their first request; most systems have it, and minimal containers can add it with `apt install libcurl4`.
 - **Windows** has no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 

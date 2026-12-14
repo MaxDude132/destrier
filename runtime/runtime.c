@@ -19,12 +19,17 @@
 #define _DARWIN_C_SOURCE
 
 #include <errno.h>
+#ifdef MURMUR_WEB
+// The browser build: one thread, no signals, no shared libraries (web.h).
+#include "web.h"
+#else
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <dlfcn.h>
+#endif
 #include <unistd.h>
 #include <dirent.h>
-#include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
@@ -227,6 +232,11 @@ static char *copy_text(const char *text) {
 
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
+#ifdef MURMUR_WEB
+    // The page's script throws, unwinding to the event that ran this.
+    fflush(stdout);
+    murmur_web_panic(message, (int32_t)strlen(message));
+#endif
     if (boundary != NULL) {
         panic_message = message;
         siglongjmp(boundary->jump, 1);
@@ -1745,7 +1755,7 @@ typedef struct List {
     Object header;
     int64_t length;
     const TypeInfo *element;
-    char data[];
+    _Alignas(8) char data[];  // at byte 32 on 32- and 64-bit targets alike
 } List;
 
 static void list_drop(Object *object) {
@@ -5559,6 +5569,11 @@ static void (*script_function)(void);
 // own, keeps what was already printed and stops the program. Nothing else in
 // compiled code reads or writes memory it does not own, so any fault here is
 // taken to be the stack running out.
+#ifdef MURMUR_WEB
+// In a browser, running out of stack traps, which the page reports.
+static void prepare_thread_stack(void) {}
+static void catch_stack_overflow(void) {}
+#else
 static void stack_overflow(int signal) {
     (void)signal;
     fflush(stdout);
@@ -5587,6 +5602,7 @@ static void catch_stack_overflow(void) {
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGBUS, &action, NULL);
 }
+#endif
 
 static void *script_main(void *argument) {
     (void)argument;
@@ -5594,6 +5610,87 @@ static void *script_main(void *argument) {
     script_function();
     return NULL;
 }
+
+// ----- Pages in the browser ---------------------------------------------------
+//
+// The `browser` module's page keeps one function, `(String) -> String`, that
+// answers the page's next event; each answer sets the one after it
+// (`browser_next`). In the browser build the page's script (murmur.js)
+// writes an event into memory and calls `murmur_page_event`, which gives
+// the answer's text; `murmur_page_answer_length` gives its length.
+
+static Closure *page_handler;
+static Adapter1 page_adapter;
+
+void murmur_browser_next(Closure *handler, Adapter1 adapter) {
+#ifndef MURMUR_WEB
+    (void)handler;
+    (void)adapter;
+    fflush(stdout);
+    fputs("error: a page runs in a browser: build it with `mur build --target web`, or "
+          "use `page.test()` to try it here\n",
+          stderr);
+    exit(1);
+#else
+    murmur_retain(handler);
+    Closure *previous = page_handler;
+    page_handler = handler;
+    page_adapter = adapter;
+    if (previous != NULL) {
+        murmur_release(previous);
+    }
+#endif
+}
+
+#ifdef MURMUR_WEB
+static String *page_answer;
+
+// Room for an event of `length` bytes, which the script fills.
+__attribute__((export_name("murmur_page_buffer"))) char *murmur_page_buffer(int32_t length) {
+    return allocate_bytes((size_t)length + 1);
+}
+
+// Answers the event in `bytes` (from `murmur_page_buffer`, freed here).
+__attribute__((export_name("murmur_page_event"))) const char *murmur_page_event(char *bytes,
+                                                                               int32_t length) {
+    String *argument = murmur_string_new(bytes, (int64_t)length);
+    free(bytes);
+    if (page_answer != NULL) {
+        murmur_release(page_answer);
+        page_answer = NULL;
+    }
+    if (page_handler == NULL) {
+        murmur_release(argument);
+        return "";
+    }
+    // The handler sets the next one while it runs: keep this one alive.
+    Closure *handler = page_handler;
+    murmur_retain(handler);
+    String *result = NULL;
+    page_adapter(handler, &argument, &result);
+    murmur_release(handler);
+    fflush(stdout);
+    fflush(stderr);
+    page_answer = result;
+    return result->bytes;
+}
+
+// The program's start: its script runs, which starts the page. The page's
+// script calls it once, after `_initialize`.
+int32_t __main_argc_argv(int32_t argument_count, char **arguments);
+__attribute__((export_name("murmur_page_main"))) int32_t murmur_page_main(void) {
+    static char name[] = "page";
+    static char *arguments[] = {name, NULL};
+    int32_t code = __main_argc_argv(1, arguments);
+    fflush(stdout);
+    fflush(stderr);
+    return code;
+}
+
+__attribute__((export_name("murmur_page_answer_length"))) int32_t murmur_page_answer_length(void) {
+    return page_answer == NULL ? 0 : (int32_t)page_answer->length;
+}
+#endif
 
 // ----- The program's arguments and environment ---------------------------------
 

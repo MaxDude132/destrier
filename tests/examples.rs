@@ -7,6 +7,8 @@
 //! `fetch_status.mur` is run against a small server started by the test; the
 //! server's address and the timings it prints are left out of the comparison.
 //!
+//! Pages (examples that import `browser`) are tried by tests/browser.rs.
+//!
 //! To record the current output, run `MURMUR_BLESS=1 cargo test --test
 //! examples` and review the diff.
 
@@ -23,6 +25,13 @@ fn main() {
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             if path.extension()? != "mur" {
+                return None;
+            }
+            // Pages run in a browser: tests/browser.rs tries them.
+            if std::fs::read_to_string(&path)
+                .ok()?
+                .contains("from browser import")
+            {
                 return None;
             }
             Some(path.file_stem()?.to_string_lossy().into_owned())

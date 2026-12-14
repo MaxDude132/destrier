@@ -1,0 +1,325 @@
+// The page side of a Murmur program built with `mur build --target web`.
+//
+//     <script type="module">
+//       import { run } from "./murmur.js";
+//       run("app.wasm", document.getElementById("app"));
+//     </script>
+//
+// The program is WebAssembly linked against wasi-libc, so this file gives
+// it the few WASI calls it makes (console output, clocks, random bytes)
+// and nothing else: there are no files in a page. Then it starts the
+// program, which shows its first view, and sends it each event as text.
+// The program answers with JSON: the new view, which is compared with the
+// one on screen to change only what differs, and commands (fetch, timers,
+// local storage) whose results go back as events. See library/browser.mur
+// for the protocol.
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+class Exit extends Error {
+  constructor(code) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
+}
+
+class Panic extends Error {}
+
+// ----- WASI, the little a page program uses ----------------------------------
+
+function wasi(memory, out) {
+  const view = () => new DataView(memory().buffer);
+  const bytes = () => new Uint8Array(memory().buffer);
+  const ERRNO_BADF = 8;
+  const ERRNO_NOSYS = 52;
+  const lines = { 1: "", 2: "" };
+  const calls = {
+    fd_write(fd, iovs, count, written) {
+      let total = 0;
+      let text = "";
+      for (let i = 0; i < count; i++) {
+        const pointer = view().getUint32(iovs + i * 8, true);
+        const length = view().getUint32(iovs + i * 8 + 4, true);
+        text += decoder.decode(bytes().subarray(pointer, pointer + length));
+        total += length;
+      }
+      view().setUint32(written, total, true);
+      if (fd !== 1 && fd !== 2) return ERRNO_BADF;
+      const parts = (lines[fd] + text).split("\n");
+      lines[fd] = parts.pop();
+      for (const line of parts) out(fd, line);
+      return 0;
+    },
+    fd_close: () => 0,
+    fd_seek: () => ERRNO_BADF,
+    fd_fdstat_get(fd, stat) {
+      if (fd > 2) return ERRNO_BADF;
+      view().setUint8(stat, 2); // a character device
+      return 0;
+    },
+    fd_prestat_get: () => ERRNO_BADF,
+    fd_prestat_dir_name: () => ERRNO_BADF,
+    environ_sizes_get(count, size) {
+      view().setUint32(count, 0, true);
+      view().setUint32(size, 0, true);
+      return 0;
+    },
+    environ_get: () => 0,
+    args_sizes_get(count, size) {
+      view().setUint32(count, 1, true);
+      view().setUint32(size, 5, true);
+      return 0;
+    },
+    args_get(argv, buffer) {
+      view().setUint32(argv, buffer, true);
+      bytes().set(encoder.encode("page\0"), buffer);
+      return 0;
+    },
+    clock_time_get(id, precision, time) {
+      const now =
+        id === 0
+          ? BigInt(Date.now()) * 1000000n
+          : BigInt(Math.round(performance.now() * 1e6));
+      view().setBigUint64(time, now, true);
+      return 0;
+    },
+    clock_res_get(id, resolution) {
+      view().setBigUint64(resolution, 1000n, true);
+      return 0;
+    },
+    random_get(pointer, length) {
+      for (let at = 0; at < length; at += 65536) {
+        crypto.getRandomValues(bytes().subarray(pointer + at, pointer + Math.min(length, at + 65536)));
+      }
+      return 0;
+    },
+    poll_oneoff: () => ERRNO_NOSYS,
+    sched_yield: () => 0,
+    proc_exit(code) {
+      for (const fd of [1, 2]) if (lines[fd]) out(fd, lines[fd]);
+      throw new Exit(code);
+    },
+  };
+  // Anything else (files, sockets) is not there.
+  return new Proxy(calls, {
+    get: (target, name) => target[name] ?? (() => ERRNO_NOSYS),
+  });
+}
+
+// ----- The DOM -------------------------------------------------------------------
+//
+// A node is a string (text) or [tag, attributes, children]. An attribute
+// `on:<event>` holds the number of the program's handler for that event.
+
+function create(node, send) {
+  if (typeof node === "string") return document.createTextNode(node);
+  const [tag, attributes, children] = node;
+  const element = document.createElement(tag);
+  element.__murmur = {};
+  setAttributes(element, {}, attributes, send);
+  for (const child of children) element.appendChild(create(child, send));
+  return element;
+}
+
+const PROPERTIES = new Set(["value", "checked", "disabled", "selected"]);
+
+function setAttributes(element, old, attributes, send) {
+  for (const name of Object.keys(old)) {
+    if (name in attributes) continue;
+    if (name.startsWith("on:")) {
+      delete element.__murmur[name.slice(3)];
+    } else if (PROPERTIES.has(name)) {
+      element[name] = typeof old[name] === "boolean" ? false : "";
+    } else {
+      element.removeAttribute(name);
+    }
+  }
+  for (const [name, value] of Object.entries(attributes)) {
+    if (name.startsWith("on:")) {
+      const event = name.slice(3);
+      if (!(event in element.__murmur)) {
+        element.addEventListener(event, (happened) => {
+          const id = element.__murmur[event];
+          if (id === undefined) return;
+          if (event === "submit") happened.preventDefault();
+          const target = happened.target;
+          const given =
+            target && target.type === "checkbox"
+              ? String(target.checked)
+              : target && "value" in target
+                ? String(target.value)
+                : "";
+          send(`event ${id}\n${given}`);
+        });
+      }
+      element.__murmur[event] = value;
+    } else if (PROPERTIES.has(name)) {
+      if (element[name] !== value) element[name] = value;
+    } else if (typeof value === "boolean") {
+      if (value) element.setAttribute(name, "");
+      else element.removeAttribute(name);
+    } else if (old[name] !== value) {
+      element.setAttribute(name, value);
+    }
+  }
+}
+
+function patch(parent, element, old, node, send) {
+  if (old === undefined) {
+    parent.appendChild(create(node, send));
+    return;
+  }
+  const sameKind =
+    typeof old === typeof node &&
+    (typeof node === "string" || (old[0] === node[0]));
+  if (!sameKind) {
+    parent.replaceChild(create(node, send), element);
+    return;
+  }
+  if (typeof node === "string") {
+    if (old !== node) element.nodeValue = node;
+    return;
+  }
+  setAttributes(element, old[1], node[1], send);
+  const oldChildren = old[2];
+  const children = node[2];
+  const elements = Array.from(element.childNodes);
+  for (let i = 0; i < children.length; i++) {
+    patch(element, elements[i], oldChildren[i], children[i], send);
+  }
+  for (let i = elements.length - 1; i >= children.length; i--) {
+    element.removeChild(elements[i]);
+  }
+}
+
+// ----- Commands ----------------------------------------------------------------------
+
+function perform(command, send) {
+  switch (command.do) {
+    case "fetch": {
+      const headers = { ...command.headers };
+      const hasType = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
+      if (command.body !== "" && !hasType) headers["content-type"] = "application/json";
+      fetch(command.url, {
+        method: command.method,
+        headers,
+        body: command.body === "" ? undefined : command.body,
+      })
+        .then(async (response) => send(`fetched ${command.id}\n${response.status}\n${await response.text()}`))
+        .catch((error) => send(`fetched ${command.id}\n0\n${error.message || error}`));
+      break;
+    }
+    case "after":
+      setTimeout(() => send(`timer ${command.id}`), command.milliseconds);
+      break;
+    case "save":
+      localStorage.setItem(command.key, command.value);
+      break;
+    case "load": {
+      const value = localStorage.getItem(command.key);
+      queueMicrotask(() =>
+        send(value === null ? `loaded ${command.id}\n0` : `loaded ${command.id}\n1\n${value}`),
+      );
+      break;
+    }
+    case "remove":
+      localStorage.removeItem(command.key);
+      break;
+    case "title":
+      document.title = command.text;
+      break;
+  }
+}
+
+// ----- Running -------------------------------------------------------------------------
+
+function showProblem(root, text) {
+  const box = document.createElement("pre");
+  box.className = "murmur-problem";
+  box.style.cssText =
+    "position:fixed;left:0;right:0;bottom:0;margin:0;padding:1em;background:#fee;color:#900;" +
+    "border-top:2px solid #c00;font:14px monospace;white-space:pre-wrap;z-index:99999";
+  box.textContent = text;
+  (root.ownerDocument || document).body.appendChild(box);
+}
+
+// Loads the program from `url` and runs it in `root` (an element, emptied).
+// Gives a function that sends an event by hand (for tests).
+export async function run(url, root) {
+  let instance;
+  const memory = () => instance.exports.memory;
+  const out = (fd, line) => (fd === 1 ? console.log(line) : console.error(line));
+  const imports = {
+    wasi_snapshot_preview1: wasi(memory, out),
+    murmur: {
+      panic(pointer, length) {
+        throw new Panic(decoder.decode(new Uint8Array(memory().buffer, pointer, length)));
+      },
+    },
+  };
+  const response = fetch(url);
+  const compiled =
+    WebAssembly.instantiateStreaming && typeof Response !== "undefined"
+      ? await WebAssembly.instantiateStreaming(response, imports).catch(async () =>
+          WebAssembly.instantiate(await (await fetch(url)).arrayBuffer(), imports),
+        )
+      : await WebAssembly.instantiate(await (await response).arrayBuffer(), imports);
+  instance = compiled.instance;
+
+  root.textContent = "";
+  let shown;
+  let busy = false;
+  const queue = [];
+  const send = (event) => {
+    queue.push(event);
+    if (busy) return;
+    busy = true;
+    try {
+      while (queue.length > 0) answer(queue.shift());
+    } finally {
+      busy = false;
+    }
+  };
+  const answer = (event) => {
+    const exports = instance.exports;
+    const data = encoder.encode(event);
+    const pointer = exports.murmur_page_buffer(data.length);
+    new Uint8Array(memory().buffer, pointer, data.length).set(data);
+    let text;
+    try {
+      const at = exports.murmur_page_event(pointer, data.length);
+      const length = exports.murmur_page_answer_length();
+      text = decoder.decode(new Uint8Array(memory().buffer, at, length));
+    } catch (problem) {
+      const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+      console.error(message);
+      showProblem(root, message);
+      return;
+    }
+    if (text === "") return;
+    const reply = JSON.parse(text);
+    patch(root, root.firstChild, shown, reply.view, send);
+    shown = reply.view;
+    for (const command of reply.run) perform(command, send);
+  };
+
+  try {
+    if (instance.exports._initialize) instance.exports._initialize();
+    const code = instance.exports.murmur_page_main();
+    if (code !== 0) throw new Exit(code);
+  } catch (problem) {
+    if (!(problem instanceof Exit)) {
+      const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+      console.error(message);
+      showProblem(root, message);
+      return send;
+    }
+    if (problem.code !== 0) {
+      showProblem(root, `the program stopped with code ${problem.code} (see the console)`);
+      return send;
+    }
+  }
+  send("start");
+  return send;
+}

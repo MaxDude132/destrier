@@ -414,15 +414,80 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .iter()
             .map(|(name, _)| name.clone())
             .collect();
+        // A type parameter the arguments may not pin down (`div([], [])`
+        // where the checker knows the call gives `Html<Msg>`) is bound from
+        // the call's type while the arguments' types are chosen. The
+        // arguments themselves are evaluated in the caller's bindings.
+        let hint = self.result_hint.take();
+        let from_result = self.bindings_from_result(&signature, span, hint.as_ref());
+        let frame = (!from_result.is_empty()).then(|| {
+            let mut frame = from_result;
+            frame.extend(self.type_arguments.last().cloned().unwrap_or_default());
+            frame
+        });
+        if let Some(frame) = &frame {
+            self.type_arguments.push(frame.clone());
+        }
         let hints: Vec<Option<CType>> = signature
             .parameters
             .iter()
             .map(|(_, ty)| self.concretize(ty))
             .collect();
+        if frame.is_some() {
+            self.type_arguments.pop();
+        }
         let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
             return Ok(self.never());
         };
-        self.call_with_values(callable, receiver, values, span, tail)
+        let Some(frame) = frame else {
+            return self.call_with_values(callable, receiver, values, span, tail);
+        };
+        // What the arguments do not tell becomes part of the copy's key.
+        let mut told = Vec::new();
+        for (value, (_, declared)) in values.iter().zip(&signature.parameters) {
+            self.bind_concrete(declared, &value.ty, &mut told);
+        }
+        let fixed: Vec<(String, CType)> = self
+            .bindings_from_result(&signature, span, hint.as_ref())
+            .into_iter()
+            .filter(|(name, _)| !told.iter().any(|(other, _)| other == name))
+            .collect();
+        self.type_arguments.push(frame);
+        self.fixed_bindings = fixed;
+        let result = self.call_with_values(callable, receiver, values, span, tail);
+        self.fixed_bindings.clear();
+        self.type_arguments.pop();
+        result
+    }
+
+    /// The bindings of a generic callee's type parameters that the call's
+    /// result tells: the type expected where it goes (`hint`), then the
+    /// type the checker gives the call (at `span`).
+    fn bindings_from_result(
+        &mut self,
+        signature: &crate::types::Signature,
+        span: Span,
+        hint: Option<&CType>,
+    ) -> Vec<(String, CType)> {
+        let mut mentioned = Vec::new();
+        self.checked
+            .types
+            .parameters_in(&signature.return_type, &mut mentioned);
+        let mut bindings = Vec::new();
+        if mentioned.is_empty() {
+            return bindings;
+        }
+        if let Some(hint) = hint {
+            self.bind_concrete(&signature.return_type, hint, &mut bindings);
+        }
+        let result = match self.checked.expression_types.get(&span) {
+            Some(result) if !self.checked.types.is_generic(result) => result.clone(),
+            _ => return bindings,
+        };
+        if let Some(concrete) = self.concretize(&result) {
+            self.bind_concrete(&signature.return_type, &concrete, &mut bindings);
+        }
+        bindings
     }
 
     /// Calls a method with arguments already evaluated, in parameter order.
@@ -947,6 +1012,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "answer".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
+            "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
             "server_state" | "security_run" => vec!["operation".into(), "arguments".into()],
             "server_stream" => vec!["connection".into(), "text".into()],
@@ -1133,6 +1199,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: result,
                     ty: CType::String,
                 }
+            }
+            "browser_next" => {
+                let [handler] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let CType::Function(function_type) = handler.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a page answers with a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                self.call_runtime(
+                    "murmur_browser_next",
+                    &[
+                        handler.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                self.release(handler.value, &handler.ty)?;
+                unit
             }
             "server_publish" => {
                 let [topic, text] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
