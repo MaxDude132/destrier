@@ -1099,6 +1099,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "murmur_string_lines"
             | "murmur_string_characters"
+            | "murmur_string_words"
             | "murmur_list_append"
             | "murmur_list_append_all"
             | "murmur_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
@@ -1137,8 +1138,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer, i64_type], false),
             "murmur_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_list_sorted_by" => {
-                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            "murmur_list_sorted_by" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, pointer, i64_type],
+                false,
+            ),
+            "murmur_string_pad" => {
+                pointer_return.fn_type(&[pointer, i64_type, pointer, i64_type], false)
+            }
+            "murmur_float_to_string_with" => pointer_return.fn_type(&[f64_type, i64_type], false),
+            "murmur_list_with_index" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "murmur_list_present" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, i64_type, pointer], false)
             }
             "murmur_list_extreme" => self
                 .context

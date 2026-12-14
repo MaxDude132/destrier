@@ -1756,7 +1756,10 @@ impl<'a> Analyzer<'a> {
                 (Some(Type::Generator(_)), "to_list") => {
                     value.effects.extend(receiver.deferred);
                 }
-                (Some(Type::List(_)), "find" | "any" | "all" | "count" | "sorted_by") => {
+                (
+                    Some(Type::List(_)),
+                    "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending",
+                ) => {
                     if let Some(function) = argument_values.last() {
                         value
                             .effects
@@ -1764,7 +1767,7 @@ impl<'a> Analyzer<'a> {
                     }
                     if method == "find" {
                         value.value = self.with_type(receiver.element(), call);
-                    } else if method == "sorted_by" {
+                    } else if method.starts_with("sorted_by") {
                         value.value = list_of(receiver.element());
                     }
                 }
@@ -1804,7 +1807,7 @@ impl<'a> Analyzer<'a> {
                 (Some(Type::Map(..) | Type::Set(_)), _) => {
                     value.value = self.unknown(call);
                 }
-                (Some(Type::List(_)), "to_map" | "to_set") => {
+                (Some(Type::List(_)), "to_map" | "to_set" | "with_index" | "present") => {
                     value.value = self.unknown(call);
                 }
                 (Some(Type::List(_)), "append") => {

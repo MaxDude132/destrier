@@ -236,6 +236,7 @@ impl Types {
                 method("ceiling", Type::Float),
                 method("round", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
+                taking("to_string_with", &[("decimals", Type::Int)], Type::String),
                 taking("minimum", &[("other", Type::Float)], Type::Float),
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
@@ -258,6 +259,7 @@ impl Types {
                     ),
                     taking("split", &[("separator", Type::String)], strings.clone()),
                     method("lines", strings.clone()),
+                    method("words", strings.clone()),
                     method("characters", strings),
                     method("trim", Type::String),
                     method("trim_start", Type::String),
@@ -270,6 +272,16 @@ impl Types {
                         Type::String,
                     ),
                     taking("repeat", &[("times", Type::Int)], Type::String),
+                    taking(
+                        "pad_start",
+                        &[("width", Type::Int), ("fill", Type::String)],
+                        Type::String,
+                    ),
+                    taking(
+                        "pad_end",
+                        &[("width", Type::Int), ("fill", Type::String)],
+                        Type::String,
+                    ),
                     taking(
                         "slice",
                         &[("start", Type::Int), ("end", Type::Int)],

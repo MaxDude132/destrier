@@ -37,6 +37,5 @@ tally = (0..rolls).to_list().fold(start, roll)
 for total in 2..13 {
     count = tally.counts.get(total) ?? 0
     expected = rolls * ways(total) / 36
-    label = if total < 10 { " {total}" } else { "{total}" }
-    print("{label} {bar(count / 20)} {count} (expected {expected})")
+    print("{total.to_string().pad_start(2, " ")} {bar(count / 20)} {count} (expected {expected})")
 }

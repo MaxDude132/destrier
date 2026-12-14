@@ -45,8 +45,9 @@ fun parse_sale(number: Int, line: String) -> Sale ! LineError {
     )
 }
 
+// Line numbers start at 2: line 1 is the header.
 fun to_row(numbered: Pair<Int, String>) -> Row {
-    match parse_sale(numbered.first, numbered.second) {
+    match parse_sale(numbered.first + 2, numbered.second) {
         Failure(error) => Row.Bad(error)
         sale => Row.Good(sale)
     }
@@ -69,25 +70,15 @@ fun problem(row: Row) -> String? {
     }
 }
 
-fun cents(amount: Float) -> String {
-    whole = (amount * 100.0).round().to_int() ?? 0
-    fraction = whole % 100
-    padding = if fraction < 10 { "0" } else { "" }
-    "{whole / 100}.{padding}{fraction}"
-}
-
 fun report(entry: Pair<String, Float>) -> String {
-    "{entry.first}: {cents(entry.second)}"
+    "{entry.first.pad_end(6, " ")} {entry.second.to_string_with(2).pad_start(8, " ")}"
 }
 
 lines = read_file("examples/data/sales.csv")?.lines().skip(1)
-numbered = (for index in 0..lines.length() {
-    index + 2 -> lines.get(index) ?? ""
-}).to_list()
-rows = numbered.map(to_row)
+rows = lines.with_index().map(to_row)
 no_totals: Map<String, Float> = Map()
 totals = rows.fold(no_totals, add_sale)
 print(totals.entries().map(report).join("\n"))
-for message in rows.map(problem) {
-    message? { print("skipped {message}") }
+for message in rows.map(problem).present() {
+    print("skipped {message}")
 }

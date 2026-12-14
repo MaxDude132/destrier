@@ -1,0 +1,54 @@
+// Library methods added after the sample programs (spec-questions item 72).
+
+class Person {
+    name: String
+    age: Int
+}
+
+fun age_of(person: Person) -> Int {
+    person.age
+}
+
+fun name_of(person: Person) -> String {
+    person.name
+}
+
+fun numbered(entry: Pair<Int, String>) -> String {
+    "{entry.first}:{entry.second}"
+}
+
+fun half(number: Int) -> Int? {
+    if number % 2 == 0 { number / 2 } else { none }
+}
+
+fun text(number: Int) -> String {
+    number.to_string()
+}
+
+// Fixed decimals, rounded half away from zero on the shortest form.
+print(3.14159.to_string_with(2))
+print((1.1 * 3.0).to_string_with(2))
+print(2.5.to_string_with(0))
+print((-0.5).to_string_with(0))
+print(1.005.to_string_with(2))
+print(0.996.to_string_with(2))
+print((-0.001).to_string_with(2))
+print(12.0.to_string_with(-1))
+print((1.0 / 0.0).to_string_with(2))
+
+// Padding to a width in characters.
+print("[{"ab".pad_start(5, " ")}] [{"ab".pad_end(5, ".")}] [{"7".pad_start(3, "0")}]")
+print("[{"héllo".pad_start(3, "x")}] [{"é".pad_start(4, "ab")}] [{"x".pad_end(3, "")}]")
+
+// Words.
+print("  the  quick\tbrown\n fox  ".words().join("|"))
+print("".words().length())
+
+// Positions, largest first, and dropping absent items.
+print(["a", "b", "c"].with_index().map(numbered).join(" "))
+people = [Person("Zoé", 30), Person("Max", 12), Person("Ada", 30), Person("Kai", 7)]
+print(people.sorted_by_descending(age_of).map(name_of).join(" "))
+print(people.sorted_by_descending(name_of).map(name_of).join(" "))
+print([1, 2, 3, 4, 6].map(half).present().map(text).join(","))
+names: List<String?> = ["a", none, "b"]
+print(names.present().join(""))

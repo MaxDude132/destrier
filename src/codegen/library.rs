@@ -76,6 +76,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Float,
                 })
             }
+            (CType::Float, "to_string_with") => {
+                let Some(values) =
+                    self.arguments_of(&["decimals"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let decimals = self.plain_number(&values[0])?;
+                self.discard(values[0].clone())?;
+                Some(Value {
+                    value: self.call_runtime_value(
+                        "murmur_float_to_string_with",
+                        &[receiver.value, decimals.into()],
+                    )?,
+                    ty: CType::String,
+                })
+            }
             (CType::Float, "power" | "minimum" | "maximum") => {
                 let parameter = if name == "power" { "exponent" } else { "other" };
                 let Some(values) =
@@ -155,7 +171,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: strings,
                 }
             }
-            "lines" | "characters" => {
+            "lines" | "characters" | "words" => {
                 let info = self.type_info(&CType::String)?;
                 let function = format!("murmur_string_{name}");
                 Value {
@@ -201,6 +217,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 Value {
                     value: result,
+                    ty: CType::String,
+                }
+            }
+            "pad_start" | "pad_end" => {
+                let Some(values) = self.arguments_of(
+                    &["width", "fill"],
+                    &[CType::Int, CType::String],
+                    arguments,
+                    span,
+                )?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let width = self.plain_number(&values[0])?;
+                let at_start = self.flag(name == "pad_start");
+                let padded = self.call_runtime_value(
+                    "murmur_string_pad",
+                    &[string, width.into(), values[1].value, at_start],
+                )?;
+                for value in values {
+                    self.discard(value)?;
+                }
+                Value {
+                    value: padded,
                     ty: CType::String,
                 }
             }
@@ -440,7 +480,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: list_type,
                 }
             }
-            "sorted_by" => {
+            "sorted_by" | "sorted_by_descending" => {
                 let Some(function) = self.test_function(element, arguments, span)? else {
                     return Ok(Some(self.never_value()));
                 };
@@ -454,6 +494,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let adapter = self.adapter(&function_type)?;
                 let info = self.type_info(&key)?;
                 let compare = self.compare_function(&key, span)?;
+                let descending = self.flag(name == "sorted_by_descending");
                 let sorted = self.call_runtime_value(
                     "murmur_list_sorted_by",
                     &[
@@ -462,12 +503,64 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         adapter.as_global_value().as_pointer_value().into(),
                         info.into(),
                         compare,
+                        descending,
                     ],
                 )?;
                 self.release(function.value, &function.ty)?;
                 Value {
                     value: sorted,
                     ty: list_type,
+                }
+            }
+            "with_index" => {
+                let checked = self.checked.expression_types.get(&span).cloned();
+                let ty = checked.as_ref().and_then(|ty| self.concretize(ty));
+                let Some(CType::List(pair)) = ty else {
+                    return Err(CodegenError::new(
+                        "code generation cannot pick concrete types for these pairs",
+                        span,
+                    ));
+                };
+                let CType::Class(instance) = *pair else {
+                    return Err(CodegenError::new(
+                        "internal error: with_index gives pairs",
+                        span,
+                    ));
+                };
+                let info = self.type_info(&CType::Class(instance))?;
+                let builder = self.pair_builder(instance)?;
+                Value {
+                    value: self.call_runtime_value(
+                        "murmur_list_with_index",
+                        &[
+                            list,
+                            info.into(),
+                            builder.as_global_value().as_pointer_value().into(),
+                        ],
+                    )?,
+                    ty: CType::List(pair.clone()),
+                }
+            }
+            "present" => {
+                let inner = match element {
+                    CType::Optional(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                let info = self.type_info(&inner)?;
+                let taker = self.item_taker(element, &inner)?;
+                let unused = self.builder.build_alloca(i64_type, "")?;
+                Value {
+                    value: self.call_runtime_value(
+                        "murmur_list_present",
+                        &[
+                            list,
+                            info.into(),
+                            taker.as_global_value().as_pointer_value().into(),
+                            self.flag(false),
+                            unused.into(),
+                        ],
+                    )?,
+                    ty: CType::List(Rc::new(inner)),
                 }
             }
             "join" => {
@@ -1308,6 +1401,46 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let pair = this.build_object(instance, vec![first, second], Span::default())?;
             this.builder.build_store(out, pair.value)?;
             this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
+    }
+
+    /// A function `(item: *E, out: *T) -> i64` for `murmur_list_present`:
+    /// when the list item (an optional or a fallible `element`) is there, it
+    /// stores its value, retained, at `out` and gives 1; otherwise 0.
+    fn item_taker(&mut self, element: &CType, inner: &CType) -> Result<FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let function_type = i64_type.fn_type(&[pointer.into(), pointer.into()], false);
+        let name = self.fresh("take");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let element = element.clone();
+        let inner = inner.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let item = function
+                .get_nth_param(0)
+                .expect("item")
+                .into_pointer_value();
+            let out = function.get_nth_param(1).expect("out").into_pointer_value();
+            let value = this
+                .builder
+                .build_load(this.llvm_type(&element), item, "")?;
+            let present = this.is_present(value, &element)?;
+            let keep = this.append_block("take.present");
+            let skip = this.append_block("take.absent");
+            this.builder.build_conditional_branch(present, keep, skip)?;
+            this.builder.position_at_end(keep);
+            let part = this.strip(value, &element, true, true)?;
+            this.retain(part.value, &inner)?;
+            this.builder.build_store(out, part.value)?;
+            this.builder
+                .build_return(Some(&i64_type.const_int(1, false)))?;
+            this.builder.position_at_end(skip);
+            this.builder.build_return(Some(&i64_type.const_zero()))?;
             Ok(())
         })?;
         let _: () = result;
