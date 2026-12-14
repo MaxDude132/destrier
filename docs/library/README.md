@@ -13,7 +13,8 @@ Murmur's standard library comes in two parts.
 - [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
-- [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs).
+- [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads, sessions and signing in, CORS, rate limits).
+- [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Murmur, raw SQL the compiler reads, transactions).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 

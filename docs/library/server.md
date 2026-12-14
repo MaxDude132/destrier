@@ -1,6 +1,8 @@
 # Web servers
 
-`from server import Server, Router, Header, Cookie, Query, depends, Invalid, Reply, Tls, publish, ServerError`
+`from server import Server, Router, Header, Cookie, Query, Form, Upload, depends, Invalid, Reply, Tls, publish, ServerError`
+
+`from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, client_address`
 
 The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `mur`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
 
@@ -60,6 +62,10 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `files` | `Map<String, String>` | none | Folders served as they are, by path: `Map("/assets" -> "public")` |
 | `docs` | `Bool` | `true` | Whether `/openapi.json` and `/docs` are served |
 | `routers` | list of routers | none | The routers whose routes the app serves (see [Routers](#routers)) |
+| `middleware` | list of middleware | none | Middleware around every request, such as `[cors(), sessions(...)]` (see [Ready-made middleware](#ready-made-middleware)) |
+| `body_limit` | `Int` | `33554432` (32 MB) | The largest request body taken, in bytes: a larger one gets a 413 |
+
+The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
 
 A route is a function annotated with `@app.get(path)`, `@app.post`, `@app.put`, `@app.patch`, `@app.delete`, `@app.head` or `@app.options`. The compiler finds every route of the app, in every file of the program. After the path, a route takes these options, written as literals:
 
@@ -84,6 +90,10 @@ Each parameter of a handler is read from the request, by its name and its type:
 | `Header<T>` | the header of that name, with `_` as `-`: `user_agent: Header<String>` reads `user-agent` |
 | `Cookie<T>` | the cookie of that name |
 | `Query<T>` | the query, to say so for a class or a list |
+| `Form<T>` | the body, as an HTML form, read into a class (see [Forms and uploads](#forms-and-uploads)) |
+| `SignedIn<T>` | who is signed in (see [Signing in](#signing-in)) |
+| `Bearer` | the token of an `authorization: Bearer ...` header, as a `String` |
+| `server.Basic` | the user name and password of HTTP basic authentication |
 | `http.Request` | the whole request |
 | `= depends(function)` | what `function` gives (see [Dependencies](#dependencies)) |
 
@@ -124,6 +134,7 @@ What the handler gives becomes the answer:
 | a class, a list, a map... | JSON, as `to_json` writes it |
 | `Generator<String>` | each text as soon as it is made (see [Streaming](#streaming)) |
 | `http.Response` | exactly that response |
+| `SignIn<T>`, `SignOut` | a sign-in or sign-out, for the session middleware (see [Signing in](#signing-in)) |
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
@@ -192,6 +203,303 @@ print(app.test(Request.get("/")).headers.get("x-served-by") ?? "none")
 ```text output
 murmur
 ```
+
+## Forms and uploads
+
+`Form<T>` reads the body as an HTML form into a class, the way a class parameter reads JSON. Both kinds of form work: `application/x-www-form-urlencoded`, what a plain `<form method="post">` sends, and `multipart/form-data`, which forms with files send. A field may be a `String`, an `Int`, a `Float`, a `Bool` (a checkbox: `true` when it is sent as `on`, `yes`, `1` or `true`, and `false` when it is not sent), a list of those (inputs sharing a name), an `Upload`, or optional. What does not fit is a 422, and `validate` runs as for JSON:
+
+```murmur
+from server import Server, Form
+from http import Request
+
+app = Server()
+
+class Signup {
+    email: String
+    age: Int
+    newsletter: Bool
+    topics: List<String>
+}
+
+@app.post("/signup")
+fun signup(form: Form<Signup>) -> String {
+    "{form.email}, {form.age}, {form.newsletter}, {form.topics}"
+}
+
+fun post(body: String) -> String {
+    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).body
+}
+
+print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines"))
+print(post("email=bo%40example.com&age=old"))
+```
+
+```text output
+ada@example.com, 36, true, ["math", "engines"]
+{"detail":[{"location":"body","field":"age","message":"expected a whole number, found text"}]}
+```
+
+A file of a multipart form is an `Upload`: its `file_name` on the client, its `media_type`, its `size` in bytes, and the `path` of a temporary file that holds it. The temporary file is deleted once the request is answered, so a handler that keeps the file saves it with `upload.save(path)`, which copies its bytes as they are, whatever the file holds:
+
+```murmur
+from server import Server, Form, Upload
+from http import Request
+
+app = Server()
+
+class Photo {
+    title: String
+    file: Upload
+}
+
+@app.post("/photos")
+fun add(form: Form<Photo>) -> String {
+    form.file.save("photo.png") ?? ()
+    "{form.title}: {form.file.file_name}, {form.file.media_type}, {form.file.size} bytes"
+}
+
+body = "--edge
+content-disposition: form-data; name=\"title\"
+
+Sunset
+--edge
+content-disposition: form-data; name=\"file\"; filename=\"sunset.png\"
+content-type: image/png
+
+not really a picture
+--edge--
+"
+answer = app.test(Request.post("/photos", body).with_header("content-type", "multipart/form-data; boundary=edge"))
+print(answer.body)
+```
+
+```text output
+Sunset: sunset.png, image/png, 20 bytes
+```
+
+Uploads count toward the server's `body_limit`.
+
+## Signing in
+
+`sessions(secret)` in the server's middleware remembers who is signed in between requests. Three things go with it:
+
+- A handler answers `SignIn(value)` to sign someone in. `value` is what to remember: usually a user's id. The middleware puts it in the session cookie.
+- A handler answers `SignOut()` to sign out: the cookie is cleared.
+- A parameter `SignedIn<T>` reads who is signed in. A request from nobody gets a 401 and the handler does not run; `SignedIn<T>?` gives `none` instead.
+
+Handlers stay plain functions: they say what should happen, and the middleware does it. Everything else a session might hold, such as a cart, belongs in the database, keyed by the user.
+
+```murmur
+from server import Server, Form, SignIn, SignOut, SignedIn, sessions
+from security import hash_password, verify_password
+from http import Request
+
+app = Server(middleware = [sessions("a secret of thirty-two characters!")])
+
+class Login {
+    email: String
+    password: String
+}
+
+class Unauthorized {
+    message: String
+
+    fun status() -> Int {
+        401
+    }
+}
+
+@app.post("/login")
+fun login(form: Form<Login>) -> SignIn<Int> ! Unauthorized {
+    // A real app finds the user and its stored hash in its database.
+    stored = hash_password("open sesame")
+    if form.email == "ada@example.com" && verify_password(form.password, stored) {
+        SignIn(7)
+    } else {
+        fail Unauthorized("wrong email or password")
+    }
+}
+
+@app.get("/me")
+fun me(user_id: SignedIn<Int>) -> String {
+    "signed in as user {user_id}"
+}
+
+@app.post("/logout")
+fun logout() -> SignOut {
+    SignOut()
+}
+
+form = "email=ada%40example.com&password=open+sesame"
+signed = app.test(Request.post("/login", form).with_header("content-type", "application/x-www-form-urlencoded"))
+print(signed.status)
+set_cookie = signed.headers.get("set-cookie") ?? ""
+session = set_cookie.slice(0, set_cookie.index_of(";") ?? 0)
+print(app.test(Request.get("/me").with_header("cookie", session)).body)
+print(app.test(Request.get("/me")).status)
+```
+
+```text output
+204
+signed in as user 7
+401
+```
+
+`SignIn` takes `redirect = "/home"` to send the browser on with a 303 (a sign-in form wants that), and `token = true` to also answer a bearer token for API clients, as `{"access_token": "...", "token_type": "bearer", "expires_in": 1209600}`. `SignedIn<T>` accepts that token in an `authorization: Bearer ...` header as well as the cookie, so one handler serves browsers and API clients. `SignOut(redirect = "/")` redirects too.
+
+`sessions` takes:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `secret` | (required) | Seals the sessions; at least 32 characters. Keep it out of the code: `environment("SESSION_SECRET") ?? ""` |
+| `max_age` | 14 days | How long a sign-in lasts |
+| `cookie` | `"session"` | The cookie's name |
+| `store` | none | Where sessions live, when not in the cookie (see below) |
+| `secure` | over HTTPS | Whether the cookie is sent over HTTPS only |
+
+By default the signed-in value is sealed into the cookie itself, encrypted and signed with the secret (see [sealed tokens](security.md#sealed-tokens)): the server keeps nothing, and several server processes share sessions as long as they share the secret. A sealed cookie stays valid until it expires, even after `SignOut` (the browser forgets it, but a copy would still work). With a `store`, the cookie holds only a random id, the value stays on the server, and signing out forgets it at once. `memory_store()` keeps sessions in the server's memory: lost when it stops, and not shared between processes. A `SessionStore` is made of three functions, so one over a database table is a few lines:
+
+```murmur check
+from server import Server, SessionStore, sessions
+from sql import sqlite
+from system import environment
+from time import now
+
+database Sessions on sqlite("sessions.db") {
+    table Session {
+        token: String unique
+        value: String
+        expires: Int
+    }
+}
+
+fun load(token: String) -> String? {
+    found = Session.filter(Session.token == token && Session.expires > now().unix_seconds()).first() ?? none
+    found? { found.value } else { none }
+}
+
+fun save(token: String, value: String, expires: Int) {
+    Session.create(token, value, expires) ?? panic("cannot save the session")
+}
+
+fun forget(token: String) {
+    Session.filter(Session.token == token).delete() ?? panic("cannot forget the session")
+}
+
+app = Server(middleware = [sessions(environment("SESSION_SECRET") ?? "", store = SessionStore(load, save, forget))])
+```
+
+The session cookie is `HttpOnly` (the page's scripts cannot read it) and `SameSite=Lax`. A request that changes something (any method but GET, HEAD and OPTIONS), signed in by its cookie, must come from the server's own site: when the browser's `origin` header names another site, the answer is a 403. Together they stop cross-site request forgery without tokens in forms. Requests signed in with a bearer token are not checked, since browsers never add one by themselves.
+
+### Bearer tokens and basic authentication
+
+Without sessions, a handler can read credentials itself. `token: Bearer` is the token of an `authorization: Bearer ...` header, and `credentials: Basic` the user name and password of HTTP basic authentication. A request without them gets a 401 that says what is expected (`www-authenticate`), which makes browsers ask for a user name and password for `Basic`. `Bearer?` and `Basic?` give `none` instead. They work in dependencies too, which is where checking them usually goes:
+
+```murmur
+from server import Server, Basic, depends
+from security import same_text
+from http import Request
+
+app = Server()
+
+class Forbidden {
+    message: String
+
+    fun status() -> Int {
+        403
+    }
+}
+
+fun admin(credentials: Basic) -> String ! Forbidden {
+    if credentials.username == "admin" && same_text(credentials.password, "open sesame") {
+        credentials.username
+    } else {
+        fail Forbidden("wrong user name or password")
+    }
+}
+
+@app.get("/stats")
+fun stats(user: String = depends(admin)) -> String {
+    "stats for {user}"
+}
+
+print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).body)
+answer = app.test(Request.get("/stats"))
+print("{answer.status} {answer.headers.get("www-authenticate") ?? ""}")
+```
+
+```text output
+stats for admin
+401 Basic realm="api", charset="UTF-8"
+```
+
+The [security](security.md) module hashes passwords, makes random tokens (for API keys) and reads JSON Web Tokens.
+
+## Cookies
+
+A handler that sets other cookies answers a `Response` with `with_cookie(name, value)`, which takes `max_age`, `path`, `http_only` (true), `secure` (false) and `same_site` (`"Lax"`). A response may set several; in `app.test`, their `set-cookie` lines are joined by newlines. `Cookie<T>` parameters read them back.
+
+## Ready-made middleware
+
+The server's `middleware` setting takes a list of middleware, which runs around every request in order, the first outermost, before the functions annotated with `@app.middleware`. The module has four:
+
+```murmur check
+from server import Server, sessions, cors, rate_limit, security_headers
+from system import environment
+from time import Duration
+
+app = Server(
+    middleware = [
+        cors(origins = ["https://shop.example"], credentials = true),
+        security_headers(),
+        rate_limit(100, per = Duration.of_minutes(1)),
+        sessions(environment("SESSION_SECRET") ?? ""),
+    ],
+)
+```
+
+**`cors(...)`** lets pages of other sites call the API from a browser (cross-origin resource sharing). It answers browsers' preflight `OPTIONS` requests itself, and adds `access-control-allow-origin` to the answers of the sites it allows.
+
+| Setting | Default |
+| --- | --- |
+| `origins` | `["*"]`: every site |
+| `methods` | `["GET", "POST", "PUT", "PATCH", "DELETE"]` |
+| `headers` | `["content-type", "authorization"]`: the request headers pages may send |
+| `credentials` | `false`: whether pages may send cookies; then each site is named back, never `*` |
+| `expose` | `[]`: the answer headers pages may read |
+| `max_age` | 10 minutes: how long browsers keep a preflight's answer |
+
+**`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address; `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
+
+```murmur
+from server import Server, rate_limit
+from http import Request
+from time import Duration
+
+app = Server(middleware = [rate_limit(2, per = Duration.of_minutes(1))])
+
+@app.get("/")
+fun home() -> String {
+    "home"
+}
+
+for _ in 1..=3 {
+    answer = app.test(Request.get("/"))
+    print("{answer.status} {answer.headers.get("ratelimit-remaining") ?? ""}")
+}
+```
+
+```text output
+200 1
+200 0
+429 0
+```
+
+**`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
+
+**`sessions(secret)`** is described in [Signing in](#signing-in).
+
+A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`.
 
 ## Routers
 
@@ -296,7 +604,7 @@ server: 127.0.0.1 GET /items/1 200 0.2 ms
 
 `host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.
 
-Each connection is answered on a thread of its own; HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to 32 MB, and websocket messages up to 16 MB.
+Each connection is answered on a thread of its own; HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to `body_limit` bytes (32 MB unless the server says otherwise), and websocket messages up to 16 MB.
 
 The folders given in `files` are served as they are: `Server(files = Map("/assets" -> "public"))` answers `/assets/app.css` with `public/app.css` (a folder's `index.html` for the folder itself), with a content type from the file's extension. A path that would leave the folder (`..`) is never served. Paths that are not files go to the routes.
 

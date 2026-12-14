@@ -19,6 +19,7 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
+#include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
 #include "mbedtls/md5.h"
 #include "mbedtls/net_sockets.h"
@@ -99,6 +100,36 @@ void murmur_base64(const unsigned char *input, size_t length, char *out, size_t 
         written = 0;
     }
     out[written] = '\0';
+}
+
+// AES-256-GCM, for sealed tokens: `out` gets the ciphertext then the
+// 16-byte tag (`length` + 16 bytes). 0 when done.
+int murmur_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
+                        const unsigned char *input, size_t length, unsigned char *out) {
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    int result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (result == 0) {
+        result = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, length, nonce, 12, NULL, 0,
+                                           input, out, 16, out + length);
+    }
+    mbedtls_gcm_free(&gcm);
+    return result;
+}
+
+// Opens what `murmur_aes_gcm_seal` sealed (`length` + 16 bytes) into `out`
+// (`length` bytes). 0 when the tag is right.
+int murmur_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
+                        const unsigned char *input, size_t length, unsigned char *out) {
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    int result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (result == 0) {
+        result = mbedtls_gcm_auth_decrypt(&gcm, length, nonce, 12, NULL, 0, input + length, 16,
+                                          input, out);
+    }
+    mbedtls_gcm_free(&gcm);
+    return result;
 }
 
 // ----- TLS ----------------------------------------------------------------------------

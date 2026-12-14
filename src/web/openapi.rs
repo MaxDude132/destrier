@@ -26,9 +26,11 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
         schemas: Map::new(),
     };
     let mut paths = Map::new();
+    let mut schemes: Map<String, Value> = Map::new();
     for placed in &gathered.routes {
         let mut parameters = Vec::new();
         let mut body = None;
+        let mut security: Vec<Value> = Vec::new();
         for input in &placed.inputs {
             match &input.source {
                 Source::Value {
@@ -59,6 +61,52 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
                         }
                     }));
                 }
+                Source::Form(kinds) => {
+                    let media = if kinds.contains(":upload") {
+                        "multipart/form-data"
+                    } else {
+                        "application/x-www-form-urlencoded"
+                    };
+                    body = Some(json!({
+                        "required": true,
+                        "content": { media: { "schema": writer.schema(&input.type_expression) } }
+                    }));
+                }
+                Source::SignedIn { optional } => {
+                    schemes.insert(
+                        "session".to_string(),
+                        json!({ "type": "apiKey", "in": "cookie", "name": "session" }),
+                    );
+                    schemes.insert(
+                        "bearer".to_string(),
+                        json!({ "type": "http", "scheme": "bearer" }),
+                    );
+                    security.push(json!({ "session": [] }));
+                    security.push(json!({ "bearer": [] }));
+                    if *optional {
+                        security.push(json!({}));
+                    }
+                }
+                Source::Bearer { optional } => {
+                    schemes.insert(
+                        "bearer".to_string(),
+                        json!({ "type": "http", "scheme": "bearer" }),
+                    );
+                    security.push(json!({ "bearer": [] }));
+                    if *optional {
+                        security.push(json!({}));
+                    }
+                }
+                Source::Basic { optional } => {
+                    schemes.insert(
+                        "basic".to_string(),
+                        json!({ "type": "http", "scheme": "basic" }),
+                    );
+                    security.push(json!({ "basic": [] }));
+                    if *optional {
+                        security.push(json!({}));
+                    }
+                }
                 Source::Request | Source::Dependency(_) => {}
             }
         }
@@ -74,13 +122,15 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
             .as_ref()
             .map(type_text)
             .unwrap_or_else(|| "()".to_string());
-        let status = if success_text == "()" && placed.status == 200 {
+        let signs = success_text == "server.SignOut" || success_text.starts_with("server.SignIn<");
+        let status = if (success_text == "()" && placed.status == 200) || signs {
             204
         } else {
             placed.status
         };
         let content = match success_text.as_str() {
             "()" | "http.Response" => None,
+            _ if signs => None,
             "String" | "Generator<String>" => Some(json!({
                 placed.media_type.clone().unwrap_or_else(|| "text/plain".to_string()): { "schema": { "type": "string" } }
             })),
@@ -93,10 +143,12 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
             answer["content"] = content;
         }
         responses.insert(status.to_string(), answer);
-        let reads_request = placed
-            .inputs
-            .iter()
-            .any(|input| matches!(input.source, Source::Value { .. } | Source::Body));
+        let reads_request = placed.inputs.iter().any(|input| {
+            matches!(
+                input.source,
+                Source::Value { .. } | Source::Body | Source::Form(_)
+            )
+        });
         if reads_request {
             responses.insert(
                 "422".to_string(),
@@ -114,6 +166,20 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
                         } } }
                     } } }
                 }),
+            );
+        }
+        let needs_sign_in = placed.inputs.iter().any(|input| {
+            matches!(
+                input.source,
+                Source::SignedIn { optional: false }
+                    | Source::Bearer { optional: false }
+                    | Source::Basic { optional: false }
+            )
+        });
+        if needs_sign_in {
+            responses.insert(
+                "401".to_string(),
+                json!({ "description": "Not signed in, or the credentials are wrong" }),
             );
         }
         if let Some(error) = &error {
@@ -141,6 +207,9 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
         if let Some(body) = body {
             operation["requestBody"] = body;
         }
+        if !security.is_empty() {
+            operation["security"] = json!(security);
+        }
         let entry = paths
             .entry(placed.path.clone())
             .or_insert_with(|| Value::Object(Map::new()));
@@ -159,8 +228,15 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
         "info": info,
         "paths": paths,
     });
+    let mut components = Map::new();
     if !writer.schemas.is_empty() {
-        document["components"] = json!({ "schemas": writer.schemas });
+        components.insert("schemas".to_string(), json!(writer.schemas));
+    }
+    if !schemes.is_empty() {
+        components.insert("securitySchemes".to_string(), json!(schemes));
+    }
+    if !components.is_empty() {
+        document["components"] = json!(components);
     }
     document.to_string()
 }
@@ -196,6 +272,7 @@ impl Writer<'_> {
                 ("Float", []) => json!({ "type": "number" }),
                 ("String", []) => json!({ "type": "string" }),
                 ("Bool", []) => json!({ "type": "boolean" }),
+                ("server.Upload", []) => json!({ "type": "string", "format": "binary" }),
                 ("List", [item]) => json!({ "type": "array", "items": self.schema(item) }),
                 ("Set", [item]) => {
                     json!({ "type": "array", "uniqueItems": true, "items": self.schema(item) })

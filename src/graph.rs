@@ -1737,6 +1737,22 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
+                "server_state" => {
+                    // Rate limits and stored sessions: shared state, used in
+                    // order.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#state".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
+                "security_run" => {
+                    // Salts, nonces and tokens read the system's source of
+                    // randomness; reads may overlap.
+                    let path = FilePath::Literal("/dev/urandom".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Read));
+                    return value;
+                }
                 short @ ("server_publish" | "server_stream") => {
                     // Messages to websockets, and the chunks of a streamed
                     // answer, keep their order.
