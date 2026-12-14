@@ -1,0 +1,8 @@
+migration Shop { // the first one
+    create table User { // people
+        name: String
+    }
+    create view Big {
+        "SELECT * FROM \"user\" WHERE name <> '' AND name IS NOT NULL AND length(name) > 3"
+    }
+}

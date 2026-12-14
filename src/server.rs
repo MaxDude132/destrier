@@ -9,19 +9,24 @@
 //! - the type of a binding or expression on hover;
 //! - go to definition, for declarations (across files), local bindings and
 //!   parameters, and the fields and methods of a class;
-//! - an outline of each file's declarations.
+//! - an outline of each file's declarations, databases included.
 //!
 //! Every change re-reads and re-checks the edited file with its imports,
-//! using the text of open files instead of what is on disk. Module paths
-//! are found from the workspace folder when the file is inside it, from
-//! the file's own folder otherwise.
+//! as `mur check` does, using the text of open files instead of what is on
+//! disk. A migration file is checked with the file that declares its
+//! database. Module paths are found from the workspace folder when the file
+//! is inside it, from the file's own folder otherwise.
 
-use crate::checker::{self, Checked};
+use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::format;
+use crate::graph;
+use crate::json;
+use crate::lift;
 use crate::modules;
 use crate::parser;
 use crate::source::{SourceMap, Span};
+use crate::sql;
 use crate::syntax::*;
 use crate::types::Type;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
@@ -176,9 +181,18 @@ impl Server {
     }
 
     /// Reads, loads and checks the document with its imports.
-    fn analyze(&self, uri: &str) -> Option<Analysis> {
-        let path = uri_to_path(uri)?;
-        let text = self.text(uri)?;
+    /// With `effects`, also the errors that need the effect graph (one
+    /// database per `atomic` group), which take longer to find: published
+    /// errors need them, hover and go to definition do not.
+    fn analyze(&self, uri: &str, effects: bool) -> Option<Analysis> {
+        let document = uri_to_path(uri)?;
+        // A migration file is checked as part of the program that declares
+        // its database.
+        let (entry_uri, path) = match migration_owner(&document) {
+            Some(owner) => (path_to_uri(&owner), owner),
+            None => (uri.to_string(), document.clone()),
+        };
+        let text = self.text(&entry_uri)?;
         let root = match &self.root {
             Some(root) if path.starts_with(root) => root.clone(),
             _ => path.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -198,14 +212,34 @@ impl Server {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match modules::load_with(&shown, text, &root, &read) {
                 Err((diagnostics, sources)) => Analysis {
+                    entry_uri: entry_uri.clone(),
+                    document: document.clone(),
                     sources,
                     diagnostics,
                     checked: None,
                 },
                 Ok(loaded) => {
-                    let (checked, diagnostics) = checker::check_program(&loaded.program);
+                    // Checked as `mur check` does it: databases, default
+                    // values, references and JSON first write code of their
+                    // own, so the checker works on a copy. Names are looked
+                    // up in the program as written.
+                    let mut sources = loaded.sources;
+                    let mut program = loaded.program.clone();
+                    // The code of every migration is checked, as `mur
+                    // migrate` would, so that errors in `data` blocks show.
+                    for migrations in &mut program.migrations {
+                        migrations.run = true;
+                    }
+                    let (mut checked, mut diagnostics) = json::check(&mut program, &mut sources);
+                    if effects && diagnostics.is_empty() && sql::uses_databases(&checked) {
+                        // As `mur check` does: one database per `atomic`.
+                        lift::lift(&mut program, &mut checked);
+                        diagnostics = sql::atomic_problems(&graph::build(&program, &checked));
+                    }
                     Analysis {
-                        sources: loaded.sources,
+                        entry_uri: entry_uri.clone(),
+                        document: document.clone(),
+                        sources,
                         diagnostics,
                         checked: Some((loaded.program, checked)),
                     }
@@ -217,17 +251,18 @@ impl Server {
 
     /// The errors of the document and of the files it imports.
     fn publish(&mut self, uri: &str) -> Vec<Notification> {
-        let Some(analysis) = self.analyze(uri) else {
+        let Some(analysis) = self.analyze(uri, true) else {
             return Vec::new();
         };
         let mut by_file: HashMap<String, Vec<Value>> = HashMap::new();
         by_file.insert(uri.to_string(), Vec::new());
+        by_file.insert(analysis.entry_uri.clone(), Vec::new());
         for diagnostic in &analysis.diagnostics {
             let file = analysis.sources.file(diagnostic.span.start);
-            let file_uri = if file.base == 0 {
-                uri.to_string()
+            let file_uri = if is_made_up(&file.name) {
+                analysis.entry_uri.clone()
             } else {
-                path_to_uri(Path::new(&file.name))
+                analysis.uri_of(file)
             };
             by_file
                 .entry(file_uri)
@@ -270,25 +305,41 @@ impl Server {
     }
 
     fn hover(&self, uri: &str, position: (usize, usize)) -> Value {
-        let Some(analysis) = self.analyze(uri) else {
+        let Some(analysis) = self.analyze(uri, false) else {
             return Value::Null;
         };
         let Some((program, checked)) = &analysis.checked else {
             return Value::Null;
         };
-        let entry = analysis.sources.entry();
-        let offset = offset_of(&entry.text, position);
+        let Some(file) = analysis.document_file() else {
+            return Value::Null;
+        };
+        let base = file.base;
+        let offset = base + offset_of(&file.text, position);
+        let inside = |span: &Span| span.start >= base && span.end <= base + file.text.len();
         let index = Index::build(program);
         let shown = |label: String, span: Span| {
             json!({
                 "contents": { "kind": "markdown", "value": format!("```murmur\n{label}\n```") },
-                "range": range_json(&entry.text, span),
+                "range": range_json(&file.text, Span::new(span.start - base, span.end - base)),
             })
         };
         // A declaration's name: its signature as written.
-        for (_, span, declaration) in &index.declarations {
-            if span.start <= offset && offset <= span.end && span.end <= entry.text.len() {
-                return shown(signature_text(&entry.text, *declaration), *span);
+        for (name, span, declaration) in &index.declarations {
+            if span.start <= offset && offset <= span.end && inside(span) {
+                return shown(
+                    index.signature(name, *declaration, &analysis.sources),
+                    *span,
+                );
+            }
+        }
+        // A column of a table: the column as written.
+        for (name, column) in &index.columns {
+            if name.start <= offset && offset <= name.end && inside(column) {
+                return shown(
+                    file.text[column.start - base..column.end - base].to_string(),
+                    *name,
+                );
             }
         }
         // A binding's name: the type of its value.
@@ -307,10 +358,46 @@ impl Server {
         let found = checked
             .expression_types
             .iter()
-            .filter(|(span, _)| {
-                span.start <= offset && offset <= span.end && span.end <= entry.text.len()
-            })
+            .filter(|(span, _)| span.start <= offset && offset <= span.end && inside(span))
             .min_by_key(|(span, _)| span.end - span.start);
+        // `User.age` or `order.user`: the column as written.
+        if index
+            .fields
+            .iter()
+            .any(|(span, _, _)| span.start <= offset && offset <= span.end)
+            && let Some(target) = index.definition(offset, checked)
+            && let Some((_, column)) = index.columns.iter().find(|(name, _)| *name == target)
+            && let Some((field, _, _)) = index
+                .fields
+                .iter()
+                .find(|(span, _, _)| span.start <= offset && offset <= span.end)
+        {
+            let column_file = analysis.sources.file(column.start);
+            let local = Span::new(
+                column.start - column_file.base,
+                column.end - column_file.base,
+            );
+            return shown(column_file.text[local.range()].to_string(), *field);
+        }
+        // A name with no type of its own, like a table in
+        // `User.filter(...)`: its declaration.
+        if let Some((span, name)) = index
+            .names
+            .iter()
+            .find(|(span, _)| span.start <= offset && offset <= span.end)
+            && !checked.expression_types.contains_key(span)
+            && found.is_none_or(|(found, _)| found.end - found.start > span.end - span.start)
+            && let Some((_, _, declaration)) = index
+                .declarations
+                .iter()
+                .find(|(declared, _, _)| declared == name)
+            && !is_made_up(&analysis.sources.file(declaration.start).name)
+        {
+            return shown(
+                index.signature(name, *declaration, &analysis.sources),
+                *span,
+            );
+        }
         match found {
             Some((span, ty)) => {
                 let shown_type = checked.types.display(ty);
@@ -325,24 +412,25 @@ impl Server {
     }
 
     fn definition(&self, uri: &str, position: (usize, usize)) -> Value {
-        let Some(analysis) = self.analyze(uri) else {
+        let Some(analysis) = self.analyze(uri, false) else {
             return Value::Null;
         };
         let Some((program, checked)) = &analysis.checked else {
             return Value::Null;
         };
-        let entry = analysis.sources.entry();
-        let offset = offset_of(&entry.text, position);
+        let Some(document) = analysis.document_file() else {
+            return Value::Null;
+        };
+        let offset = document.base + offset_of(&document.text, position);
         let index = Index::build(program);
         let Some(target) = index.definition(offset, checked) else {
             return Value::Null;
         };
         let file = analysis.sources.file(target.start);
-        let file_uri = if file.base == 0 {
-            uri.to_string()
-        } else {
-            path_to_uri(Path::new(&file.name))
-        };
+        if is_made_up(&file.name) {
+            return Value::Null;
+        }
+        let file_uri = analysis.uri_of(file);
         let local = Span::new(target.start - file.base, target.end - file.base);
         json!({ "uri": file_uri, "range": range_json(&file.text, local) })
     }
@@ -445,17 +533,7 @@ impl Server {
                     let children = database
                         .members
                         .iter()
-                        .filter_map(|member| match member {
-                            DatabaseMember::Table(table) => Some(symbol(
-                                &text,
-                                &table.name.name,
-                                5,
-                                table.span,
-                                table.name.span,
-                                Vec::new(),
-                            )),
-                            _ => None,
-                        })
+                        .map(|member| database_member_symbol(&text, member))
                         .collect();
                     symbols.push(symbol(
                         &text,
@@ -466,7 +544,42 @@ impl Server {
                         children,
                     ));
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => {}
+                Item::Migration(migration) => {
+                    // The tables, views and triggers it creates.
+                    let children = migration
+                        .steps
+                        .iter()
+                        .filter_map(|step| match &step.kind {
+                            StepKind::CreateTable(table) => Some(table_symbol(&text, table)),
+                            StepKind::CreateView(view) => Some(symbol(
+                                &text,
+                                &view.name.name,
+                                5,
+                                view.span,
+                                view.name.span,
+                                Vec::new(),
+                            )),
+                            StepKind::CreateTrigger(trigger) => Some(symbol(
+                                &text,
+                                &trigger.name.name,
+                                24,
+                                trigger.span,
+                                trigger.name.span,
+                                Vec::new(),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    symbols.push(symbol(
+                        &text,
+                        &format!("migration {}", migration.database.name),
+                        2,
+                        migration.span,
+                        migration.database.span,
+                        children,
+                    ));
+                }
+                Item::Statement(_) | Item::Import(_) => {}
             }
         }
         Value::Array(symbols)
@@ -475,6 +588,11 @@ impl Server {
 
 /// What checking a document found.
 struct Analysis {
+    /// The file checked: the document, or for a migration file the file
+    /// that declares its database.
+    entry_uri: String,
+    /// The document asked about.
+    document: PathBuf,
     sources: SourceMap,
     diagnostics: Vec<Diagnostic>,
     /// The merged program and what the checker learned, when the files
@@ -492,6 +610,8 @@ struct Index<'p> {
     declarations: Vec<(String, Span, Span)>,
     /// Classes by full name.
     classes: HashMap<String, &'p Class>,
+    /// The tables of databases by full name: each is also a class of rows.
+    tables: HashMap<String, &'p Table>,
     /// Local definitions: bindings, parameters, `for` variables, pattern
     /// bindings and local functions, with the span of the top-level
     /// declaration or statement they are in.
@@ -504,6 +624,34 @@ struct Index<'p> {
     type_names: Vec<(Span, String)>,
     /// `object.field`: the span of the field name and of the object.
     fields: Vec<(Span, String, Span)>,
+    /// The columns of tables: the span of the name and of the whole column.
+    columns: Vec<(Span, Span)>,
+}
+
+impl Analysis {
+    /// The source file of the document asked about.
+    /// None for a migration file that is not saved yet: the program only
+    /// reads the migrations on disk.
+    fn document_file(&self) -> Option<&crate::source::SourceFile> {
+        let entry = self.sources.entry();
+        if self.uri_of(entry) == path_to_uri(&self.document) {
+            return Some(entry);
+        }
+        let wanted = canonical(&self.document);
+        self.sources
+            .files
+            .iter()
+            .find(|file| !is_made_up(&file.name) && canonical(Path::new(&file.name)) == wanted)
+    }
+
+    /// The editor's name for a source file.
+    fn uri_of(&self, file: &crate::source::SourceFile) -> String {
+        if file.base == 0 {
+            self.entry_uri.clone()
+        } else {
+            path_to_uri(Path::new(&file.name))
+        }
+    }
 }
 
 impl<'p> Index<'p> {
@@ -512,11 +660,15 @@ impl<'p> Index<'p> {
         for item in &program.items {
             match item {
                 Item::Function(function) => {
-                    index.declarations.push((
-                        function.name.name.clone(),
-                        function.name.span,
-                        function.span,
-                    ));
+                    // A migration's `data` block is a function the
+                    // compiler names: only what is inside it is indexed.
+                    if !function.name.name.contains('#') {
+                        index.declarations.push((
+                            function.name.name.clone(),
+                            function.name.span,
+                            function.span,
+                        ));
+                    }
                     index.function(function, function.span);
                 }
                 Item::Class(class) => {
@@ -566,7 +718,11 @@ impl<'p> Index<'p> {
                                 table.name.span,
                                 table.span,
                             ));
+                            index.tables.insert(table.name.name.clone(), table);
                             for column in &table.columns {
+                                index
+                                    .columns
+                                    .push((column.field.name.span, column_span(column)));
                                 index.type_expression(&column.field.type_expression);
                                 if let Some(default) = &column.field.default {
                                     index.expression(default, table.span);
@@ -825,6 +981,17 @@ impl<'p> Index<'p> {
         }
     }
 
+    /// How hover shows the declaration of `name`: its signature as
+    /// written, `table User` for a table.
+    fn signature(&self, name: &str, declaration: Span, sources: &SourceMap) -> String {
+        if self.tables.contains_key(name) {
+            return format!("table {}", short_name(name));
+        }
+        let file = sources.file(declaration.start);
+        let local = Span::new(declaration.start - file.base, declaration.end - file.base);
+        signature_text(&file.text, local)
+    }
+
     /// The name used at exactly `span`, if the expression there is a name.
     fn name_at(&self, span: Span) -> Option<&str> {
         self.names
@@ -869,6 +1036,12 @@ impl<'p> Index<'p> {
         }
         // A field or method: look in the class of the object.
         if let Some((_, field, object)) = self.fields.iter().find(|(span, _, _)| within(span)) {
+            // `User.age` in a filter: a column of the table named.
+            if let Some(name) = self.name_at(*object)
+                && let Some(table) = self.tables.get(name)
+            {
+                return table_column(table, field);
+            }
             let ty = checked.expression_types.get(object)?;
             let class = match ty {
                 Type::Class(id) => {
@@ -880,6 +1053,9 @@ impl<'p> Index<'p> {
                 }
                 _ => return None,
             };
+            if let Some(table) = self.tables.get(&class) {
+                return table_column(table, field);
+            }
             let class = self.classes.get(&class)?;
             if let Some(found) = class
                 .fields
@@ -900,6 +1076,31 @@ impl<'p> Index<'p> {
         }
         None
     }
+}
+
+/// The column of `table` that `row.field` reads: the column itself, or for
+/// `user_id` the reference column `user`.
+fn table_column(table: &Table, field: &str) -> Option<Span> {
+    table
+        .columns
+        .iter()
+        .find(|column| {
+            let name = &column.field.name.name;
+            name == field || field.strip_suffix("_id") == Some(name.as_str())
+        })
+        .map(|column| column.field.name.span)
+}
+
+/// A column as written, from its name to its last word.
+fn column_span(column: &Column) -> Span {
+    let mut span = column.field.name.span.to(column.field.type_expression.span);
+    if let Some(default) = &column.field.default {
+        span = span.to(default.span);
+    }
+    if let Some((_, words)) = column.on_delete {
+        span = span.to(words);
+    }
+    span
 }
 
 /// The scope of the entry script's own statements.
@@ -934,8 +1135,39 @@ fn diagnostics_notification(uri: &str, diagnostics: Vec<Value>) -> Notification 
     )
 }
 
+/// For a file `folder/migrations/Shop/0001_initial.mur`, the file of
+/// `folder` that declares `database Shop`.
+fn migration_owner(path: &Path) -> Option<PathBuf> {
+    let database_folder = path.parent()?;
+    let migrations = database_folder.parent()?;
+    if migrations.file_name()? != "migrations" {
+        return None;
+    }
+    let database = database_folder.file_name()?.to_str()?;
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(migrations.parent()?)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|file| file.extension().is_some_and(|extension| extension == "mur"))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().find(|file| {
+        std::fs::read_to_string(file).is_ok_and(|text| {
+            parser::parse_as_written(&text).0.items.iter().any(
+                |item| matches!(item, Item::Database(declared) if declared.name.name == database),
+            )
+        })
+    })
+}
+
+/// Whether a source file is code the compiler wrote or keeps built in
+/// (`<json>`, `<built-in>`), which no editor can open.
+fn is_made_up(name: &str) -> bool {
+    name.starts_with('<')
+}
+
 fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
     let file = sources.file(diagnostic.span.start);
+    let made_up = is_made_up(&file.name);
     let local = |span: Span| {
         Span::new(
             span.start.saturating_sub(file.base),
@@ -943,6 +1175,10 @@ fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
         )
     };
     let mut message = diagnostic.message.clone();
+    if made_up {
+        // Shown at the top of the file being edited.
+        message.push_str(" (in code the compiler wrote)");
+    }
     if !diagnostic.label.is_empty() {
         message.push_str(&format!(" ({})", diagnostic.label));
     }
@@ -952,6 +1188,7 @@ fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
     let related: Vec<Value> = diagnostic
         .related
         .iter()
+        .filter(|(span, _)| !is_made_up(&sources.file(span.start).name))
         .map(|(span, label)| {
             let related_file = sources.file(span.start);
             let local = Span::new(span.start - related_file.base, span.end - related_file.base);
@@ -964,8 +1201,13 @@ fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
             })
         })
         .collect();
+    let range = if made_up {
+        range_json("", Span::new(0, 0))
+    } else {
+        range_json(&file.text, local(diagnostic.span))
+    };
     json!({
-        "range": range_json(&file.text, local(diagnostic.span)),
+        "range": range,
         "severity": 1,
         "source": "murmur",
         "message": message,
@@ -1017,6 +1259,54 @@ fn class_children(text: &str, class: &Class) -> Vec<Value> {
         .collect();
     children.sort_by_key(|(start, _)| *start);
     children.into_iter().map(|(_, child)| child).collect()
+}
+
+/// A table with its columns, a view or a trigger.
+fn database_member_symbol(text: &str, member: &DatabaseMember) -> Value {
+    match member {
+        DatabaseMember::Table(table) => table_symbol(text, table),
+        DatabaseMember::View(view) => symbol(
+            text,
+            &view.name.name,
+            5,
+            view.span,
+            view.name.span,
+            Vec::new(),
+        ),
+        DatabaseMember::Trigger(trigger) => symbol(
+            text,
+            &trigger.name.name,
+            24,
+            trigger.span,
+            trigger.name.span,
+            Vec::new(),
+        ),
+    }
+}
+
+fn table_symbol(text: &str, table: &Table) -> Value {
+    let columns = table
+        .columns
+        .iter()
+        .map(|column| {
+            symbol(
+                text,
+                &column.field.name.name,
+                8,
+                column_span(column),
+                column.field.name.span,
+                Vec::new(),
+            )
+        })
+        .collect();
+    symbol(
+        text,
+        &table.name.name,
+        5,
+        table.span,
+        table.name.span,
+        columns,
+    )
 }
 
 /// A byte offset as an LSP position: a zero-based line and a column in

@@ -263,3 +263,228 @@ fn hover_definition_symbols_and_formatting() {
     );
     assert_eq!(edits[0]["newText"], "x = 1\n");
 }
+
+const SHOP: &str = "\
+from sql import sqlite
+from system import environment
+
+database Shop on sqlite(environment(\"SHOP_DB\") ?? \"shop.db\") {
+    table User {
+        name: String
+        age: Int = 0
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+    view BigOrder { \"SELECT * FROM \\\"order\\\" WHERE total > 100\" }
+    trigger counted after insert on Order { \"UPDATE \\\"user\\\" SET age = age WHERE id = new.user_id\" }
+}
+
+fun greet(name: String, greeting: String = \"Hello\") -> String {
+    \"{greeting} {name}\"
+}
+
+adults = User.filter(User.age > 18).all()?
+for order in Order.all()? {
+    print(order.user?.name)
+}
+print(greet(\"Ann\"))
+";
+
+fn hover_text(client: &mut Client, line: u64, character: u64, uri: &str) -> Value {
+    client.request("textDocument/hover", position(line, character, uri))["contents"]["value"]
+        .clone()
+}
+
+fn definition_start(client: &mut Client, line: u64, character: u64, uri: &str) -> Value {
+    client.request("textDocument/definition", position(line, character, uri))["range"]["start"]
+        .clone()
+}
+
+#[test]
+fn databases_and_default_values() {
+    let root = project("databases", &[("main.mur", SHOP)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.mur"));
+    // Checked as `mur check` does: the tables are classes, `greet("Ann")`
+    // leaves out an argument with a default value.
+    client.open(&main, SHOP);
+    assert_eq!(client.diagnostics_for(&main), Vec::<Value>::new());
+
+    // `User` in `User.filter(...)` is the table.
+    assert_eq!(
+        hover_text(&mut client, 20, 10, &main),
+        "```murmur\ntable User\n```"
+    );
+    assert_eq!(
+        definition_start(&mut client, 20, 10, &main),
+        json!({ "line": 4, "character": 10 })
+    );
+    // `User.age` is its column.
+    assert_eq!(
+        hover_text(&mut client, 20, 27, &main),
+        "```murmur\nage: Int = 0\n```"
+    );
+    assert_eq!(
+        definition_start(&mut client, 20, 27, &main),
+        json!({ "line": 6, "character": 8 })
+    );
+    // `order.user` is the reference column, `.name` a column of User.
+    assert_eq!(
+        hover_text(&mut client, 22, 17, &main),
+        "```murmur\nuser: User on delete cascade\n```"
+    );
+    assert_eq!(
+        definition_start(&mut client, 22, 23, &main),
+        json!({ "line": 5, "character": 8 })
+    );
+    // A column in the declaration.
+    assert_eq!(
+        hover_text(&mut client, 9, 9, &main),
+        "```murmur\nuser: User on delete cascade\n```"
+    );
+    // The rows a query gives.
+    assert_eq!(
+        hover_text(&mut client, 20, 2, &main),
+        "```murmur\nadults: List<User>\n```"
+    );
+    // A function with a default value, at a call that leaves it out.
+    assert_eq!(
+        hover_text(&mut client, 24, 8, &main),
+        "```murmur\nfun greet(name: String, greeting: String = \"Hello\") -> String\n```"
+    );
+    assert_eq!(
+        definition_start(&mut client, 24, 8, &main),
+        json!({ "line": 16, "character": 4 })
+    );
+
+    // The outline: the database with its tables, columns, view and trigger.
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": main } }),
+    );
+    assert_eq!(symbols[0]["name"], "Shop");
+    let members: Vec<&str> = symbols[0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, ["User", "Order", "BigOrder", "counted"]);
+    assert_eq!(symbols[0]["children"][1]["children"][0]["name"], "user");
+
+    // An error the effect analysis finds: an `atomic` block over two
+    // databases.
+    let two = SHOP.replace(
+        "fun greet",
+        "database Logs on sqlite(\"logs.db\") {\n    table Entry {\n        text: String\n    }\n}\n\n\
+         fun both() -> Unit ! sql.SqlError {\n    atomic {\n        User.create(\"x\")?\n        \
+         Entry.create(\"y\")?\n    }\n}\n\nfun greet",
+    );
+    client.change(&main, &two);
+    let diagnostics = client.diagnostics_for(&main);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("an `atomic` block can use only one database"),
+        "{diagnostics:?}"
+    );
+}
+
+const INITIAL: &str = "\
+migration Shop {
+    create table User {
+        name: String
+        age: Int = 0
+    }
+    create table Order {
+        user: User on delete cascade
+        total: Float
+    }
+    create view BigOrder { \"SELECT * FROM \\\"order\\\" WHERE total > 100\" }
+    create trigger counted after insert on Order {
+        \"UPDATE \\\"user\\\" SET age = age WHERE id = new.user_id\"
+    }
+}
+";
+
+const SECOND: &str = "\
+migration Shop {
+    add User.nickname: String?
+    data {
+        for user in User.all()? {
+            user.with(age = user.age + 1).save()?
+        }
+    }
+}
+";
+
+#[test]
+fn migration_files() {
+    let shop = SHOP.replace(
+        "age: Int = 0\n",
+        "age: Int = 0\n        nickname: String?\n",
+    );
+    let root = project(
+        "migrations",
+        &[
+            ("main.mur", &shop),
+            ("migrations/Shop/0001_initial.mur", INITIAL),
+            ("migrations/Shop/0002_nickname.mur", SECOND),
+        ],
+    );
+    let mut client = Client::start(&root);
+    let first = path_to_uri(&root.join("migrations/Shop/0001_initial.mur"));
+    let second = path_to_uri(&root.join("migrations/Shop/0002_nickname.mur"));
+
+    // A migration file is checked with the program that declares its
+    // database, `data` block included.
+    client.open(&second, SECOND);
+    assert_eq!(client.diagnostics_for(&second), Vec::<Value>::new());
+    client.change(&second, &SECOND.replace("String?", "Strin?"));
+    let diagnostics = client.diagnostics_for(&second);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        json!({ "line": 1, "character": 23 })
+    );
+    client.change(&second, &SECOND.replace("user.age + 1", "user.age + \"1\""));
+    let diagnostics = client.diagnostics_for(&second);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["range"]["start"]["line"], 4);
+
+    client.change(&second, SECOND);
+    assert_eq!(client.diagnostics_for(&second), Vec::<Value>::new());
+    // In the `data` block, `User` is the table as the migrations left it.
+    let definition = client.request("textDocument/definition", position(3, 21, &second));
+    assert_eq!(definition["uri"], first);
+    assert_eq!(
+        definition["range"]["start"],
+        json!({ "line": 1, "character": 17 })
+    );
+    assert_eq!(
+        hover_text(&mut client, 3, 21, &second),
+        "```murmur\ntable User\n```"
+    );
+    assert_eq!(
+        hover_text(&mut client, 4, 13, &second),
+        "```murmur\nuser: migrations.Shop.0002_nickname.User\n```"
+    );
+    assert_eq!(
+        definition_start(&mut client, 4, 34, &second),
+        json!({ "line": 3, "character": 8 })
+    );
+
+    // Its outline.
+    client.open(&first, INITIAL);
+    client.diagnostics_for(&first);
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": first } }),
+    );
+    assert_eq!(symbols[0]["name"], "migration Shop");
+    assert_eq!(symbols[0]["children"][1]["name"], "Order");
+}

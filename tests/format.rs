@@ -121,3 +121,68 @@ fn format_cases() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+/// The ```murmur blocks of a Markdown file.
+fn murmur_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        match &mut current {
+            None if line.trim_start().starts_with("```murmur") => current = Some(String::new()),
+            Some(block) if line.trim_start().starts_with("```") => {
+                blocks.push(std::mem::take(block));
+                current = None;
+            }
+            Some(block) => {
+                block.push_str(line);
+                block.push('\n');
+            }
+            None => {}
+        }
+    }
+    blocks
+}
+
+#[test]
+fn formatting_keeps_examples_and_documentation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut files = Vec::new();
+    collect(&root.join("examples"), &mut files);
+    collect(&root.join("library"), &mut files);
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("readable example");
+        sources.push((file.display().to_string(), text));
+    }
+    let mut documents = vec![root.join("README.md")];
+    for folder in [root.join("docs"), root.join("docs").join("library")] {
+        for entry in std::fs::read_dir(folder).expect("readable folder") {
+            let path = entry.expect("readable entry").path();
+            if path.extension().is_some_and(|extension| extension == "md") {
+                documents.push(path);
+            }
+        }
+    }
+    documents.sort();
+    for document in &documents {
+        let text = std::fs::read_to_string(document).expect("readable document");
+        for (number, block) in murmur_blocks(&text).into_iter().enumerate() {
+            sources.push((
+                format!("{} block {}", document.display(), number + 1),
+                block,
+            ));
+        }
+    }
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (name, text) in &sources {
+        if parser::parse_program(text).1.is_empty() {
+            checked += 1;
+            if let Err(problem) = check(text) {
+                failures.push(format!("{name}: {problem}"));
+            }
+        }
+    }
+    assert!(checked > 50, "only {checked} programs were checked");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}

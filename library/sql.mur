@@ -84,7 +84,11 @@ class Rows {
             "r" => {
                 number = value.to_float() ?? fail self.failure(row, column, "an Int")
                 whole = number.to_int() ?? fail self.failure(row, column, "an Int")
-                if whole.to_float() == number { whole } else { fail self.failure(row, column, "an Int") }
+                if whole.to_float() == number {
+                    whole
+                } else {
+                    fail self.failure(row, column, "an Int")
+                }
             }
             _ => fail self.failure(row, column, "an Int")
         }
@@ -196,7 +200,7 @@ fun like_text(text: String) -> String {
 
 // `$1, $2, ...` for `count` values.
 fun parameter_list(count: Int) -> String {
-    (1..count + 1).map(number_place).to_list().join(", ")
+    (1..(count + 1)).map(number_place).to_list().join(", ")
 }
 
 fun number_place(number: Int) -> String {

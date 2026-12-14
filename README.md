@@ -150,7 +150,7 @@ private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
 
 ## Editor support
 
-`mur lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods), and an outline of each file. Module paths are found from the workspace folder the editor opens.
+`mur lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods, tables and their columns), and an outline of each file. It knows `database` blocks and migration files: a migration file is checked with the file that declares its database. Module paths are found from the workspace folder the editor opens.
 
 - **VS Code:** the extension in [editors/vscode](editors/vscode) adds syntax colors and starts `mur lsp`; its README says how to build and install it.
 - **Neovim** (0.11 or later), in `init.lua`:
