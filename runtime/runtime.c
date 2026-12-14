@@ -266,6 +266,101 @@ String *murmur_float_to_string(double value) {
     return string_from_c(text);
 }
 
+// The number with exactly `decimals` digits after the point (none for 0).
+// It rounds the number's shortest decimal form (the digits `to_string`
+// shows), half away from zero like `round`, so 2.5 gives "3" and 1.005 with
+// two decimals gives "1.01". Never "-0.00". Infinity and NaN read as
+// `to_string` gives them.
+String *murmur_float_to_string_with(double value, int64_t decimals) {
+    if (isnan(value) || isinf(value)) {
+        return murmur_float_to_string(value);
+    }
+    if (decimals < 0) {
+        decimals = 0;
+    }
+    if (decimals > 100) {
+        decimals = 100;
+    }
+    // The shortest digits that read back as the same number: d.ddd e exponent.
+    char text[64];
+    for (int precision = 1; precision <= 17; precision++) {
+        snprintf(text, sizeof text, "%.*e", precision - 1, value);
+        if (strtod(text, NULL) == value) {
+            break;
+        }
+    }
+    bool negative = text[0] == '-';
+    char digits[40];
+    int64_t count = 0;
+    const char *cursor = text + (negative ? 1 : 0);
+    for (; *cursor != 'e'; cursor++) {
+        if (*cursor >= '0' && *cursor <= '9') {
+            digits[count++] = *cursor;
+        }
+    }
+    int64_t exponent = strtol(cursor + 1, NULL, 10);
+    // `digits` stand for 0.d1d2... times 10^(exponent + 1): `whole` of them
+    // come before the point. Keep `whole + decimals` of them, rounded.
+    int64_t whole = exponent + 1;
+    int64_t keep = whole + decimals;
+    // Room for a carry digit in front, then the kept digits.
+    int64_t size = (keep > 0 ? keep : 0) + 1;
+    char *kept = allocate_bytes((size_t)size);
+    kept[0] = '0';
+    for (int64_t index = 0; index < size - 1; index++) {
+        kept[index + 1] = index < count ? digits[index] : '0';
+    }
+    if (keep >= 0 && keep < count && digits[keep] >= '5') {
+        int64_t index = size - 1;
+        while (kept[index] == '9') {
+            kept[index] = '0';
+            index--;
+        }
+        kept[index]++;
+    }
+    // Digits before the point: the carry slot and `whole` more of `kept`, or
+    // just "0" when the number is below 0.1.
+    int64_t integer_digits = whole >= 0 ? whole + 1 : 1;
+    int64_t length = (negative ? 1 : 0) + integer_digits + (decimals > 0 ? 1 + decimals : 0);
+    char *out = allocate_bytes((size_t)length + 1);
+    int64_t written = 0;
+    bool all_zero = true;
+    if (negative) {
+        out[written++] = '-';
+    }
+    int64_t start = written;
+    for (int64_t index = 0; index < integer_digits; index++) {
+        char digit = whole >= 0 ? kept[index] : '0';
+        out[written++] = digit;
+        all_zero = all_zero && digit == '0';
+    }
+    if (decimals > 0) {
+        out[written++] = '.';
+        for (int64_t index = 0; index < decimals; index++) {
+            // Fraction digit `index` is digit `whole + index` (+1 for the
+            // carry slot in front); before the carry slot it is a zero.
+            int64_t position = whole + index + 1;
+            char digit = position >= 0 && position < size ? kept[position] : '0';
+            out[written++] = digit;
+            all_zero = all_zero && digit == '0';
+        }
+    }
+    out[written] = '\0';
+    // Drop one leading zero of the integer part (the carry slot) when unused.
+    char *shown = out + start;
+    while (shown[0] == '0' && shown[1] >= '0' && shown[1] <= '9') {
+        shown++;
+    }
+    if (negative && !all_zero) {
+        shown--;
+        shown[0] = '-';
+    }
+    String *result = string_from_c(shown);
+    free(kept);
+    free(out);
+    return result;
+}
+
 String *murmur_bool_to_string(int64_t value) {
     return string_from_c(value ? "true" : "false");
 }
@@ -1635,6 +1730,27 @@ static bool is_space(unsigned char byte) {
            byte == '\f';
 }
 
+// The words of the string: the pieces between runs of white space, without
+// empty ones.
+List *murmur_string_words(String *string, const TypeInfo *info) {
+    Pieces pieces = {0};
+    int64_t start = 0;
+    while (start < string->length) {
+        while (start < string->length && is_space((unsigned char)string->bytes[start])) {
+            start++;
+        }
+        int64_t end = start;
+        while (end < string->length && !is_space((unsigned char)string->bytes[end])) {
+            end++;
+        }
+        if (end > start) {
+            pieces_add(&pieces, info, string->bytes + start, end - start);
+        }
+        start = end;
+    }
+    return pieces_finish(&pieces, info);
+}
+
 // `mode`: 0 both ends, 1 the start, 2 the end.
 String *murmur_string_trim(String *string, int64_t mode) {
     int64_t start = 0;
@@ -1801,6 +1917,50 @@ String *murmur_string_repeat(String *string, int64_t times) {
         memcpy(result->bytes + index * string->length, string->bytes, (size_t)string->length);
     }
     result->bytes[length] = '\0';
+    return result;
+}
+
+// The string made `width` characters long by adding characters of `fill`,
+// taken in order and repeated as needed, before it (`at_start`) or after it.
+// A string already that long, or an empty `fill`, comes back unchanged.
+String *murmur_string_pad(String *string, int64_t width, String *fill, int64_t at_start) {
+    int64_t length = murmur_string_length(string);
+    int64_t fill_characters = murmur_string_length(fill);
+    if (length >= width || fill_characters == 0) {
+        return string_retained(string);
+    }
+    int64_t missing = width - length;
+    // Bytes of the padding: whole copies of `fill`, then its first characters.
+    int64_t whole = missing / fill_characters;
+    int64_t rest = missing % fill_characters;
+    int64_t rest_bytes = 0;
+    for (int64_t seen = 0; seen < rest; rest_bytes++) {
+        if (rest_bytes + 1 >= fill->length || !is_continuation(fill->bytes[rest_bytes + 1])) {
+            seen++;
+        }
+    }
+    if (whole > (INT64_MAX / 2 - string->length) / (fill->length > 0 ? fill->length : 1)) {
+        out_of_memory();
+    }
+    int64_t padding = whole * fill->length + rest_bytes;
+    int64_t total = string->length + padding;
+    String *result = murmur_allocate((int64_t)sizeof(String) + total + 1, NULL);
+    result->length = total;
+    char *out = result->bytes;
+    if (!at_start) {
+        memcpy(out, string->bytes, (size_t)string->length);
+        out += string->length;
+    }
+    for (int64_t index = 0; index < whole; index++) {
+        memcpy(out, fill->bytes, (size_t)fill->length);
+        out += fill->length;
+    }
+    memcpy(out, fill->bytes, (size_t)rest_bytes);
+    out += rest_bytes;
+    if (at_start) {
+        memcpy(out, string->bytes, (size_t)string->length);
+    }
+    result->bytes[total] = '\0';
     return result;
 }
 
@@ -2704,8 +2864,18 @@ int64_t murmur_list_search(List *list, Closure *function, Adapter1 adapter, int6
 
 // Sorts positions `order[0..count)` by the values at `keys + position *
 // size`, stable (merge sort).
+static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
+                              CompareFunction compare, int64_t descending);
+
 static void sort_positions(int64_t *order, int64_t count, const char *keys, int64_t size,
                            CompareFunction compare) {
+    sort_positions_in(order, count, keys, size, compare, 0);
+}
+
+// A stable merge sort of positions by their keys; `descending` puts the
+// largest first, still keeping equal keys in their order.
+static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
+                              CompareFunction compare, int64_t descending) {
     int64_t *scratch = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
     for (int64_t width = 1; width < count; width *= 2) {
         for (int64_t low = 0; low < count; low += 2 * width) {
@@ -2716,8 +2886,9 @@ static void sort_positions(int64_t *order, int64_t count, const char *keys, int6
             int64_t out = low;
             while (left < middle && right < high) {
                 // Take from the right only when strictly smaller: stable.
-                if (compare((void *)(keys + order[right] * size),
-                            (void *)(keys + order[left] * size)) < 0) {
+                int64_t order_of = compare((void *)(keys + order[right] * size),
+                                           (void *)(keys + order[left] * size));
+                if (descending ? order_of > 0 : order_of < 0) {
                     scratch[out++] = order[right++];
                 } else {
                     scratch[out++] = order[left++];
@@ -2764,7 +2935,8 @@ List *murmur_list_sorted(List *list, CompareFunction compare) {
 
 // Sorted by the key the function gives for each element, computed once each.
 List *murmur_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
-                            const TypeInfo *key_type, CompareFunction compare) {
+                            const TypeInfo *key_type, CompareFunction compare,
+                            int64_t descending) {
     int64_t size = list->element->size;
     int64_t key_size = key_type->size;
     char *keys = allocate_bytes((size_t)(list->length > 0 ? list->length : 1) * (size_t)key_size);
@@ -2775,7 +2947,7 @@ List *murmur_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
         adapter(function, argument, keys + index * key_size);
     }
     int64_t *order = identity_order(list->length);
-    sort_positions(order, list->length, keys, key_size, compare);
+    sort_positions_in(order, list->length, keys, key_size, compare, descending);
     List *sorted = list_in_order(list, order);
     if (key_type->release != NULL) {
         for (int64_t index = 0; index < list->length; index++) {
@@ -3185,6 +3357,42 @@ List *murmur_list_zip(List *first, List *second, const TypeInfo *pair_type, Pair
         build(left, right, pairs->data + index * pair_type->size);
     }
     return pairs;
+}
+
+// Each item with its position, as pairs built by `build` from an `Int` and
+// the item.
+List *murmur_list_with_index(List *list, const TypeInfo *pair_type, PairBuilder build) {
+    List *pairs = murmur_list_new(pair_type, list->length);
+    for (int64_t index = 0; index < list->length; index++) {
+        int64_t position = small_word(index);
+        char item[list->element->size > 0 ? list->element->size : 1];
+        memcpy(item, element_at(list, index), (size_t)list->element->size);
+        retain_element(list->element, item);
+        build(&position, item, pairs->data + index * pair_type->size);
+    }
+    return pairs;
+}
+
+// The items that are there: `take` reads one item of `list`, and when it is
+// present (or a success) stores its value, retained, at `out` and gives 1.
+// With `stop_at_failure`, the first item that is not there ends the walk:
+// its position is stored at `failed` and NULL comes back.
+typedef int64_t (*ItemTaker)(void *item, void *out);
+
+List *murmur_list_present(List *list, const TypeInfo *value_type, ItemTaker take,
+                          int64_t stop_at_failure, int64_t *failed) {
+    List *kept = murmur_list_new(value_type, list->length);
+    kept->length = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        if (take(element_at(list, index), kept->data + kept->length * value_type->size)) {
+            kept->length++;
+        } else if (stop_at_failure) {
+            *failed = index;
+            murmur_release(&kept->header);
+            return NULL;
+        }
+    }
+    return kept;
 }
 
 // Adds every item of a list to `map` (owned): pairs split into key and value

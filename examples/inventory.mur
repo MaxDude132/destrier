@@ -55,7 +55,7 @@ fun count_tags(counts: Map<String, Int>, item: Item) -> Map<String, Int> {
 fun line(item: Item) -> String {
     from_whom = item.supplier
     supplier = from_whom ? " from {from_whom}" : ""
-    "{item.name}: {item.quantity} at {item.price}{supplier}"
+    "{item.name}: {item.quantity} at {item.price.to_string_with(2)}{supplier}"
 }
 
 text = read_file("examples/data/inventory.json")?

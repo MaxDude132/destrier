@@ -13,7 +13,7 @@ fun words_of(text: String) -> List<String> {
     fun is_word(word: String) -> Bool {
         word.is_empty() == false
     }
-    text.replace("\n", " ").split(" ").map(clean).filter(is_word)
+    text.words().map(clean).filter(is_word)
 }
 
 fun count(counts: Map<String, Int>, word: String) -> Map<String, Int> {
@@ -21,11 +21,11 @@ fun count(counts: Map<String, Int>, word: String) -> Map<String, Int> {
 }
 
 fun by_count(entry: Pair<String, Int>) -> Int {
-    -entry.second
+    entry.second
 }
 
 fun row(entry: Pair<String, Int>) -> String {
-    "{entry.second}  {entry.first}"
+    "{entry.second.to_string().pad_start(3)}  {entry.first}"
 }
 
 path = read_line() ?? "examples/data/poem.txt"
@@ -34,4 +34,4 @@ words = words_of(text)
 empty: Map<String, Int> = Map()
 counts = words.fold(empty, count)
 print("{words.length()} words, {counts.length()} different")
-print(counts.entries().sorted_by(by_count).take(5).map(row).join("\n"))
+print(counts.entries().sorted_by_descending(by_count).take(5).map(row).join("\n"))

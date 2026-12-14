@@ -108,6 +108,8 @@ impl Writer {
             .map(|given| if *given { '1' } else { '0' })
             .collect();
         let callee = match &request.defaults.owner {
+            // Never recorded: the compiler fills these in itself.
+            DefaultsOwner::BuiltIn => return None,
             DefaultsOwner::Function(name) => {
                 let function = find_function(program, name)?.clone();
                 let helper_name = format!("{name}#{mask}");

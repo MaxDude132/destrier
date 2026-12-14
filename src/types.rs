@@ -102,6 +102,9 @@ pub enum DefaultsOwner {
     EnumFunction { enumeration: String, method: String },
     /// A class's constructor, for its fields' default values.
     Constructor(String),
+    /// A library method built into the compiler, which fills in the values
+    /// itself (`pad_start`'s `fill`): no helper is written.
+    BuiltIn,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -180,6 +183,21 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
             .map(|(name, ty)| (name.to_string(), ty.clone()))
             .collect(),
         return_type,
+    }
+}
+
+/// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
+fn padding(name: &str) -> Signature {
+    Signature {
+        defaults: Some(Rc::new(Defaults {
+            owner: DefaultsOwner::BuiltIn,
+            required: 1,
+        })),
+        ..taking(
+            name,
+            &[("width", Type::Int), ("fill", Type::String)],
+            Type::String,
+        )
     }
 }
 
@@ -266,6 +284,7 @@ impl Types {
                 method("ceiling", Type::Float),
                 method("round", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
+                taking("to_string_with", &[("decimals", Type::Int)], Type::String),
                 taking("minimum", &[("other", Type::Float)], Type::Float),
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
@@ -288,6 +307,7 @@ impl Types {
                     ),
                     taking("split", &[("separator", Type::String)], strings.clone()),
                     method("lines", strings.clone()),
+                    method("words", strings.clone()),
                     method("characters", strings),
                     method("trim", Type::String),
                     method("trim_start", Type::String),
@@ -300,6 +320,8 @@ impl Types {
                         Type::String,
                     ),
                     taking("repeat", &[("times", Type::Int)], Type::String),
+                    padding("pad_start"),
+                    padding("pad_end"),
                     taking(
                         "slice",
                         &[("start", Type::Int), ("end", Type::Int)],

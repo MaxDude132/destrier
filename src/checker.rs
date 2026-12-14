@@ -3894,6 +3894,7 @@ impl Checker {
             .map(|((name, _), _)| format!("`{name}`"))
             .collect();
         if let Some(defaults) = defaults
+            && defaults.owner != DefaultsOwner::BuiltIn
             && missing.is_empty()
             && matched.iter().any(Option::is_none)
         {
@@ -4387,8 +4388,47 @@ impl Checker {
                     }
                 }
             }
-            (Type::List(element), "find" | "any" | "all" | "count" | "sorted_by") => {
-                Some(self.list_test_method(element, field, arguments, span))
+            (
+                Type::List(element),
+                "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending",
+            ) => Some(self.list_test_method(element, field, arguments, span)),
+            (Type::List(element), "with_index") => {
+                let signature = Signature {
+                    defaults: None,
+                    name: "with_index".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.with_index`");
+                let pair = self.pair_type(Type::Int, (**element).clone());
+                Some(Type::List(Box::new(pair)))
+            }
+            (Type::List(element), "present") => {
+                let signature = Signature {
+                    defaults: None,
+                    name: "present".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.present`");
+                match &**element {
+                    Type::Optional(inner) => Some(Type::List(inner.clone())),
+                    Type::Never | Type::Error => Some(Type::List(element.clone())),
+                    other => {
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "`.present` needs a list of items that may be absent, but the list holds `{}`",
+                                    self.display(other)
+                                ),
+                                field.span,
+                            )
+                            .with_label("always present")
+                            .with_help("every item is already there: use the list as it is"),
+                        );
+                        Some(Type::Error)
+                    }
+                }
             }
             (
                 Type::List(element),
@@ -4552,7 +4592,7 @@ impl Checker {
     }
 
     /// List methods that call a function on each item: `find`, `any`, `all`
-    /// and `count` take a test, `sorted_by` a key.
+    /// and `count` take a test, `sorted_by` and `sorted_by_descending` a key.
     fn list_test_method(
         &mut self,
         element: &Type,
@@ -4568,7 +4608,8 @@ impl Checker {
             "count" => Type::Int,
             _ => Type::List(Box::new(item.clone())),
         };
-        let parameter = if method == "sorted_by" { "key" } else { "test" };
+        let sorting = method.starts_with("sorted_by");
+        let parameter = if sorting { "key" } else { "test" };
         let description = format!("`.{method}`");
         let parameters = vec![(parameter.to_string(), Type::Error)];
         let matched = self.match_arguments(&parameters, arguments, span, &description);
@@ -4578,7 +4619,7 @@ impl Checker {
         if function_type.is_error() {
             return result;
         }
-        let shape = if method == "sorted_by" {
+        let shape = if sorting {
             format!(
                 "`fun key(item: {}) -> Int` (or `Float`, `String`)",
                 self.display(&item)
@@ -4602,7 +4643,7 @@ impl Checker {
         };
         let takes_item =
             signature.parameters.len() == 1 && self.types.fits(&item, &signature.parameters[0].1);
-        let returns = if method == "sorted_by" {
+        let returns = if sorting {
             is_ordered(&signature.return_type)
         } else {
             signature.return_type == Type::Bool

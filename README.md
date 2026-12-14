@@ -187,12 +187,12 @@ Strings, lists and numbers have these methods built in (no import needed). Nothi
 
 | Type | Methods |
 | --- | --- |
-| `String` | `length`, `is_empty`, `to_int`, `to_float`, `contains`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `characters`, `trim`, `trim_start`, `trim_end`, `uppercase`, `lowercase`, `replace`, `repeat`, `slice` |
-| `List<T>` | `length`, `is_empty`, `get`, `first`, `last`, `append`, `append_all`, `reversed`, `slice`, `take`, `skip`, `map`, `filter`, `fold`, `find`, `any`, `all`, `count`, `sorted_by`; for some items: `contains`, `index_of`, `sorted`, `minimum`, `maximum`, `join`, `sum`, `to_set`, `to_map` |
+| `String` | `length`, `is_empty`, `to_int`, `to_float`, `contains`, `starts_with`, `ends_with`, `index_of`, `split`, `lines`, `words`, `characters`, `trim`, `trim_start`, `trim_end`, `uppercase`, `lowercase`, `replace`, `repeat`, `pad_start`, `pad_end`, `slice` |
+| `List<T>` | `length`, `is_empty`, `get`, `first`, `last`, `append`, `append_all`, `reversed`, `slice`, `take`, `skip`, `map`, `filter`, `fold`, `find`, `any`, `all`, `count`, `sorted_by`, `sorted_by_descending`, `with_index`; for some items: `contains`, `index_of`, `sorted`, `minimum`, `maximum`, `join`, `sum`, `to_set`, `to_map`, `present` |
 | `Map<K, V>` | `length`, `is_empty`, `get`, `contains_key`, `with`, `without`, `with_all`, `keys`, `values`, `entries`; `map[key]` gives the value or a `KeyError` |
 | `Set<T>` | `length`, `is_empty`, `contains`, `with`, `without`, `union`, `intersection`, `difference`, `to_list` |
 | `Int` | `to_string`, `to_float`, `absolute`, `minimum`, `maximum` |
-| `Float` | `to_string`, `to_int`, `absolute`, `square_root`, `floor`, `ceiling`, `round`, `power`, `minimum`, `maximum` |
+| `Float` | `to_string`, `to_string_with`, `to_int`, `absolute`, `square_root`, `floor`, `ceiling`, `round`, `power`, `minimum`, `maximum` |
 
 ```murmur
 words = "  pear,apple,fig ".trim().split(",")
@@ -210,7 +210,7 @@ colors = Set("red", "green", "red")
 print(colors.length())                    // 2
 ```
 
-The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64 and 65 of [docs/spec-questions.md](docs/spec-questions.md).
+The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64, 65 and 73 of [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Library modules
 

@@ -27,11 +27,13 @@ The global functions are here too:
 | `index_of(part)` | `Int?` | Position of the first match |
 | `split(separator)` | `List<String>` | `split("")` gives the characters |
 | `lines()` | `List<String>` | Splits at `\n`, drops a `\r` before it; a final line break adds no empty line |
+| `words()` | `List<String>` | Splits at runs of white space; no empty pieces |
 | `characters()` | `List<String>` | One string per character |
 | `trim()`, `trim_start()`, `trim_end()` | `String` | Removes ASCII white space |
 | `uppercase()`, `lowercase()` | `String` | Latin (with accents), Greek and Cyrillic letters, one to one |
 | `replace(old, new)` | `String` | Every occurrence |
 | `repeat(times)` | `String` | |
+| `pad_start(width, fill = " ")`, `pad_end(width, fill = " ")` | `String` | Adds characters of `fill`, repeated and cut as needed, before or after the text until it is `width` characters long |
 | `slice(start, end)` | `String` | From `start` up to, not including, `end`; bounds are clamped |
 
 Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\t`, `\"`, `\\` and `\{`.
@@ -52,6 +54,8 @@ print("42".to_int() ?? 0)
 print("forty".to_int() ?? 0)
 print("2.5".to_float() ?? 0.0)
 print("Ada" < "Bo")
+print("  the  quick\tfox ".words().join("|"))
+print("[{"7".pad_start(3, "0")}] [{"ab".pad_end(4)}]")
 ```
 
 ```text output
@@ -68,6 +72,8 @@ ababab
 0
 2.5
 true
+the|quick|fox
+[007] [ab  ]
 ```
 
 ## `List<T>`
@@ -93,6 +99,8 @@ Lists are written `[1, 2, 3]`. An empty list needs its type written somewhere: `
 | `any(test)`, `all(test)` | `Bool` | Stop as soon as the answer is known |
 | `count(test)` | `Int` | |
 | `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`; stable |
+| `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
+| `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
 
 Some methods only exist for some items:
 
@@ -105,6 +113,7 @@ Some methods only exist for some items:
 | `join(separator)` | `String` | `String` |
 | `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)) | `Set<T>` |
 | `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
+| `present()` | `T?` | `List<T>`: the items that are there |
 
 Methods taking a function take a named function or a local function; there are no anonymous lambdas.
 
@@ -217,6 +226,7 @@ A 64-bit floating point number. It prints as the shortest text that reads back a
 | Method | Gives | Notes |
 | --- | --- | --- |
 | `to_string()` | `String` | |
+| `to_string_with(decimals)` | `String` | Exactly `decimals` digits after the point, rounded half away from zero on the shortest form (`1.005` → `1.01`); never `-0.00` |
 | `to_int()` | `Int ! FloatError` | Rounds toward zero; fails for infinity and NaN |
 | `absolute()` | `Float` | |
 | `square_root()` | `Float` | |
@@ -233,6 +243,8 @@ print(0.1 + 0.2)
 print(7.9.to_int()?)
 print((1.0 / 0.0).to_int() ?? 0)
 print(3.to_float() / 2.0)
+print((1.1 * 3.0).to_string_with(2))
+print(2.5.to_string_with(0))
 ```
 
 ```text output
@@ -244,6 +256,8 @@ print(3.to_float() / 2.0)
 7
 0
 1.5
+3.30
+3
 ```
 
 ## `Bool`

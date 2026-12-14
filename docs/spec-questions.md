@@ -549,3 +549,23 @@ Build step 5 (the thread pool) needed these.
     - Reading a class from JSON (`parse<T>`) still needs every field in the text; using field defaults for missing keys could come later.
     - `mur check` shows signatures without the default values.
     - How it works (`src/defaults.rs`): the checker records each call that leaves arguments out, with the declaration and which arguments it gives. For each pair the compiler writes a helper beside the declaration, named with `#` (`connect#100`), that takes the given arguments, binds the others to their defaults in order, and calls the declaration with all of them; the call is pointed at it and the program is checked again. The effect graph and code generation see ordinary functions, so a default that names a file (`file: String = "log.txt"`) orders calls by that file. Helpers are left out of `mur check` and `mur graph`.
+
+73. **Library additions from the sample programs (decided; item 71, question 6).** Decided by Maxime on 2026-12-14: all six. How the compiler reads them (names and details are my proposals):
+    - `Float.to_string_with(decimals)` gives exactly `decimals` digits after the point (none for 0; below 0 counts as 0, above 100 as 100). It rounds the number's shortest decimal form, the digits `to_string` shows, half away from zero like `round()`: `2.5` gives `3`, `1.005` with 2 decimals gives `1.01` (C's `printf` would give `2` and `1.00`). It never gives `-0.00`. Infinity and NaN read as `to_string` gives them.
+    - `String.pad_start(width, fill = " ")` and `pad_end(width, fill = " ")` add characters of `fill` before or after the text until it is `width` characters long, repeating `fill` and cutting it as needed (`"é".pad_start(4, "ab")` is `abaé`). `fill` defaults to a space (item 72); for a built-in method the compiler fills it in itself, with no helper function. A text already that long, or an empty `fill`, comes back unchanged.
+    - `String.words()` splits at runs of white space (space, tab, line breaks) and drops empty pieces.
+    - `List.with_index()` gives `List<Pair<Int, T>>`: each item with its position from 0 as `first`.
+    - `List.sorted_by_descending(key)` sorts largest key first and, like `sorted_by`, keeps items with equal keys in their order.
+    - `List<T?>.present()` gives the items that are there, as a `List<T>`. On a list whose items are never absent it is an error, since it would do nothing.
+
+    ```murmur
+    print(3.14159.to_string_with(2))                      // 3.14
+    print("7".pad_start(3, "0"))                          // 007
+    print("ab".pad_end(4) + "|")                          // ab  |
+    print("  a  b ".words().join(","))                    // a,b
+    print(["a", "b"].with_index().map(numbered).join(" ")) // 0:a 1:b
+    print(people.sorted_by_descending(age_of).map(name_of).join(" "))
+    print([1, 2, 3, 4].map(half).present().length())      // 2
+    ```
+
+    Noticed while testing: a Float literal cannot be written with an exponent (`1.5e21`), although Floats print that way; that would be a separate question.
