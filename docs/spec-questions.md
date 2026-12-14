@@ -576,3 +576,9 @@ Build step 5 (the thread pool) needed these.
     - Neither changes while the program runs (Murmur has no way to set a variable), so reading them acts on no target, like a pure value.
     - Like `files`, `system` is a module of compiler functions with no Murmur source; a project file named `system.mur` makes the import an error until one of them is renamed.
     - Found while using it: there is no optional chaining. `given.get(1)?.to_int()` means "leave the function if absent", so a lookup that may be absent at two steps is written `(given.get(1) ?? "5").to_int() ?? 5`. A separate question if it comes up again.
+
+75. **Narrowing paths of fields (decided; item 71, question 3).** Decided by Maxime on 2026-12-14: a path of fields narrows like a name (rejected: one field deep only; names only), so `item.supplier ? " from {item.supplier}" : ""` works. It extends item 23. How the compiler reads it:
+    - A path starts at a binding or `self` and follows fields: `item.supplier`, `person.address.city`, `self.owner.email`. Calls, indexes and static members (`Zone.utc`) are not paths.
+    - Every place that narrows a name narrows a path: `path? { }` (and after `path? { } else { exit }`), `path ? a : b`, and after `if path is none { exit }` or `if path is Failure(e) { exit }`. Fields holding `T ! E` narrow too.
+    - It is sound because nothing can change: no binding is ever rebound while in scope and no field is ever written, so every read of the same path gives the same value, inside closures as well.
+    - How it works: the checker narrows the path as if it were a local named by the path, and records each narrowed field read (`Checked.narrowed_fields`); code generation takes the absence or failure off exactly those reads.
