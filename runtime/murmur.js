@@ -195,9 +195,16 @@ function patch(parent, element, old, node, send) {
 
 // ----- Commands ----------------------------------------------------------------------
 
-function perform(command, send) {
+function perform(command, send, replay) {
   switch (command.do) {
     case "fetch": {
+      // An answer the page was rendered with (see `run`).
+      const kept = replay.get(`${command.method} ${command.url}\n${command.body}`);
+      if (kept && kept.length > 0) {
+        const { status, text } = kept.shift();
+        queueMicrotask(() => send(`fetched ${command.id}\n${status}\n${text}`));
+        break;
+      }
       const headers = { ...command.headers };
       const hasType = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
       if (command.body !== "" && !hasType) headers["content-type"] = "application/json";
@@ -267,6 +274,25 @@ export async function run(url, root) {
       : await WebAssembly.instantiate(await (await response).arrayBuffer(), imports);
   instance = compiled.instance;
 
+  // A page rendered ahead (by `mur build --target web`, or by its server
+  // for each request) holds what its first fetches gave: the program gets
+  // the same answers, so it comes to the state the page shows, without
+  // asking again. They are only for those first fetches.
+  const replay = new Map();
+  const kept = root.querySelector("script#murmur-replay");
+  if (kept) {
+    try {
+      for (const { method, url, body, status, text } of JSON.parse(kept.textContent)) {
+        const key = `${method} ${url}\n${body}`;
+        if (!replay.has(key)) replay.set(key, []);
+        replay.get(key).push({ status, text });
+      }
+    } catch {
+      replay.clear();
+    }
+  }
+  // The ready-made HTML goes; the program's first view replaces it before
+  // the browser paints, as do the views after the replayed answers.
   root.textContent = "";
   let shown;
   let busy = false;
@@ -301,7 +327,7 @@ export async function run(url, root) {
     const reply = JSON.parse(text);
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
-    for (const command of reply.run) perform(command, send);
+    for (const command of reply.run) perform(command, send, replay);
   };
 
   try {
@@ -321,5 +347,8 @@ export async function run(url, root) {
     }
   }
   send("start");
+  // The replayed answers arrive as microtasks of this task; after them,
+  // fetches go to the network.
+  setTimeout(() => replay.clear(), 0);
   return send;
 }

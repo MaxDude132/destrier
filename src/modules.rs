@@ -53,7 +53,7 @@ const LIBRARY: [(&str, &str); 9] = [
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
 const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 12] = [
-    ("browser", &["browser_next"], true),
+    ("browser", &["browser_next", "browser_fetch"], true),
     ("http", &["http_read", "http_write"], true),
     ("sql", &["sql_run"], true),
     (

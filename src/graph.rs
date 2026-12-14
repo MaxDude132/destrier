@@ -1785,13 +1785,13 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
-                short @ ("http_read" | "http_write") => {
+                short @ ("http_read" | "http_write" | "browser_fetch") => {
                     let parameters = ["method".to_string(), "url".to_string()];
                     let url = match line_up(&parameters, arguments)[1] {
                         Some(index) => self.url_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let web_use = if short == "http_read" {
+                    let web_use = if short != "http_write" {
                         FileUse::Read
                     } else {
                         FileUse::Write

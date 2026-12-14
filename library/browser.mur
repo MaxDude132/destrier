@@ -283,6 +283,9 @@ class Page<S, M> {
     view: (S) -> Html<M>
     update: (S, M) -> Step<S, M>
     run: List<Command<M>> = []
+    // The paths `mur build --target web` writes ready-made HTML for, so
+    // that search engines and link previews see the page's content.
+    paths: List<String> = ["/"]
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -386,6 +389,12 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     rest = lines.skip(1)
     if kind == "start" {
         return render(running, running.state, running.page.run, number)
+    }
+    if kind == "render" {
+        return Reacted(running, ready_made(running.page, rest.get(0) ?? "/", rest.get(1) ?? ""))
+    }
+    if kind == "paths" {
+        return Reacted(running, running.page.paths.join("\n"))
     }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
@@ -562,4 +571,99 @@ private fun array_json(items: List<Json>) -> Json {
 
 private fun bool_json(value: Bool) -> Json {
     Json.Boolean(value)
+}
+
+// ----- Ready-made HTML ---------------------------------------------------------
+//
+// Built natively, a page program renders itself for search engines and link
+// previews (the runtime sends `render\n<path>\n<base>`): its first view as
+// HTML, after the fetches it starts with when `base` names a server to ask.
+// The answer is the head's HTML on the first line, then the view's. The
+// view carries what those fetches gave, as JSON, so that the page in the
+// browser gets the same answers without asking again, and comes to the
+// same state.
+
+// A page's state while it is rendered ahead.
+private class Settled<S> {
+    state: S
+    // The last title a command set; empty when none did.
+    title: String
+    // What the fetches gave, in order.
+    replay: List<Json>
+}
+
+// At most this many fetches are made for one rendering.
+private fun fetch_limit() -> Int {
+    20
+}
+
+private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> String {
+    empty: List<Json> = []
+    settled = settle(page, Settled(page.state, "", empty), page.run, base)
+    head = if settled.title.is_empty() {
+        ""
+    } else {
+        "<title>{escape(settled.title.replace("\n", " "))}</title>"
+    }
+    replay = if settled.replay.is_empty() {
+        ""
+    } else {
+        json = array_json(settled.replay).to_string().replace("<", "\\u003c")
+        "<script type=\"application/json\" id=\"murmur-replay\">{json}</script>"
+    }
+    "{head}\n{html_text(page.view(settled.state))}{replay}"
+}
+
+// Runs `run` ahead of time: its titles, and its fetches (each one's message
+// updating the state, whose own commands run in turn).
+private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Command<M>>, base: String) -> Settled<S> {
+    fun each(found: Settled<S>, command: Command<M>) -> Settled<S> {
+        match command {
+            Command.Title { text } => found.with(title = text)
+            Command.Fetch { method, url, body, headers, done } => {
+                if base.is_empty() || found.replay.length() >= fetch_limit() {
+                    found
+                } else {
+                    fetched = fetch_ahead(method, url, body, headers, base)
+                    step = page.update(found.state, done(fetched))
+                    shown = if fetched.status == 0 { fetched.problem } else { fetched.body }
+                    entry = object([
+                        "method" -> text_json(method),
+                        "url" -> text_json(url),
+                        "body" -> text_json(body),
+                        "status" -> number_json(fetched.status.to_float()),
+                        "text" -> text_json(shown),
+                    ])
+                    settle(page, found.with(state = step.state, replay = found.replay.append(entry)), step.run, base)
+                }
+            }
+            _ => found
+        }
+    }
+    run.fold(settled, each)
+}
+
+// A fetch made by the renderer: a path (`/api/posts`) goes to `base`.
+private fun fetch_ahead(method: String, url: String, body: String, headers: Map<String, String>, base: String) -> Fetched {
+    full = if url.starts_with("/") { base + url } else { url }
+    fun typed(found: Bool, each: Pair<String, String>) -> Bool {
+        found || each.first.lowercase() == "content-type"
+    }
+    given = if body.is_empty() || headers.entries().fold(false, typed) {
+        headers
+    } else {
+        headers.with("content-type", "application/json")
+    }
+    fun line(each: Pair<String, String>) -> String {
+        "{each.first}: {each.second}"
+    }
+    answer = browser_fetch(method, full, given.entries().map(line).join("\n"), body, 5000)
+    match answer {
+        Failure(error) => Fetched(0, "", problem = error.message)
+        text => {
+            split = text.index_of("\n\n") ?? text.length()
+            status = (text.slice(0, split).lines().first() ?? "").to_int() ?? 0
+            Fetched(status, text.slice(split + 2, text.length()))
+        }
+    }
 }

@@ -1879,6 +1879,261 @@ static const char *web_media_type(const char *path) {
     return "application/octet-stream";
 }
 
+#ifdef MURMUR_FRONTEND
+// ----- Pages rendered per request ------------------------------------------------
+//
+// The page's program, built natively too (`!renderer`), renders a path's
+// HTML: run with MURMUR_PAGE_RENDER=<path>, it prints the head's HTML on
+// one line, then the view's, after making its first fetches against this
+// server (MURMUR_PAGE_BASE). That goes into the page (`!page`, \x01 for the
+// head, \x02 for the view). Search engines and link previews then see the
+// content; the program in the browser takes over from there.
+
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
+// How long one rendering may take before the page is served as built.
+#define WEB_RENDER_MILLISECONDS 5000
+
+static char web_base[128];
+static pthread_mutex_t web_renderer_lock = PTHREAD_MUTEX_INITIALIZER;
+static char web_renderer_path[64];
+// 0 not written yet, 1 written, -1 cannot be written.
+static int web_renderer_state = 0;
+
+static const WebEmbedded *web_embedded(const char *path) {
+    for (size_t index = 0; index < murmur_frontend_count; index++) {
+        if (strcmp(murmur_frontend_files[index].path, path) == 0) {
+            return &murmur_frontend_files[index];
+        }
+    }
+    return NULL;
+}
+
+static void web_renderer_remove(void) {
+    if (web_renderer_state == 1) {
+        unlink(web_renderer_path);
+    }
+}
+
+// Writes the renderer to a temporary file, once. Gives whether it is there.
+static bool web_renderer_ready(const WebEmbedded *renderer) {
+    pthread_mutex_lock(&web_renderer_lock);
+    if (web_renderer_state == 0) {
+        const char *folder = getenv("TMPDIR");
+        snprintf(web_renderer_path, sizeof web_renderer_path, "%s/murmur-page-XXXXXX",
+                 folder != NULL && strlen(folder) < 40 ? folder : "/tmp");
+        int file = mkstemp(web_renderer_path);
+        bool written = file >= 0;
+        size_t done = 0;
+        while (written && done < renderer->length) {
+            ssize_t wrote = write(file, renderer->bytes + done, renderer->length - done);
+            if (wrote <= 0) {
+                written = false;
+            } else {
+                done += (size_t)wrote;
+            }
+        }
+        if (file >= 0) {
+            written = written && fchmod(file, 0700) == 0;
+            close(file);
+        }
+        if (written) {
+            web_renderer_state = 1;
+            atexit(web_renderer_remove);
+        } else {
+            if (file >= 0) {
+                unlink(web_renderer_path);
+            }
+            fprintf(stderr, "server: cannot write the page's renderer (%s): pages are served "
+                            "as built\n", strerror(errno));
+            web_renderer_state = -1;
+        }
+    }
+    bool ready = web_renderer_state == 1;
+    pthread_mutex_unlock(&web_renderer_lock);
+    return ready;
+}
+
+// Runs the renderer for `path`; its output, or NULL when it failed or took
+// too long.
+static char *web_render(const char *path, size_t *length) {
+    const WebEmbedded *renderer = web_embedded("!renderer");
+    if (renderer == NULL || web_base[0] == '\0' || !web_renderer_ready(renderer)) {
+        return NULL;
+    }
+    size_t count = 0;
+    while (environ[count] != NULL) {
+        count++;
+    }
+    char **environment = calloc(count + 3, sizeof(char *));
+    size_t used = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (strncmp(environ[index], "MURMUR_PAGE_", 12) != 0) {
+            environment[used++] = environ[index];
+        }
+    }
+    size_t room = strlen(path) + 32;
+    char *wanted = malloc(room);
+    snprintf(wanted, room, "MURMUR_PAGE_RENDER=%s", path);
+    char base[sizeof web_base + 32];
+    snprintf(base, sizeof base, "MURMUR_PAGE_BASE=%s", web_base);
+    environment[used++] = wanted;
+    environment[used++] = base;
+    environment[used] = NULL;
+
+    int ends[2];
+    if (pipe(ends) != 0) {
+        free(environment);
+        free(wanted);
+        return NULL;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawn_file_actions_addclose(&actions, ends[0]);
+    posix_spawn_file_actions_addclose(&actions, ends[1]);
+    char *arguments[] = {web_renderer_path, NULL};
+    pid_t child;
+    int spawned = posix_spawn(&child, web_renderer_path, &actions, NULL, arguments, environment);
+    posix_spawn_file_actions_destroy(&actions);
+    free(environment);
+    free(wanted);
+    close(ends[1]);
+    if (spawned != 0) {
+        close(ends[0]);
+        return NULL;
+    }
+    WebText output = {0};
+    bool finished = false;
+    struct timespec started;
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long spent = (long)(now.tv_sec - started.tv_sec) * 1000 +
+                     (now.tv_nsec - started.tv_nsec) / 1000000;
+        if (spent >= WEB_RENDER_MILLISECONDS) {
+            break;
+        }
+        struct pollfd wait = {.fd = ends[0], .events = POLLIN};
+        int ready = poll(&wait, 1, (int)(WEB_RENDER_MILLISECONDS - spent));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            break;
+        }
+        char chunk[16384];
+        ssize_t got = read(ends[0], chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            finished = got == 0;
+            break;
+        }
+        web_add(&output, chunk, (size_t)got);
+    }
+    close(ends[0]);
+    if (!finished) {
+        kill(child, SIGKILL);
+    }
+    int code = 0;
+    while (waitpid(child, &code, 0) < 0 && errno == EINTR) {
+    }
+    if (!finished || !WIFEXITED(code) || WEXITSTATUS(code) != 0) {
+        fprintf(stderr, "server: rendering %s failed%s: served as built\n", path,
+                finished ? "" : " (it took too long)");
+        free(output.bytes);
+        return NULL;
+    }
+    // The page's HTML is between marks (see runtime.c, murmur_browser_next).
+    const char *start_mark = "\x1e\x1emurmur-page\n";
+    const char *end_mark = "\n\x1e\x1e";
+    char *start = output.bytes == NULL ? NULL
+                                       : memmem(output.bytes, output.length, start_mark,
+                                                strlen(start_mark));
+    char *end = NULL;
+    if (start != NULL) {
+        start += strlen(start_mark);
+        end = memmem(start, output.length - (size_t)(start - output.bytes), end_mark,
+                     strlen(end_mark));
+    }
+    if (end == NULL) {
+        fprintf(stderr, "server: the page rendered nothing for %s: served as built\n", path);
+        free(output.bytes);
+        return NULL;
+    }
+    *length = (size_t)(end - start);
+    memmove(output.bytes, start, *length);
+    return output.bytes;
+}
+
+// Answers a request for a path of the page with its HTML rendered now.
+// Gives false, having sent nothing, when that cannot be done.
+static bool web_page(WebConnection *connection, WebRequest *request, bool keep_alive) {
+    const WebEmbedded *page = web_embedded("!page");
+    const WebEmbedded *title = web_embedded("!title");
+    if (page == NULL || title == NULL) {
+        return false;
+    }
+    WebText wanted = {0};
+    web_add(&wanted, request->path, strlen(request->path));
+    if (request->query[0] != '\0') {
+        web_add(&wanted, "?", 1);
+        web_add(&wanted, request->query, strlen(request->query));
+    }
+    web_add(&wanted, "", 1);
+    size_t length = 0;
+    char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, &length);
+    free(wanted.bytes);
+    if (rendered == NULL && !connection->head_only) {
+        return false;
+    }
+    const char *head = rendered != NULL ? rendered : "";
+    size_t head_length = 0;
+    while (head_length < length && head[head_length] != '\n') {
+        head_length++;
+    }
+    const char *view = head_length < length ? head + head_length + 1 : head + length;
+    size_t view_length = (size_t)(head + length - view);
+    if (head_length == 0) {
+        head = (const char *)title->bytes;
+        head_length = title->length;
+    }
+    WebText body = {0};
+    for (size_t at = 0; at < page->length; at++) {
+        unsigned char byte = page->bytes[at];
+        if (byte == 1) {
+            web_add(&body, head, head_length);
+        } else if (byte == 2) {
+            web_add(&body, view, view_length);
+        } else {
+            web_add(&body, (const char *)&page->bytes[at], 1);
+        }
+    }
+    free(rendered);
+    WebText reply = {0};
+    web_add_format(&reply,
+                   "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n"
+                   "content-length: %lld\r\ncache-control: no-cache\r\n",
+                   (long long)body.length);
+    web_add_common_headers(&reply, keep_alive);
+    web_add(&reply, "\r\n", 2);
+    bool sent = web_send_text(connection, &reply);
+    free(reply.bytes);
+    if (sent && !connection->head_only) {
+        web_send(connection, body.bytes, body.length);
+    }
+    free(body.bytes);
+    return true;
+}
+#endif
+
 // Serves a file from a folder given in `files`, when the path is under one
 // and the file exists. Otherwise the app answers.
 static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
@@ -1887,18 +2142,37 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         return false;
     }
 #ifdef MURMUR_FRONTEND
-    // The page built from `Server(frontend = ...)`, kept in the program.
-    const char *wanted = strcmp(request->path, "/") == 0 ? "/index.html" : request->path;
+    // The page built from `Server(frontend = ...)`, kept in the program. A
+    // path of the page (`/`, or one of its `paths`) is rendered for each
+    // request when the page's renderer works, or else served as rendered
+    // when the program was built.
+    char wanted[1024];
+    if (strcmp(request->path, "/") == 0) {
+        snprintf(wanted, sizeof wanted, "/index.html");
+    } else {
+        snprintf(wanted, sizeof wanted, "%s", request->path);
+        size_t length = strlen(wanted);
+        while (length > 1 && wanted[length - 1] == '/') {
+            wanted[--length] = '\0';
+        }
+    }
     for (size_t index = 0; index < murmur_frontend_count; index++) {
         const WebEmbedded *embedded = &murmur_frontend_files[index];
         if (strcmp(wanted, embedded->path) != 0) {
             continue;
         }
+        const char *slash = strrchr(embedded->path, '/');
+        bool page = strcmp(embedded->path, "/index.html") == 0 || strchr(slash, '.') == NULL;
+        if (page && web_page(connection, request, keep_alive)) {
+            *status = 200;
+            return true;
+        }
         WebText head = {0};
         web_add_format(&head,
                        "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %lld\r\n"
                        "cache-control: no-cache\r\n",
-                       web_media_type(embedded->path), (long long)embedded->length);
+                       page ? "text/html; charset=utf-8" : web_media_type(embedded->path),
+                       (long long)embedded->length);
         web_add_common_headers(&head, keep_alive);
         web_add(&head, "\r\n", 2);
         bool sent = web_send_text(connection, &head);
@@ -2668,6 +2942,17 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
     }
     int bound_port = port;
     int listener = problem == NULL ? web_listen(host->bytes, port, &problem, &bound_port) : -1;
+#ifdef MURMUR_FRONTEND
+    // Where the page's renderer asks for what it fetches: this server.
+    if (problem == NULL) {
+        const char *own = host->bytes;
+        bool any = own[0] == '\0' || strcmp(own, "0.0.0.0") == 0 || strcmp(own, "::") == 0 ||
+                   strcmp(own, "localhost") == 0;
+        snprintf(web_base, sizeof web_base, "%s://%s%s%s:%d", web_tls != NULL ? "https" : "http",
+                 any || strchr(own, ':') == NULL ? "" : "[", any ? "127.0.0.1" : own,
+                 any || strchr(own, ':') == NULL ? "" : "]", bound_port);
+    }
+#endif
     if (problem == NULL && pipe(web_stop) != 0) {
         problem = web_problem("cannot listen: %s", strerror(errno));
     }

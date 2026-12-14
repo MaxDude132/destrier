@@ -306,28 +306,44 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/murmur.js");
 /// process (spec item: what runs in the browser).
 pub const NOT_IN_BROWSER: [&str; 6] = ["files", "system", "sql", "server", "http", "security"];
 
+/// What a page's renderer gives for one path: the head's HTML (empty to
+/// keep the default title) and the view's.
+pub struct Ready<'a> {
+    pub head: &'a str,
+    pub view: &'a str,
+}
+
 /// The page that loads a program built for the browser. `reload` adds the
 /// script `mur dev` uses to reload the page when the program changes.
-pub fn page_html(name: &str, reload: Option<u16>) -> String {
+/// `root` comes before the script's and program's file names (`./` beside
+/// them, `../` a folder below, `/` on a server). `ready` is the path's
+/// ready-made HTML, which the program replaces with its own view as it
+/// starts.
+pub fn page_html(name: &str, reload: Option<u16>, root: &str, ready: Option<&Ready>) -> String {
     let reload = match reload {
         Some(port) => format!(
             "\n    <script>new EventSource(\"http://\" + location.hostname + \":{port}/\").onmessage = () => location.reload();</script>"
         ),
         None => String::new(),
     };
+    let head = match ready {
+        Some(ready) if !ready.head.is_empty() => ready.head.to_string(),
+        _ => format!("<title>{name}</title>"),
+    };
+    let view = ready.map_or("", |ready| ready.view);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{name}</title>
+    {head}
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">{view}</div>
     <script type="module">
-      import {{ run }} from "./murmur.js";
-      run("{name}.wasm", document.getElementById("app"));
+      import {{ run }} from "{root}murmur.js";
+      run("{root}{name}.wasm", document.getElementById("app"));
     </script>{reload}
   </body>
 </html>
@@ -434,6 +450,6 @@ pub fn build_web(
         })
     };
     write("murmur.js", PAGE_SCRIPT)?;
-    write("index.html", &page_html(name, reload))?;
+    write("index.html", &page_html(name, reload, "./", None))?;
     Ok(())
 }

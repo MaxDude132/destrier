@@ -195,11 +195,50 @@ from server import Server
 app = Server(title = "Notes", frontend = "web/app.mur")
 ```
 
-`mur build` (or `mur run`) of the server then also builds `web/app.mur` for the browser and keeps its three files in the program, served at `/` (and `/index.html`), `/murmur.js` and `/app.wasm`. The page and the API share an origin, so `fetch("/api/notes", ...)` reaches the server with no CORS setup, and the page can import the same classes the server reads and writes. `mur dev` on the server rebuilds and restarts it, and reloads the page, when any `.mur` file under its folder changes.
+`mur build` (or `mur run`) of the server then also builds `web/app.mur` for the browser and keeps its files in the program, served at `/` (and `/index.html`), `/murmur.js` and `/app.wasm`; `/` is rendered for each request (see [Ready-made HTML](#ready-made-html-for-search-engines)). The page and the API share an origin, so `fetch("/api/notes", ...)` reaches the server with no CORS setup, and the page can import the same classes the server reads and writes. `mur dev` on the server rebuilds and restarts it, and reloads the page, when any `.mur` file under its folder changes.
 
 A page cannot import a module above the entry script's folder, so shared classes live beside the page (`web/shared.mur`) and the server imports them as `from web.shared import Note`. [`examples/notes`](../../examples/notes) is a complete example: a notes API in `notes.mur` and its page in `web/app.mur`.
 
 A page built on its own (`mur build --target web`) can also be served as static files by any server, a Murmur one included: `Server(files = Map("/" -> "app-web"))`.
+
+## Ready-made HTML for search engines
+
+A page's HTML is made by its program, in the browser. Search engines and link previews (chat apps, social sites) often read only the HTML a server sends, so Murmur renders each page ahead of the browser too, with no work in the program:
+
+- **When the page is built.** `mur build --target web` also builds the program for the computer it runs on and runs its first view for each of the page's `paths` (`["/"]` unless given). `index.html` holds that HTML in `#app`, and the last `title(...)` among the page's first commands as its `<title>`. Another path gets a folder of its own: `paths = ["/", "/about"]` writes `about/index.html` too, which loads the same program. Nothing is fetched while building, since there is no server to ask, so a page that loads its content shows its first state ("Loading...").
+- **For each request, on a Murmur server.** A server built with `frontend = "web/app.mur"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
+
+```murmur check
+from browser import Page, Html, Step, Fetched, div, h1, p, text, title, fetch
+
+enum Msg {
+    Loaded { reply: Fetched }
+}
+
+class Post {
+    heading: String = "Loading..."
+}
+
+fun view(post: Post) -> Html<Msg> {
+    div([], [h1([], [text(post.heading)]), p([], [text("Written in Murmur.")])])
+}
+
+fun update(post: Post, message: Msg) -> Step<Post, Msg> {
+    match message {
+        Msg.Loaded { reply } => Step(post.with(heading = reply.body), [title(reply.body)])
+    }
+}
+
+page = Page(Post(), view, update, run = [title("Blog"), fetch("/api/latest", Msg.Loaded)], paths = ["/", "/about"])
+```
+
+Rendering ahead has limits worth knowing:
+
+- The render is anonymous: it sends no cookies, so it shows what a visitor who is not signed in sees.
+- Only fetches run ahead: timers (`after`) and local storage (`load`) wait for the browser. A path (`/api/posts`) goes to the server that renders; a full URL goes where it says.
+- A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why. Each render starts the program once (a few milliseconds for a small page).
+- `mur dev` skips rendering ahead, to keep rebuilds quick.
+- The program's own view replaces the ready-made HTML as it starts, before the browser paints, so nothing flickers; if the two differ (a page reading the clock or `random`), the program's view wins.
 
 ## What a page can use
 

@@ -36,6 +36,12 @@ Importing `files`, `sql`, `server`, `system`, `http` or `security` in a page sto
 
 `Server(frontend = "web/app.mur")` builds the page with the server and keeps it in the program, served at `/`. One command builds and runs the whole app, the page and the API share an origin (no CORS), and the page imports the classes the server reads and writes, so both sides agree on the JSON. Serving a page built on its own as static files works too; both ways were kept.
 
+## Rendered ahead, at build time and for each request
+
+A page made only in the browser is an empty `<div>` to search engines and link previews. Murmur renders it ahead in both places it is served: `mur build --target web` writes each listed path's first view into its HTML, and a server carrying its page renders it for each request, after the page's first fetches to that same server. Both use one renderer, the page program built natively, which answers a "render this path" event the way the browser's script asks for views. Maxime chose both over build time only (a blog post loaded from a database would show "Loading...") and per request only (a page served as static files would get nothing).
+
+The page holds the answers its first fetches got, and the program in the browser replays them instead of asking again. Since `update` is pure, the same answers lead to the same state, so the page takes over without a second request or a flash, and without the state having to be turned into JSON (it may hold functions).
+
 ## How it is built
 
 The browser build is the same runtime, compiled by clang to `wasm32-wasi` with stand-ins for threads and signals (`runtime/web.h`), and linked with wasi-libc; the page's script gives it the few system calls it makes (the console, clocks, random bytes). The program and its script talk in text: an event is a line or two, and the answer is the new view and the new commands as JSON. The script compares each view with the one on screen and changes only what differs. Making the runtime work on 32-bit WebAssembly needed one change, the offset of a list's items, which is now the same on every target.

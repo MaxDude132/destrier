@@ -4,7 +4,11 @@
 // `{"submit": form index}`, `{"wait": milliseconds}`. Prints the page's text
 // (`#app`'s HTML) after the start and after each step.
 //
-//     node tests/browser/page.mjs <folder> <name> '<steps>'
+//     node tests/browser/page.mjs <folder> <name> '<steps>' ['<replay>']
+//
+// A replay (JSON, as a rendered page holds it) goes into `#app` as the
+// page's `script#murmur-replay`. Prints `network: <n>` at the end, the
+// number of fetches the fake server answered.
 //
 // `fetch` answers from a fake notes server (examples/notes): `GET
 // /api/notes` lists the notes, `POST` adds one, `DELETE /api/notes/<id>`
@@ -45,6 +49,17 @@ class Node {
   }
   get textContent() {
     return this.childNodes.map((child) => child.textContent).join("");
+  }
+  // Only `tag#id`.
+  querySelector(selector) {
+    const [tag, id] = selector.split("#");
+    for (const child of this.childNodes) {
+      if (!(child instanceof Element)) continue;
+      if (child.tagName === tag && child.attributes.get("id") === id) return child;
+      const found = child.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
   }
   set textContent(value) {
     this.childNodes = [];
@@ -116,13 +131,15 @@ globalThis.localStorage = {
   removeItem: (key) => storage.delete(key),
 };
 
-const [folder, name, stepsText] = process.argv.slice(2);
+const [folder, name, stepsText, replayText] = process.argv.slice(2);
 const notes = [];
+let network = 0;
 globalThis.fetch = async (url, options = {}) => {
   if (url.endsWith(".wasm")) {
     const bytes = await readFile(path.join(folder, url));
     return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) };
   }
+  network++;
   const method = options.method ?? "GET";
   let status = 200;
   let body = JSON.stringify(notes);
@@ -153,6 +170,12 @@ const { run } = await import(pathToFileURL(path.join(folder, "murmur.js")).href)
 const root = new Element("div");
 root.setAttribute("id", "app");
 document.body.appendChild(root);
+if (replayText !== undefined) {
+  const script = new Element("script");
+  script.setAttribute("id", "murmur-replay");
+  script.appendChild(new Text(replayText));
+  root.appendChild(script);
+}
 await run(`${name}.wasm`, root);
 await settle();
 
@@ -177,3 +200,4 @@ for (const step of JSON.parse(stepsText)) {
 }
 const problems = document.body.childNodes.filter((child) => child !== root);
 for (const problem of problems) console.log(`problem: ${problem.textContent}`);
+console.log(`network: ${network}`);

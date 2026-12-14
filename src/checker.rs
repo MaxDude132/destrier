@@ -4581,7 +4581,7 @@ impl Checker {
                     fallible(Type::List(Box::new(Type::String))),
                 )
             }
-            "http_read" | "http_write" => {
+            "http_read" | "http_write" | "browser_fetch" => {
                 let text = |name: &str| (name.to_string(), Type::String);
                 (
                     vec![
