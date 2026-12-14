@@ -130,7 +130,7 @@ fun change_email(old: String, new: String) -> Unit ! SqlError {
 }
 
 fun remind(today: Int) -> Unit ! SqlError {
-    late = open_loans().filter(Loan.due_day < today).order_by(Loan.due_day).all()?
+    late = open_loans().filter(Loan.due_day < today).order_by(Loan.member.name, Loan.due_day).all()?
     for loan in late {
         member = loan.member?
         days = today - loan.due_day
@@ -146,6 +146,8 @@ try_lend("chloe@example.com", "Kindred", 1)
 try_lend("chloe@example.com", "Dune", 1)
 try_lend("chloe@example.com", "Dune", 1)
 try_lend("dan@example.com", "Solaris", 1)
+bought = Book.filter(Book.title == "Dune").update(copies = Book.copies + 1)?
+print("  bought {bought} more copy of Dune")
 print("Day 5:")
 try_lend("ana@example.com", "Solaris", 5)
 try_lend("ana@example.com", "The Left Hand of Darkness", 5)

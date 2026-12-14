@@ -221,7 +221,8 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     );
     let backfill = read(work, "migrations/Shop/0003_second_backfill.mur");
     assert!(
-        backfill.contains("row.with(full_name = TODO_full_name).save()?"),
+        backfill
+            .contains("User.filter(User.full_name == none).update(full_name = TODO_full_name)?"),
         "{backfill}"
     );
     assert!(
@@ -248,7 +249,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     write(
         work,
         "migrations/Shop/0003_second_backfill.mur",
-        &backfill.replace("TODO_full_name", "row.name + \" Smith\""),
+        &backfill.replace("TODO_full_name", "User.name + \" Smith\""),
     );
     // Until it is migrated, the database fails the new program.
     let errors = fails(work, &["run", "app.mur"]);

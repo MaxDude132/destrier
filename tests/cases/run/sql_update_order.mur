@@ -1,0 +1,51 @@
+// Updates computed from the row's own columns, and ordering through
+// references (none sorts first, on SQLite and Postgres alike).
+from sql import sqlite, SqlError
+
+database D on sqlite(":memory:") {
+    table Book {
+        title: String
+        copies: Int
+        price: Float
+        note: String?
+    }
+    table Team {
+        name: String
+    }
+    table Person {
+        name: String
+        team: Team?
+        boss: Person? on delete clear
+    }
+}
+
+fun people() -> Unit ! SqlError {
+    red = Team.create("red")?
+    blue = Team.create("blue")?
+    zed = Person.create("Zed", team_id = red.id)?
+    amy = Person.create("Amy", team_id = blue.id, boss_id = zed.id)?
+    Person.create("Bob", team_id = red.id, boss_id = amy.id)?
+    Person.create("Cid")?
+    for person in Person.order_by(Person.team.name.descending(), Person.name).all()? {
+        print("{person.name}")
+    }
+    for person in Person.filter(Person.boss != none).order_by(Person.boss.team.name, Person.boss.name).all()? {
+        print("by boss: {person.name}")
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Book.create("A", 1, 10.0)?
+    Book.create("B", 2, 20.0)?
+    step = 2
+    print(Book.filter(Book.title == "A").update(copies = Book.copies + step * 3)?)
+    print(Book.filter(Book.copies > 0).update(price = Book.price * 1.5 - 1.0, title = Book.title + "!")?)
+    for book in Book.order_by(Book.title).all()? {
+        print("{book.title} {book.copies} {book.price}")
+    }
+    print(Book.filter(Book.title == "B!").update(copies = -Book.copies)?)
+    print(Book.get(Book.title == "B!")?.copies)
+}
+
+run()?
+people()?

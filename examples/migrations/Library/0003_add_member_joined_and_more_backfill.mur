@@ -3,10 +3,8 @@
 
 migration Library {
     data {
-        // The year joined was first kept in 2024: members from before
-        // count from then.
-        for row in Member.all()? {
-            row.with(joined = 2024).save()?
-        }
+        // The year joined was first kept in 2024: members from before count
+        // from then.
+        Member.filter(Member.joined == none).update(joined = 2024)?
     }
 }

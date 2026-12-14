@@ -2128,16 +2128,6 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 );
                 return true;
             };
-            if path.steps.len() > 1 {
-                self.errors.push(
-                    Diagnostic::error(
-                        "`order_by` takes the table's own columns",
-                        argument.value.span,
-                    )
-                    .with_label("not through a reference"),
-                );
-                return true;
-            }
             if root.is_some_and(|root| root != path.root) {
                 self.errors.push(
                     Diagnostic::error("these columns are of different tables", argument.value.span)
@@ -2146,13 +2136,34 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 return true;
             }
             root = Some(path.root);
-            let Some(name) = self.direct_column(&path) else {
+            // Keys that may be NULL sort it first, as SQLite does, on
+            // Postgres too (which puts it last by default).
+            let nullable = path.steps.len() > 1 || {
+                let info = self.table_info(path.root);
+                let step = &path.steps[0].name;
+                info.column(step).is_some_and(|column| column.optional)
+                    || info
+                        .reference(step)
+                        .is_some_and(|(column, _)| column.optional)
+            };
+            let key = if path.steps.len() == 1 {
+                self.direct_column(&path).map(|name| quote(&name))
+            } else {
+                let outer = quote(&self.table_info(path.root).sql);
+                let mut count = 0;
+                self.order_through(path.root, &outer, &path.steps, &mut count)
+            };
+            let Some(key) = key else {
                 return true;
             };
             keys.push(format!(
-                "{}{}",
-                quote(&name),
-                if descending { " DESC" } else { "" }
+                "{key}{}",
+                match (descending, nullable) {
+                    (false, false) => "",
+                    (true, false) => " DESC",
+                    (false, true) => " NULLS FIRST",
+                    (true, true) => " DESC NULLS LAST",
+                }
             ));
         }
         let Some(table) = root else {
@@ -2186,6 +2197,54 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             span,
         );
         true
+    }
+
+    /// A column reached through references, for ordering: one scalar
+    /// subquery per reference, `(SELECT "o1"."name" FROM "user" AS "o1"
+    /// WHERE "o1"."id" = "order"."user_id")`. A row without the row referred
+    /// to (an optional reference left empty) sorts like `NULL`.
+    fn order_through(
+        &mut self,
+        table: TableId,
+        outer: &str,
+        steps: &[Identifier],
+        count: &mut usize,
+    ) -> Option<String> {
+        let info = self.table_info(table);
+        if steps.len() == 1 {
+            let path = ColumnPath {
+                root: table,
+                steps: steps.to_vec(),
+            };
+            return self
+                .direct_column(&path)
+                .map(|name| format!("{outer}.{}", quote(&name)));
+        }
+        let Some((column, reference)) = info.reference(&steps[0].name) else {
+            self.errors.push(
+                Diagnostic::error(
+                    format!(
+                        "table `{}` has no reference `{}`",
+                        info.short, steps[0].name
+                    ),
+                    steps[0].span,
+                )
+                .with_label("not a reference to another table"),
+            );
+            return None;
+        };
+        let target = TableId {
+            schema: table.schema,
+            table: reference.table,
+        };
+        *count += 1;
+        let alias = quote(&format!("o{count}"));
+        let link = format!("{outer}.{}", quote(&column.name));
+        let target_sql = quote(&self.table_info(target).sql);
+        let inner = self.order_through(target, &alias, &steps[1..], count)?;
+        Some(format!(
+            "(SELECT {inner} FROM {target_sql} AS {alias} WHERE {alias}.\"id\" = {link})"
+        ))
     }
 
     /// `query.update(name = "Ann", active = false)`.
@@ -2235,7 +2294,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         for argument in arguments.clone() {
             let name = argument.name.expect("named");
             let mut value = argument.value;
-            self.expression(&mut value);
+            if !self.mentions_column(&value) {
+                self.expression(&mut value);
+            }
             let (column, kind, value) = if let Some((column, _)) = info.reference(&name.name) {
                 let span = value.span;
                 let id = if column.optional {
@@ -2267,6 +2328,17 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 );
                 return true;
             };
+            if self.mentions_column(&value) {
+                // `copies = Book.copies - 1`: computed by the database from
+                // the row's own columns.
+                let mut parameters = Vec::new();
+                let Some(sql) = self.update_value(&value, table, kind, &mut parameters) else {
+                    return true;
+                };
+                assignments.push(format!("{} = {sql}", quote(&column.name)));
+                values.extend(parameters);
+                continue;
+            }
             assignments.push(format!("{} = ?", quote(&column.name)));
             values.push(encode(value, kind, column.optional));
         }
@@ -2291,6 +2363,129 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             span,
         );
         true
+    }
+}
+
+impl Rewriter<'_, '_> {
+    /// An `update` value computed from the row's columns, as SQL of the
+    /// column's kind: `Book.copies - 1` is `("copies" - ?)`. Columns are the
+    /// table's own, required ones; values of the program become parameters.
+    fn update_value(
+        &mut self,
+        expression: &Expression,
+        table: TableId,
+        kind: Kind,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<String> {
+        if !self.mentions_column(expression) {
+            let mut value = expression.clone();
+            self.expression(&mut value);
+            parameters.push(encode(value, kind, false));
+            return Some("?".to_string());
+        }
+        let error = |message: String, label: &str, span: Span| {
+            Diagnostic::error(message, span).with_label(label.to_string())
+        };
+        if let Some(path) = self.column_path(expression) {
+            if path.root != table || path.steps.len() != 1 {
+                self.errors.push(error(
+                    "an update can use only the row's own columns".to_string(),
+                    "not a column of the table updated",
+                    expression.span,
+                ));
+                return None;
+            }
+            let info = self.table_info(table);
+            let step = &path.steps[0];
+            let Some(column) = info.column(&step.name) else {
+                let message = if info.reference(&step.name).is_some() {
+                    format!(
+                        "`{}` is a reference; an update can compute only from columns",
+                        step.name
+                    )
+                } else {
+                    format!("table `{}` has no column `{}`", info.short, step.name)
+                };
+                self.errors.push(error(message, "not a column", step.span));
+                return None;
+            };
+            if column.optional {
+                self.errors.push(
+                    error(
+                        format!("column `{}` may be none", column.name),
+                        "optional",
+                        expression.span,
+                    )
+                    .with_help("an update can compute only from required columns"),
+                );
+                return None;
+            }
+            if column.kind != kind {
+                self.errors.push(error(
+                    format!(
+                        "column `{}` holds {}, but {} is needed here",
+                        column.name,
+                        column.kind.murmur(),
+                        kind.murmur()
+                    ),
+                    "of another type",
+                    expression.span,
+                ));
+                return None;
+            }
+            return Some(quote(&column.name));
+        }
+        match &expression.kind {
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                let symbol = match (operator, kind) {
+                    (BinaryOperator::Add, Kind::String) => "||",
+                    (BinaryOperator::Add, Kind::Int | Kind::Float) => "+",
+                    (BinaryOperator::Subtract, Kind::Int | Kind::Float) => "-",
+                    (BinaryOperator::Multiply, Kind::Int | Kind::Float) => "*",
+                    (BinaryOperator::Divide, Kind::Float) => "/",
+                    _ => {
+                        self.errors.push(
+                            error(
+                                format!(
+                                    "the compiler cannot turn `{}` on {} into SQL",
+                                    operator.symbol(),
+                                    kind.murmur()
+                                ),
+                                "in this update",
+                                expression.span,
+                            )
+                            .with_help("an update may use `+`, `-` and `*` on numbers, `/` on Floats and `+` on Strings; compute anything else in the program"),
+                        );
+                        return None;
+                    }
+                };
+                let left = self.update_value(left, table, kind, parameters)?;
+                let right = self.update_value(right, table, kind, parameters)?;
+                Some(format!("({left} {symbol} {right})"))
+            }
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Negate,
+                operand,
+            } if matches!(kind, Kind::Int | Kind::Float) => {
+                let operand = self.update_value(operand, table, kind, parameters)?;
+                Some(format!("(-{operand})"))
+            }
+            _ => {
+                self.errors.push(
+                    error(
+                        "the compiler cannot turn this value into SQL".to_string(),
+                        "uses a column",
+                        expression.span,
+                    )
+                    .with_help("an update may compute from columns with `+`, `-`, `*` and `/`, like `copies = Book.copies - 1`"),
+                );
+                None
+            }
+        }
     }
 }
 

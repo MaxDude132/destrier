@@ -135,7 +135,7 @@ A table's class has these functions. Those that run a statement give `... ! SqlE
 | `User.get(condition)` | `User ! SqlError` | The one row that matches; fails when none or several do |
 | `User.filter(condition)` | a query | The rows that match |
 | `User.exclude(condition)` | a query | The rows that do not |
-| `User.order_by(User.name, User.age.descending())` | a query | Sorted by these columns |
+| `User.order_by(User.name, User.age.descending())` | a query | Sorted by these columns, also through references (`Order.user.name`); `none` sorts first |
 | `User.limit(count)`, `User.skip(count)` | a query | At most `count` rows; leave the first `count` out |
 | `User.all()`, `.first()`, `.count()`, `.exists()` | as below | On the whole table |
 | `row.save()` | `User ! SqlError` | Writes every field of `row` (a copy made with `with`) to its row, found by id |
@@ -151,8 +151,10 @@ A query (`User.filter(...)`) can be narrowed further with the same `filter`, `ex
 | `get()` | `User ! SqlError`, the only row |
 | `count()` | `Int ! SqlError` |
 | `exists()` | `Bool ! SqlError` |
-| `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed |
+| `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed. A value may use the row's own columns: `update(stock = Item.stock - 1)` |
 | `delete()` | `Int ! SqlError`: deletes every matching row; gives how many |
+
+An `update` value that uses the row's columns is computed by the database, row by row, in the same statement: `Item.filter(Item.id == id).update(stock = Item.stock - count)` takes stock without reading it first, so two programs doing it at once cannot lose a change. It may use the table's own required columns, values of the program, `+`, `-` and `*` on numbers, `/` on `Float`s and `+` on `String`s.
 
 A query's type is the table's name followed by `.Query`, so a function can give one for its callers to narrow and run:
 
@@ -414,7 +416,7 @@ A migration lists steps, then may end with a `data` block:
 2. backfill: a `data` block gives every existing row its value;
 3. contract: the column is made required (`change User.age: Int`), and what is no longer declared is dropped.
 
-For a new required column without a default, the backfill gives each row a value it cannot guess: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
+For a new required column without a default, the backfill gives the rows a value it cannot guess, with one `update`: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
 
 ```murmur file=migrations/Shop/0002_add_user_age.mur
 // Written by `mur migrations make`.
@@ -431,10 +433,10 @@ migration Shop {
 
 migration Shop {
     data {
-        // Give every User row its age.
-        for row in User.all()? {
-            row.with(age = 18).save()?
-        }
+        // The rows that exist all get the same age, in one statement.
+        // For a value of each row's own, compute it from its columns
+        // (`age = User.other + 1`) or save the rows one by one.
+        User.filter(User.age == none).update(age = 18)?
     }
 }
 ```
@@ -500,3 +502,4 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 - Undoing a migration: a mistake is fixed by a new migration.
 - Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
+- Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.
