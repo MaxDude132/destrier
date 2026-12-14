@@ -907,7 +907,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let names: Vec<String> = match name {
             "print" => vec!["value".into()],
-            "read_line" | "system_seed" | "now" | "local_zone" => Vec::new(),
+            "read_line" | "system_seed" | "now" | "local_zone" | "arguments" => Vec::new(),
+            "environment" => vec!["name".into()],
             "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
             | "zone_data" => {
                 vec!["path".into()]
@@ -1064,6 +1065,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
                 self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+            }
+            "arguments" => {
+                let info = self.type_info(&CType::String)?;
+                Value {
+                    value: self.call_runtime_value("murmur_arguments", &[info.into()])?,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "environment" => {
+                let name = values[0].clone();
+                let found = self
+                    .call_runtime_value("murmur_environment", &[name.value])?
+                    .into_pointer_value();
+                self.release(name.value, &CType::String)?;
+                let present = self.builder.build_is_not_null(found, "")?;
+                let ty = CType::optional(CType::String);
+                // Absent is all zero: a null string with the flag off.
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), found.into()])?,
+                    ty,
+                }
             }
             "system_seed" => {
                 let seed = self

@@ -421,14 +421,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.finish_functions()?;
 
         let i32_type = self.context.i32_type();
-        let main = self
-            .module
-            .add_function("main", i32_type.fn_type(&[], false), None);
+        let pointer = self.pointer_type();
+        let main = self.module.add_function(
+            "main",
+            i32_type.fn_type(&[i32_type.into(), pointer.into()], false),
+            None,
+        );
         let entry = self.context.append_basic_block(main, "entry");
         self.builder.position_at_end(entry);
+        let argument_count = main.get_nth_param(0).expect("argc");
+        let arguments = main.get_nth_param(1).expect("argv");
         let code = self.call_runtime_value(
             "murmur_main",
-            &[script.as_global_value().as_pointer_value().into()],
+            &[
+                script.as_global_value().as_pointer_value().into(),
+                argument_count,
+                arguments,
+            ],
         )?;
         self.builder.build_return(Some(&code))?;
         Ok(())
@@ -1047,7 +1056,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "murmur_finish" => self.context.i32_type().fn_type(&[], false),
-            "murmur_main" => self.context.i32_type().fn_type(&[pointer], false),
+            "murmur_main" => self
+                .context
+                .i32_type()
+                .fn_type(&[pointer, self.context.i32_type().into(), pointer], false),
+            "murmur_arguments" | "murmur_environment" => pointer_return.fn_type(&[pointer], false),
             "murmur_read_file" | "murmur_write_file" | "murmur_append_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }

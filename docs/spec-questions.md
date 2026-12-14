@@ -569,3 +569,10 @@ Build step 5 (the thread pool) needed these.
     ```
 
     Noticed while testing: a Float literal cannot be written with an exponent (`1.5e21`), although Floats print that way; that would be a separate question.
+
+74. **The `system` module (decided; item 71, question 5).** Decided by Maxime on 2026-12-14: a `system` module, `from system import arguments, environment` (rejected: global built-ins; arguments only; leaving both out). How the compiler reads it:
+    - `arguments()` gives `List<String>`: the arguments after the program's name. `mur run file.mur a b` passes `a` and `b` on; a program from `mur build` gets them as usual.
+    - `environment(name)` gives `String?`: `none` when the variable is not set, `""` when it is set but empty.
+    - Neither changes while the program runs (Murmur has no way to set a variable), so reading them acts on no target, like a pure value.
+    - Like `files`, `system` is a module of compiler functions with no Murmur source; a project file named `system.mur` makes the import an error until one of them is renamed.
+    - Found while using it: there is no optional chaining. `given.get(1)?.to_int()` means "leave the function if absent", so a lookup that may be absent at two steps is written `(given.get(1) ?? "5").to_int() ?? 5`. A separate question if it comes up again.

@@ -1641,7 +1641,9 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                "code_of" | "character_of" => return value,
+                // The arguments and environment never change while the
+                // program runs: reading them acts on no target.
+                "code_of" | "character_of" | "arguments" | "environment" => return value,
                 short @ ("http_read" | "http_write") => {
                     let parameters = ["method".to_string(), "url".to_string()];
                     let url = match line_up(&parameters, arguments)[1] {
