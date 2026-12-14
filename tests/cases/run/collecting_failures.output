@@ -1,0 +1,18 @@
+3
+not a number: x
+present
+absent
+AB
+failed: /tmp/nope/x.txt
+4
+too big
+4950
+60
+negative: -2
+3 items, 2 present
+too big
+A+A
+/tmp/nope/b.txt: No such file or directory
+0
+1000 item 999
+stopped at 37

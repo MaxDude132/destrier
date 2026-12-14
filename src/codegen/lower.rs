@@ -1869,7 +1869,78 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Unit,
             });
         }
-        self.run_for(variable, source, owned, iterable.span, body)
+        self.run_for(variable, source, owned, iterable.span, body, None)
+    }
+
+    /// `(for item in items { ... }).to_list()` whose body may leave the
+    /// function: a loop run in place, adding each body value to a list.
+    pub(super) fn lower_eager_for(
+        &mut self,
+        variable: &Identifier,
+        iterable: &Expression,
+        body: &Block,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let Some(CType::List(element)) = checked.as_ref().and_then(|ty| self.concretize(ty)) else {
+            return Err(CodegenError::new(
+                "code generation cannot pick a concrete type for this list",
+                span,
+            ));
+        };
+        let (source, owned) = self.lower_operand(iterable)?;
+        let info = self.type_info(&element)?;
+        let builder = self
+            .call_runtime_value("murmur_list_builder_new", &[info.into()])?
+            .into_pointer_value();
+        self.push_scope();
+        // Bound like a generator: an object released at the end of the
+        // scope, or when the body leaves the function early.
+        self.bind(
+            " collected",
+            builder.into(),
+            CType::Generator(element.clone()),
+            true,
+        );
+        self.run_for(
+            variable,
+            source,
+            owned,
+            iterable.span,
+            body,
+            Some((builder, (*element).clone())),
+        )?;
+        let list = self.call_runtime_value("murmur_list_builder_finish", &[builder.into()])?;
+        self.pop_scope()?;
+        Ok(Value {
+            value: list,
+            ty: CType::List(element),
+        })
+    }
+
+    /// The body of a loop: discarded, or added to the list being built.
+    fn loop_body(
+        &mut self,
+        body: &Block,
+        collect: Option<&(PointerValue<'ctx>, CType)>,
+    ) -> Result<()> {
+        match collect {
+            None => {
+                let value = self.lower_block(body, false)?;
+                self.discard(value)
+            }
+            Some((builder, element)) => {
+                let value = self.lower_block(body, true)?;
+                if value.ty == CType::Never {
+                    return Ok(());
+                }
+                let converted = self.convert(value, element, body.span)?;
+                let slot = self.entry_alloca(element)?;
+                self.builder.build_store(slot, converted)?;
+                self.call_runtime("murmur_list_builder_add", &[(*builder).into(), slot.into()])?;
+                Ok(())
+            }
+        }
     }
 
     /// Runs a loop over an evaluated source (owned or borrowed).
@@ -1880,6 +1951,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         owned: bool,
         source_span: Span,
         body: &Block,
+        collect: Option<(PointerValue<'ctx>, CType)>,
     ) -> Result<Value<'ctx>> {
         self.push_scope();
         if owned {
@@ -1909,8 +1981,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.retain(item, &element)?;
                 self.push_scope();
                 self.bind(&variable.name, item, (*element).clone(), true);
-                let value = self.lower_block(body, false)?;
-                self.discard(value)?;
+                self.loop_body(body, collect.as_ref())?;
                 self.pop_scope()?;
                 let next =
                     self.builder
@@ -1947,8 +2018,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .build_load(self.llvm_type(&element), slot, "")?;
                 self.push_scope();
                 self.bind(&variable.name, item, (*element).clone(), true);
-                let value = self.lower_block(body, false)?;
-                self.discard(value)?;
+                self.loop_body(body, collect.as_ref())?;
                 self.pop_scope()?;
                 self.builder.build_unconditional_branch(header)?;
                 self.builder.position_at_end(exit);
@@ -2075,7 +2145,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Unit,
                 });
             }
-            return self.run_for(variable, source, owned, iterable.span, body);
+            return self.run_for(variable, source, owned, iterable.span, body, None);
         }
 
         let generator = match &source.ty {

@@ -573,8 +573,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     other => other.clone(),
                 };
                 let info = self.type_info(&inner)?;
-                let taker = self.item_taker(element, &inner)?;
-                let unused = self.builder.build_alloca(i64_type, "")?;
+                let taker = self.item_taker(element, &inner, true, false)?;
+                let unused = self.entry_alloca(&CType::Int)?;
                 Value {
                     value: self.call_runtime_value(
                         "murmur_list_present",
@@ -587,6 +587,70 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         ],
                     )?,
                     ty: CType::List(Rc::new(inner)),
+                }
+            }
+            "all_or_failure" => {
+                let CType::Fallible(success, error) = element.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: all_or_failure on items that cannot fail",
+                        span,
+                    ));
+                };
+                let success = (*success).clone();
+                let ty = CType::Fallible(Rc::new(CType::List(Rc::new(success.clone()))), error);
+                let info = self.type_info(&success)?;
+                let taker = self.item_taker(element, &success, false, true)?;
+                // Where the first failure is, written by the runtime.
+                let position = self.entry_alloca(&CType::Int)?;
+                let kept = self
+                    .call_runtime_value(
+                        "murmur_list_present",
+                        &[
+                            list,
+                            info.into(),
+                            taker.as_global_value().as_pointer_value().into(),
+                            self.flag(true),
+                            position.into(),
+                        ],
+                    )?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(kept, "")?;
+                let fail_block = self.append_block("all.failed");
+                let ok_block = self.append_block("all.succeeded");
+                let merge = self.append_block("all.end");
+                self.builder
+                    .build_conditional_branch(failed, fail_block, ok_block)?;
+                self.builder.position_at_end(fail_block);
+                let index = self
+                    .builder
+                    .build_load(i64_type, position, "")?
+                    .into_int_value();
+                let item = self.load_element(list.into_pointer_value(), element, index)?;
+                let carried = self.extract(item, 2)?;
+                let CType::Fallible(_, error_type) = element else {
+                    unreachable!("checked above")
+                };
+                self.retain(carried, error_type)?;
+                let failure_value = self.failure(carried, &ty)?;
+                let fail_end = self.current_block();
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(ok_block);
+                let success_value = self.convert(
+                    Value {
+                        value: kept.into(),
+                        ty: CType::List(Rc::new(success)),
+                    },
+                    &ty,
+                    span,
+                )?;
+                let ok_end = self.current_block();
+                self.builder.build_unconditional_branch(merge)?;
+                self.builder.position_at_end(merge);
+                let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+                phi.add_incoming(&[(&failure_value, fail_end), (&success_value, ok_end)]);
+                Value {
+                    value: phi.as_basic_value(),
+                    ty,
                 }
             }
             "join" => {
@@ -1436,7 +1500,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// A function `(item: *E, out: *T) -> i64` for `murmur_list_present`:
     /// when the list item (an optional or a fallible `element`) is there, it
     /// stores its value, retained, at `out` and gives 1; otherwise 0.
-    fn item_taker(&mut self, element: &CType, inner: &CType) -> Result<FunctionValue<'ctx>> {
+    /// `none` and `failure` say what is taken off the item.
+    fn item_taker(
+        &mut self,
+        element: &CType,
+        inner: &CType,
+        none: bool,
+        failure: bool,
+    ) -> Result<FunctionValue<'ctx>> {
         let pointer = self.pointer_type();
         let i64_type = self.context.i64_type();
         let function_type = i64_type.fn_type(&[pointer.into(), pointer.into()], false);
@@ -1460,7 +1531,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let skip = this.append_block("take.absent");
             this.builder.build_conditional_branch(present, keep, skip)?;
             this.builder.position_at_end(keep);
-            let part = this.strip(value, &element, true, true)?;
+            let part = this.strip(value, &element, none, failure)?;
             this.retain(part.value, &inner)?;
             this.builder.build_store(out, part.value)?;
             this.builder

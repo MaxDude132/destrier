@@ -1809,7 +1809,10 @@ impl<'a> Analyzer<'a> {
                 (Some(Type::Map(..) | Type::Set(_)), _) => {
                     value.value = self.unknown(call);
                 }
-                (Some(Type::List(_)), "to_map" | "to_set" | "with_index" | "present") => {
+                (
+                    Some(Type::List(_)),
+                    "to_map" | "to_set" | "with_index" | "present" | "all_or_failure",
+                ) => {
                     value.value = self.unknown(call);
                 }
                 (Some(Type::List(_)), "append") => {

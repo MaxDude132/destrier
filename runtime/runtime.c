@@ -3437,6 +3437,56 @@ List *murmur_list_zip(List *first, List *second, const TypeInfo *pair_type, Pair
     return pairs;
 }
 
+// A list filled item by item, for a `for` expression consumed at once by
+// `.to_list()` whose body may leave the function. The builder is an object
+// like any other, so leaving early releases it and the items so far.
+typedef struct ListBuilder {
+    Object header;
+    List *list;
+    int64_t capacity;
+} ListBuilder;
+
+static void list_builder_drop(Object *object) {
+    ListBuilder *builder = (ListBuilder *)object;
+    if (builder->list != NULL) {
+        murmur_release(builder->list);
+    }
+}
+
+ListBuilder *murmur_list_builder_new(const TypeInfo *element) {
+    ListBuilder *builder = murmur_allocate((int64_t)sizeof(ListBuilder), list_builder_drop);
+    builder->capacity = 8;
+    builder->list = murmur_list_new(element, builder->capacity);
+    builder->list->length = 0;
+    return builder;
+}
+
+// Adds an owned item.
+void murmur_list_builder_add(ListBuilder *builder, void *item) {
+    List *list = builder->list;
+    int64_t size = list->element->size;
+    if (list->length == builder->capacity) {
+        builder->capacity *= 2;
+        List *larger = murmur_list_new(list->element, builder->capacity);
+        memcpy(larger->data, list->data, (size_t)(list->length * size));
+        larger->length = list->length;
+        // The items moved: the old list must not release them.
+        list->length = 0;
+        murmur_release(list);
+        builder->list = larger;
+        list = larger;
+    }
+    memcpy(list->data + list->length * size, item, (size_t)size);
+    list->length++;
+}
+
+// The list so far, owned by the caller; the builder is left empty.
+List *murmur_list_builder_finish(ListBuilder *builder) {
+    List *list = builder->list;
+    builder->list = NULL;
+    return list;
+}
+
 // Each item with its position, as pairs built by `build` from an `Int` and
 // the item.
 List *murmur_list_with_index(List *list, const TypeInfo *pair_type, PairBuilder build) {
