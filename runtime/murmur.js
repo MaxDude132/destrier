@@ -111,6 +111,8 @@ function wasi(memory, out) {
 //
 // A node is a string (text) or [tag, attributes, children]. An attribute
 // `on:<event>` holds the number of the program's handler for that event.
+// Children given as {html: markup} (from `unsafe_html`) are markup the
+// program trusts, put in with innerHTML as it is.
 
 function create(node, send) {
   if (typeof node === "string") return document.createTextNode(node);
@@ -118,7 +120,11 @@ function create(node, send) {
   const element = document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
-  for (const child of children) element.appendChild(create(child, send));
+  if (Array.isArray(children)) {
+    for (const child of children) element.appendChild(create(child, send));
+  } else {
+    element.innerHTML = children.html;
+  }
   return element;
 }
 
@@ -170,9 +176,12 @@ function patch(parent, element, old, node, send) {
     parent.appendChild(create(node, send));
     return;
   }
+  // An element whose children are markup and one whose children are nodes
+  // are different kinds: the markup's DOM nodes are not the program's.
   const sameKind =
     typeof old === typeof node &&
-    (typeof node === "string" || (old[0] === node[0]));
+    (typeof node === "string" ||
+      (old[0] === node[0] && Array.isArray(old[2]) === Array.isArray(node[2])));
   if (!sameKind) {
     parent.replaceChild(create(node, send), element);
     return;
@@ -182,6 +191,10 @@ function patch(parent, element, old, node, send) {
     return;
   }
   setAttributes(element, old[1], node[1], send);
+  if (!Array.isArray(node[2])) {
+    if (old[2].html !== node[2].html) element.innerHTML = node[2].html;
+    return;
+  }
   const oldChildren = old[2];
   const children = node[2];
   const elements = Array.from(element.childNodes);
