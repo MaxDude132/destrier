@@ -1,0 +1,35 @@
+// Run by tests/http.rs, which serves the base URL it writes to standard
+// input. Every `/slow` request takes 400 ms: the items of `map` and of a
+// `for` statement fetch different URLs, so they run at the same time.
+from http import get, post
+from time import now
+
+base = read_line() ?? panic("no base URL")
+
+fun size(url: String) -> Int {
+    match get(url) {
+        Failure(error) => -1
+        response => response.body.length()
+    }
+}
+
+urls = ["a", "b", "c", "d"].map(fun_url(base))
+
+fun fun_url(base: String) -> (String) -> String {
+    fun slow(name: String) -> String {
+        "{base}/slow/{name}"
+    }
+    slow
+}
+
+start = now()
+sizes = urls.map(size)
+took = now().since(start).whole_milliseconds()
+print("map: {sizes.sum()} characters, together: {took < 1200}")
+
+begin = now()
+for url in urls {
+    answer = post(url, "x") ?? panic("no answer")
+}
+spent = now().since(begin).whole_milliseconds()
+print("for: together: {spent < 1200}")

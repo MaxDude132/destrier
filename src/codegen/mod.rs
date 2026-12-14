@@ -282,6 +282,9 @@ pub struct Generator<'ctx, 'program> {
     /// Functions and methods (`Class.name`) whose effects are none: calling
     /// them on many values at once cannot change what the program does.
     pure_functions: std::collections::HashSet<String>,
+    /// Every target each top-level function may act on, by name, for `map`
+    /// with a function that has effects.
+    function_effects: HashMap<String, crate::graph::Targets>,
     counter: usize,
     /// Which code may call a recursive function.
     recursion: recursion::Recursion,
@@ -346,6 +349,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .filter(|function| function.effects.is_empty() && function.name != "top level")
             .map(|function| function.name.clone())
             .collect();
+        let function_effects = graph
+            .functions
+            .iter()
+            .filter(|function| function.name != "top level")
+            .map(|function| (function.name.clone(), function.effects.clone()))
+            .collect();
         Generator {
             context,
             module,
@@ -382,6 +391,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             consumable_receiver: None,
             plans,
             pure_functions,
+            function_effects,
             counter: 0,
             recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
@@ -1094,6 +1104,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_list_map" | "murmur_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
+            "murmur_list_map_keyed" => pointer_return.fn_type(
+                &[
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    self.context.i32_type().into(),
+                    pointer,
+                ],
+                false,
+            ),
             "murmur_list_filter" | "murmur_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
