@@ -1,7 +1,8 @@
 // Runs a page built with `mur build --target web` in Node, with just enough
 // of a DOM for runtime/murmur.js, then follows a script of steps given as
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
-// `{"submit": form index}`, `{"wait": milliseconds}`. Prints the page's text
+// `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
+// the title and the tags added to the head instead). Prints the page's text
 // (`#app`'s HTML) after the start and after each step.
 //
 //     node tests/browser/page.mjs <folder> <name> '<steps>'
@@ -86,6 +87,14 @@ class Element extends Node {
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
   }
+  getAttribute(name) {
+    return this.attributes.get(name) ?? null;
+  }
+  getElementsByTagName(tag) {
+    return this.childNodes.flatMap((child) =>
+      child instanceof Element ? [...(child.tagName === tag ? [child] : []), ...child.getElementsByTagName(tag)] : [],
+    );
+  }
   removeAttribute(name) {
     this.attributes.delete(name);
   }
@@ -115,9 +124,11 @@ globalThis.document = {
   createElementNS: (namespace, tag) => new Element(tag, namespace),
   createTextNode: (value) => new Text(value),
   body: null,
+  head: null,
   title: "",
 };
 document.body = new Element("body");
+document.head = new Element("head");
 const storage = new Map();
 globalThis.localStorage = {
   getItem: (key) => (storage.has(key) ? storage.get(key) : null),
@@ -180,6 +191,10 @@ for (const step of JSON.parse(stepsText)) {
     input.dispatch("input");
   } else if (step.submit !== undefined) {
     all(root, "form")[step.submit].dispatch("submit");
+  } else if (step.head !== undefined) {
+    // The title and the head's tags, instead of the page.
+    console.log(`title: ${document.title} head: ${document.head.childNodes.map((child) => child.html).join("")}`);
+    continue;
   }
   await settle(step.wait ?? 20);
   console.log(shown());

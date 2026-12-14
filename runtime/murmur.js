@@ -252,6 +252,20 @@ function perform(command, send) {
     case "title":
       document.title = command.text;
       break;
+    case "meta": {
+      const name = command.name;
+      let tag = [...document.head.getElementsByTagName("meta")].find(
+        (each) => each.getAttribute("name") === name || each.getAttribute("property") === name,
+      );
+      if (!tag) {
+        // Open Graph tags (`og:title`, link previews) are properties.
+        tag = document.createElement("meta");
+        tag.setAttribute(name.startsWith("og:") ? "property" : "name", name);
+        document.head.appendChild(tag);
+      }
+      tag.setAttribute("content", command.content);
+      break;
+    }
   }
 }
 
