@@ -62,6 +62,11 @@ pub struct Placed {
     pub media_type: Option<String>,
     pub summary: Option<String>,
     pub tags: Vec<String>,
+    /// What the route's dependencies read from the request, and what they
+    /// may fail with, for the API docs: a dependency's header is the
+    /// route's too.
+    pub dependency_inputs: Vec<Input>,
+    pub dependency_errors: Vec<TypeExpression>,
 }
 
 /// The routes, middleware and sockets of one server.
@@ -98,6 +103,7 @@ pub fn generate(
     let mut generator = Generator {
         program_functions: HashMap::new(),
         classes: HashMap::new(),
+        types: HashMap::new(),
         enum_methods: HashSet::new(),
         source: String::new(),
         names: HashMap::new(),
@@ -126,6 +132,11 @@ pub fn generate(
                 generator
                     .classes
                     .insert(class.name.name.clone(), class.clone());
+            }
+            Item::TypeDeclaration(declaration) => {
+                generator
+                    .types
+                    .insert(declaration.name.name.clone(), declaration.value.clone());
             }
             _ => {}
         }
@@ -342,6 +353,8 @@ impl super::visit::Visitor for Rewriter {
 struct Generator {
     program_functions: HashMap<String, Function>,
     classes: HashMap<String, Class>,
+    /// Named types (`type ApiError = { ... }`), by name.
+    types: HashMap<String, TypeExpression>,
     /// (enum, method) for the methods of enums, which are items of their own.
     enum_methods: HashSet<(String, String)>,
     source: String,
@@ -400,6 +413,25 @@ impl Generator {
         }) || self
             .enum_methods
             .contains(&(class.to_string(), method.to_string()))
+    }
+
+    /// Whether every value of a type has `method`: a class that declares
+    /// it, or a shape (written in place or named by `type`) that requires it.
+    fn type_has_method(&self, ty: &TypeExpression, method: &str, depth: usize) -> bool {
+        match &ty.kind {
+            TypeKind::Shape(members) => members.iter().any(|member| {
+                matches!(member, ShapeMember::Method(signature) if signature.name.name == method)
+            }),
+            TypeKind::Intersection(left, right) => {
+                self.type_has_method(left, method, depth)
+                    || self.type_has_method(right, method, depth)
+            }
+            TypeKind::Named { name, .. } => match self.types.get(&name.name) {
+                Some(value) if depth < 16 => self.type_has_method(value, method, depth + 1),
+                _ => self.has_method(&name.name, method),
+            },
+            _ => self.has_method(&type_text(ty), method),
+        }
     }
 
     fn routers_of(&mut self, app: &App) -> Vec<String> {
@@ -525,8 +557,19 @@ impl Generator {
             let path = match socket
                 .arguments
                 .first()
-                .and_then(|argument| string_literal(&argument.value))
+                .and_then(|argument| path_literal(&argument.value))
             {
+                Some(path) if path.contains('{') => {
+                    self.error(
+                        Diagnostic::error(
+                            "a websocket's path cannot have parameters",
+                            socket.span,
+                        )
+                        .with_label("a `{...}` part")
+                        .with_help("give the websocket a fixed path, and let the client say what it follows in a message"),
+                    );
+                    continue;
+                }
                 Some(path) => path,
                 None => {
                     self.error(
@@ -637,6 +680,7 @@ impl Generator {
                 );
             }
         }
+        let (dependency_inputs, dependency_errors) = self.dependency_reads(&inputs, &path_names);
         Some(Placed {
             route: route.clone(),
             path,
@@ -646,7 +690,67 @@ impl Generator {
             media_type,
             summary,
             tags,
+            dependency_inputs,
+            dependency_errors,
         })
+    }
+
+    /// What the dependencies among `inputs` read and fail with, theirs
+    /// included, each once. Problems with them are reported where their
+    /// readers are written, not here.
+    fn dependency_reads(
+        &mut self,
+        inputs: &[Input],
+        path_names: &[String],
+    ) -> (Vec<Input>, Vec<TypeExpression>) {
+        let reported = self.diagnostics.len();
+        let mut reads: Vec<Input> = Vec::new();
+        let mut errors: Vec<TypeExpression> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut waiting: Vec<String> = inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                Source::Dependency(function) => Some(function.clone()),
+                _ => None,
+            })
+            .collect();
+        while let Some(function) = waiting.pop() {
+            if seen.contains(&function) {
+                continue;
+            }
+            seen.push(function.clone());
+            let Some(declaration) = self.program_functions.get(&function).cloned() else {
+                continue;
+            };
+            if let (_, Some(error)) = split_fallible(declaration.return_type.as_ref())
+                && !errors
+                    .iter()
+                    .any(|known| type_text(known) == type_text(&error))
+            {
+                errors.push(error);
+            }
+            let own = self
+                .inputs(&declaration.parameters, path_names, declaration.span)
+                .unwrap_or_default();
+            for input in own {
+                match &input.source {
+                    Source::Dependency(inner) => waiting.push(inner.clone()),
+                    Source::Value { .. } | Source::Body => {
+                        let same = |known: &Input| {
+                            known.name == input.name
+                                && std::mem::discriminant(&known.source)
+                                    == std::mem::discriminant(&input.source)
+                        };
+                        if !inputs.iter().any(same) && !reads.iter().any(same) {
+                            reads.push(input);
+                        }
+                    }
+                    Source::Request => {}
+                }
+            }
+        }
+        self.diagnostics.truncate(reported);
+        (reads, errors)
     }
 
     /// What each parameter reads.
@@ -963,7 +1067,7 @@ impl Generator {
     /// Reports a failure type without `fun status(self) -> Int`.
     fn require_status(&mut self, error: &TypeExpression, span: Span) {
         let name = type_text(error);
-        if !self.has_method(&name, "status") {
+        if !self.type_has_method(error, "status", 0) {
             self.error(
                 Diagnostic::error(format!("`{name}` needs `fun status() -> Int` to be sent as an answer"), error.span)
                     .with_label("no status")
@@ -1234,7 +1338,7 @@ impl Generator {
             let handler = self.socket(socket);
             sockets.push(format!("{socket_class}(\"{}\", {handler})", escape(path)));
         }
-        let document = openapi::document(app, &gathered, &self.classes);
+        let document = openapi::document(app, &gathered, &self.classes, &self.types);
         self.documents
             .push((app.name.name.clone(), document.clone()));
         let app_class = self.server("App");

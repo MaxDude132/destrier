@@ -66,11 +66,12 @@ A `Request` describes a request for `send`. Start from one of its functions, the
 | Function or method | Gives | Notes |
 | --- | --- | --- |
 | `Request.get(url)`, `Request.head(url)`, `Request.delete(url)` | `Request` | No headers, an empty body, a 30 second timeout |
-| `Request.post(url, body)`, `Request.put(url, body)` | `Request` | The same, with a body |
+| `Request.post(url, body)`, `Request.put(url, body)`, `Request.patch(url, body)` | `Request` | The same, with a body |
+| `Request.options(url)` | `Request` | Like `get`, for the `OPTIONS` method |
 | `with_header(name, value)` | `Request` | Adds or replaces one header |
 | `with(timeout = ..., ...)` | `Request` | A copy with any fields changed, as for every class |
 
-Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: String` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)).
+Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: String` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)), 30 seconds unless given: `Request("OPTIONS", url, Map(), "")` is a whole request.
 
 ```murmur check
 from http import send, Request

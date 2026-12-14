@@ -127,7 +127,7 @@ What the handler gives becomes the answer:
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
-A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
+A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). In the API docs, a failure class whose `status` is a plain number is listed under that status, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
 
 ## Dependencies
 
@@ -251,7 +251,7 @@ print(app.test(Request.get("/count")).body)
 
 ## Websockets
 
-A websocket is a class annotated with `@app.websocket(path)`. Each connection has its own value of the class, its state, which starts with the fields' defaults. The server calls the class's methods as things happen, and each gives a `Reply`: the next state, and what to do.
+A websocket is a class annotated with `@app.websocket(path)`, a fixed path (it takes no `{...}` parameters). Each connection has its own value of the class, its state, which starts with the fields' defaults. The server calls the class's methods as things happen, and each gives a `Reply`: the next state, and what to do.
 
 | Method | When | If not written |
 | --- | --- | --- |

@@ -58,14 +58,15 @@ What can be read and written:
 | `T?` | The value, or `null`; a missing key reads as `none`, and `none` writes `null` |
 | `List<T>`, `Set<T>` | Array |
 | `Map<String, T>` | Object |
-| A class made of these, generic and recursive ones included | Object, field by field in declaration order |
+| A class made of these, generic and recursive ones included | Object, field by field in declaration order; a field with a default value may be left out |
+| A shape made of these (`type Problem = { message: String  fun status() -> Int }`) | Written only: an object of the fields the shape requires |
 | `Json` | Anything |
 
 Anything else (enums, functions, generators, maps with other keys) is a compile error at the call, naming the field at fault.
 
 Field names match JSON keys only when they are spelled exactly the same: a field `user_name` reads the key `user_name`, not `userName`. For other spellings, read a `Json` value and pick the keys by hand.
 
-Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional, and so is a value of the wrong kind. The error is a `JsonError { path, message }`, where the path starts at `$` and adds `.key` and `[index]` steps:
+Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional or has a default value (`pinned: Bool = false` reads a missing `pinned` as `false`), and so is a value of the wrong kind. The error is a `JsonError { path, message }`, where the path starts at `$` and adds `.key` and `[index]` steps:
 
 ```murmur
 from json import parse

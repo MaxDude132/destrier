@@ -486,6 +486,11 @@ private fun field_of(fields: List<Pair<String, Json>>, key: String) -> Json {
     value_of(fields, key, 0) ?? Json.Null
 }
 
+// Whether the object has the key: a field left out takes its default.
+private fun has_field(fields: List<Pair<String, Json>>, key: String) -> Bool {
+    value_of(fields, key, 0) ? true : false
+}
+
 private fun write_int(value: Int) -> Json {
     Json.Number(value.to_float())
 }
