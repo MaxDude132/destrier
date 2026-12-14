@@ -42,11 +42,11 @@ pub fn is_helper(name: &str) -> bool {
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let problems = crate::sql::expand(program, sources);
     if !problems.is_empty() {
-        let mut empty = Program {
+        let empty = Program {
             items: Vec::new(),
             private: Vec::new(),
         };
-        return (checker::check_program(&mut empty).0, problems);
+        return (checker::check_program(&empty).0, problems);
     }
     let (checked, diagnostics) = check_defaults(program, sources);
     if !diagnostics.is_empty() || checked.fetches.is_empty() {

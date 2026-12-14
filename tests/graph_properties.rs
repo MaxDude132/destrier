@@ -20,6 +20,7 @@ enum Concrete {
     Pause,
     File(String),
     Web(String),
+    Table(String, String),
 }
 
 type Effect = (Concrete, bool);
@@ -88,6 +89,10 @@ impl Simulation<'_> {
                 };
                 BTreeSet::from([(web, *web_use == FileUse::Read)])
             }
+            Target::Table(database, table, table_use) => BTreeSet::from([(
+                Concrete::Table(database.clone(), table.clone()),
+                *table_use == FileUse::Read,
+            )]),
             Target::Argument(_) | Target::Any => {
                 let count = self.random.next() % 3;
                 (0..count)

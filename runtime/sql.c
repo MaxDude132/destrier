@@ -15,8 +15,14 @@
 // result is a flat list: the number of columns, the number of rows changed,
 // the number of rows, then every cell, row after row.
 
-#include <stdarg.h>
+#include <ctype.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 // ----- SQLite's interface, as far as it is used -------------------------------
 
@@ -260,6 +266,8 @@ enum { DRIVER_SQLITE, DRIVER_POSTGRES };
 typedef struct Connection {
     int driver;
     void *handle;
+    // The connection failed: it is closed instead of going back to the pool.
+    bool broken;
     struct Connection *next;
 } Connection;
 
@@ -647,7 +655,7 @@ List *murmur_sql_run(String *name, String *driver, String *address, String *sche
     database_wrote(database, &expected);
     expected_free(&expected);
     if (!grouped) {
-        connection_give_back(database, connection, false);
+        connection_give_back(database, connection, connection->broken);
     }
     if (failure != NULL) {
         cells_free(&cells);
@@ -992,34 +1000,1119 @@ static char *sqlite_ready(Connection *connection, const char *schema, const char
     return failure;
 }
 
+
 // ----- Postgres -------------------------------------------------------------------------
+//
+// The frontend/backend protocol, version 3: sign-in (cleartext, MD5 or
+// SCRAM-SHA-256), then each statement as Parse, Bind, Describe, Execute and
+// Sync, with every value as text. TLS and hashes come from tls.c.
+
+typedef struct MurmurTls MurmurTls;
+MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char *root_file,
+                            char **error);
+int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length);
+long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length);
+void murmur_tls_end(MurmurTls *tls);
+int murmur_random_bytes(unsigned char *out, size_t length);
+void murmur_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+void murmur_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
+                        size_t length, unsigned char out[32]);
+int murmur_pbkdf2_sha256(const unsigned char *password, size_t password_length,
+                         const unsigned char *salt, size_t salt_length, unsigned iterations,
+                         unsigned char out[32]);
+void murmur_md5(const unsigned char *input, size_t length, unsigned char out[16]);
+
+typedef struct Postgres {
+    int socket;
+    MurmurTls *tls;
+    // Received bytes not yet read.
+    unsigned char *received;
+    size_t received_start;
+    size_t received_end;
+    size_t received_capacity;
+    // The messages being written, sent together.
+    Text out;
+    size_t message_start;
+} Postgres;
+
+// ----- Where: the URL ---------------------------------------------------------------
+
+typedef struct Address {
+    char *user;
+    char *password;
+    char *host;
+    char *port;
+    char *name;
+    char *sslmode;
+    char *sslrootcert;
+} Address;
+
+static void address_free(Address *address) {
+    free(address->user);
+    free(address->password);
+    free(address->host);
+    free(address->port);
+    free(address->name);
+    free(address->sslmode);
+    free(address->sslrootcert);
+}
+
+// `%40` -> `@`.
+static char *percent_decoded(const char *start, size_t length) {
+    char *out = allocate_bytes(length + 1);
+    size_t written = 0;
+    for (size_t index = 0; index < length; index++) {
+        if (start[index] == '%' && index + 2 < length &&
+            isxdigit((unsigned char)start[index + 1]) &&
+            isxdigit((unsigned char)start[index + 2])) {
+            char hex[3] = {start[index + 1], start[index + 2], '\0'};
+            out[written++] = (char)strtol(hex, NULL, 16);
+            index += 2;
+        } else {
+            out[written++] = start[index];
+        }
+    }
+    out[written] = '\0';
+    return out;
+}
+
+static void address_set(char **field, char *value) {
+    free(*field);
+    *field = value;
+}
+
+// `postgres://user:password@host:port/name?sslmode=require&sslrootcert=path`;
+// every part may be left out. Returns NULL, or what is wrong.
+static char *address_parse(const char *url, Address *address) {
+    memset(address, 0, sizeof(Address));
+    const char *cursor = url;
+    if (strncmp(cursor, "postgres://", 11) == 0) {
+        cursor += 11;
+    } else if (strncmp(cursor, "postgresql://", 13) == 0) {
+        cursor += 13;
+    } else {
+        return text_format("the Postgres URL %s does not start with postgres://", url);
+    }
+    const char *end = cursor + strcspn(cursor, "/?");
+    const char *at = NULL;
+    for (const char *scan = cursor; scan < end; scan++) {
+        if (*scan == '@') {
+            at = scan;
+        }
+    }
+    if (at != NULL) {
+        const char *colon = memchr(cursor, ':', (size_t)(at - cursor));
+        if (colon != NULL) {
+            address->user = percent_decoded(cursor, (size_t)(colon - cursor));
+            address->password = percent_decoded(colon + 1, (size_t)(at - colon - 1));
+        } else {
+            address->user = percent_decoded(cursor, (size_t)(at - cursor));
+        }
+        cursor = at + 1;
+    }
+    // The host, perhaps `[::1]`, then perhaps `:port`.
+    const char *host_end = end;
+    if (*cursor == '[') {
+        const char *close = memchr(cursor, ']', (size_t)(end - cursor));
+        if (close == NULL) {
+            return text_format("the Postgres URL %s has a `[` with no `]`", url);
+        }
+        address->host = percent_decoded(cursor + 1, (size_t)(close - cursor - 1));
+        cursor = close + 1;
+        host_end = cursor;
+    } else {
+        const char *colon = memchr(cursor, ':', (size_t)(end - cursor));
+        host_end = colon != NULL ? colon : end;
+        if (host_end > cursor) {
+            address->host = percent_decoded(cursor, (size_t)(host_end - cursor));
+        }
+        cursor = host_end;
+    }
+    if (*cursor == ':' && cursor + 1 < end) {
+        address->port = percent_decoded(cursor + 1, (size_t)(end - cursor - 1));
+    }
+    cursor = end;
+    if (*cursor == '/') {
+        cursor++;
+        size_t length = strcspn(cursor, "?");
+        if (length > 0) {
+            address->name = percent_decoded(cursor, length);
+        }
+        cursor += length;
+    }
+    if (*cursor == '?') {
+        cursor++;
+        while (*cursor != '\0') {
+            size_t length = strcspn(cursor, "&");
+            const char *equals = memchr(cursor, '=', length);
+            if (equals != NULL) {
+                size_t key_length = (size_t)(equals - cursor);
+                char *value = percent_decoded(equals + 1, length - key_length - 1);
+                if (key_length == 7 && strncmp(cursor, "sslmode", 7) == 0) {
+                    address_set(&address->sslmode, value);
+                } else if (key_length == 11 && strncmp(cursor, "sslrootcert", 11) == 0) {
+                    address_set(&address->sslrootcert, value);
+                } else if (key_length == 4 && strncmp(cursor, "host", 4) == 0) {
+                    address_set(&address->host, value);
+                } else if (key_length == 4 && strncmp(cursor, "port", 4) == 0) {
+                    address_set(&address->port, value);
+                } else if (key_length == 4 && strncmp(cursor, "user", 4) == 0) {
+                    address_set(&address->user, value);
+                } else if (key_length == 8 && strncmp(cursor, "password", 8) == 0) {
+                    address_set(&address->password, value);
+                } else if (key_length == 6 && strncmp(cursor, "dbname", 6) == 0) {
+                    address_set(&address->name, value);
+                } else {
+                    free(value);  // connect_timeout, application_name and the like
+                }
+            }
+            cursor += length;
+            if (*cursor == '&') {
+                cursor++;
+            }
+        }
+    }
+    // What libpq would take when left out.
+    if (address->user == NULL) {
+        const char *user = getenv("PGUSER");
+        if (user == NULL) {
+            user = getenv("USER");
+        }
+        address->user = copy_text(user != NULL ? user : "postgres");
+    }
+    if (address->password == NULL && getenv("PGPASSWORD") != NULL) {
+        address->password = copy_text(getenv("PGPASSWORD"));
+    }
+    if (address->host == NULL) {
+        address->host = copy_text("localhost");
+    }
+    if (address->port == NULL) {
+        address->port = copy_text("5432");
+    }
+    if (address->name == NULL) {
+        address->name = copy_text(address->user);
+    }
+    if (address->sslmode == NULL) {
+        address->sslmode = copy_text("prefer");
+    }
+    return NULL;
+}
+
+// ----- Bytes in and out ----------------------------------------------------------------
+
+static bool postgres_send(Postgres *postgres) {
+    const unsigned char *bytes = (const unsigned char *)postgres->out.bytes;
+    size_t length = postgres->out.length;
+    postgres->out.length = 0;
+    if (postgres->tls != NULL) {
+        return murmur_tls_send(postgres->tls, bytes, length) == 0;
+    }
+    while (length > 0) {
+        ssize_t sent = send(postgres->socket, bytes, length, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        bytes += sent;
+        length -= (size_t)sent;
+    }
+    return true;
+}
+
+// Makes `wanted` received bytes available; false when the connection ended.
+static bool postgres_fill(Postgres *postgres, size_t wanted) {
+    while (postgres->received_end - postgres->received_start < wanted) {
+        if (postgres->received_start > 0) {
+            memmove(postgres->received, postgres->received + postgres->received_start,
+                    postgres->received_end - postgres->received_start);
+            postgres->received_end -= postgres->received_start;
+            postgres->received_start = 0;
+        }
+        if (postgres->received_capacity - postgres->received_end < 8192 ||
+            postgres->received_capacity < wanted) {
+            size_t capacity = postgres->received_capacity * 2 + 16384;
+            while (capacity < wanted) {
+                capacity *= 2;
+            }
+            postgres->received = realloc(postgres->received, capacity);
+            if (postgres->received == NULL) {
+                out_of_memory();
+            }
+            postgres->received_capacity = capacity;
+        }
+        unsigned char *into = postgres->received + postgres->received_end;
+        size_t room = postgres->received_capacity - postgres->received_end;
+        long got;
+        if (postgres->tls != NULL) {
+            got = murmur_tls_receive(postgres->tls, into, room);
+        } else {
+            do {
+                got = recv(postgres->socket, into, room, 0);
+            } while (got < 0 && errno == EINTR);
+        }
+        if (got <= 0) {
+            return false;
+        }
+        postgres->received_end += (size_t)got;
+    }
+    return true;
+}
+
+static uint32_t read_32(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 |
+           (uint32_t)bytes[3];
+}
+
+static uint16_t read_16(const unsigned char *bytes) {
+    return (uint16_t)(bytes[0] << 8 | bytes[1]);
+}
+
+// The next message: its type, and its body, valid until the next call.
+static bool postgres_receive(Postgres *postgres, char *type, const unsigned char **body,
+                             size_t *length) {
+    if (!postgres_fill(postgres, 5)) {
+        return false;
+    }
+    const unsigned char *header = postgres->received + postgres->received_start;
+    uint32_t size = read_32(header + 1);
+    if (size < 4) {
+        return false;
+    }
+    if (!postgres_fill(postgres, 1 + (size_t)size)) {
+        return false;
+    }
+    header = postgres->received + postgres->received_start;
+    *type = (char)header[0];
+    *body = header + 5;
+    *length = size - 4;
+    postgres->received_start += 1 + (size_t)size;
+    return true;
+}
+
+static void out_byte(Postgres *postgres, unsigned char byte) {
+    text_add(&postgres->out, (const char *)&byte, 1);
+}
+
+static void out_32(Postgres *postgres, uint32_t value) {
+    unsigned char bytes[4] = {(unsigned char)(value >> 24), (unsigned char)(value >> 16),
+                              (unsigned char)(value >> 8), (unsigned char)value};
+    text_add(&postgres->out, (const char *)bytes, 4);
+}
+
+static void out_16(Postgres *postgres, uint16_t value) {
+    unsigned char bytes[2] = {(unsigned char)(value >> 8), (unsigned char)value};
+    text_add(&postgres->out, (const char *)bytes, 2);
+}
+
+static void out_text(Postgres *postgres, const char *text) {
+    text_add(&postgres->out, text, strlen(text) + 1);
+}
+
+// A message: its type (none for the first one), then its length, filled
+// in by `message_end`.
+static void message_start(Postgres *postgres, char type) {
+    if (type != 0) {
+        out_byte(postgres, (unsigned char)type);
+    }
+    postgres->message_start = postgres->out.length;
+    out_32(postgres, 0);
+}
+
+static void message_end(Postgres *postgres) {
+    uint32_t length = (uint32_t)(postgres->out.length - postgres->message_start);
+    unsigned char *at = (unsigned char *)postgres->out.bytes + postgres->message_start;
+    at[0] = (unsigned char)(length >> 24);
+    at[1] = (unsigned char)(length >> 16);
+    at[2] = (unsigned char)(length >> 8);
+    at[3] = (unsigned char)length;
+}
+
+// An ErrorResponse's message, and its SQLSTATE code in `code` (6 bytes).
+static char *postgres_error(const unsigned char *body, size_t length, char *code) {
+    const char *message = "unknown error";
+    const char *detail = NULL;
+    if (code != NULL) {
+        code[0] = '\0';
+    }
+    size_t index = 0;
+    while (index < length && body[index] != 0) {
+        char field = (char)body[index++];
+        const char *value = (const char *)body + index;
+        index += strnlen(value, length - index) + 1;
+        if (field == 'M') {
+            message = value;
+        } else if (field == 'D') {
+            detail = value;
+        } else if (field == 'C' && code != NULL) {
+            snprintf(code, 6, "%s", value);
+        }
+    }
+    if (detail != NULL) {
+        return text_format("%s (%s)", message, detail);
+    }
+    return copy_text(message);
+}
+
+// ----- Signing in --------------------------------------------------------------------------
+
+static const char base64_letters[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *base64_encode(const unsigned char *bytes, size_t length) {
+    char *out = allocate_bytes((length + 2) / 3 * 4 + 1);
+    size_t written = 0;
+    for (size_t index = 0; index < length; index += 3) {
+        uint32_t group = (uint32_t)bytes[index] << 16;
+        if (index + 1 < length) {
+            group |= (uint32_t)bytes[index + 1] << 8;
+        }
+        if (index + 2 < length) {
+            group |= bytes[index + 2];
+        }
+        out[written++] = base64_letters[group >> 18 & 63];
+        out[written++] = base64_letters[group >> 12 & 63];
+        out[written++] = index + 1 < length ? base64_letters[group >> 6 & 63] : '=';
+        out[written++] = index + 2 < length ? base64_letters[group & 63] : '=';
+    }
+    out[written] = '\0';
+    return out;
+}
+
+// Decodes into `out` (room for `capacity` bytes); the length, or -1.
+static long base64_decode(const char *text, size_t text_length, unsigned char *out,
+                          size_t capacity) {
+    uint32_t group = 0;
+    int bits = 0;
+    size_t written = 0;
+    for (size_t index = 0; index < text_length && text[index] != '='; index++) {
+        const char *found = strchr(base64_letters, text[index]);
+        if (found == NULL || text[index] == '\0') {
+            return -1;
+        }
+        group = group << 6 | (uint32_t)(found - base64_letters);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (written == capacity) {
+                return -1;
+            }
+            out[written++] = (unsigned char)(group >> bits & 0xff);
+        }
+    }
+    return (long)written;
+}
+
+// The value of `key=` in a SCRAM message such as `r=...,s=...,i=4096`.
+static char *scram_field(const char *message, size_t length, char key) {
+    size_t index = 0;
+    while (index < length) {
+        size_t end = index;
+        while (end < length && message[end] != ',') {
+            end++;
+        }
+        if (end - index >= 2 && message[index] == key && message[index + 1] == '=') {
+            char *value = allocate_bytes(end - index - 1);
+            memcpy(value, message + index + 2, end - index - 2);
+            value[end - index - 2] = '\0';
+            return value;
+        }
+        index = end + 1;
+    }
+    return NULL;
+}
+
+static void hex_digest(const unsigned char *bytes, size_t length, char *out) {
+    for (size_t index = 0; index < length; index++) {
+        snprintf(out + index * 2, 3, "%02x", bytes[index]);
+    }
+}
+
+static char *postgres_password_message(Postgres *postgres, const char *password) {
+    message_start(postgres, 'p');
+    out_text(postgres, password);
+    message_end(postgres);
+    return postgres_send(postgres) ? NULL : copy_text("the connection to Postgres broke");
+}
+
+static char *postgres_sasl(Postgres *postgres, const unsigned char *mechanisms, size_t length,
+                           const char *password) {
+    bool offered = false;
+    size_t index = 0;
+    while (index < length && mechanisms[index] != 0) {
+        const char *mechanism = (const char *)mechanisms + index;
+        if (strcmp(mechanism, "SCRAM-SHA-256") == 0) {
+            offered = true;
+        }
+        index += strlen(mechanism) + 1;
+    }
+    if (!offered) {
+        return copy_text("the server asks for a sign-in method other than SCRAM-SHA-256");
+    }
+    unsigned char random[18];
+    if (murmur_random_bytes(random, sizeof random) != 0) {
+        return copy_text("cannot make random bytes for signing in");
+    }
+    char *client_nonce = base64_encode(random, sizeof random);
+    char *first_bare = text_format("n=,r=%s", client_nonce);
+    char *first = text_format("n,,%s", first_bare);
+    message_start(postgres, 'p');
+    out_text(postgres, "SCRAM-SHA-256");
+    out_32(postgres, (uint32_t)strlen(first));
+    text_add_c(&postgres->out, first);
+    message_end(postgres);
+    free(first);
+    char *failure = NULL;
+    char *server_first = NULL;
+    char *server_nonce = NULL;
+    char *salt_text = NULL;
+    char *iterations_text = NULL;
+    char *final_bare = NULL;
+    char *auth = NULL;
+    unsigned char salted[32];
+    if (!postgres_send(postgres)) {
+        failure = copy_text("the connection to Postgres broke");
+        goto done;
+    }
+    char type;
+    const unsigned char *body;
+    size_t body_length;
+    if (!postgres_receive(postgres, &type, &body, &body_length)) {
+        failure = copy_text("the connection to Postgres broke while signing in");
+        goto done;
+    }
+    if (type == 'E') {
+        failure = postgres_error(body, body_length, NULL);
+        goto done;
+    }
+    if (type != 'R' || body_length < 4 || read_32(body) != 11) {
+        failure = copy_text("unexpected answer from Postgres while signing in");
+        goto done;
+    }
+    server_first = allocate_bytes(body_length - 4 + 1);
+    memcpy(server_first, body + 4, body_length - 4);
+    server_first[body_length - 4] = '\0';
+    size_t server_first_length = body_length - 4;
+    server_nonce = scram_field(server_first, server_first_length, 'r');
+    salt_text = scram_field(server_first, server_first_length, 's');
+    iterations_text = scram_field(server_first, server_first_length, 'i');
+    if (server_nonce == NULL || salt_text == NULL || iterations_text == NULL ||
+        strncmp(server_nonce, client_nonce, strlen(client_nonce)) != 0) {
+        failure = copy_text("the server's sign-in answer is not valid SCRAM");
+        goto done;
+    }
+    unsigned char salt[256];
+    long salt_length = base64_decode(salt_text, strlen(salt_text), salt, sizeof salt);
+    long iterations = strtol(iterations_text, NULL, 10);
+    if (salt_length <= 0 || iterations <= 0) {
+        failure = copy_text("the server's sign-in answer is not valid SCRAM");
+        goto done;
+    }
+    if (murmur_pbkdf2_sha256((const unsigned char *)password, strlen(password), salt,
+                             (size_t)salt_length, (unsigned)iterations, salted) != 0) {
+        failure = copy_text("cannot hash the password");
+        goto done;
+    }
+    unsigned char client_key[32];
+    unsigned char stored_key[32];
+    unsigned char signature[32];
+    unsigned char proof[32];
+    murmur_hmac_sha256(salted, 32, (const unsigned char *)"Client Key", 10, client_key);
+    murmur_sha256(client_key, 32, stored_key);
+    final_bare = text_format("c=biws,r=%s", server_nonce);
+    auth = text_format("%s,%s,%s", first_bare, server_first, final_bare);
+    murmur_hmac_sha256(stored_key, 32, (const unsigned char *)auth, strlen(auth), signature);
+    for (int index = 0; index < 32; index++) {
+        proof[index] = client_key[index] ^ signature[index];
+    }
+    char *proof_text = base64_encode(proof, 32);
+    char *final = text_format("%s,p=%s", final_bare, proof_text);
+    free(proof_text);
+    message_start(postgres, 'p');
+    text_add_c(&postgres->out, final);
+    message_end(postgres);
+    free(final);
+    if (!postgres_send(postgres) || !postgres_receive(postgres, &type, &body, &body_length)) {
+        failure = copy_text("the connection to Postgres broke while signing in");
+        goto done;
+    }
+    if (type == 'E') {
+        failure = postgres_error(body, body_length, NULL);
+        goto done;
+    }
+    if (type != 'R' || body_length < 4 || read_32(body) != 12) {
+        failure = copy_text("unexpected answer from Postgres while signing in");
+        goto done;
+    }
+    // The server proves it knows the password too.
+    unsigned char server_key[32];
+    unsigned char expected[32];
+    murmur_hmac_sha256(salted, 32, (const unsigned char *)"Server Key", 10, server_key);
+    murmur_hmac_sha256(server_key, 32, (const unsigned char *)auth, strlen(auth), expected);
+    char *verifier = scram_field((const char *)body + 4, body_length - 4, 'v');
+    unsigned char given[64];
+    long given_length =
+        verifier != NULL ? base64_decode(verifier, strlen(verifier), given, sizeof given) : -1;
+    free(verifier);
+    if (given_length != 32 || memcmp(given, expected, 32) != 0) {
+        failure = copy_text("the server could not prove that it knows the password");
+    }
+done:
+    free(client_nonce);
+    free(first_bare);
+    free(server_first);
+    free(server_nonce);
+    free(salt_text);
+    free(iterations_text);
+    free(final_bare);
+    free(auth);
+    return failure;
+}
+
+// Signs in, then waits until the server is ready for statements.
+static char *postgres_sign_in(Postgres *postgres, Address *address) {
+    message_start(postgres, 0);
+    out_32(postgres, 196608);  // protocol 3.0
+    out_text(postgres, "user");
+    out_text(postgres, address->user);
+    out_text(postgres, "database");
+    out_text(postgres, address->name);
+    out_text(postgres, "client_encoding");
+    out_text(postgres, "UTF8");
+    out_text(postgres, "application_name");
+    out_text(postgres, "murmur");
+    out_byte(postgres, 0);
+    message_end(postgres);
+    if (!postgres_send(postgres)) {
+        return copy_text("the connection to Postgres broke");
+    }
+    for (;;) {
+        char type;
+        const unsigned char *body;
+        size_t length;
+        if (!postgres_receive(postgres, &type, &body, &length)) {
+            return copy_text("the connection to Postgres broke while signing in");
+        }
+        if (type == 'E') {
+            return postgres_error(body, length, NULL);
+        }
+        if (type == 'Z') {
+            return NULL;
+        }
+        if (type != 'R' || length < 4) {
+            continue;  // ParameterStatus, BackendKeyData, NoticeResponse
+        }
+        uint32_t method = read_32(body);
+        const char *password = address->password != NULL ? address->password : "";
+        if (method != 0 && address->password == NULL) {
+            return text_format("Postgres asks for a password for %s; put it in the URL "
+                               "(postgres://user:password@host/name) or in PGPASSWORD",
+                               address->user);
+        }
+        char *failure = NULL;
+        switch (method) {
+        case 0:  // signed in
+            break;
+        case 3:  // cleartext
+            failure = postgres_password_message(postgres, password);
+            break;
+        case 5: {  // MD5
+            if (length < 8) {
+                return copy_text("unexpected answer from Postgres while signing in");
+            }
+            char inner_hex[33];
+            char outer_hex[33];
+            unsigned char digest[16];
+            char *inner = text_format("%s%s", password, address->user);
+            murmur_md5((const unsigned char *)inner, strlen(inner), digest);
+            free(inner);
+            hex_digest(digest, 16, inner_hex);
+            unsigned char salted[36];
+            memcpy(salted, inner_hex, 32);
+            memcpy(salted + 32, body + 4, 4);
+            murmur_md5(salted, 36, digest);
+            hex_digest(digest, 16, outer_hex);
+            char *answer = text_format("md5%s", outer_hex);
+            failure = postgres_password_message(postgres, answer);
+            free(answer);
+            break;
+        }
+        case 10:  // SASL
+            failure = postgres_sasl(postgres, body + 4, length - 4, password);
+            break;
+        default:
+            return text_format("Postgres asks for a sign-in method Murmur does not support "
+                               "(%u); use scram-sha-256 or md5",
+                               method);
+        }
+        if (failure != NULL) {
+            return failure;
+        }
+    }
+}
+
+// ----- Connecting ------------------------------------------------------------------------
+
+static int socket_connect(Address *address, char **failure) {
+    if (address->host[0] == '/') {
+        // A folder holding the server's socket, as libpq allows.
+        struct sockaddr_un place;
+        memset(&place, 0, sizeof place);
+        place.sun_family = AF_UNIX;
+        snprintf(place.sun_path, sizeof place.sun_path, "%s/.s.PGSQL.%s", address->host,
+                 address->port);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&place, sizeof place) != 0) {
+            *failure = text_format("cannot connect to Postgres at %s: %s", place.sun_path,
+                                   strerror(errno));
+            if (fd >= 0) {
+                close(fd);
+            }
+            return -1;
+        }
+        return fd;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *found = NULL;
+    int result = getaddrinfo(address->host, address->port, &hints, &found);
+    if (result != 0) {
+        *failure = text_format("cannot find the Postgres host %s: %s", address->host,
+                               gai_strerror(result));
+        return -1;
+    }
+    int fd = -1;
+    int last_error = 0;
+    for (struct addrinfo *each = found; each != NULL; each = each->ai_next) {
+        fd = socket(each->ai_family, each->ai_socktype, each->ai_protocol);
+        if (fd < 0) {
+            last_error = errno;
+            continue;
+        }
+        if (connect(fd, each->ai_addr, each->ai_addrlen) == 0) {
+            break;
+        }
+        last_error = errno;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(found);
+    if (fd < 0) {
+        *failure = text_format("cannot connect to Postgres at %s:%s: %s", address->host,
+                               address->port, strerror(last_error));
+        return -1;
+    }
+    int on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    return fd;
+}
+
+static void postgres_close(Postgres *postgres) {
+    if (postgres->socket >= 0) {
+        // Terminate, politely.
+        message_start(postgres, 'X');
+        message_end(postgres);
+        postgres_send(postgres);
+    }
+    murmur_tls_end(postgres->tls);
+    if (postgres->socket >= 0) {
+        close(postgres->socket);
+    }
+    free(postgres->received);
+    free(postgres->out.bytes);
+    free(postgres);
+}
 
 static char *postgres_connect(Database *database, Connection *connection) {
-    (void)database;
-    (void)connection;
-    return copy_text("Postgres is not supported yet");
+    Address address;
+    char *failure = address_parse(database->address, &address);
+    if (failure != NULL) {
+        address_free(&address);
+        return failure;
+    }
+    // sslmode as libpq reads it: whether to ask for TLS, whether it must be
+    // used, and how much of the server's certificate to check.
+    const char *mode = address.sslmode;
+    bool ask = true;
+    bool must = false;
+    int verify = 0;
+    if (strcmp(mode, "disable") == 0 || strcmp(mode, "allow") == 0) {
+        ask = false;
+    } else if (strcmp(mode, "prefer") == 0) {
+        must = false;
+    } else if (strcmp(mode, "require") == 0) {
+        must = true;
+        verify = address.sslrootcert != NULL ? 1 : 0;
+    } else if (strcmp(mode, "verify-ca") == 0) {
+        must = true;
+        verify = 1;
+    } else if (strcmp(mode, "verify-full") == 0) {
+        must = true;
+        verify = 2;
+    } else {
+        failure = text_format("unknown sslmode %s: use disable, prefer, require, verify-ca or "
+                              "verify-full",
+                              mode);
+        address_free(&address);
+        return failure;
+    }
+    if (address.host[0] == '/') {
+        ask = false;  // a local socket needs no TLS
+        must = false;
+    }
+    int fd = socket_connect(&address, &failure);
+    if (fd < 0) {
+        address_free(&address);
+        return failure;
+    }
+    Postgres *postgres = allocate_bytes(sizeof(Postgres));
+    memset(postgres, 0, sizeof(Postgres));
+    postgres->socket = fd;
+    if (ask) {
+        message_start(postgres, 0);
+        out_32(postgres, 80877103);  // SSLRequest
+        message_end(postgres);
+        unsigned char answer = 0;
+        ssize_t got = -1;
+        if (postgres_send(postgres)) {
+            do {
+                got = recv(fd, &answer, 1, 0);
+            } while (got < 0 && errno == EINTR);
+        }
+        if (got != 1) {
+            failure = copy_text("the connection to Postgres broke");
+        } else if (answer == 'S') {
+            postgres->tls =
+                murmur_tls_start(fd, address.host, verify, address.sslrootcert, &failure);
+            if (postgres->tls == NULL && failure == NULL) {
+                failure = copy_text("cannot start TLS");
+            }
+        } else if (must) {
+            failure = text_format("the Postgres server at %s does not offer TLS, which "
+                                  "sslmode=%s requires",
+                                  address.host, mode);
+        }
+    }
+    if (failure == NULL) {
+        failure = postgres_sign_in(postgres, &address);
+    }
+    address_free(&address);
+    if (failure != NULL) {
+        postgres_close(postgres);
+        return failure;
+    }
+    connection->handle = postgres;
+    return NULL;
 }
 
 static void postgres_disconnect(Connection *connection) {
-    (void)connection;
+    postgres_close(connection->handle);
+}
+
+// ----- Statements -----------------------------------------------------------------------
+
+// Result cells of a column of this type.
+static char column_tag(uint32_t type) {
+    switch (type) {
+    case 16:  // bool
+        return 'b';
+    case 20:  // int8
+    case 21:  // int2
+    case 23:  // int4
+    case 26:  // oid
+        return 'i';
+    case 700:   // float4
+    case 701:   // float8
+    case 1700:  // numeric
+        return 'r';
+    default:
+        return 't';
+    }
+}
+
+// Reads the answers until ReadyForQuery, gathering rows into `cells`.
+static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns,
+                              int64_t *changed, char *code) {
+    char *failure = NULL;
+    char *tags = NULL;
+    int64_t tag_count = 0;
+    for (;;) {
+        char type;
+        const unsigned char *body;
+        size_t length;
+        if (!postgres_receive(postgres, &type, &body, &length)) {
+            free(failure);
+            free(tags);
+            return NULL;  // the caller reports the broken connection
+        }
+        switch (type) {
+        case 'T': {  // RowDescription
+            tag_count = read_16(body);
+            free(tags);
+            tags = allocate_bytes((size_t)tag_count + 1);
+            size_t index = 2;
+            for (int64_t column = 0; column < tag_count; column++) {
+                index += strnlen((const char *)body + index, length - index) + 1;
+                if (index + 18 > length) {
+                    break;
+                }
+                tags[column] = column_tag(read_32(body + index + 6));
+                index += 18;
+            }
+            if (columns != NULL) {
+                *columns = tag_count;
+            }
+            break;
+        }
+        case 'D': {  // DataRow
+            int64_t count = read_16(body);
+            size_t index = 2;
+            for (int64_t column = 0; column < count && index + 4 <= length; column++) {
+                int32_t size = (int32_t)read_32(body + index);
+                index += 4;
+                char tag = tags != NULL && column < tag_count ? tags[column] : 't';
+                if (size < 0) {
+                    cells_add(cells, tagged('n', "", 0));
+                } else if (tag == 'b') {
+                    cells_add(cells, tagged_c('b', body[index] == 't' ? "1" : "0"));
+                } else {
+                    cells_add(cells, tagged(tag, (const char *)body + index, (size_t)size));
+                }
+                if (size > 0) {
+                    index += (size_t)size;
+                }
+            }
+            break;
+        }
+        case 'C': {  // CommandComplete: `INSERT 0 3`, `UPDATE 2`, `SELECT 5`
+            const char *tag = (const char *)body;
+            const char *last = strrchr(tag, ' ');
+            if (changed != NULL && last != NULL && strncmp(tag, "SELECT", 6) != 0) {
+                *changed = strtoll(last + 1, NULL, 10);
+            }
+            break;
+        }
+        case 'E':
+            if (failure == NULL) {
+                failure = postgres_error(body, length, code);
+            }
+            break;
+        case 'Z':
+            free(tags);
+            if (failure == NULL && code != NULL) {
+                code[0] = '\0';
+            }
+            return failure != NULL ? failure : copy_text("");
+        default:  // ParseComplete, BindComplete, NoData, notices
+            break;
+        }
+    }
+}
+
+// Runs the statement once; `typed` gives each parameter the type of its
+// value instead of letting the server infer it.
+static char *postgres_run(Postgres *postgres, const char *statement, List *parameters,
+                          bool typed, Cells *cells, int64_t *columns, int64_t *changed,
+                          char *code, bool *broken) {
+    int64_t count = parameters != NULL ? parameters->length : 0;
+    if (parameters == NULL) {
+        // A command: the simple protocol, which allows several at once.
+        message_start(postgres, 'Q');
+        out_text(postgres, statement);
+        message_end(postgres);
+    } else {
+        message_start(postgres, 'P');
+        out_text(postgres, "");
+        out_text(postgres, statement);
+        out_16(postgres, (uint16_t)count);
+        for (int64_t index = 0; index < count; index++) {
+            String *value;
+            memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+            uint32_t type = 0;
+            if (typed) {
+                switch (value->bytes[0]) {
+                case 'i':
+                    type = 20;
+                    break;
+                case 'r':
+                    type = 701;
+                    break;
+                case 'b':
+                    type = 16;
+                    break;
+                case 't':
+                    type = 25;
+                    break;
+                default:
+                    type = 0;
+                    break;
+                }
+            }
+            out_32(postgres, type);
+        }
+        message_end(postgres);
+        message_start(postgres, 'B');
+        out_text(postgres, "");
+        out_text(postgres, "");
+        out_16(postgres, 0);  // every parameter as text
+        out_16(postgres, (uint16_t)count);
+        for (int64_t index = 0; index < count; index++) {
+            String *value;
+            memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+            switch (value->bytes[0]) {
+            case 'n':
+                out_32(postgres, 0xffffffffu);
+                break;
+            case 'b': {
+                const char *word = value->bytes[1] == '1' ? "true" : "false";
+                out_32(postgres, (uint32_t)strlen(word));
+                text_add_c(&postgres->out, word);
+                break;
+            }
+            default:
+                out_32(postgres, (uint32_t)(value->length - 1));
+                text_add(&postgres->out, value->bytes + 1, (size_t)(value->length - 1));
+                break;
+            }
+        }
+        out_16(postgres, 0);  // every result as text
+        message_end(postgres);
+        message_start(postgres, 'D');
+        out_byte(postgres, 'P');
+        out_text(postgres, "");
+        message_end(postgres);
+        message_start(postgres, 'E');
+        out_text(postgres, "");
+        out_32(postgres, 0);
+        message_end(postgres);
+        message_start(postgres, 'S');
+        message_end(postgres);
+    }
+    if (!postgres_send(postgres)) {
+        *broken = true;
+        return copy_text("the connection to Postgres broke");
+    }
+    char *answer = postgres_answers(postgres, cells, columns, changed, code);
+    if (answer == NULL) {
+        *broken = true;
+        return copy_text("the connection to Postgres broke");
+    }
+    if (answer[0] == '\0') {
+        free(answer);
+        return NULL;
+    }
+    return answer;
 }
 
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed) {
-    (void)connection;
-    (void)statement;
-    (void)parameters;
-    (void)expected;
-    (void)cells;
-    (void)columns;
-    (void)changed;
-    return copy_text("Postgres is not supported yet");
+    (void)expected;  // the schema was checked when connecting
+    Postgres *postgres = connection->handle;
+    char code[6];
+    char *failure = postgres_run(postgres, statement, parameters, false, cells, columns, changed,
+                                 code, &connection->broken);
+    // A parameter whose type the server cannot infer (`SELECT $1`): again,
+    // with the types of the values.
+    if (failure != NULL && !connection->broken && strcmp(code, "42P18") == 0) {
+        free(failure);
+        cells_free(cells);
+        failure = postgres_run(postgres, statement, parameters, true, cells, columns, changed,
+                               code, &connection->broken);
+    }
+    return failure;
+}
+
+// ----- The schema -----------------------------------------------------------------------
+
+// The lines of `text` (split in place), for comparing descriptions.
+static bool has_line(char **lines, size_t count, const char *line) {
+    for (size_t index = 0; index < count; index++) {
+        if (strcmp(lines[index], line) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static char *postgres_ready(Connection *connection, const char *schema, const char *name) {
-    (void)connection;
-    (void)schema;
-    (void)name;
-    return copy_text("Postgres is not supported yet");
+    char *creation = schema_section(schema, 1);
+    char *check = schema_section(schema, 2);
+    char *expected = schema_section(schema, 3);
+    Cells cells = {0};
+    int64_t columns = 0;
+    int64_t changed = 0;
+    List none = {0};
+    char *failure = postgres_execute(connection, check, &none, NULL, &cells, &columns, &changed);
+    if (failure == NULL && (cells.count != 2 || cells.items[0]->bytes[0] != 'i')) {
+        failure = copy_text("cannot read the schema of the database");
+    }
+    if (failure != NULL) {
+        char *message = text_format("cannot read the schema of %s: %s", name, failure);
+        free(failure);
+        failure = message;
+    } else if (strtoll(cells.items[0]->bytes + 1, NULL, 10) == 0) {
+        // None of the tables exists: create everything, all or nothing.
+        Text script = {0};
+        text_add_c(&script, "BEGIN;\n");
+        char **statements = NULL;
+        size_t count = split_in_place(creation, '\x1f', &statements);
+        for (size_t index = 0; index < count; index++) {
+            text_add_c(&script, statements[index]);
+            text_add_c(&script, ";\n");
+        }
+        free(statements);
+        text_add_c(&script, "COMMIT;");
+        char *error = driver_command(connection, script.bytes);
+        free(script.bytes);
+        if (error != NULL) {
+            failure = text_format("cannot create the tables of %s: %s", name, error);
+            free(error);
+            if (!connection->broken) {
+                char *ignored = driver_command(connection, "ROLLBACK");
+                free(ignored);
+            }
+        }
+    } else {
+        const char *found = cells.items[1]->bytes + 1;
+        if (strcmp(found, expected) != 0) {
+            char *found_copy = copy_text(found);
+            char **found_lines = NULL;
+            char **expected_lines = NULL;
+            size_t found_count = split_in_place(found_copy, '\n', &found_lines);
+            size_t expected_count = split_in_place(expected, '\n', &expected_lines);
+            const char *missing = NULL;
+            const char *extra = NULL;
+            for (size_t index = 0; index < expected_count && missing == NULL; index++) {
+                if (!has_line(found_lines, found_count, expected_lines[index])) {
+                    missing = expected_lines[index];
+                }
+            }
+            for (size_t index = 0; index < found_count && extra == NULL; index++) {
+                if (!has_line(expected_lines, expected_count, found_lines[index])) {
+                    extra = found_lines[index];
+                }
+            }
+            if (missing != NULL) {
+                failure = text_format(
+                    "the database does not match the schema declared for %s: it has no %s",
+                    name, missing);
+            } else {
+                failure = text_format("the database does not match the schema declared for "
+                                      "%s: it has %s, which the schema does not declare",
+                                      name, extra != NULL ? extra : "something else");
+            }
+            free(found_lines);
+            free(expected_lines);
+            free(found_copy);
+        }
+    }
+    cells_free(&cells);
+    free(creation);
+    free(check);
+    free(expected);
+    return failure;
 }

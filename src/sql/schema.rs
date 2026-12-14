@@ -701,8 +701,9 @@ impl Schema {
             ));
             let function = format!("{}_function", trigger.name);
             postgres.push(format!(
-                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $murmur$ BEGIN {body}IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $murmur$",
-                quote(&function)
+                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $murmur${}$murmur$",
+                quote(&function),
+                postgres_trigger_body(&body)
             ));
             postgres.push(format!(
                 "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW EXECUTE FUNCTION {}()",
@@ -711,11 +712,103 @@ impl Schema {
                 quote(&function)
             ));
         }
+        let (check, expected) = self.postgres_check();
         Ok(format!(
-            "{}\x1e{}",
+            "{}\x1e{}\x1e{check}\x1e{expected}",
             sqlite.join("\x1f"),
             postgres.join("\x1f")
         ))
+    }
+
+    /// How an existing Postgres database is compared with the schema: a
+    /// query describing the declared tables and views as they are, one line
+    /// per column, key, unique column, reference, trigger and rule, and the
+    /// description the schema gives. The query also counts the declared
+    /// tables and views that exist: none means the database is empty.
+    fn postgres_check(&self) -> (String, String) {
+        let text = |value: &str| format!("('{}')", value.replace('\'', "''"));
+        let mut names: Vec<String> = self.tables.iter().map(|table| text(&table.sql)).collect();
+        names.extend(self.views.iter().map(|view| text(&view.sql)));
+        let query = format!(
+            "WITH relation AS (SELECT c.oid, c.relname, c.relkind FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = current_schema() AND c.relname IN (SELECT name FROM (VALUES {}) AS declared(name))) \
+             SELECT (SELECT count(*) FROM relation), coalesce((SELECT string_agg(line, E'\\n' ORDER BY line COLLATE \"C\") FROM (\
+             SELECT 'relation ' || relname || ' ' || relkind::text AS line FROM relation \
+             UNION ALL SELECT 'column ' || r.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod) \
+             || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END FROM relation r \
+             JOIN pg_attribute a ON a.attrelid = r.oid WHERE r.relkind <> 'v' AND a.attnum > 0 AND NOT a.attisdropped \
+             UNION ALL SELECT 'constraint ' || r.relname || ' ' || co.contype::text || ' (' || \
+             (SELECT string_agg(a.attname, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = r.oid AND a.attnum = ANY(co.conkey)) \
+             || ')' || CASE WHEN co.contype = 'f' THEN ' ' || (SELECT relname FROM pg_class WHERE oid = co.confrelid) || ' ' || co.confdeltype::text ELSE '' END \
+             FROM relation r JOIN pg_constraint co ON co.conrelid = r.oid WHERE co.contype IN ('p', 'u', 'f') \
+             UNION ALL SELECT 'trigger ' || r.relname || ' ' || t.tgname || ' ' || t.tgtype::text || ' ' || p.proname || ' ' || p.prosrc \
+             FROM relation r JOIN pg_trigger t ON t.tgrelid = r.oid JOIN pg_proc p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal \
+             UNION ALL SELECT 'rule ' || r.relname || ' ' || w.rulename FROM relation r \
+             JOIN pg_rewrite w ON w.ev_class = r.oid WHERE w.rulename <> '_RETURN') AS lines), '')",
+            names.join(", ")
+        );
+        let mut lines = Vec::new();
+        for table in &self.tables {
+            lines.push(format!("relation {} r", table.sql));
+            for column in &table.columns {
+                let ty = match column.kind {
+                    Kind::Int => "bigint",
+                    Kind::Float => "double precision",
+                    Kind::String => "text",
+                    Kind::Bool => "boolean",
+                };
+                let not_null = if column.optional { "" } else { " not null" };
+                lines.push(format!(
+                    "column {}.{} {ty}{not_null}",
+                    table.sql, column.name
+                ));
+                if column.name == "id" {
+                    lines.push(format!("constraint {} p (id)", table.sql));
+                }
+                if column.unique {
+                    lines.push(format!("constraint {} u ({})", table.sql, column.name));
+                }
+                if let Some(reference) = &column.reference {
+                    let action = match reference.on_delete {
+                        OnDelete::Cascade => 'c',
+                        OnDelete::Clear => 'n',
+                        OnDelete::Restrict => 'r',
+                    };
+                    lines.push(format!(
+                        "constraint {} f ({}) {} {action}",
+                        table.sql, column.name, self.tables[reference.table].sql
+                    ));
+                }
+            }
+        }
+        for view in &self.views {
+            lines.push(format!("relation {} v", view.sql));
+        }
+        for trigger in &self.triggers {
+            // Row level, before or after, and the event, as Postgres counts.
+            let kind = 1
+                + if trigger.before { 2 } else { 0 }
+                + match trigger.event {
+                    Operation::Insert => 4,
+                    Operation::Delete => 8,
+                    _ => 16,
+                };
+            let body: String = trigger
+                .statements
+                .iter()
+                .map(|statement| format!("{statement}; "))
+                .collect();
+            lines.push(format!(
+                "trigger {} {} {kind} {}_function {}",
+                self.tables[trigger.table].sql,
+                trigger.name,
+                trigger.name,
+                postgres_trigger_body(&body)
+            ));
+        }
+        lines.sort();
+        (query, lines.join("\n"))
     }
 
     fn create_table(&self, index: usize, postgres: bool) -> String {
@@ -771,6 +864,11 @@ impl Schema {
         }
         format!("CREATE TABLE {} ({})", quote(&table.sql), parts.join(", "))
     }
+}
+
+/// The body of the function a Postgres trigger runs.
+fn postgres_trigger_body(statements: &str) -> String {
+    format!(" BEGIN {statements}IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END ")
 }
 
 /// A default value as SQL, when it is a literal.

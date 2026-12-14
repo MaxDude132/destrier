@@ -788,6 +788,10 @@ fn patch_expression(expression: &mut Expression, patches: &HashMap<String, Expre
 
 // ----- Rewriting the calls -----------------------------------------------------------
 
+/// What a condition does with the last step of a path through references.
+type LastStep<'f, 'g, 'a> = dyn FnMut(&mut Rewriter<'g, 'a>, TableId, &Identifier, &mut Vec<Expression>) -> Option<String>
+    + 'f;
+
 /// Where a table is: its schema and its index there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct TableId {
@@ -860,7 +864,7 @@ struct ColumnPath {
     steps: Vec<Identifier>,
 }
 
-impl<'a> Rewriter<'_, 'a> {
+impl<'g, 'a> Rewriter<'g, 'a> {
     fn schemas(&self) -> &'a [Schema] {
         self.generator.schemas
     }
@@ -1052,11 +1056,11 @@ impl<'a> Rewriter<'_, 'a> {
                 } else {
                     self.expression(callee);
                 }
-                if !self.rewrite_call(expression) {
-                    if let ExpressionKind::Call { arguments, .. } = &mut expression.kind {
-                        for argument in arguments {
-                            self.expression(&mut argument.value);
-                        }
+                if !self.rewrite_call(expression)
+                    && let ExpressionKind::Call { arguments, .. } = &mut expression.kind
+                {
+                    for argument in arguments {
+                        self.expression(&mut argument.value);
                     }
                 }
             }
@@ -1738,12 +1742,7 @@ impl<'a> Rewriter<'_, 'a> {
         &mut self,
         root: &TableId,
         steps: &[Identifier],
-        last: &mut dyn FnMut(
-            &mut Self,
-            TableId,
-            &Identifier,
-            &mut Vec<Expression>,
-        ) -> Option<String>,
+        last: &mut LastStep<'_, 'g, 'a>,
         parameters: &mut Vec<Expression>,
     ) -> Option<String> {
         if steps.len() == 1 {

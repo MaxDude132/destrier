@@ -695,7 +695,7 @@ impl Parser<'_> {
 
     fn select_rest(&mut self, list_start: usize) -> Result<Vec<Column>> {
         if self.eat_keyword("from") {
-            self.from_list()?;
+            self.source_list()?;
         }
         let after_from = self.position;
         self.position = list_start;
@@ -799,9 +799,7 @@ impl Parser<'_> {
                 columns.extend(source.columns);
             } else {
                 let typed = self.expression()?;
-                let alias = if self.eat_keyword("as") {
-                    Some(self.name("a column name")?)
-                } else if self.at_name() {
+                let alias = if self.eat_keyword("as") || self.at_name() {
                     Some(self.name("a column name")?)
                 } else {
                     None
@@ -847,11 +845,11 @@ impl Parser<'_> {
 
     /// `FROM a [AS x] JOIN b ON ...`, adding each source to the innermost
     /// scope.
-    fn from_list(&mut self) -> Result<()> {
-        self.from_item(false)?;
+    fn source_list(&mut self) -> Result<()> {
+        self.source_item(false)?;
         loop {
             if self.eat_symbol(",") {
-                self.from_item(false)?;
+                self.source_item(false)?;
                 continue;
             }
             let natural = self.eat_keyword("natural");
@@ -878,7 +876,7 @@ impl Parser<'_> {
                 }
                 return Ok(());
             }
-            self.from_item(outer)?;
+            self.source_item(outer)?;
             if self.eat_keyword("on") {
                 let condition = self.expression()?;
                 self.expect(&condition, Kind::Bool, true)?;
@@ -895,7 +893,7 @@ impl Parser<'_> {
         }
     }
 
-    fn from_item(&mut self, optional: bool) -> Result<()> {
+    fn source_item(&mut self, optional: bool) -> Result<()> {
         let (default_name, mut columns) = if self.eat_symbol("(") {
             let columns = if self.at_keyword("select") || self.at_symbol("(") {
                 // A subquery sees the enclosing scopes, not this one.
@@ -1102,7 +1100,7 @@ impl Parser<'_> {
         }
         let result = (|| {
             if self.eat_keyword("from") {
-                self.from_list()?;
+                self.source_list()?;
             }
             let after = self.position;
             self.position = set_start;

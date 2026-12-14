@@ -24,7 +24,7 @@ const RUNTIME: &str = include_str!("../runtime/runtime.c");
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
-const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_sqlite.a"));
+const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
 
 /// Why a build failed.
 pub enum BuildError {
@@ -132,7 +132,7 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         std::fs::write(&runtime, format!("{RUNTIME}\n#include \"sql.c\"\n"))
             .map_err(write_error)?;
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
-        let library = work.path.join("libmurmur_sqlite.a");
+        let library = work.path.join("libmurmur_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push("-DMURMUR_SQL".into());
         extra.push(library.into_os_string());
