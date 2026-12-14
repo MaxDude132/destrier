@@ -6,7 +6,7 @@ Releases are built by [.github/workflows/release.yml](../.github/workflows/relea
 | --- | --- | --- |
 | `linux-x86_64` | `ubuntu-24.04`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
 | `linux-arm64` | `ubuntu-24.04-arm`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
-| `macos-arm64` | `macos-15` | macOS 11 or newer |
+| `macos-arm64` | `macos-26` | macOS 11 or newer |
 | `macos-x86_64` | `macos-15-intel` | macOS 11 or newer |
 
 Each archive holds a folder `mur-<version>-<platform>/` with `mur` and `README.md`. [install.sh](../install.sh) downloads them.

@@ -50,8 +50,10 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             container: ubuntu:22.04
+          # GitHub twice failed to find a free macos-15 Apple Silicon runner
+          # within its 15-minute queue limit; the newer image has more.
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - platform: macos-x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
