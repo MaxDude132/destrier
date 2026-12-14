@@ -1,0 +1,9 @@
+200 first for ada
+404 {"message":"no note 2"}
+422 {"detail":[{"location":"header","field":"token","message":"missing"}]}
+201 {"text":"milk","pinned":false,"tags":["inbox"],"color":"yellow"}
+201 {"text":"eggs","pinned":true,"tags":["inbox"],"color":null}
+405 {"detail":"method PATCH is not allowed here"}
+{"message":"gone"}
+true
+true

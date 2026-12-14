@@ -8,7 +8,12 @@ use crate::tree::type_text;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>) -> String {
+pub fn document(
+    app: &App,
+    gathered: &Gathered,
+    classes: &HashMap<String, Class>,
+    types: &HashMap<String, TypeExpression>,
+) -> String {
     let setting = |name: &str, fallback: &str| {
         app.arguments
             .iter()
@@ -23,13 +28,14 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
     };
     let mut writer = Writer {
         classes,
+        types,
         schemas: Map::new(),
     };
     let mut paths = Map::new();
     for placed in &gathered.routes {
         let mut parameters = Vec::new();
         let mut body = None;
-        for input in &placed.inputs {
+        for input in placed.inputs.iter().chain(&placed.dependency_inputs) {
             match &input.source {
                 Source::Value {
                     location,
@@ -96,6 +102,7 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
         let reads_request = placed
             .inputs
             .iter()
+            .chain(&placed.dependency_inputs)
             .any(|input| matches!(input.source, Source::Value { .. } | Source::Body));
         if reads_request {
             responses.insert(
@@ -116,12 +123,47 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
                 }),
             );
         }
-        if let Some(error) = &error {
+        // The handler's failure and its dependencies', each with the
+        // status its class gives when that is a literal, else as `default`.
+        let mut failures: Vec<TypeExpression> = placed.dependency_errors.clone();
+        if let Some(error) = &error
+            && !failures
+                .iter()
+                .any(|known| type_text(known) == type_text(error))
+        {
+            failures.push(error.clone());
+        }
+        let mut by_status: Vec<(String, Vec<TypeExpression>)> = Vec::new();
+        for failure in failures {
+            let key = writer
+                .literal_status(&failure)
+                .map_or("default".to_string(), |status| status.to_string());
+            match by_status.iter_mut().find(|(known, _)| *known == key) {
+                Some((_, list)) => list.push(failure),
+                None => by_status.push((key, vec![failure])),
+            }
+        }
+        for (key, list) in by_status {
+            let names: Vec<String> = list
+                .iter()
+                .map(|failure| short(&type_text(failure)).to_string())
+                .collect();
+            let mut schemas: Vec<Value> =
+                list.iter().map(|failure| writer.schema(failure)).collect();
+            let schema = if schemas.len() == 1 {
+                schemas.remove(0)
+            } else {
+                json!({ "anyOf": schemas })
+            };
+            let description = match key.parse::<i64>() {
+                Ok(status) => format!("{}: {}", reason(status), names.join(", ")),
+                Err(_) => format!("A failure: {}", names.join(", ")),
+            };
             responses.insert(
-                "default".to_string(),
+                key,
                 json!({
-                    "description": format!("A failure: {}", short(&type_text(error))),
-                    "content": { "application/json": { "schema": writer.schema(error) } }
+                    "description": description,
+                    "content": { "application/json": { "schema": schema } }
                 }),
             );
         }
@@ -181,10 +223,53 @@ fn reason(status: i64) -> &'static str {
 
 struct Writer<'a> {
     classes: &'a HashMap<String, Class>,
+    types: &'a HashMap<String, TypeExpression>,
     schemas: Map<String, Value>,
 }
 
 impl Writer<'_> {
+    /// The status a failure class always gives: its `status` method's body
+    /// when that is a whole number.
+    fn literal_status(&self, type_expression: &TypeExpression) -> Option<i64> {
+        let TypeKind::Named { name, arguments } = &type_expression.kind else {
+            return None;
+        };
+        if !arguments.is_empty() {
+            return None;
+        }
+        let class = self.classes.get(&name.name)?;
+        let method = class
+            .methods
+            .iter()
+            .find(|method| method.name.name == "status")?;
+        match method.body.statements.as_slice() {
+            [Statement::Expression(expression)] => match &expression.kind {
+                ExpressionKind::Integer(value) => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The fields a shape requires, as an object's properties.
+    fn shape_schema(&mut self, members: &[ShapeMember]) -> Value {
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for member in members {
+            if let ShapeMember::Field(field) = member {
+                properties.insert(field.name.name.clone(), self.schema(&field.type_expression));
+                if !matches!(field.type_expression.kind, TypeKind::Optional(_)) {
+                    required.push(field.name.name.clone());
+                }
+            }
+        }
+        let mut schema = json!({ "type": "object", "properties": properties });
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        schema
+    }
+
     fn schema(&mut self, type_expression: &TypeExpression) -> Value {
         match &type_expression.kind {
             TypeKind::Optional(inner) => {
@@ -230,8 +315,13 @@ impl Writer<'_> {
                     }
                     json!({ "$ref": format!("#/components/schemas/{key}") })
                 }
+                (named, []) => match self.types.get(named).map(|value| value.kind.clone()) {
+                    Some(TypeKind::Shape(members)) => self.shape_schema(&members),
+                    _ => json!({}),
+                },
                 _ => json!({}),
             },
+            TypeKind::Shape(members) => self.shape_schema(members),
             _ => json!({}),
         }
     }

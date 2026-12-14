@@ -4268,7 +4268,7 @@ impl Checker {
             return_type: Type::Fallible(Box::new(ty.clone()), Box::new(error)),
         };
         let result = self.call_signature(&signature, arguments, span, "`parse`");
-        if !ty.is_error() && self.require_json(&ty, type_expression.span) {
+        if !ty.is_error() && self.require_json(&ty, type_expression.span, true) {
             self.json_requests.push(JsonRequest {
                 span,
                 ty,
@@ -4280,8 +4280,8 @@ impl Checker {
 
     /// Whether values of `ty` can be read from and written as JSON;
     /// reports why not.
-    fn require_json(&mut self, ty: &Type, span: Span) -> bool {
-        match self.json_problem(ty, &mut Vec::new()) {
+    fn require_json(&mut self, ty: &Type, span: Span, reads: bool) -> bool {
+        match self.json_problem(ty, &mut Vec::new(), reads) {
             None => true,
             Some(problem) => {
                 self.error(
@@ -4300,11 +4300,11 @@ impl Checker {
         }
     }
 
-    fn json_problem(&self, ty: &Type, seen: &mut Vec<ClassId>) -> Option<String> {
+    fn json_problem(&self, ty: &Type, seen: &mut Vec<ClassId>, reads: bool) -> Option<String> {
         match ty {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Error => None,
-            Type::List(item) | Type::Set(item) => self.json_problem(item, seen),
-            Type::Optional(inner) => self.json_problem(inner, seen),
+            Type::List(item) | Type::Set(item) => self.json_problem(item, seen, reads),
+            Type::Optional(inner) => self.json_problem(inner, seen, reads),
             Type::Map(key, value) => {
                 if **key != Type::String {
                     return Some(format!(
@@ -4312,7 +4312,7 @@ impl Checker {
                         self.display(key)
                     ));
                 }
-                self.json_problem(value, seen)
+                self.json_problem(value, seen, reads)
             }
             Type::Class(id) => {
                 if seen.contains(id) {
@@ -4328,10 +4328,20 @@ impl Checker {
                 }
                 let fields = info.fields.clone();
                 fields.iter().find_map(|(name, field)| {
-                    self.json_problem(field, seen)
+                    self.json_problem(field, seen, reads)
                         .map(|problem| format!("field `{name}`: {problem}"))
                 })
             }
+            // A shape is written as the fields it requires (what every value
+            // of it is sure to have), but cannot be read: no class to make.
+            Type::Shape(shape) if !reads => shape.fields.iter().find_map(|(name, field)| {
+                self.json_problem(field, seen, reads)
+                    .map(|problem| format!("field `{name}`: {problem}"))
+            }),
+            Type::Shape(_) => Some(
+                "a shape can be written as JSON but not read: read a class that fits it"
+                    .to_string(),
+            ),
             Type::Enum(id) if self.types.enums[*id].name == "json.Json" => None,
             Type::Enum(_) => Some(
                 "enums are not read from JSON yet: use a class, or read a `Json` value".to_string(),
@@ -4354,7 +4364,7 @@ impl Checker {
             );
             if let Some(Some((ty, value_span))) = matched.first() {
                 let (ty, value_span) = (ty.clone(), *value_span);
-                if self.require_json(&ty, value_span) {
+                if self.require_json(&ty, value_span, false) {
                     self.json_requests.push(JsonRequest {
                         span,
                         ty,
