@@ -9,7 +9,7 @@
 use crate::diagnostic::{Diagnostic, render_all};
 use crate::driver::{self, BuildError, NOT_IN_BROWSER};
 use crate::source::SourceMap;
-use crate::{json, lift, modules};
+use crate::{head, json, lift, modules};
 use std::path::{Path, PathBuf};
 
 /// What a page build gives.
@@ -60,16 +60,23 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
     if !refused.is_empty() {
         return Err(render_all(&refused, &sources));
     }
+    // Read as written (checking adds default arguments), but reported once
+    // the program is known to be well typed, so that a mistake in the head
+    // is reported as a type error first.
+    let head = head::read(&program);
     let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
     if !diagnostics.is_empty() {
         return Err(render_all(&diagnostics, &sources));
     }
+    let head = head.map_err(|problems| render_all(&problems, &sources))?;
     lift::lift(&mut program, &mut checked);
     let name = stem(Path::new(path));
-    driver::build_web(&program, &checked, folder, &name, reload).map_err(|error| match error {
-        BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
-        BuildError::Tool(message) => format!("error: {message}\n"),
-    })?;
+    driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(
+        |error| match error {
+            BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
+            BuildError::Tool(message) => format!("error: {message}\n"),
+        },
+    )?;
     Ok(Built { name, files })
 }
 

@@ -208,6 +208,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path([
 | `after(milliseconds, message)` | Sends `message` later |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `title(text)` | Sets the page's title |
+| `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
@@ -252,6 +253,71 @@ print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
 1
 <div>Hello<button>Another</button></div>
 ```
+
+## The page's head
+
+By default the page's title is the program's name and its head holds nothing else. `Page(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
+
+```murmur
+from browser import Page, Html, Step, Head, div, text, meta, meta_property, icon, link, stylesheet, script, inline_script, head_tag
+
+enum Msg {
+    Nothing
+}
+
+head = Head(
+    title = "Maxime Toussaint",
+    language = "fr",
+    tags = [
+        meta("description", "Développeur & auteur"),
+        meta_property("og:title", "Maxime Toussaint"),
+        icon("/static/favicon.png"),
+        link("preconnect", "https://fonts.googleapis.com"),
+        head_tag("link", ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""]),
+        stylesheet("https://fonts.googleapis.com/css2?family=Inter&display=swap"),
+        script("https://cdn.tailwindcss.com"),
+        inline_script("tailwind.config = \{ darkMode: 'class' }"),
+    ],
+)
+
+fun view(count: Int) -> Html<Msg> {
+    div([], [text("Hello")])
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count)
+}
+
+print(Page(0, view, update, head = head).test().head_html())
+```
+
+```text output
+<title>Maxime Toussaint</title>
+<meta name="description" content="Développeur &amp; auteur">
+<meta property="og:title" content="Maxime Toussaint">
+<link rel="icon" href="/static/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter&amp;display=swap">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config = { darkMode: 'class' }</script>
+
+```
+
+| Head function | Tag |
+| --- | --- |
+| `meta(name, content)` | `<meta name="..." content="...">` |
+| `meta_property(property, content)` | `<meta property="og:..." content="...">` |
+| `icon(href)` | `<link rel="icon" href="...">` |
+| `stylesheet(href)` | `<link rel="stylesheet" href="...">` |
+| `link(rel, href)` | any `<link>` |
+| `script(src)` | `<script src="..."></script>`, loaded before the page starts |
+| `inline_script(code)`, `inline_style(css)` | `<script>` or `<style>` written out in the head |
+| `head_tag(tag, attributes, text = "")` | any other tag; an attribute whose value is `""` is written bare (`crossorigin`) |
+
+The build writes the head into `index.html`, after the charset and viewport tags and before the page's script. So style sheets and scripts load before the first view (no flash of unstyled page), and crawlers and link previews, which do not run the program, still see the title and meta tags. For that, the head must be known when the page is built: write it with strings (interpolating only such values), `+`, lists, pairs and the head functions, directly in `Page(...)` or in a top-level name of the entry script. Anything else, such as a function's result, is a build error. To change the title or a meta tag as the page runs, give back the `title(text)` or `set_meta(name, content)` command from `update`.
+
+A `{` in a string starts an interpolation, so write `\{` for a literal brace in inline scripts and styles, as above. The text of an inline script or style cannot hold its own end tag (`</script`); load such code from a file with `script(src)` instead. `page.test().head_html()` gives the head as the build writes it, without the title when it is the program's name.
 
 ## Testing a page
 
