@@ -58,6 +58,10 @@ pub enum Target {
     /// One URL of the web, query included: GET and HEAD requests read it,
     /// other requests write it.
     Web(FilePath, FileUse),
+    /// One table of a declared database (its name, then the table's SQL
+    /// name): reads of it may overlap, a write waits for every earlier read
+    /// and write.
+    Table(String, String, FileUse),
     /// Whatever calling or consuming a parameter (or a field of it, or a
     /// method called on it) does. Known only at each call site, where the
     /// argument replaces it.
@@ -119,6 +123,13 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
         (Target::Console, Target::Console) | (Target::Pause, Target::Pause) => Overlap::Same,
         (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
         (Target::Web(first, _), Target::Web(second, _)) => url_overlap(first, second),
+        (Target::Table(first_database, first, _), Target::Table(second_database, second, _)) => {
+            if first_database == second_database && first == second {
+                Overlap::Same
+            } else {
+                Overlap::Different
+            }
+        }
         _ => Overlap::Different,
     }
 }
@@ -128,7 +139,10 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
 pub fn conflict(first: &Target, second: &Target) -> Overlap {
     match (first, second) {
         (Target::File(_, FileUse::Read), Target::File(_, FileUse::Read))
-        | (Target::Web(_, FileUse::Read), Target::Web(_, FileUse::Read)) => Overlap::Different,
+        | (Target::Web(_, FileUse::Read), Target::Web(_, FileUse::Read))
+        | (Target::Table(_, _, FileUse::Read), Target::Table(_, _, FileUse::Read)) => {
+            Overlap::Different
+        }
         _ => overlap(first, second),
     }
 }
@@ -140,7 +154,9 @@ fn ends_search(target: &Target, earlier: &Target) -> bool {
     overlap(target, earlier) == Overlap::Same
         && !matches!(
             earlier,
-            Target::File(_, FileUse::Read) | Target::Web(_, FileUse::Read)
+            Target::File(_, FileUse::Read)
+                | Target::Web(_, FileUse::Read)
+                | Target::Table(_, _, FileUse::Read)
         )
         && !only_part_of(earlier, target)
 }
@@ -758,7 +774,7 @@ impl<'a> Analyzer<'a> {
                     analyzer.classes.push(class);
                 }
                 Item::Statement(statement) => analyzer.script.push(statement),
-                Item::TypeDeclaration(_) | Item::Enum(_) | Item::Import(_) => {}
+                Item::TypeDeclaration(_) | Item::Enum(_) | Item::Import(_) | Item::Database(_) => {}
             }
         }
         analyzer
@@ -1668,6 +1684,38 @@ impl<'a> Analyzer<'a> {
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
                 "code_of" | "character_of" | "arguments" | "environment" => return value,
+                "sql_run" => {
+                    // The database's name and the tables the compiler
+                    // worked out, as `user:r order:w`, are literals in the
+                    // generated code that calls this.
+                    let parameters: Vec<String> = ["name", "driver", "address", "schema", "tables"]
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect();
+                    let slots = line_up(&parameters, arguments);
+                    let database = slots[0].and_then(|index| self.literal(&arguments[index].value));
+                    let tables = slots[4].and_then(|index| self.literal(&arguments[index].value));
+                    match (database, tables) {
+                        (Some(database), Some(tables)) => {
+                            for entry in tables.split_whitespace() {
+                                let (table, table_use) = match entry.rsplit_once(':') {
+                                    Some((table, "r")) => (table, FileUse::Read),
+                                    Some((table, _)) => (table, FileUse::Write),
+                                    None => (entry, FileUse::Write),
+                                };
+                                value.effects.insert(Target::Table(
+                                    database.clone(),
+                                    table.to_string(),
+                                    table_use,
+                                ));
+                            }
+                        }
+                        _ => {
+                            value.effects.insert(Target::Any);
+                        }
+                    }
+                    return value;
+                }
                 short @ ("http_read" | "http_write") => {
                     let parameters = ["method".to_string(), "url".to_string()];
                     let url = match line_up(&parameters, arguments)[1] {
@@ -2925,6 +2973,10 @@ impl Printer<'_> {
                     FileUse::Write => web,
                 }
             }
+            Target::Table(database, table, table_use) => match table_use {
+                FileUse::Read => format!("table {database}.{table} (read)"),
+                FileUse::Write => format!("table {database}.{table}"),
+            },
             Target::Argument(access) => {
                 let mut name = self.parameter(access.parameter).to_string();
                 for step in &access.path {

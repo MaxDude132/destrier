@@ -1,0 +1,25 @@
+fun run
+  effects: console, table Shop.order (read), table Shop.order, table Shop.user (read), table Shop.user
+  15: users = User.count()?
+      effects: table Shop.user (read)
+      may leave early
+  16: orders = Order.count()?
+      effects: table Shop.order (read), table Shop.user (read)
+      may leave early
+  17: names = User.all()?
+      effects: table Shop.user (read)
+      may leave early
+  18: ana = User.create("ana")?
+      effects: table Shop.order (read), table Shop.user
+      after: 15 (table Shop.user), 16 (table Shop.user), 17 (table Shop.user)
+      may leave early
+  19: Order.create(ana.id, 3.5)?
+      effects: table Shop.order, table Shop.user (read)
+      after: 16 (table Shop.order), 18 (ana, table Shop.order, table Shop.user (read))
+      may leave early
+  20: print("{users} {orders} {names.length()}")
+      effects: console
+      after: 15 (users), 16 (orders), 17 (names)
+
+top level
+  effects: none

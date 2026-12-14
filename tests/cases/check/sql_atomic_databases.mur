@@ -1,0 +1,20 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table User {
+        name: String
+    }
+}
+
+database Logs on sqlite("logs.db") {
+    table Entry {
+        text: String
+    }
+}
+
+fun both() -> Unit ! SqlError {
+    atomic {
+        User.create("x")?
+        Entry.create("y")?
+    }
+}

@@ -89,6 +89,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     lift::lift(&mut program, &mut checked);
+    if murmur::sql::uses_databases(&checked) {
+        let problems = murmur::sql::atomic_problems(&graph::build(&program, &checked));
+        if !problems.is_empty() {
+            eprint!("{}", render_all(&problems, &source));
+            return ExitCode::FAILURE;
+        }
+    }
     let report = |error: BuildError| {
         match error {
             BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], &source)),

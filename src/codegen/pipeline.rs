@@ -293,6 +293,10 @@ pub(super) fn item_keys(
     for target in targets {
         let (path, usage, web) = match target {
             Target::Clock => continue,
+            // Reads of a table overlap; any item writing one makes the items
+            // run in order.
+            Target::Table(_, _, FileUse::Read) => continue,
+            Target::Table(..) => return None,
             Target::Console | Target::Pause | Target::Argument(_) | Target::Any => return None,
             Target::File(path, usage) => (path, usage, false),
             Target::Web(path, usage) => (path, usage, true),

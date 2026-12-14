@@ -1,0 +1,37 @@
+//! Compiles the C libraries bundled with the runtime into a static archive
+//! that `mur` carries inside itself and links into the programs that use the
+//! `sql` module: SQLite (`runtime/sqlite`), and Mbed TLS (`runtime/mbedtls`)
+//! with the runtime's TLS part (`runtime/tls.c`) for Postgres. They take long
+//! to compile, so this happens once, when `mur` is built, not for every
+//! program.
+
+fn main() {
+    println!("cargo:rerun-if-changed=runtime/sqlite");
+    println!("cargo:rerun-if-changed=runtime/mbedtls");
+    println!("cargo:rerun-if-changed=runtime/tls.c");
+    let mut build = cc::Build::new();
+    build
+        .file("runtime/sqlite/sqlite3.c")
+        .file("runtime/tls.c")
+        .include("runtime/mbedtls/include")
+        .include("runtime/mbedtls/library")
+        .opt_level(2)
+        .debug(false)
+        .warnings(false)
+        .cargo_metadata(false)
+        // Double-quoted strings are names only, as in Postgres.
+        .define("SQLITE_DQS", "0")
+        .define("SQLITE_THREADSAFE", "1")
+        .define("SQLITE_DEFAULT_FOREIGN_KEYS", "1")
+        .define("SQLITE_OMIT_LOAD_EXTENSION", None)
+        .define("SQLITE_OMIT_DEPRECATED", None)
+        .define("SQLITE_DEFAULT_MEMSTATUS", "0");
+    let mut sources: Vec<_> = std::fs::read_dir("runtime/mbedtls/library")
+        .expect("runtime/mbedtls/library is part of the repository")
+        .map(|entry| entry.expect("readable folder").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "c"))
+        .collect();
+    sources.sort();
+    build.files(sources);
+    build.compile("murmur_bundled");
+}

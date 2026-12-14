@@ -38,7 +38,19 @@ pub fn parse_program(text: &str) -> (Program, Vec<Diagnostic>) {
 /// Like [`parse_program`], with every span moved `base` bytes forward: the
 /// module loader gives each file its own range of positions.
 pub fn parse_program_at(text: &str, base: usize) -> (Program, Vec<Diagnostic>) {
-    let (mut tokens, mut diagnostics) = lexer::lex(text);
+    parse_tokens_at(lexer::lex(text), base)
+}
+
+/// Like [`parse_program_at`], for code the compiler writes: names may hold
+/// `#` (see [`lexer::lex_generated`]).
+pub fn parse_generated_at(text: &str, base: usize) -> (Program, Vec<Diagnostic>) {
+    parse_tokens_at(lexer::lex_generated(text), base)
+}
+
+fn parse_tokens_at(
+    (mut tokens, mut diagnostics): (Vec<Token>, Vec<Diagnostic>),
+    base: usize,
+) -> (Program, Vec<Diagnostic>) {
     if base != 0 {
         for token in &mut tokens {
             token.span = Span::new(token.span.start + base, token.span.end + base);
@@ -303,6 +315,7 @@ impl Parser {
                         Item::Class(class) => Some(&class.name),
                         Item::Enum(enumeration) => Some(&enumeration.name),
                         Item::TypeDeclaration(declaration) => Some(&declaration.name),
+                        Item::Database(database) => Some(&database.name),
                         Item::Statement(_) | Item::Import(_) => None,
                     };
                     private.extend(name.cloned());
@@ -356,6 +369,13 @@ impl Parser {
             TokenKind::Fun => Ok(Item::Function(self.function()?)),
             TokenKind::Class => Ok(Item::Class(self.class()?)),
             TokenKind::Type => Ok(Item::TypeDeclaration(self.type_declaration()?)),
+            TokenKind::Identifier(word)
+                if word == "database"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
+            {
+                Ok(Item::Database(self.database()?))
+            }
             TokenKind::Identifier(word)
                 if word == "from"
                     && matches!(
@@ -789,6 +809,187 @@ impl Parser {
             exposed: false,
             default,
         })
+    }
+
+    /// `database Name on location { members }`. None of `database`, `on`,
+    /// `table`, `view`, `trigger`, `unique` or `delete` is a reserved word.
+    fn database(&mut self) -> Result<Database> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a database name")?;
+        self.advance(); // `on`
+        let location = self.with_no_block(true, |parser| parser.expression())?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the database body")?
+            .span;
+        self.skip_newlines();
+        let mut members = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let word = match self.peek_kind() {
+                TokenKind::Identifier(word) => word.clone(),
+                _ => String::new(),
+            };
+            let member = match word.as_str() {
+                "table" => self.table().map(DatabaseMember::Table),
+                "view" => self.view().map(DatabaseMember::View),
+                "trigger" => self.trigger().map(DatabaseMember::Trigger),
+                _ => Err(self.expected("`table`, `view` or `trigger`")),
+            };
+            match member.and_then(|member| {
+                self.end_of_statement("table, view and trigger")
+                    .map(|()| member)
+            }) {
+                Ok(member) => members.push(member),
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the database")?;
+        Ok(Database {
+            name,
+            location,
+            members,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `table Name { columns }`, one column per line.
+    fn table(&mut self) -> Result<Table> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a table name")?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the table")?
+            .span;
+        self.skip_newlines();
+        let mut columns = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let column = match self.peek_kind() {
+                TokenKind::Fun => Err(self
+                    .expected("a column (`name: Type`)")
+                    .with_help("a table holds columns only; write functions outside the database")),
+                _ => self.column(),
+            };
+            match column.and_then(|column| self.end_of_statement("column").map(|()| column)) {
+                Ok(column) => columns.push(column),
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the table")?;
+        Ok(Table {
+            name,
+            columns,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`.
+    fn column(&mut self) -> Result<Column> {
+        let field = self.field()?;
+        let mut unique = false;
+        let mut on_delete = None;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Identifier(word) if word == "unique" && !unique => {
+                    self.advance();
+                    unique = true;
+                }
+                TokenKind::Identifier(word)
+                    if word == "on"
+                        && on_delete.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(delete) if delete == "delete") =>
+                {
+                    let start = self.advance().span.start;
+                    self.advance();
+                    let action = self.identifier("`cascade`, `clear` or `restrict`")?;
+                    let action_kind = match action.name.as_str() {
+                        "cascade" => OnDelete::Cascade,
+                        "clear" => OnDelete::Clear,
+                        "restrict" => OnDelete::Restrict,
+                        _ => {
+                            return Err(Diagnostic::error(
+                                format!("unknown delete action `{}`", action.name),
+                                action.span,
+                            )
+                            .with_label("expected `cascade`, `clear` or `restrict`"));
+                        }
+                    };
+                    on_delete = Some((action_kind, self.span_from(start)));
+                }
+                _ => break,
+            }
+        }
+        Ok(Column {
+            field,
+            unique,
+            on_delete,
+        })
+    }
+
+    /// `view Name { "SELECT ..." }`.
+    fn view(&mut self) -> Result<View> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a view name")?;
+        let query = self.sql_body("the view")?;
+        Ok(View {
+            name,
+            query,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `trigger name before|after insert|update|delete on Table { "SQL" }`.
+    fn trigger(&mut self) -> Result<Trigger> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a trigger name")?;
+        let timing = self.identifier("`before` or `after`")?;
+        if !matches!(timing.name.as_str(), "before" | "after") {
+            return Err(Diagnostic::error(
+                format!("expected `before` or `after`, found `{}`", timing.name),
+                timing.span,
+            )
+            .with_label("when the trigger runs"));
+        }
+        let event = self.identifier("`insert`, `update` or `delete`")?;
+        if !matches!(event.name.as_str(), "insert" | "update" | "delete") {
+            return Err(Diagnostic::error(
+                format!(
+                    "expected `insert`, `update` or `delete`, found `{}`",
+                    event.name
+                ),
+                event.span,
+            )
+            .with_label("the event that runs the trigger"));
+        }
+        match self.peek_kind() {
+            TokenKind::Identifier(word) if word == "on" => {
+                self.advance();
+            }
+            _ => return Err(self.expected("`on` and a table name")),
+        }
+        let table = self.identifier("a table name")?;
+        let body = self.sql_body("the trigger")?;
+        Ok(Trigger {
+            name,
+            timing,
+            event,
+            table,
+            body,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `{ "SQL" }`: one string literal between braces.
+    fn sql_body(&mut self, what: &str) -> Result<Expression> {
+        let open = self
+            .expect(&TokenKind::LeftBrace, &format!("`{{` to start {what}"))?
+            .span;
+        self.skip_newlines();
+        let body = self.with_no_block(false, |parser| parser.expression())?;
+        if !matches!(body.kind, ExpressionKind::String(_)) {
+            return Err(Diagnostic::error("expected the SQL as a string", body.span)
+                .with_label("write the SQL text between quotes"));
+        }
+        self.skip_newlines();
+        self.expect_closing(&TokenKind::RightBrace, open, &format!("`}}` to end {what}"))?;
+        Ok(body)
     }
 
     fn type_declaration(&mut self) -> Result<TypeDeclaration> {

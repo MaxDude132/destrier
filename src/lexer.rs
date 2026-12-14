@@ -237,6 +237,16 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     (lexer.tokens, lexer.diagnostics)
 }
 
+/// Like [`lex`], for code the compiler writes itself: a name may contain
+/// `#` after its first character, so that it can never be one written in
+/// a source file (`filter#`).
+pub fn lex_generated(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let mut lexer = Lexer::new(text, 0, false);
+    lexer.generated = true;
+    lexer.run();
+    (lexer.tokens, lexer.diagnostics)
+}
+
 /// Where every comment of `text` is (`// ...` up to the end of its line, or
 /// `/* ... */`), in order. Comments are not tokens; the formatter needs them.
 pub fn comments(text: &str) -> Vec<Span> {
@@ -258,6 +268,8 @@ struct Lexer<'a> {
     space_before: bool,
     /// Where each comment is, for the formatter.
     comments: Vec<Span>,
+    /// Whether names may contain `#` (see [`lex_generated`]).
+    generated: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -271,6 +283,7 @@ impl<'a> Lexer<'a> {
             interpolation,
             space_before: true,
             comments: Vec::new(),
+            generated: false,
         }
     }
 
@@ -407,7 +420,10 @@ impl<'a> Lexer<'a> {
     fn identifier(&mut self) {
         let start = self.position;
         while let Some(character) = self.peek() {
-            if character.is_ascii_alphanumeric() || character == '_' {
+            if character.is_ascii_alphanumeric()
+                || character == '_'
+                || (character == '#' && self.generated)
+            {
                 self.bump();
             } else {
                 break;
@@ -541,6 +557,7 @@ impl<'a> Lexer<'a> {
                     let open = self.position;
                     self.bump();
                     let mut inner = Lexer::new(self.text, self.position, true);
+                    inner.generated = self.generated;
                     inner.run();
                     self.diagnostics.append(&mut inner.diagnostics);
                     self.position = inner.position;

@@ -227,6 +227,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `http` | `get`, `post`, `put`, `delete`, `send`, `Request`, `Response`, `HttpError` |
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
+| `sql` | `sqlite`, `postgres`, `SqlError`, with `database` declarations |
 
 ```murmur
 from files import append_file, list_folder, create_folder
@@ -294,6 +295,30 @@ from random import Random
 roll = Random.seeded(42).int_between(1, 6)
 again = roll.next.int_between(1, 6)
 print("{roll.value} then {again.value}")
+```
+
+Databases are declared with their schema. Each table becomes a class of rows with Django-like functions, conditions are Murmur expressions compiled to SQL with bound values, and raw SQL is read by the compiler, which binds each `{value}` and types the rows from the schema. Each table is an effect target (reads overlap, writes wait), `atomic { }` is a transaction, and reading a reference in a `for` loop fetches every row the loop needs in one query. SQLite and Postgres (with TLS) are compiled into `mur`, so programs need nothing installed. See [docs/library/sql.md](docs/library/sql.md) and item 81.
+
+```murmur
+from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table User {
+        name: String
+        email: String unique
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+ana = User.create("Ana", "ana@example.com")?
+Order.create(ana.id, 40.0)?
+for order in Order.filter(Order.total > 10.0 && Order.user.name.starts_with("A")).all()? {
+    print("{order.total} for {order.user?.name}")         // the users come in one query
+}
+print(Shop.query("SELECT count(*) AS orders FROM \"order\" WHERE total > {10.0}")?.length())
 ```
 
 ## Building
@@ -388,6 +413,8 @@ To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
 `tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MURMUR_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MURMUR_STATS` to check that independent calls, and effects on different targets, really run at the same time.
 
+`tests/sql.rs` tests the `sql` module beyond the cases: SQLite files checked against their schema between runs, the cases on a shared pool of connections with several threads, and, when `MURMUR_POSTGRES_URL` names a Postgres database the test may empty (`postgres://murmur:secret@localhost/murmur_test`), every `run/sql_*` case on Postgres. CI starts the runner's Postgres for it.
+
 `tests/examples.rs` runs every program in `examples/` and compares its output with `tests/examples/<name>.output`, feeding it `tests/examples/<name>.input` when there is one (`MURMUR_BLESS=1 cargo test --test examples` records the output).
 
 `tests/graph_properties.rs` checks the dependency graph of every case that type checks against the ordering rule: it gives every target known only at run time random values, picks a branch for every `if`, `match` and presence block, drops the edges the runtime would drop, and checks that any two effects on the same target are still ordered.
@@ -456,6 +483,9 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/codegen/dynamic.rs` | Values of several classes: the tables of fields and methods, and conversions between shapes |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
+| `src/sql/` | Declared databases: the expansion of `database` items into row classes and model functions (`mod.rs`), the SQL reader that finds the tables a statement touches and the types of its columns (`analyze.rs`), schemas and their CREATE statements (`schema.rs`), and fetching references ahead in loops (`fetch.rs`) |
+| `runtime/sql.c`, `runtime/tls.c` | The runtime's SQL part, linked into programs that use databases: connection pools, transactions for `atomic`, the SQLite driver and the Postgres protocol; TLS and hashes over Mbed TLS |
+| `runtime/sqlite`, `runtime/mbedtls`, `build.rs` | SQLite 3.51.1 and Mbed TLS 3.6.5 (Apache-2.0), compiled once by `build.rs` into an archive that `mur` carries |
 | `src/format.rs` | `mur format`: prints the syntax tree back in the one Murmur style, with the comments |
 | `src/server.rs` | `mur lsp`: the language server (diagnostics, formatting, hover, go to definition, outline) |
 | `editors/vscode` | The VS Code extension: syntax colors and the language client |

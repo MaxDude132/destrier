@@ -441,6 +441,31 @@ impl Server {
                         Vec::new(),
                     ));
                 }
+                Item::Database(database) => {
+                    let children = database
+                        .members
+                        .iter()
+                        .filter_map(|member| match member {
+                            DatabaseMember::Table(table) => Some(symbol(
+                                &text,
+                                &table.name.name,
+                                5,
+                                table.span,
+                                table.name.span,
+                                Vec::new(),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    symbols.push(symbol(
+                        &text,
+                        &database.name.name,
+                        2,
+                        database.span,
+                        database.name.span,
+                        children,
+                    ));
+                }
                 Item::Statement(_) | Item::Import(_) => {}
             }
         }
@@ -527,6 +552,29 @@ impl<'p> Index<'p> {
                 // The entry script's statements share one scope, which
                 // functions do not see.
                 Item::Statement(statement) => index.statement(statement, TOP_LEVEL),
+                Item::Database(database) => {
+                    index.declarations.push((
+                        database.name.name.clone(),
+                        database.name.span,
+                        database.span,
+                    ));
+                    index.expression(&database.location, database.span);
+                    for member in &database.members {
+                        if let DatabaseMember::Table(table) = member {
+                            index.declarations.push((
+                                table.name.name.clone(),
+                                table.name.span,
+                                table.span,
+                            ));
+                            for column in &table.columns {
+                                index.type_expression(&column.field.type_expression);
+                                if let Some(default) = &column.field.default {
+                                    index.expression(default, table.span);
+                                }
+                            }
+                        }
+                    }
+                }
                 Item::Import(_) => {}
             }
         }

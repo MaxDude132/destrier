@@ -291,10 +291,18 @@ int64_t murmur_string_length(String *string) {
 // decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
 String *murmur_float_to_string(double value) {
     char text[64];
-    for (int precision = 1; precision <= 17; precision++) {
+    int precision = 1;
+    for (; precision <= 17; precision++) {
         snprintf(text, sizeof text, "%.*g", precision, value);
         if (strtod(text, NULL) == value) {
             break;
+        }
+    }
+    // Whole numbers below 10^17 keep all their digits: 40.0, not 4e+01.
+    if (isfinite(value) && value != 0.0) {
+        int exponent = (int)floor(log10(fabs(value)));
+        if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
+            snprintf(text, sizeof text, "%.*g", exponent + 1, value);
         }
     }
     if (strpbrk(text, ".enai") == NULL) {
@@ -993,9 +1001,25 @@ typedef struct Group {
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
+    // Database transactions and savepoints the group opened (sql.c).
+    void *transactions;
 } Group;
 
 static _Thread_local Group *current_group = NULL;
+
+// Programs that use the `sql` module are built with sql.c, which ends the
+// group's database transactions; other programs have none.
+#ifdef MURMUR_SQL
+static void sql_group_commit(Group *group);
+static void sql_group_abort(Group *group);
+#else
+static void sql_group_commit(Group *group) {
+    (void)group;
+}
+static void sql_group_abort(Group *group) {
+    (void)group;
+}
+#endif
 static char *normalized_path(const char *path);
 
 // Temporary files not yet renamed or removed, removed at exit (a panic or a
@@ -1099,6 +1123,8 @@ static void add_folder(Group *group, char *folder) {
 
 void murmur_atomic_commit(void) {
     Group *group = current_group;
+    // The database commits first: a file put in place cannot be taken back.
+    sql_group_commit(group);
     current_group = group->parent;
     Group *parent = group->parent;
     Staged *staged = group->files;
@@ -1168,6 +1194,7 @@ void murmur_atomic_commit(void) {
 
 void murmur_atomic_abort(void) {
     Group *group = current_group;
+    sql_group_abort(group);
     current_group = group->parent;
     Staged *staged = group->files;
     while (staged != NULL) {

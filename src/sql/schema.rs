@@ -1,0 +1,902 @@
+//! The schema of a declared database: its tables with their columns and
+//! references, views and triggers, read from a `database` item. From it come
+//! the statements that create the database on SQLite and on Postgres, and the
+//! tables a statement may reach through triggers, cascades and views.
+
+use super::analyze::{self, Catalog, Column, Kind, Operation, Relation};
+use crate::diagnostic::Diagnostic;
+use crate::source::Span;
+use crate::syntax::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A declared database.
+#[derive(Clone, Debug)]
+pub struct Schema {
+    /// The database's full name (`Shop`, or `shop.Shop` in an imported file).
+    pub name: String,
+    /// The name as written, for messages and for run-time errors.
+    pub short: String,
+    pub location: Expression,
+    pub tables: Vec<Table>,
+    pub views: Vec<View>,
+    pub triggers: Vec<Trigger>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    /// The row class's full name.
+    pub class: String,
+    /// The name as written: `OrderItem`.
+    pub short: String,
+    /// Its SQL name: `order_item`.
+    pub sql: String,
+    /// `id` first, then the declared columns in order.
+    pub columns: Vec<TableColumn>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TableColumn {
+    /// The field's name, which is also the column's: `user_id` for a
+    /// reference declared as `user: User`.
+    pub name: String,
+    pub kind: Kind,
+    pub optional: bool,
+    pub unique: bool,
+    pub default: Option<Expression>,
+    pub reference: Option<Reference>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reference {
+    /// The name as declared (`user`): reading it on a row fetches the row.
+    pub name: String,
+    /// The index of the referenced table.
+    pub table: usize,
+    pub on_delete: OnDelete,
+}
+
+#[derive(Clone, Debug)]
+pub struct View {
+    pub short: String,
+    pub sql: String,
+    pub query: String,
+    pub columns: Vec<Column>,
+    /// What reading the view reads.
+    pub touches: Vec<(String, Operation)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Trigger {
+    pub name: String,
+    pub before: bool,
+    /// `insert`, `update` or `delete`.
+    pub event: Operation,
+    /// The index of its table.
+    pub table: usize,
+    /// Its statements, each without the final `;`.
+    pub statements: Vec<String>,
+    pub touches: Vec<(String, Operation)>,
+}
+
+/// `OrderItem` -> `order_item`.
+pub fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    let characters: Vec<char> = name.chars().collect();
+    for (index, character) in characters.iter().enumerate() {
+        if character.is_uppercase() {
+            let previous_lower = index > 0 && !characters[index - 1].is_uppercase();
+            let next_lower = characters
+                .get(index + 1)
+                .is_some_and(|next| next.is_lowercase());
+            if index > 0 && (previous_lower || next_lower) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(character.to_lowercase());
+        } else {
+            out.push(*character);
+        }
+    }
+    out
+}
+
+/// `"name"`, quoted for SQL.
+pub fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn short_name(full: &str) -> String {
+    full.rsplit('.').next().unwrap_or(full).to_string()
+}
+
+/// The text of a string literal with no interpolation.
+fn plain_text(expression: &Expression) -> Option<String> {
+    let ExpressionKind::String(parts) = &expression.kind else {
+        return None;
+    };
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            StringPart::Text(piece) => text.push_str(piece),
+            StringPart::Interpolation(_) => return None,
+        }
+    }
+    Some(text)
+}
+
+/// Splits SQL text into statements at `;` outside quotes and comments.
+pub fn split_statements(text: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    current.push(character);
+                }
+                '-' if characters.peek() == Some(&'-') => {
+                    for next in characters.by_ref() {
+                        if next == '\n' {
+                            break;
+                        }
+                    }
+                    current.push(' ');
+                }
+                ';' => {
+                    if !current.trim().is_empty() {
+                        statements.push(current.trim().to_string());
+                    }
+                    current.clear();
+                }
+                _ => current.push(character),
+            },
+        }
+    }
+    if !current.trim().is_empty() {
+        statements.push(current.trim().to_string());
+    }
+    statements
+}
+
+/// Reads a `database` item into a schema, or reports what is wrong with it.
+pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    let tables: Vec<&crate::syntax::Table> = database
+        .members
+        .iter()
+        .filter_map(|member| match member {
+            DatabaseMember::Table(table) => Some(table),
+            _ => None,
+        })
+        .collect();
+    let table_index: HashMap<&str, usize> = tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| (table.name.name.as_str(), index))
+        .collect();
+    let mut schema = Schema {
+        name: database.name.name.clone(),
+        short: short_name(&database.name.name),
+        location: database.location.clone(),
+        tables: Vec::new(),
+        views: Vec::new(),
+        triggers: Vec::new(),
+        span: database.span,
+    };
+    let mut sql_names: HashMap<String, Span> = HashMap::new();
+    let mut claim = |name: &str, span: Span, errors: &mut Vec<Diagnostic>| {
+        if let Some(earlier) = sql_names.get(name) {
+            errors.push(
+                Diagnostic::error(
+                    format!("two tables or views are named `{name}` in SQL"),
+                    span,
+                )
+                .with_label("this one")
+                .with_related(*earlier, "and this one"),
+            );
+        } else {
+            sql_names.insert(name.to_string(), span);
+        }
+    };
+    for table in &tables {
+        let short = short_name(&table.name.name);
+        let sql = snake_case(&short);
+        claim(&sql, table.name.span, &mut errors);
+        let mut columns = vec![TableColumn {
+            name: "id".to_string(),
+            kind: Kind::Int,
+            optional: false,
+            unique: false,
+            default: None,
+            reference: None,
+        }];
+        for column in &table.columns {
+            let field = &column.field;
+            let name = &field.name.name;
+            if name == "id" {
+                errors.push(
+                    Diagnostic::error("every table already has an `id` column", field.name.span)
+                        .with_label("declared again here")
+                        .with_help("the database assigns each row its `id: Int`; leave it out"),
+                );
+                continue;
+            }
+            let (base, optional) = match &field.type_expression.kind {
+                TypeKind::Optional(inner) => (inner.as_ref(), true),
+                _ => (&field.type_expression, false),
+            };
+            let type_name = match &base.kind {
+                TypeKind::Named { name, arguments } if arguments.is_empty() => {
+                    Some(name.name.clone())
+                }
+                _ => None,
+            };
+            let kind = match type_name.as_deref() {
+                Some("Int") => Some(Kind::Int),
+                Some("Float") => Some(Kind::Float),
+                Some("String") => Some(Kind::String),
+                Some("Bool") => Some(Kind::Bool),
+                _ => None,
+            };
+            let referenced = type_name
+                .as_deref()
+                .and_then(|name| table_index.get(name).copied());
+            match (kind, referenced) {
+                (Some(kind), _) => {
+                    if let Some((_, span)) = column.on_delete {
+                        errors.push(
+                            Diagnostic::error(
+                                "only a reference to a table has a delete action",
+                                span,
+                            )
+                            .with_label("this column holds a plain value"),
+                        );
+                    }
+                    columns.push(TableColumn {
+                        name: name.clone(),
+                        kind,
+                        optional,
+                        unique: column.unique,
+                        default: field.default.clone(),
+                        reference: None,
+                    });
+                }
+                (None, Some(target)) => {
+                    let on_delete = column
+                        .on_delete
+                        .map_or(OnDelete::Restrict, |(action, _)| action);
+                    if on_delete == OnDelete::Clear && !optional {
+                        errors.push(
+                            Diagnostic::error(
+                                "`on delete clear` needs an optional reference",
+                                column.on_delete.expect("given").1,
+                            )
+                            .with_label("the reference becomes none when its row is deleted")
+                            .with_help(format!(
+                                "declare it as `{name}: {}?`",
+                                type_name.clone().unwrap_or_default()
+                            )),
+                        );
+                    }
+                    if field.default.is_some() {
+                        errors.push(
+                            Diagnostic::error("a reference cannot have a default", field.name.span)
+                                .with_label("give the row when creating it"),
+                        );
+                    }
+                    columns.push(TableColumn {
+                        name: format!("{name}_id"),
+                        kind: Kind::Int,
+                        optional,
+                        unique: column.unique,
+                        default: None,
+                        reference: Some(Reference {
+                            name: name.clone(),
+                            table: target,
+                            on_delete,
+                        }),
+                    });
+                }
+                (None, None) => errors.push(
+                    Diagnostic::error(
+                        "a column holds an Int, Float, String or Bool, or refers to a table",
+                        base.span,
+                    )
+                    .with_label("not a column type")
+                    .with_help("write `T?` for a column that may be none"),
+                ),
+            }
+        }
+        let mut seen: HashMap<&str, ()> = HashMap::new();
+        for column in &columns {
+            if seen.insert(column.name.as_str(), ()).is_some() {
+                errors.push(
+                    Diagnostic::error(
+                        format!("table `{short}` has two columns named `{}`", column.name),
+                        table.name.span,
+                    )
+                    .with_label("in this table"),
+                );
+            }
+        }
+        schema.tables.push(Table {
+            class: table.name.name.clone(),
+            short,
+            sql,
+            columns,
+            span: table.span,
+        });
+    }
+
+    // Views and triggers are read against the tables (and earlier views).
+    for member in &database.members {
+        match member {
+            DatabaseMember::View(view) => {
+                let short = view.name.name.clone();
+                let sql = snake_case(&short);
+                claim(&sql, view.name.span, &mut errors);
+                let Some(query) = plain_text(&view.query) else {
+                    errors.push(
+                        Diagnostic::error(
+                            "a view's SQL cannot hold `{...}` values",
+                            view.query.span,
+                        )
+                        .with_label("write the query as plain text"),
+                    );
+                    continue;
+                };
+                match analyze::analyze(&query, &schema.catalog()) {
+                    Ok(analysis) => match analysis.columns {
+                        Some(columns)
+                            if analysis
+                                .touches
+                                .iter()
+                                .all(|(_, operation)| *operation == Operation::Read) =>
+                        {
+                            schema.views.push(View {
+                                short,
+                                sql,
+                                query,
+                                columns,
+                                touches: analysis.touches,
+                            })
+                        }
+                        _ => errors.push(
+                            Diagnostic::error("a view is a SELECT query", view.query.span)
+                                .with_label("this does not give rows"),
+                        ),
+                    },
+                    Err(problem) => errors.push(sql_problem(&problem, &view.query)),
+                }
+            }
+            DatabaseMember::Trigger(trigger) => {
+                let Some(&table) = table_index.get(trigger.table.name.as_str()) else {
+                    errors.push(
+                        Diagnostic::error(
+                            format!("the database has no table `{}`", trigger.table.name),
+                            trigger.table.span,
+                        )
+                        .with_label("not one of its tables"),
+                    );
+                    continue;
+                };
+                let Some(body) = plain_text(&trigger.body) else {
+                    errors.push(
+                        Diagnostic::error(
+                            "a trigger's SQL cannot hold `{...}` values",
+                            trigger.body.span,
+                        )
+                        .with_label("use `new.column` or `old.column` for the row"),
+                    );
+                    continue;
+                };
+                let event = match trigger.event.name.as_str() {
+                    "insert" => Operation::Insert,
+                    "update" => Operation::Update,
+                    _ => Operation::Delete,
+                };
+                let mut catalog = schema.catalog();
+                let row_columns = schema.tables[table].relation().columns;
+                for name in ["new", "old"] {
+                    catalog.relations.push(Relation {
+                        name: name.to_string(),
+                        columns: row_columns.clone(),
+                    });
+                }
+                let statements = split_statements(&body);
+                let mut touches = Vec::new();
+                let mut failed = false;
+                for statement in &statements {
+                    // `new.id` reads the row the trigger runs for.
+                    match analyze::analyze_in_trigger(statement, &catalog) {
+                        Ok(analysis) => touches.extend(
+                            analysis
+                                .touches
+                                .into_iter()
+                                .filter(|(name, _)| name != "new" && name != "old"),
+                        ),
+                        Err(problem) => {
+                            errors.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "in trigger `{}`: {}",
+                                        trigger.name.name, problem.message
+                                    ),
+                                    trigger.body.span,
+                                )
+                                .with_label("in this SQL"),
+                            );
+                            failed = true;
+                        }
+                    }
+                }
+                if !failed {
+                    schema.triggers.push(Trigger {
+                        name: trigger.name.name.clone(),
+                        before: trigger.timing.name == "before",
+                        event,
+                        table,
+                        statements,
+                        touches,
+                    });
+                }
+            }
+            DatabaseMember::Table(_) => {}
+        }
+    }
+    if errors.is_empty() {
+        Ok(schema)
+    } else {
+        Err(errors)
+    }
+}
+
+/// A problem in SQL text inside a string literal, pointing into it when
+/// the literal is plain text.
+pub fn sql_problem(problem: &analyze::Problem, literal: &Expression) -> Diagnostic {
+    let span = match &literal.kind {
+        ExpressionKind::String(parts)
+            if parts.len() <= 1 && !matches!(parts.first(), Some(StringPart::Interpolation(_))) =>
+        {
+            // The text starts one byte after the opening quote. Escapes
+            // shift it a little; close enough to point at the place.
+            let start = (literal.span.start + 1 + problem.offset).min(literal.span.end);
+            Span::new(start, (start + 1).min(literal.span.end).max(start))
+        }
+        _ => literal.span,
+    };
+    Diagnostic::error(problem.message.clone(), span).with_label("in this SQL")
+}
+
+impl Table {
+    pub fn relation(&self) -> Relation {
+        Relation {
+            name: self.sql.clone(),
+            columns: self
+                .columns
+                .iter()
+                .map(|column| Column {
+                    name: column.name.clone(),
+                    kind: column.kind,
+                    optional: column.optional,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn column(&self, name: &str) -> Option<&TableColumn> {
+        self.columns.iter().find(|column| column.name == name)
+    }
+
+    /// The reference declared as `name` (`user`, for the column `user_id`).
+    pub fn reference(&self, name: &str) -> Option<(&TableColumn, &Reference)> {
+        self.columns.iter().find_map(|column| {
+            column
+                .reference
+                .as_ref()
+                .filter(|reference| reference.name == name)
+                .map(|reference| (column, reference))
+        })
+    }
+
+    /// `"id", "name", ...`
+    pub fn column_list(&self) -> String {
+        self.columns
+            .iter()
+            .map(|column| quote(&column.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl Schema {
+    /// The tables and views, for reading statements.
+    pub fn catalog(&self) -> Catalog {
+        let mut catalog = Catalog::default();
+        for table in &self.tables {
+            catalog.relations.push(table.relation());
+        }
+        for view in &self.views {
+            catalog.relations.push(Relation {
+                name: view.sql.clone(),
+                columns: view.columns.clone(),
+            });
+        }
+        catalog
+    }
+
+    pub fn table(&self, class: &str) -> Option<usize> {
+        self.tables.iter().position(|table| table.class == class)
+    }
+
+    fn table_by_sql(&self, sql: &str) -> Option<usize> {
+        self.tables.iter().position(|table| table.sql == sql)
+    }
+
+    /// Every table a statement that acts as `touches` does reaches, with
+    /// whether it writes it: `user:r order:w`. A write to a table also
+    /// reads the tables it refers to (to check the references), and runs
+    /// its triggers and the delete actions of the tables that refer to it.
+    pub fn reach(&self, touches: &[(String, Operation)]) -> String {
+        let mut uses: BTreeMap<String, bool> = BTreeMap::new();
+        let mut seen: BTreeSet<(String, Operation)> = BTreeSet::new();
+        let mut work: Vec<(String, Operation)> = touches.to_vec();
+        while let Some((name, operation)) = work.pop() {
+            if !seen.insert((name.clone(), operation)) {
+                continue;
+            }
+            let write = operation != Operation::Read;
+            let entry = uses.entry(name.clone()).or_insert(false);
+            *entry |= write;
+            if let Some(view) = self.views.iter().find(|view| view.sql == name) {
+                work.extend(view.touches.iter().cloned());
+                continue;
+            }
+            let Some(index) = self.table_by_sql(&name) else {
+                continue;
+            };
+            if operation == Operation::Read {
+                continue;
+            }
+            // Checking references reads the rows referred to (SQLite does
+            // so for deletes too).
+            for column in &self.tables[index].columns {
+                if let Some(reference) = &column.reference {
+                    work.push((self.tables[reference.table].sql.clone(), Operation::Read));
+                }
+            }
+            for trigger in &self.triggers {
+                if trigger.table == index && trigger.event == operation {
+                    work.extend(trigger.touches.iter().cloned());
+                }
+            }
+            // The rows that refer to this table's rows (SQLite looks at
+            // them even when a row is added).
+            for child in &self.tables {
+                for column in &child.columns {
+                    let Some(reference) = &column.reference else {
+                        continue;
+                    };
+                    if reference.table != index {
+                        continue;
+                    }
+                    let follow = match (operation, reference.on_delete) {
+                        (Operation::Delete, OnDelete::Cascade) => Operation::Delete,
+                        (Operation::Delete, OnDelete::Clear) => Operation::Update,
+                        _ => Operation::Read,
+                    };
+                    work.push((child.sql.clone(), follow));
+                }
+            }
+        }
+        uses.into_iter()
+            .map(|(name, write)| format!("{name}:{}", if write { "w" } else { "r" }))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The tables reachable from `table` by following references, itself
+    /// included: those a model query's conditions may read.
+    pub fn referenced_from(&self, table: usize) -> Vec<(String, Operation)> {
+        let mut found = vec![table];
+        let mut index = 0;
+        while index < found.len() {
+            for column in &self.tables[found[index]].columns {
+                if let Some(reference) = &column.reference
+                    && !found.contains(&reference.table)
+                {
+                    found.push(reference.table);
+                }
+            }
+            index += 1;
+        }
+        found
+            .into_iter()
+            .map(|index| (self.tables[index].sql.clone(), Operation::Read))
+            .collect()
+    }
+
+    /// The tables in an order where each comes after those it refers to
+    /// (Postgres needs them to exist first); references in a cycle are an
+    /// error.
+    fn creation_order(&self) -> Result<Vec<usize>, String> {
+        let mut order = Vec::new();
+        let mut state = vec![0u8; self.tables.len()];
+        fn visit(
+            schema: &Schema,
+            index: usize,
+            state: &mut [u8],
+            order: &mut Vec<usize>,
+        ) -> Result<(), String> {
+            match state[index] {
+                2 => return Ok(()),
+                1 => {
+                    return Err(format!(
+                        "tables refer to each other in a cycle through `{}`",
+                        schema.tables[index].short
+                    ));
+                }
+                _ => {}
+            }
+            state[index] = 1;
+            for column in &schema.tables[index].columns {
+                if let Some(reference) = &column.reference
+                    && reference.table != index
+                {
+                    visit(schema, reference.table, state, order)?;
+                }
+            }
+            state[index] = 2;
+            order.push(index);
+            Ok(())
+        }
+        for index in 0..self.tables.len() {
+            visit(self, index, &mut state, &mut order)?;
+        }
+        Ok(order)
+    }
+
+    /// The statements that create the database, for SQLite then Postgres,
+    /// in the form the runtime takes: sections separated by \x1e,
+    /// statements by \x1f.
+    pub fn creation(&self) -> Result<String, String> {
+        let order = self.creation_order()?;
+        let mut sqlite = Vec::new();
+        let mut postgres = Vec::new();
+        for &index in &order {
+            sqlite.push(self.create_table(index, false));
+            postgres.push(self.create_table(index, true));
+        }
+        for view in &self.views {
+            let statement = format!("CREATE VIEW {} AS {}", quote(&view.sql), view.query.trim());
+            sqlite.push(statement.clone());
+            postgres.push(statement);
+        }
+        for trigger in &self.triggers {
+            let table = &self.tables[trigger.table];
+            let timing = if trigger.before { "BEFORE" } else { "AFTER" };
+            let event = match trigger.event {
+                Operation::Insert => "INSERT",
+                Operation::Update => "UPDATE",
+                _ => "DELETE",
+            };
+            let body: String = trigger
+                .statements
+                .iter()
+                .map(|statement| format!("{statement}; "))
+                .collect();
+            sqlite.push(format!(
+                "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW BEGIN {body}END",
+                quote(&trigger.name),
+                quote(&table.sql)
+            ));
+            let function = format!("{}_function", trigger.name);
+            postgres.push(format!(
+                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $murmur${}$murmur$",
+                quote(&function),
+                postgres_trigger_body(&body)
+            ));
+            postgres.push(format!(
+                "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW EXECUTE FUNCTION {}()",
+                quote(&trigger.name),
+                quote(&table.sql),
+                quote(&function)
+            ));
+        }
+        let (check, expected) = self.postgres_check();
+        Ok(format!(
+            "{}\x1e{}\x1e{check}\x1e{expected}",
+            sqlite.join("\x1f"),
+            postgres.join("\x1f")
+        ))
+    }
+
+    /// How an existing Postgres database is compared with the schema: a
+    /// query describing the declared tables and views as they are, one line
+    /// per column, key, unique column, reference, trigger and rule, and the
+    /// description the schema gives. The query also counts the declared
+    /// tables and views that exist: none means the database is empty.
+    fn postgres_check(&self) -> (String, String) {
+        let text = |value: &str| format!("('{}')", value.replace('\'', "''"));
+        let mut names: Vec<String> = self.tables.iter().map(|table| text(&table.sql)).collect();
+        names.extend(self.views.iter().map(|view| text(&view.sql)));
+        if names.is_empty() {
+            names.push("(NULL)".to_string());
+        }
+        let query = format!(
+            "WITH relation AS (SELECT c.oid, c.relname, c.relkind FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = current_schema() AND c.relname IN (SELECT name FROM (VALUES {}) AS declared(name))) \
+             SELECT (SELECT count(*) FROM relation), coalesce((SELECT string_agg(line, E'\\n' ORDER BY line COLLATE \"C\") FROM (\
+             SELECT 'relation ' || relname || ' ' || relkind::text AS line FROM relation \
+             UNION ALL SELECT 'column ' || r.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod) \
+             || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END FROM relation r \
+             JOIN pg_attribute a ON a.attrelid = r.oid WHERE r.relkind <> 'v' AND a.attnum > 0 AND NOT a.attisdropped \
+             UNION ALL SELECT 'constraint ' || r.relname || ' ' || co.contype::text || ' (' || \
+             (SELECT string_agg(a.attname, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = r.oid AND a.attnum = ANY(co.conkey)) \
+             || ')' || CASE WHEN co.contype = 'f' THEN ' ' || (SELECT relname FROM pg_class WHERE oid = co.confrelid) || ' ' || co.confdeltype::text ELSE '' END \
+             FROM relation r JOIN pg_constraint co ON co.conrelid = r.oid WHERE co.contype IN ('p', 'u', 'f') \
+             UNION ALL SELECT 'trigger ' || r.relname || ' ' || t.tgname || ' ' || t.tgtype::text || ' ' || p.proname || ' ' || p.prosrc \
+             FROM relation r JOIN pg_trigger t ON t.tgrelid = r.oid JOIN pg_proc p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal \
+             UNION ALL SELECT 'rule ' || r.relname || ' ' || w.rulename FROM relation r \
+             JOIN pg_rewrite w ON w.ev_class = r.oid WHERE w.rulename <> '_RETURN') AS lines), '')",
+            names.join(", ")
+        );
+        let mut lines = Vec::new();
+        for table in &self.tables {
+            lines.push(format!("relation {} r", table.sql));
+            for column in &table.columns {
+                let ty = match column.kind {
+                    Kind::Int => "bigint",
+                    Kind::Float => "double precision",
+                    Kind::String => "text",
+                    Kind::Bool => "boolean",
+                };
+                let not_null = if column.optional { "" } else { " not null" };
+                lines.push(format!(
+                    "column {}.{} {ty}{not_null}",
+                    table.sql, column.name
+                ));
+                if column.name == "id" {
+                    lines.push(format!("constraint {} p (id)", table.sql));
+                }
+                if column.unique {
+                    lines.push(format!("constraint {} u ({})", table.sql, column.name));
+                }
+                if let Some(reference) = &column.reference {
+                    let action = match reference.on_delete {
+                        OnDelete::Cascade => 'c',
+                        OnDelete::Clear => 'n',
+                        OnDelete::Restrict => 'r',
+                    };
+                    lines.push(format!(
+                        "constraint {} f ({}) {} {action}",
+                        table.sql, column.name, self.tables[reference.table].sql
+                    ));
+                }
+            }
+        }
+        for view in &self.views {
+            lines.push(format!("relation {} v", view.sql));
+        }
+        for trigger in &self.triggers {
+            // Row level, before or after, and the event, as Postgres counts.
+            let kind = 1
+                + if trigger.before { 2 } else { 0 }
+                + match trigger.event {
+                    Operation::Insert => 4,
+                    Operation::Delete => 8,
+                    _ => 16,
+                };
+            let body: String = trigger
+                .statements
+                .iter()
+                .map(|statement| format!("{statement}; "))
+                .collect();
+            lines.push(format!(
+                "trigger {} {} {kind} {}_function {}",
+                self.tables[trigger.table].sql,
+                trigger.name,
+                trigger.name,
+                postgres_trigger_body(&body)
+            ));
+        }
+        lines.sort();
+        (query, lines.join("\n"))
+    }
+
+    fn create_table(&self, index: usize, postgres: bool) -> String {
+        let table = &self.tables[index];
+        let mut parts = Vec::new();
+        for column in &table.columns {
+            let mut part = quote(&column.name);
+            if column.name == "id" {
+                part.push_str(if postgres {
+                    " BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+                } else {
+                    " INTEGER PRIMARY KEY"
+                });
+                parts.push(part);
+                continue;
+            }
+            part.push(' ');
+            part.push_str(match (column.kind, postgres) {
+                (Kind::Int, false) => "INTEGER",
+                (Kind::Int, true) => "BIGINT",
+                (Kind::Float, false) => "REAL",
+                (Kind::Float, true) => "DOUBLE PRECISION",
+                (Kind::String, _) => "TEXT",
+                (Kind::Bool, false) => "INTEGER",
+                (Kind::Bool, true) => "BOOLEAN",
+            });
+            if !column.optional {
+                part.push_str(" NOT NULL");
+            }
+            if column.unique {
+                part.push_str(" UNIQUE");
+            }
+            if let Some(default) = column
+                .default
+                .as_ref()
+                .and_then(|default| sql_literal(default, column.kind, postgres))
+            {
+                part.push_str(" DEFAULT ");
+                part.push_str(&default);
+            }
+            if let Some(reference) = &column.reference {
+                part.push_str(&format!(
+                    " REFERENCES {} (\"id\") ON DELETE {}",
+                    quote(&self.tables[reference.table].sql),
+                    match reference.on_delete {
+                        OnDelete::Cascade => "CASCADE",
+                        OnDelete::Clear => "SET NULL",
+                        OnDelete::Restrict => "RESTRICT",
+                    }
+                ));
+            }
+            parts.push(part);
+        }
+        format!("CREATE TABLE {} ({})", quote(&table.sql), parts.join(", "))
+    }
+}
+
+/// The body of the function a Postgres trigger runs.
+fn postgres_trigger_body(statements: &str) -> String {
+    format!(" BEGIN {statements}IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END ")
+}
+
+/// A default value as SQL, when it is a literal.
+fn sql_literal(expression: &Expression, kind: Kind, postgres: bool) -> Option<String> {
+    match (&expression.kind, kind) {
+        (ExpressionKind::Integer(value), Kind::Int) => Some(value.to_string()),
+        (ExpressionKind::Integer(value), Kind::Float) => Some(format!("{value}.0")),
+        (ExpressionKind::Float(value), Kind::Float) => Some(format!("{value:?}")),
+        (ExpressionKind::Bool(value), Kind::Bool) => Some(match (value, postgres) {
+            (true, true) => "TRUE".to_string(),
+            (false, true) => "FALSE".to_string(),
+            (true, false) => "1".to_string(),
+            (false, false) => "0".to_string(),
+        }),
+        (ExpressionKind::String(_), Kind::String) => {
+            plain_text(expression).map(|text| format!("'{}'", text.replace('\'', "''")))
+        }
+        (
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Negate,
+                operand,
+            },
+            Kind::Int | Kind::Float,
+        ) => sql_literal(operand, kind, postgres).map(|text| format!("-{text}")),
+        _ => None,
+    }
+}

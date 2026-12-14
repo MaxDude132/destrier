@@ -28,6 +28,92 @@ pub enum Item {
     /// `from geometry.shapes import Circle, area`. The module loader
     /// resolves these and removes them before checking.
     Import(Import),
+    /// `database Shop on sqlite("app.db") { table User { ... } ... }`. The
+    /// `sql` pass turns it into classes and functions before checking.
+    Database(Database),
+}
+
+/// `database Name on location { tables, views and triggers }`: a database's
+/// schema and where it lives. Each table is also a top-level class of rows,
+/// named by the table's own name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Database {
+    pub name: Identifier,
+    /// The expression after `on`: a `sql.Location` (`sqlite(path)` or
+    /// `postgres(url)`), evaluated when the database is first used.
+    pub location: Expression,
+    /// In the order written.
+    pub members: Vec<DatabaseMember>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DatabaseMember {
+    Table(Table),
+    View(View),
+    Trigger(Trigger),
+}
+
+/// `table User { name: String unique  team: Team on delete cascade }`. Every
+/// table also has an `id: Int` key, assigned by the database.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub name: Identifier,
+    pub columns: Vec<Column>,
+    pub span: Span,
+}
+
+/// A table's column: a field, with what follows its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub field: Field,
+    /// `unique`: no two rows may hold the same value.
+    pub unique: bool,
+    /// `on delete cascade`, for a column referring to another table.
+    pub on_delete: Option<(OnDelete, Span)>,
+}
+
+/// What deleting a referenced row does to the rows referring to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnDelete {
+    /// `cascade`: they are deleted too.
+    Cascade,
+    /// `clear`: their reference becomes none (the column must be optional).
+    Clear,
+    /// `restrict`: the delete fails while they exist (the default).
+    Restrict,
+}
+
+impl OnDelete {
+    pub fn word(self) -> &'static str {
+        match self {
+            OnDelete::Cascade => "cascade",
+            OnDelete::Clear => "clear",
+            OnDelete::Restrict => "restrict",
+        }
+    }
+}
+
+/// `view Name { "SELECT ..." }`: a stored query, read through raw SQL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub name: Identifier,
+    pub query: Expression,
+    pub span: Span,
+}
+
+/// `trigger name after insert on Table { "SQL" }`: SQL the database runs
+/// for each row the event touches; `new` and `old` name that row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trigger {
+    pub name: Identifier,
+    /// `before` or `after`.
+    pub timing: Identifier,
+    /// `insert`, `update` or `delete`.
+    pub event: Identifier,
+    pub table: Identifier,
+    pub body: Expression,
+    pub span: Span,
 }
 
 /// `from path.to.module import a, b`: brings the declarations `a` and `b`
