@@ -37,26 +37,30 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// Whether the browser build's tools are here; says what is missing if not.
+/// Checked once: tests run in parallel and would share the check's folder.
 fn tools() -> bool {
-    let node = Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if !node {
-        eprintln!("skipped: Node is not installed");
-        return false;
-    }
-    let work = work("tools");
-    std::fs::write(work.join("hello.mur"), "print(\"hi\")\n").unwrap();
-    let built = mur(&work, &["build", "--target", "web", "hello.mur"]);
-    if !built.status.success() {
-        eprintln!(
-            "skipped: the browser build does not work here:\n{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        return false;
-    }
-    true
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let node = Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !node {
+            eprintln!("skipped: Node is not installed");
+            return false;
+        }
+        let work = work("tools");
+        std::fs::write(work.join("hello.mur"), "print(\"hi\")\n").unwrap();
+        let built = mur(&work, &["build", "--target", "web", "hello.mur"]);
+        if !built.status.success() {
+            eprintln!(
+                "skipped: the browser build does not work here:\n{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            return false;
+        }
+        true
+    })
 }
 
 fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
