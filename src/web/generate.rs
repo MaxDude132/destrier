@@ -559,17 +559,6 @@ impl Generator {
                 .first()
                 .and_then(|argument| path_literal(&argument.value))
             {
-                Some(path) if path.contains('{') => {
-                    self.error(
-                        Diagnostic::error(
-                            "a websocket's path cannot have parameters",
-                            socket.span,
-                        )
-                        .with_label("a `{...}` part")
-                        .with_help("give the websocket a fixed path, and let the client say what it follows in a message"),
-                    );
-                    continue;
-                }
                 Some(path) => path,
                 None => {
                     self.error(
@@ -1215,7 +1204,7 @@ impl Generator {
     }
 
     /// The function handling one websocket class's events.
-    fn socket(&mut self, socket: &Socket) -> String {
+    fn socket(&mut self, socket: &Socket, path: &str) -> String {
         let name = self.fresh("socket");
         let class = socket.class.clone();
         if !self.has_method(&class, "on_message") {
@@ -1231,6 +1220,7 @@ impl Generator {
         let parse = self.name("json.parse");
         let to_json = self.name("json.to_json");
         let class_name = self.name(&class);
+        let refusal = self.server("refusal_of");
         let on = |generator: &Generator, method: &str, call: &str, otherwise: &str| {
             if generator.has_method(&class, method) {
                 call.to_string()
@@ -1238,12 +1228,7 @@ impl Generator {
                 otherwise.to_string()
             }
         };
-        let open = on(
-            self,
-            "on_open",
-            "state.on_open()",
-            &format!("{reply}(state = state)"),
-        );
+        let opener = self.socket_opener(socket, path);
         let topic = on(
             self,
             "on_topic",
@@ -1259,17 +1244,17 @@ impl Generator {
         writeln!(
             self.source,
             "fun {name}(event: {event}) -> {step} {{
-    state = if event.kind == \"open\" {{
-        {class_name}()
-    }} else {{
-        match {parse}<{class_name}>(event.state) {{
-            Failure(_) => {class_name}()
-            found => found
+    if event.kind == \"open\" {{
+        return match {opener}(event.context) {{
+            Failure(failed) => {step}(\"\", [], [], [], [], true, refusal = {refusal}(failed))
+            opened => {step}({to_json}(opened.state), opened.send, opened.join, opened.leave, opened.publish, opened.close)
         }}
     }}
-    reply = if event.kind == \"open\" {{
-        {open}
-    }} else if event.kind == \"message\" {{
+    state = match {parse}<{class_name}>(event.state) {{
+        Failure(_) => {class_name}()
+        found => found
+    }}
+    reply = if event.kind == \"message\" {{
         state.on_message(event.text)
     }} else if event.kind == \"topic\" {{
         {topic}
@@ -1281,6 +1266,96 @@ impl Generator {
 "
         )
         .unwrap();
+        name
+    }
+
+    /// The function opening one of a websocket class's connections: reads
+    /// what `on_open` takes from the upgrade request, like a route's
+    /// parameters, and calls it. Its failure refuses the connection.
+    fn socket_opener(&mut self, socket: &Socket, path: &str) -> String {
+        let name = self.fresh("open");
+        let class = socket.class.clone();
+        let class_name = self.name(&class);
+        let context = self.server("Context");
+        let failed = self.server("Failed");
+        let reply = self.server("Reply");
+        let declaration = self.classes.get(&class).and_then(|found| {
+            found
+                .methods
+                .iter()
+                .find(|method| method.name.name == "on_open")
+                .cloned()
+        });
+        let mut out = String::new();
+        writeln!(
+            out,
+            "fun {name}(context: {context}) -> ({reply}<{class_name}> ! {failed}) {{"
+        )
+        .unwrap();
+        let path_names: Vec<String> = path
+            .split('/')
+            .filter_map(|part| part.strip_prefix('{').and_then(|part| part.strip_suffix('}')))
+            .map(str::to_string)
+            .collect();
+        match declaration {
+            None => {
+                if let Some(first) = path_names.first() {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the path names `{first}`, which `on_open` does not take"),
+                            socket.span,
+                        )
+                        .with_label("unused")
+                        .with_help(format!("give `{}` a `fun on_open({first}: String) -> Reply<{}>`", short_name(&class), short_name(&class))),
+                    );
+                }
+                writeln!(out, "    {reply}(state = {class_name}())").unwrap();
+            }
+            Some(declaration) => {
+                let owner = format!("{class}#on_open");
+                let inputs = self
+                    .inputs(&declaration.parameters, &path_names, declaration.span)
+                    .unwrap_or_default();
+                for input in &inputs {
+                    if matches!(input.source, Source::Body | Source::Request) {
+                        self.error(
+                            Diagnostic::error(
+                                "`on_open` reads the path, the query, headers, cookies and dependencies",
+                                declaration.name.span,
+                            )
+                            .with_label(format!("`{}` is not one of those", input.name))
+                            .with_help("a websocket's request has no body"),
+                        );
+                    }
+                }
+                for name in &path_names {
+                    if !inputs.iter().any(|input| &input.name == name) {
+                        self.error(
+                            Diagnostic::error(
+                                format!("the path names `{name}`, which `on_open` does not take"),
+                                socket.span,
+                            )
+                            .with_label("unused")
+                            .with_help(format!("add a parameter `{name}` to `on_open`")),
+                        );
+                    }
+                }
+                let passed = self.read_inputs(&owner, &inputs, &mut out);
+                writeln!(out, "    state = {class_name}()").unwrap();
+                let call = format!("state.on_open({})", passed.join(", "));
+                let (_, error) = split_fallible(declaration.return_type.as_ref());
+                match error {
+                    Some(error) => {
+                        self.require_status(&error, declaration.name.span);
+                        let arm = self.failure_arm(&error, &inputs);
+                        writeln!(out, "    match {call} {{\n        {arm}\n        opened => opened\n    }}").unwrap();
+                    }
+                    None => writeln!(out, "    {call}").unwrap(),
+                }
+            }
+        }
+        writeln!(out, "}}\n").unwrap();
+        self.source.push_str(&out);
         name
     }
 
@@ -1350,7 +1425,7 @@ impl Generator {
         let socket_class = self.server("Socket");
         let mut sockets = Vec::new();
         for (path, socket) in &gathered.sockets {
-            let handler = self.socket(socket);
+            let handler = self.socket(socket, path);
             sockets.push(format!("{socket_class}(\"{}\", {handler})", escape(path)));
         }
         let document = openapi::document(app, &gathered, &self.classes, &self.types);

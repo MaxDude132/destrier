@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid
+const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid, depends
 from system import environment
 from files import append_file, write_file
 from http import Request, Response
@@ -90,6 +90,33 @@ class Chat {
 
     fun on_topic(topic: String, text: String) -> Reply<Chat> {
         Reply(self, send = ["[{topic}] {text}"])
+    }
+}
+
+class Unauthorized {
+    message: String
+
+    fun status() -> Int {
+        401
+    }
+}
+
+fun member(token: Header<String>) -> String ! Unauthorized {
+    if token == "ada-token" { "ada" } else { fail Unauthorized("unknown token") }
+}
+
+// `on_open` reads the path, the query, headers and dependencies.
+@app.websocket("/rooms/{room}")
+class Room {
+    name: String = ""
+
+    fun on_open(room: String, size: Int = 10, who: String = depends(member)) -> Reply<Room> ! Invalid {
+        if size > 50 { fail Invalid("at most 50", field = "size") }
+        Reply(self.with(name = who), send = ["{who} joined {room} (size {size})"], join = [room])
+    }
+
+    fun on_message(text: String) -> Reply<Room> {
+        Reply(self, send = ["{self.name}: {text}"])
     }
 }
 
@@ -402,24 +429,66 @@ fn concurrent_writes_to_one_file_are_all_kept() {
 // ----- Websockets ---------------------------------------------------------------
 
 fn socket(served: &Served) -> TcpStream {
-    let mut stream = served.connect();
+    let (stream, head) = upgrade(served, "/chat", "");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // The accept value of RFC 6455's example key.
+    assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
     stream
-        .write_all(
-            b"GET /chat HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        )
-        .unwrap();
+}
+
+/// Asks to open a websocket at `target` with extra header lines; gives the
+/// stream and the answer's head.
+fn upgrade(served: &Served, target: &str, headers: &str) -> (TcpStream, String) {
+    let mut stream = served.connect();
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{headers}\r\n"
+    );
+    stream.write_all(request.as_bytes()).unwrap();
     let mut head = Vec::new();
     let mut byte = [0u8];
     while !head.ends_with(b"\r\n\r\n") {
         stream.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
     }
-    let head = String::from_utf8_lossy(&head);
+    (stream, String::from_utf8_lossy(&head).into_owned())
+}
+
+/// The body of a refused upgrade, of `content-length` bytes.
+fn refusal_body(stream: &mut TcpStream, head: &str) -> String {
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|rest| rest.trim().parse().unwrap()))
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).unwrap();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+#[test]
+fn websockets_read_path_query_headers_and_dependencies() {
+    let served = Served::start("websocket-open", false);
+    let (mut stream, head) = upgrade(&served, "/rooms/lobby?size=3", "Token: ada-token\r\n");
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-    // The accept value of RFC 6455's example key.
-    assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
-    stream
+    assert_eq!(read_frame(&mut stream).1, "ada joined lobby (size 3)");
+    send_frame(&mut stream, 1, b"hello");
+    assert_eq!(read_frame(&mut stream).1, "ada: hello");
+    // A dependency's failure refuses the connection with its answer.
+    let (mut refused, head) = upgrade(&served, "/rooms/lobby", "Token: nope\r\n");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(refusal_body(&mut refused, &head).contains("unknown token"));
+    // So do problems with the request, and `Invalid` from `on_open`.
+    let (mut refused, head) = upgrade(&served, "/rooms/lobby?size=many", "Token: ada-token\r\n");
+    assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    assert!(refusal_body(&mut refused, &head).contains("\"field\":\"size\""));
+    let (mut refused, head) = upgrade(&served, "/rooms/lobby?size=80", "Token: ada-token\r\n");
+    assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    assert!(refusal_body(&mut refused, &head).contains("at most 50"));
+    // A path that fits no websocket is an ordinary request.
+    let (_, head) = upgrade(&served, "/rooms", "Token: ada-token\r\n");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
 }
 
 fn send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {

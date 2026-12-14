@@ -159,6 +159,8 @@ class SocketEvent {
     state: String
     text: String
     topic: String
+    // For "open": the upgrade request, with the path's `{name}` values.
+    context: Context
 }
 
 // What a socket's handler gives the runtime.
@@ -169,6 +171,9 @@ class SocketStep {
     leave: List<String>
     publish: List<Pair<String, String>>
     close: Bool
+    // For "open": the answer refusing the connection, as the runtime reads
+    // answers ("" to accept it).
+    refusal: String = ""
 }
 
 // An app, as the compiler builds it: every route, with the middleware
@@ -287,28 +292,24 @@ class App {
         if kind == "socket" {
             return self.socket_raw(given)
         }
-        connection = (given.get(1) ?? "0").to_int() ?? 0
-        method = given.get(2) ?? "GET"
-        path = given.get(3) ?? "/"
-        query = pairs_of(fields(given.get(4) ?? ""))
-        headers = header_map(fields(given.get(5) ?? ""))
-        body = given.get(6) ?? ""
-        request = Request(method, path, headers, body, Duration.of_seconds(30))
-        response = self.handle(Context(connection, request, path, Map(), query))
+        response = self.handle(context_of(given))
         encode_response(response)
     }
 
     fun socket_raw(given: List<String>) -> String {
         index = (given.get(2) ?? "0").to_int() ?? 0
-        event = SocketEvent(
-            given.get(3) ?? "",
-            given.get(4) ?? "",
-            given.get(5) ?? "",
-            given.get(6) ?? "",
-        )
         match self.sockets.get(index) {
-            none => field("") + field("1") + field("") + field("") + field("") + field("")
+            none => field("") + field("1") + field("") + field("") + field("") + field("") + field("")
             socket => {
+                opening = context_of(fields(given.get(7) ?? ""))
+                values = path_values(socket.path.split("/"), opening.path.split("/")) ?? Map()
+                event = SocketEvent(
+                    given.get(3) ?? "",
+                    given.get(4) ?? "",
+                    given.get(5) ?? "",
+                    given.get(6) ?? "",
+                    opening.with(parameters = values),
+                )
                 step = socket.handle(event)
                 fun publication(pair: Pair<String, String>) -> String {
                     field(pair.first) + field(pair.second)
@@ -320,6 +321,7 @@ class App {
                     field(step.join.map(field).join("")),
                     field(step.leave.map(field).join("")),
                     field(step.publish.map(publication).join("")),
+                    field(step.refusal),
                 ].join("")
             }
         }
@@ -685,6 +687,24 @@ private fun fields(text: String) -> List<String> {
         from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
     }
     from(text, [])
+}
+
+// A request as the runtime writes it: "request", the connection, the
+// method, the path, the query's names and values, the headers, the body.
+private fun context_of(given: List<String>) -> Context {
+    connection = (given.get(1) ?? "0").to_int() ?? 0
+    method = given.get(2) ?? "GET"
+    path = given.get(3) ?? "/"
+    query = pairs_of(fields(given.get(4) ?? ""))
+    headers = header_map(fields(given.get(5) ?? ""))
+    body = given.get(6) ?? ""
+    request = Request(method, path, headers, body, Duration.of_seconds(30))
+    Context(connection, request, path, Map(), query)
+}
+
+// A refused websocket's answer, for the runtime.
+fun refusal_of(failed: Failed) -> String {
+    encode_response(failed.response)
 }
 
 private fun encode_response(response: Response) -> String {
