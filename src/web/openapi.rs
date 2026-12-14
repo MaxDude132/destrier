@@ -1,0 +1,211 @@
+//! The OpenAPI 3.1 document of a server, written when compiling from its
+//! routes: each route's parameters, body and answers, and a schema for
+//! every class they use. The server gives it at `/openapi.json`.
+
+use super::generate::{Gathered, Source, string_literal};
+use crate::syntax::*;
+use crate::tree::type_text;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>) -> String {
+    let setting = |name: &str, fallback: &str| {
+        app.arguments
+            .iter()
+            .find(|argument| argument.name.as_ref().is_some_and(|given| given.name == name))
+            .and_then(|argument| string_literal(&argument.value))
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let mut writer = Writer {
+        classes,
+        schemas: Map::new(),
+    };
+    let mut paths = Map::new();
+    for placed in &gathered.routes {
+        let mut parameters = Vec::new();
+        let mut body = None;
+        for input in &placed.inputs {
+            match &input.source {
+                Source::Value {
+                    location,
+                    optional,
+                    list,
+                    ..
+                } => {
+                    let name = if *location == "header" {
+                        input.name.replace('_', "-")
+                    } else {
+                        input.name.clone()
+                    };
+                    let required = *location == "path" || (!optional && !list && input.default.is_none());
+                    parameters.push(json!({
+                        "name": name,
+                        "in": location,
+                        "required": required,
+                        "schema": writer.schema(&input.type_expression),
+                    }));
+                }
+                Source::Body => {
+                    body = Some(json!({
+                        "required": input.default.is_none(),
+                        "content": {
+                            "application/json": { "schema": writer.schema(&input.type_expression) }
+                        }
+                    }));
+                }
+                Source::Request | Source::Dependency(_) => {}
+            }
+        }
+        let (success, error) = match placed.route.return_type.as_ref().map(|ty| &ty.kind) {
+            Some(TypeKind::Fallible { success, error }) => (Some((**success).clone()), Some((**error).clone())),
+            Some(_) => (placed.route.return_type.clone(), None),
+            None => (None, None),
+        };
+        let mut responses = Map::new();
+        let success_text = success.as_ref().map(type_text).unwrap_or_else(|| "()".to_string());
+        let status = if success_text == "()" && placed.status == 200 { 204 } else { placed.status };
+        let content = match success_text.as_str() {
+            "()" | "http.Response" => None,
+            "String" | "Generator<String>" => Some(json!({
+                placed.media_type.clone().unwrap_or_else(|| "text/plain".to_string()): { "schema": { "type": "string" } }
+            })),
+            _ => Some(json!({
+                "application/json": { "schema": writer.schema(success.as_ref().expect("a value")) }
+            })),
+        };
+        let mut answer = json!({ "description": reason(status) });
+        if let Some(content) = content {
+            answer["content"] = content;
+        }
+        responses.insert(status.to_string(), answer);
+        let reads_request = placed
+            .inputs
+            .iter()
+            .any(|input| matches!(input.source, Source::Value { .. } | Source::Body));
+        if reads_request {
+            responses.insert(
+                "422".to_string(),
+                json!({
+                    "description": "The request's parameters or body are not valid",
+                    "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "properties": { "detail": { "type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "location": { "type": "string" },
+                                "field": { "type": "string" },
+                                "message": { "type": "string" }
+                            }
+                        } } }
+                    } } }
+                }),
+            );
+        }
+        if let Some(error) = &error {
+            responses.insert(
+                "default".to_string(),
+                json!({
+                    "description": format!("A failure: {}", short(&type_text(error))),
+                    "content": { "application/json": { "schema": writer.schema(error) } }
+                }),
+            );
+        }
+        let mut operation = json!({
+            "operationId": placed.route.name.replace('.', "_"),
+            "responses": responses,
+        });
+        if let Some(summary) = &placed.summary {
+            operation["summary"] = json!(summary);
+        }
+        if !placed.tags.is_empty() {
+            operation["tags"] = json!(placed.tags);
+        }
+        if !parameters.is_empty() {
+            operation["parameters"] = json!(parameters);
+        }
+        if let Some(body) = body {
+            operation["requestBody"] = body;
+        }
+        let entry = paths
+            .entry(placed.path.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        entry[placed.route.method.to_lowercase()] = operation;
+    }
+    let mut info = json!({
+        "title": setting("title", "Murmur API"),
+        "version": setting("version", "0.1.0"),
+    });
+    let description = setting("description", "");
+    if !description.is_empty() {
+        info["description"] = json!(description);
+    }
+    let mut document = json!({
+        "openapi": "3.1.0",
+        "info": info,
+        "paths": paths,
+    });
+    if !writer.schemas.is_empty() {
+        document["components"] = json!({ "schemas": writer.schemas });
+    }
+    document.to_string()
+}
+
+fn short(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn reason(status: i64) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        _ => "Answer",
+    }
+}
+
+struct Writer<'a> {
+    classes: &'a HashMap<String, Class>,
+    schemas: Map<String, Value>,
+}
+
+impl Writer<'_> {
+    fn schema(&mut self, type_expression: &TypeExpression) -> Value {
+        match &type_expression.kind {
+            TypeKind::Optional(inner) => json!({ "anyOf": [self.schema(inner), { "type": "null" }] }),
+            TypeKind::Named { name, arguments } => match (name.name.as_str(), arguments.as_slice()) {
+                ("Int", []) => json!({ "type": "integer" }),
+                ("Float", []) => json!({ "type": "number" }),
+                ("String", []) => json!({ "type": "string" }),
+                ("Bool", []) => json!({ "type": "boolean" }),
+                ("List", [item]) => json!({ "type": "array", "items": self.schema(item) }),
+                ("Set", [item]) => json!({ "type": "array", "uniqueItems": true, "items": self.schema(item) }),
+                ("Map", [_, value]) => json!({ "type": "object", "additionalProperties": self.schema(value) }),
+                (class, []) if self.classes.contains_key(class) => {
+                    let key = short(class).to_string();
+                    if !self.schemas.contains_key(&key) {
+                        // Placed first, so that a class that holds itself ends.
+                        self.schemas.insert(key.clone(), json!({}));
+                        let declaration = self.classes[class].clone();
+                        let mut properties = Map::new();
+                        let mut required = Vec::new();
+                        for field in &declaration.fields {
+                            properties.insert(field.name.name.clone(), self.schema(&field.type_expression));
+                            if field.default.is_none() && !matches!(field.type_expression.kind, TypeKind::Optional(_)) {
+                                required.push(field.name.name.clone());
+                            }
+                        }
+                        let mut schema = json!({ "type": "object", "properties": properties });
+                        if !required.is_empty() {
+                            schema["required"] = json!(required);
+                        }
+                        self.schemas.insert(key.clone(), schema);
+                    }
+                    json!({ "$ref": format!("#/components/schemas/{key}") })
+                }
+                _ => json!({}),
+            },
+            _ => json!({}),
+        }
+    }
+}

@@ -1,0 +1,692 @@
+// Web servers, in the style of FastAPI.
+//
+//     from server import Server
+//
+//     app = Server(title = "Shop")
+//
+//     @app.get("/users/{id}")
+//     fun show(id: Int) -> User ! NotFound { ... }
+//
+//     app.serve(port = 8000)?
+//
+// The compiler gathers every route attached to an app, writes the code that
+// reads each handler's parameters from the request (path, query, JSON body,
+// headers, cookies, dependencies) and turns what it gives into a response.
+// What it writes calls the classes and functions below.
+
+from http import Request, Response
+from json import to_json, JsonError
+from time import Duration
+
+// The settings of a whole server: `app = Server(title = "Shop")`. Besides
+// these, `routers = [users, orders]` adds the routes of routers declared
+// with `Router(...)`, in any file.
+class Server {
+    // Shown in the API docs.
+    title: String = "Murmur API"
+    version: String = "0.1.0"
+    description: String = ""
+    // Folders served as they are, by the path they are served at:
+    // `files = Map("/assets" -> "public")`.
+    files: Map<String, String> = Map()
+    // Whether /openapi.json and /docs are served.
+    docs: Bool = true
+}
+
+// A group of routes declared in a file of its own:
+// `users = Router(prefix = "/users")`, then `@users.get("/{id}")`, and
+// `Server(routers = [users])` where the server is declared.
+class Router {
+    prefix: String = ""
+}
+
+// Where a parameter comes from, when it is not the usual place: a request
+// header (`token: Header<String>`, the header `token`; underscores become
+// dashes), a cookie, or the query (for a list of values or a class).
+// Inside the handler the parameter is a plain `T`.
+class Header<T> {
+    value: T
+}
+
+class Cookie<T> {
+    value: T
+}
+
+class Query<T> {
+    value: T
+}
+
+// A parameter's default value `depends(current_user)`: the server calls
+// `current_user` first, reading its parameters from the request the same
+// way, and passes what it gives; its failure is the response.
+fun depends<F>(dependency: F) -> F {
+    dependency
+}
+
+// What a class's `fun validate(self) -> Self ! Invalid` fails with, when a
+// request body is well formed but not acceptable.
+class Invalid {
+    message: String
+    // The field at fault, if one is.
+    field: String = ""
+}
+
+// One problem with a request, in the 422 answer's list.
+class Problem {
+    // "path", "query", "header", "cookie" or "body".
+    location: String
+    // The parameter, or the body's field ("" for the whole body).
+    field: String
+    message: String
+}
+
+// What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
+// the connection's next state, the messages to send to its client, the
+// topics to join or leave, and messages to publish to topics.
+class Reply<T> {
+    state: T
+    send: List<String> = []
+    join: List<String> = []
+    leave: List<String> = []
+    publish: List<Pair<String, String>> = []
+    close: Bool = false
+}
+
+// HTTPS: the certificate chain and the private key, as PEM files.
+class Tls {
+    certificate: String
+    key: String
+}
+
+// Why a server could not start: the address is taken, a TLS file cannot be
+// read...
+class ServerError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// ----- What the compiler's code uses ----------------------------------------
+
+// A request, as a route sees it.
+class Context {
+    // The connection it came on (0 for `app.test`).
+    connection: Int
+    request: Request
+    path: String
+    // The values of the path's `{name}` parts.
+    parameters: Map<String, String>
+    // Each query parameter's values, in order.
+    query: Map<String, List<String>>
+}
+
+// A route's answer when it cannot run the handler: a 422 for problems
+// with the request, or the response a dependency's failure gives.
+class Failed {
+    response: Response
+}
+
+class Route {
+    method: String
+    path: String
+    handle: (Context) -> Response ! Failed
+}
+
+class Socket {
+    path: String
+    handle: (SocketEvent) -> SocketStep
+}
+
+// Something that happened on a websocket: "open", "message", "topic" or
+// "close", with the connection's state as JSON ("" before "open").
+class SocketEvent {
+    kind: String
+    state: String
+    text: String
+    topic: String
+}
+
+// What a socket's handler gives the runtime.
+class SocketStep {
+    state: String
+    send: List<String>
+    join: List<String>
+    leave: List<String>
+    publish: List<Pair<String, String>>
+    close: Bool
+}
+
+// An app, as the compiler builds it: every route, with the middleware
+// around them.
+class App {
+    settings: Server
+    routes: List<Route>
+    middleware: List<(Request, (Request) -> Response) -> Response>
+    sockets: List<Socket>
+    openapi: String
+
+    // Answers requests until the program is stopped (Ctrl-C or SIGTERM),
+    // then finishes the requests already started. Fails at once when it
+    // cannot listen.
+    fun serve(port: Int = 8000, host: String = "127.0.0.1", tls: Tls? = none) -> () ! ServerError {
+        fun answer(text: String) -> String {
+            self.answer_raw(text)
+        }
+        certificate = tls ? tls.certificate : ""
+        key = tls ? tls.key : ""
+        mounts = self.settings.files.entries().map(mount).join("")
+        socket_paths = self.sockets.map(socket_path).join("")
+        problem = server_run(host, port, certificate, key, mounts, socket_paths, answer)
+        if problem.is_empty() {
+            ()
+        } else {
+            fail ServerError(problem)
+        }
+    }
+
+    // Answers one request without a network: for tests. The request's
+    // `url` is the path and query, `/users/3?full=true`.
+    fun test(request: Request) -> Response {
+        split = request.url.index_of("?")
+        path = split ? request.url.slice(0, split) : request.url
+        query = split ? request.url.slice(split + 1, request.url.length()) : ""
+        self.handle(Context(0, request, path, Map(), query_of(query)))
+    }
+
+    // The request through the middleware, then the route.
+    fun handle(context: Context) -> Response {
+        self.through(context, 0, context.request)
+    }
+
+    fun through(context: Context, index: Int, request: Request) -> Response {
+        match self.middleware.get(index) {
+            none => self.route(context.with(request = request))
+            layer => {
+                fun next(inner: Request) -> Response {
+                    self.through(context, index + 1, inner)
+                }
+                layer(request, next)
+            }
+        }
+    }
+
+    // The route the request is for.
+    fun route(context: Context) -> Response {
+        path = context.path
+        method = context.request.method.uppercase()
+        if self.settings.docs && path == "/openapi.json" {
+            return Response(200, "OK", Map("content-type" -> "application/json"), self.openapi)
+        }
+        if self.settings.docs && path == "/docs" {
+            return Response(200, "OK", Map("content-type" -> "text/html; charset=utf-8"), docs_page(self.settings.title))
+        }
+        parts = path.split("/")
+        fun fits(route: Route) -> Bool {
+            path_values(route.path.split("/"), parts) ? true : false
+        }
+        fun fits_method(route: Route) -> Bool {
+            fits(route) && (route.method == method || (method == "HEAD" && route.method == "GET"))
+        }
+        found = self.routes.find(fits_method)
+        found? {
+            values = path_values(found.path.split("/"), parts) ?? Map()
+            answer = found.handle(context.with(parameters = values))
+            match answer {
+                Failure(failed) => failed.response
+                response => if method == "HEAD" { response.with(body = "") } else { response }
+            }
+        } else {
+            if self.routes.any(fits) {
+                fun method_of(route: Route) -> String {
+                    route.method
+                }
+                allowed = self.routes.filter(fits).map(method_of).join(", ")
+                problem(405, "Method Not Allowed", "method {method} is not allowed here").with(
+                    headers = Map("content-type" -> "application/json", "allow" -> allowed),
+                )
+            } else {
+                problem(404, "Not Found", "no route for {path}")
+            }
+        }
+    }
+
+    // What the runtime calls with each request or websocket event, written
+    // as length-prefixed fields.
+    fun answer_raw(text: String) -> String {
+        given = fields(text)
+        kind = given.get(0) ?? ""
+        if kind == "socket" {
+            return self.socket_raw(given)
+        }
+        connection = (given.get(1) ?? "0").to_int() ?? 0
+        method = given.get(2) ?? "GET"
+        path = given.get(3) ?? "/"
+        query = pairs_of(fields(given.get(4) ?? ""))
+        headers = header_map(fields(given.get(5) ?? ""))
+        body = given.get(6) ?? ""
+        request = Request(method, path, headers, body, Duration.of_seconds(30))
+        response = self.handle(Context(connection, request, path, Map(), query))
+        encode_response(response)
+    }
+
+    fun socket_raw(given: List<String>) -> String {
+        index = (given.get(2) ?? "0").to_int() ?? 0
+        event = SocketEvent(given.get(3) ?? "", given.get(4) ?? "", given.get(5) ?? "", given.get(6) ?? "")
+        match self.sockets.get(index) {
+            none => field("") + field("1") + field("") + field("") + field("") + field("")
+            socket => {
+                step = socket.handle(event)
+                fun publication(pair: Pair<String, String>) -> String {
+                    field(pair.first) + field(pair.second)
+                }
+                [
+                    field(step.state),
+                    field(if step.close { "1" } else { "" }),
+                    field(step.send.map(field).join("")),
+                    field(step.join.map(field).join("")),
+                    field(step.leave.map(field).join("")),
+                    field(step.publish.map(publication).join("")),
+                ].join("")
+            }
+        }
+    }
+}
+
+// Sends a message to every websocket that joined `topic`, as an `on_topic`
+// event. `app.publish(topic, text)` is the same. Inside a handler, which is
+// atomic, it happens only once the handler has succeeded.
+fun publish(topic: String, text: String) {
+    server_publish(topic, text)
+}
+
+// ----- Helpers for the generated code ---------------------------------------
+
+// Gives the value of a check, or stops: called only once every check passed.
+fun sure<T>(ready: Bool, value: T ! Problem) -> T {
+    match value {
+        Failure(problem) => panic("server: {problem.message}")
+        checked => checked
+    }
+}
+
+fun problems_of<T>(value: T ! Problem) -> List<Problem> {
+    none_found: List<Problem> = []
+    match value {
+        Failure(problem) => [problem]
+        _ => none_found
+    }
+}
+
+fun all_problems(lists: List<List<Problem>>) -> List<Problem> {
+    fun add(total: List<Problem>, more: List<Problem>) -> List<Problem> {
+        total.append_all(more)
+    }
+    empty: List<Problem> = []
+    lists.fold(empty, add)
+}
+
+// Whether a request has no problems; fails with the 422 answer otherwise.
+fun ready(problems: List<Problem>) -> Bool ! Failed {
+    if problems.is_empty() {
+        true
+    } else {
+        fail invalid(problems)
+    }
+}
+
+// The 422 answer for a request's problems.
+fun invalid(problems: List<Problem>) -> Failed {
+    fun item(problem: Problem) -> String {
+        to_json(problem)
+    }
+    body = "\{\"detail\":[{problems.map(item).join(",")}]}"
+    Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+}
+
+fun failure(status: Int, body: String) -> Failed {
+    Failed(json_response(status, body))
+}
+
+fun json_response(status: Int, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> "application/json"), body)
+}
+
+fun text_response(status: Int, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
+}
+
+fun typed_response(status: Int, media_type: String, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> media_type), body)
+}
+
+// A streamed answer: each text the generator gives is sent as it comes.
+// For `app.test`, the texts are joined into one body.
+fun stream(context: Context, status: Int, media_type: String, chunks: Generator<String>) -> Response {
+    fun send(sent: String, chunk: String) -> String {
+        if context.connection == 0 {
+            sent + chunk
+        } else if sent == "closed" || !server_stream(context.connection, chunk) {
+            "closed"
+        } else {
+            ""
+        }
+    }
+    head = if context.connection == 0 {
+        ""
+    } else {
+        server_stream(context.connection, field("{status}") + field(media_type))
+        ""
+    }
+    body = chunks.fold(head, send)
+    if context.connection == 0 {
+        typed_response(status, media_type, body)
+    } else {
+        Response(status, reason_for(status), Map("x-murmur-streamed" -> "1"), "")
+    }
+}
+
+fun empty_response(status: Int) -> Response {
+    Response(status, reason_for(status), Map(), "")
+}
+
+// ----- Reading parameters ---------------------------------------------------
+
+private fun missing(location: String, name: String) -> Problem {
+    Problem(location, name, "missing")
+}
+
+private fun not_a(location: String, name: String, what: String, text: String) -> Problem {
+    Problem(location, name, "\"{text}\" is not {what}")
+}
+
+// The text of a path, query, header or cookie value: what the route reads.
+fun text_of(context: Context, location: String, name: String) -> String? {
+    if location == "path" {
+        context.parameters.get(name)
+    } else if location == "query" {
+        values = context.query.get(name)
+        values? { values.last() } else { none }
+    } else if location == "header" {
+        context.request.headers.get(name.replace("_", "-").lowercase())
+    } else {
+        cookies(context).get(name)
+    }
+}
+
+fun texts_of(context: Context, name: String) -> List<String> {
+    context.query.get(name) ?? []
+}
+
+fun read_string(context: Context, location: String, name: String) -> String ! Problem {
+    text_of(context, location, name) ?? fail missing(location, name)
+}
+
+fun read_int(context: Context, location: String, name: String) -> Int ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    text.to_int() ?? fail not_a(location, name, "a whole number", text)
+}
+
+fun read_float(context: Context, location: String, name: String) -> Float ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    text.to_float() ?? fail not_a(location, name, "a number", text)
+}
+
+fun read_bool(context: Context, location: String, name: String) -> Bool ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    bool_of(text) ?? fail not_a(location, name, "true or false", text)
+}
+
+fun read_optional_string(context: Context, location: String, name: String) -> String? ! Problem {
+    text_of(context, location, name)
+}
+
+fun read_optional_int(context: Context, location: String, name: String) -> Int? ! Problem {
+    text = text_of(context, location, name)
+    text? { text.to_int() ?? fail not_a(location, name, "a whole number", text) } else { none }
+}
+
+fun read_optional_float(context: Context, location: String, name: String) -> Float? ! Problem {
+    text = text_of(context, location, name)
+    text? { text.to_float() ?? fail not_a(location, name, "a number", text) } else { none }
+}
+
+fun read_optional_bool(context: Context, location: String, name: String) -> Bool? ! Problem {
+    text = text_of(context, location, name)
+    text? { bool_of(text) ?? fail not_a(location, name, "true or false", text) } else { none }
+}
+
+fun has(context: Context, location: String, name: String) -> Bool {
+    text_of(context, location, name) ? true : false
+}
+
+fun read_strings(context: Context, name: String) -> List<String> ! Problem {
+    texts_of(context, name)
+}
+
+fun read_ints(context: Context, name: String) -> List<Int> ! Problem {
+    fun one(text: String) -> Int ! Problem {
+        text.to_int() ?? fail not_a("query", name, "a whole number", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+fun read_floats(context: Context, name: String) -> List<Float> ! Problem {
+    fun one(text: String) -> Float ! Problem {
+        text.to_float() ?? fail not_a("query", name, "a number", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
+    fun one(text: String) -> Bool ! Problem {
+        bool_of(text) ?? fail not_a("query", name, "true or false", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+// A JSON body that could not be read, as a problem.
+fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
+    match value {
+        Failure(error) => {
+            where = if error.path.starts_with("$.") { error.path.slice(2, error.path.length()) } else { "" }
+            fail Problem("body", where, error.message)
+        }
+        body => body
+    }
+}
+
+// Runs a body's `validate` method (`check` calls it).
+fun validated<T>(value: T ! Problem, check: (T) -> T ! Invalid) -> T ! Problem {
+    body = value?
+    match check(body) {
+        Failure(invalid) => fail Problem("body", invalid.field, invalid.message)
+        checked => checked
+    }
+}
+
+private fun bool_of(text: String) -> Bool? {
+    lower = text.lowercase()
+    if lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
+        true
+    } else if lower == "false" || lower == "0" || lower == "no" || lower == "off" {
+        false
+    } else {
+        none
+    }
+}
+
+private fun cookies(context: Context) -> Map<String, String> {
+    header = context.request.headers.get("cookie") ?? ""
+    fun add(found: Map<String, String>, part: String) -> Map<String, String> {
+        equal = part.index_of("=") ?? return found
+        found.with(part.slice(0, equal).trim(), part.slice(equal + 1, part.length()).trim())
+    }
+    empty: Map<String, String> = Map()
+    header.split(";").fold(empty, add)
+}
+
+// ----- Paths and queries ----------------------------------------------------
+
+// The values of a route's `{name}` parts, when the path fits the route.
+private fun path_values(route: List<String>, path: List<String>) -> Map<String, String>? {
+    if route.length() != path.length() {
+        return none
+    }
+    fun step(found: Map<String, String>?, pair: Pair<Int, String>) -> Map<String, String>? {
+        so_far = found ?? return none
+        given = path.get(pair.first) ?? ""
+        part = pair.second
+        if part.starts_with("\{") && part.ends_with("}") {
+            if given.is_empty() {
+                none
+            } else {
+                so_far.with(part.slice(1, part.length() - 1), given)
+            }
+        } else if part == given {
+            so_far
+        } else {
+            none
+        }
+    }
+    empty: Map<String, String> = Map()
+    start: Map<String, String>? = empty
+    route.with_index().fold(start, step)
+}
+
+private fun query_of(text: String) -> Map<String, List<String>> {
+    fun split(part: String) -> List<String> {
+        equal = part.index_of("=")
+        equal? { [part.slice(0, equal), part.slice(equal + 1, part.length())] } else { [part, ""] }
+    }
+    fun flat(total: List<String>, more: List<String>) -> List<String> {
+        total.append_all(more)
+    }
+    empty: List<String> = []
+    pairs_of(text.split("&").filter(not_empty).map(split).fold(empty, flat))
+}
+
+private fun not_empty(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// Alternating names and values, by name.
+private fun pairs_of(items: List<String>) -> Map<String, List<String>> {
+    fun add(found: Map<String, List<String>>, pair: Pair<Int, String>) -> Map<String, List<String>> {
+        if pair.first % 2 == 1 {
+            return found
+        }
+        value = items.get(pair.first + 1) ?? ""
+        found.with(pair.second, (found.get(pair.second) ?? []).append(value))
+    }
+    empty: Map<String, List<String>> = Map()
+    items.with_index().fold(empty, add)
+}
+
+private fun header_map(items: List<String>) -> Map<String, String> {
+    fun add(found: Map<String, String>, pair: Pair<Int, String>) -> Map<String, String> {
+        if pair.first % 2 == 1 {
+            return found
+        }
+        value = items.get(pair.first + 1) ?? ""
+        earlier = found.get(pair.second)
+        found.with(pair.second, earlier ? "{earlier}, {value}" : value)
+    }
+    empty: Map<String, String> = Map()
+    items.with_index().fold(empty, add)
+}
+
+// ----- The runtime's encoding -----------------------------------------------
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+// The fields of a text made of fields.
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        if rest.is_empty() {
+            return found
+        }
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    from(text, [])
+}
+
+private fun encode_response(response: Response) -> String {
+    fun line(header: Pair<String, String>) -> String {
+        field(header.first) + field(header.second)
+    }
+    [
+        field("{response.status}"),
+        field(response.reason),
+        field(response.headers.entries().map(line).join("")),
+        field(response.body),
+    ].join("")
+}
+
+private fun mount(entry: Pair<String, String>) -> String {
+    field(entry.first) + field(entry.second)
+}
+
+private fun socket_path(socket: Socket) -> String {
+    field(socket.path)
+}
+
+// A JSON answer with a `detail` message.
+private fun problem(status: Int, reason: String, message: String) -> Response {
+    Response(status, reason, Map("content-type" -> "application/json"), "\{\"detail\":{to_json(message)}}")
+}
+
+fun reason_for(status: Int) -> String {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        410 => "Gone"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => ""
+    }
+}
+
+// The /docs page: Swagger UI, loaded by the browser from a CDN.
+private fun docs_page(title: String) -> String {
+    "<!DOCTYPE html>
+<html>
+<head>
+<meta charset=\"utf-8\">
+<title>{title}</title>
+<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css\">
+</head>
+<body>
+<div id=\"swagger-ui\"></div>
+<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>
+<script>
+window.ui = SwaggerUIBundle(\{ url: \"/openapi.json\", dom_id: \"#swagger-ui\" })
+</script>
+</body>
+</html>
+"
+}

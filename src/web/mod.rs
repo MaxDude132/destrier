@@ -6,6 +6,8 @@
 //! Murmur functions (see [`generate`]).
 
 pub mod annotations;
+pub mod generate;
+pub mod openapi;
 pub mod visit;
 
 use crate::diagnostic::Diagnostic;
@@ -23,6 +25,12 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             _ => None,
         })
         .collect();
-    let (_collected, diagnostics) = annotations::expand(program, sources, &apps);
-    diagnostics
+    let (collected, diagnostics) = annotations::expand(program, sources, &apps);
+    if !diagnostics.is_empty() {
+        return diagnostics;
+    }
+    if apps.is_empty() && collected.routes.is_empty() && collected.sockets.is_empty() {
+        return Vec::new();
+    }
+    generate::generate(program, sources, collected)
 }

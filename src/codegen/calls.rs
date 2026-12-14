@@ -936,6 +936,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "pause" => vec!["nanoseconds".into()],
+            "server_run" => vec![
+                "host".into(),
+                "port".into(),
+                "certificate".into(),
+                "key".into(),
+                "files".into(),
+                "sockets".into(),
+                "answer".into(),
+            ],
+            "server_publish" => vec!["topic".into(), "text".into()],
+            "server_stream" => vec!["connection".into(), "text".into()],
             "sql_run" => vec![
                 "name".into(),
                 "driver".into(),
@@ -1041,6 +1052,64 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: text,
                     ty: CType::String,
+                }
+            }
+            "server_run" => {
+                let [host, port, certificate, key, files, sockets, answer] =
+                    <[Value<'ctx>; 7]>::try_from(values).expect("seven arguments");
+                let CType::Function(function_type) = answer.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a server answers with a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let problem = self.call_runtime_value(
+                    "murmur_server_run",
+                    &[
+                        host.value,
+                        port.value,
+                        certificate.value,
+                        key.value,
+                        files.value,
+                        sockets.value,
+                        answer.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                for (value, ty) in [
+                    (host, CType::String),
+                    (port, CType::Int),
+                    (certificate, CType::String),
+                    (key, CType::String),
+                    (files, CType::String),
+                    (sockets, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                self.release(answer.value, &answer.ty)?;
+                Value {
+                    value: problem,
+                    ty: CType::String,
+                }
+            }
+            "server_publish" => {
+                let [topic, text] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                self.call_runtime("murmur_server_publish", &[topic.value, text.value])?;
+                self.release(topic.value, &CType::String)?;
+                self.release(text.value, &CType::String)?;
+                unit
+            }
+            "server_stream" => {
+                let [connection, text] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let sent =
+                    self.call_runtime_value("murmur_server_stream", &[connection.value, text.value])?;
+                self.release(connection.value, &CType::Int)?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: sent,
+                    ty: CType::Bool,
                 }
             }
             "pause" => {

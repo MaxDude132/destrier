@@ -1730,6 +1730,21 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
+                "server_run" => {
+                    // Serving runs until the program is stopped.
+                    value.effects.insert(Target::Pause);
+                    return value;
+                }
+                short @ ("server_publish" | "server_stream") => {
+                    // Messages to websockets, and the chunks of a streamed
+                    // answer, keep their order.
+                    let target = if short == "server_publish" { "#topics" } else { "#stream" };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(target.to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
                 short @ ("http_read" | "http_write") => {
                     let parameters = ["method".to_string(), "url".to_string()];
                     let url = match line_up(&parameters, arguments)[1] {

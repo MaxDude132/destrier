@@ -4400,6 +4400,41 @@ impl Checker {
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
+            "server_run" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                let answer = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![text("request")],
+                    return_type: Type::String,
+                }));
+                (
+                    vec![
+                        text("host"),
+                        ("port".to_string(), Type::Int),
+                        text("certificate"),
+                        text("key"),
+                        text("files"),
+                        text("sockets"),
+                        ("answer".to_string(), answer),
+                    ],
+                    Type::String,
+                )
+            }
+            "server_publish" => (
+                vec![
+                    ("topic".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::Unit,
+            ),
+            "server_stream" => (
+                vec![
+                    ("connection".to_string(), Type::Int),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::Bool,
+            ),
             "sql_run" => {
                 let text = |name: &str| (name.to_string(), Type::String);
                 (

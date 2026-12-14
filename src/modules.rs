@@ -37,11 +37,12 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 6] = [
+const LIBRARY: [(&str, &str); 7] = [
     ("http", include_str!("../library/http.mur")),
     ("json", include_str!("../library/json.mur")),
     ("path", include_str!("../library/path.mur")),
     ("random", include_str!("../library/random.mur")),
+    ("server", include_str!("../library/server.mur")),
     ("sql", include_str!("../library/sql.mur")),
     ("time", include_str!("../library/time.mur")),
 ];
@@ -49,9 +50,10 @@ const LIBRARY: [(&str, &str); 6] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 9] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 10] = [
     ("http", &["http_read", "http_write"], true),
     ("sql", &["sql_run"], true),
+    ("server", &["server_run", "server_publish", "server_stream"], true),
     ("json", &["to_json"], false),
     ("json", &["code_of", "character_of"], true),
     ("files", &FILE_FUNCTIONS, false),
