@@ -29,9 +29,37 @@ print("fibonacci sum: {a + b}")
 
 The compiler reads a `.mur` file and the files it imports, checks them, and compiles it through LLVM to a native program. It works out which targets each function's effects act on and builds the dependency graph that says what each statement must wait for (`mur graph`), and the program runs that graph on a thread pool: independent work runs at the same time, and effects on the same target keep their source order. Questions about the spec that came up while writing the compiler, and their answers, are in [docs/spec-questions.md](docs/spec-questions.md).
 
+## Installing
+
+Prebuilt `mur` binaries are published for Linux (x86_64 and arm64) and macOS (Apple Silicon and Intel) on the [releases page](https://github.com/MaxDude132/maxlang/releases). The install script picks the right one, checks its SHA-256 sum and puts `mur` in `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh
+mur --version
+```
+
+Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --nightly
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --dir /usr/local/bin
+```
+
+`--nightly` installs the build of the latest commit on `main`, which is rebuilt on every push; `mur --version` then names its commit and date. To install by hand, download `mur-<version>-<platform>.tar.gz` and `SHA256SUMS` from a release, check the sum (`sha256sum -c SHA256SUMS --ignore-missing`, or `shasum -a 256 -c` on macOS), unpack it with `tar -xzf`, and move `mur` to a folder on your `PATH`. On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.apple.quarantine mur` once (the install script and `curl` do not need this).
+
+What a release needs on your machine:
+
+- **`mur` itself** needs nothing but the system's C library: LLVM, SQLite and Mbed TLS are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer.
+- **A C compiler**, which `mur` uses to compile the runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc` on Ubuntu or Debian). `CC` names another one.
+- **The programs `mur` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
+- **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
+
+To build from source instead, see [Building](#building).
+
 ## Getting started
 
-Build the compiler (see [Building](#building) for what to install first):
+Install `mur` (see [Installing](#installing)), or build it from source (see [Building](#building)):
 
 ```sh
 cargo build --release
@@ -333,7 +361,7 @@ You need:
 cargo build --release
 ```
 
-The binary is `target/release/mur`.
+The binary is `target/release/mur`. Built this way, it uses your system's LLVM and the libraries that LLVM was built with (such as zstd and libffi), so it is meant for the machine it was built on. Release binaries are built against an LLVM compiled by [scripts/build-llvm.sh](scripts/build-llvm.sh) instead, which leaves them with no dependency but the C library; [docs/releasing.md](docs/releasing.md) says how releases are made.
 
 ## Using the compiler
 
@@ -345,6 +373,7 @@ mur tokens program.mur   # print the tokens
 mur run program.mur      # compile and run
 mur build program.mur    # compile to a native program named `program`
 mur llvm program.mur     # print the generated LLVM IR
+mur --version            # print the version (nightly builds add their commit and date)
 mur format program.mur   # rewrite files (or every .mur file in a folder) in the Murmur style
 mur format --check src   # list the files that are not formatted; exit code 1 if any
 mur lsp                  # the language server, for editors (see Editor support)
