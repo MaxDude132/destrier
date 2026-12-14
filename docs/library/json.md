@@ -60,16 +60,17 @@ What can be read and written:
 | `Map<String, T>` | Object |
 | A class made of these, generic and recursive ones included | Object, field by field in declaration order; a field with a default value may be left out |
 | A shape made of these (`type Problem = { message: String  fun status() -> Int }`) | Written only: an object of the fields the shape requires |
+| An enum made of these (not generic) | When no variant has fields, the variant's name: `"Open"`. Otherwise an object with the variant's name under `"type"` and its fields: `{"type": "Circle", "radius": 1.5}`, `{"type": "Empty"}`. Reading takes either form |
 | `Json` | Anything |
 
-Anything else (enums, functions, generators, maps with other keys) is a compile error at the call, naming the field at fault.
+Anything else (functions, generators, generic enums, maps with other keys) is a compile error at the call, naming the field at fault.
 
 Field names match JSON keys only when they are spelled exactly the same: a field `user_name` reads the key `user_name`, not `userName`. For other spellings, read a `Json` value and pick the keys by hand.
 
-Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional or has a default value (`pinned: Bool = false` reads a missing `pinned` as `false`), and so is a value of the wrong kind. The error is a `JsonError { path, message }`, where the path starts at `$` and adds `.key` and `[index]` steps:
+Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional or has a default value (`pinned: Bool = false` reads a missing `pinned` as `false`), and so is a value of the wrong kind or a name that is not one of an enum's variants. The error is a `JsonError { path, message, also }`, where the path starts at `$` and adds `.key` and `[index]` steps. Every field of an object is read before the first problem is reported, so when several fields are wrong, `also` holds the others (the first is the error itself):
 
 ```murmur
-from json import parse
+from json import parse, JsonError
 
 class Item {
     name: String
@@ -92,12 +93,21 @@ print(match parse<Item>("\{\"name\": \"pen\", \"count\": 2.5}") {
     Failure(error) => error.to_string()
     item => item.name
 })
+print(match parse<Item>("\{\"name\": 7}") {
+    Failure(error) => "{error}; {error.also.length()} more: {error.also.map(text).join(", ")}"
+    item => item.name
+})
+
+fun text(error: JsonError) -> String {
+    error.to_string()
+}
 ```
 
 ```text output
 $.items[1].name: expected text, found the number 3
 $.count: expected a whole number, found null or nothing
 $.count: expected a whole number, found the number 2.5
+$.name: expected text, found the number 7; 1 more: $.count: expected a whole number, found null or nothing
 ```
 
 When writing, whole numbers print without a fraction, NaN and infinity print as `null` (JSON has no form for them), and text escapes `"`, `\` and control characters. `Int`s beyond 2^53 lose precision when read back, since JSON numbers are read as `Float`s.
