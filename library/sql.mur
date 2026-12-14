@@ -24,7 +24,7 @@ class SqlError {
     }
 }
 
-// Where a database lives: made by `sqlite` or `postgres`.
+// Where a database lives: made by `sqlite`, `postgres` or `connect`.
 class Location {
     driver: String
     address: String
@@ -40,6 +40,28 @@ fun sqlite(path: String) -> Location {
 // `postgres://user:password@host:5432/name?sslmode=require`.
 fun postgres(url: String) -> Location {
     Location("postgres", url)
+}
+
+// A database of either kind, by a URL whose start chooses it, so one program
+// can use SQLite in one place and Postgres in another:
+//
+//     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
+//
+// `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or
+// `postgres://...` (also `postgresql://...`). Any other URL fails every
+// statement with a `SqlError`.
+fun connect(url: String) -> Location {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        return Location("postgres", url)
+    }
+    if url.starts_with("sqlite:") {
+        path = url.slice(7, url.length())
+        if path.starts_with("//") {
+            return Location("sqlite", path.slice(2, path.length()))
+        }
+        return Location("sqlite", path)
+    }
+    Location("unknown", url)
 }
 
 // ----- Used by the code the compiler writes for databases ---------------------

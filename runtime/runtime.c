@@ -1007,14 +1007,24 @@ typedef struct Group {
 
 static _Thread_local Group *current_group = NULL;
 
+// Set when a statement of the thread's outermost atomic group fails because
+// its transaction conflicts with another (Postgres SQLSTATE 40001 or
+// 40P01): the group's block then runs again, up to ATOMIC_TRIES times.
+static _Thread_local bool atomic_conflict = false;
+#define ATOMIC_TRIES 5
+// Set while an outermost group runs again after a conflict: its Postgres
+// transaction then runs alone (sql.c), so that it cannot conflict again.
+static _Thread_local bool atomic_retrying = false;
+
 // Programs that use the `sql` module are built with sql.c, which ends the
 // group's database transactions; other programs have none.
 #ifdef MURMUR_SQL
-static void sql_group_commit(Group *group);
+static bool sql_group_commit(Group *group);
 static void sql_group_abort(Group *group);
 #else
-static void sql_group_commit(Group *group) {
+static bool sql_group_commit(Group *group) {
     (void)group;
+    return false;
 }
 static void sql_group_abort(Group *group) {
     (void)group;
@@ -1107,6 +1117,9 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
 }
 
 void murmur_atomic_begin(void) {
+    if (current_group == NULL) {
+        atomic_conflict = false;
+    }
     Group *group = allocate_bytes(sizeof(Group));
     memset(group, 0, sizeof(Group));
     group->parent = current_group;
@@ -1121,11 +1134,91 @@ static void add_folder(Group *group, char *folder) {
     group->folders[group->folder_count++] = folder;
 }
 
+static void atomic_put_in_place(Group *group);
+void murmur_atomic_abort(void);
+
+// Before a try again: a random pause, longer after each try (1 to 2, 4, 8,
+// 16 ms), so that transactions that keep conflicting stop meeting.
+static void atomic_pause(int64_t tries) {
+    static _Thread_local unsigned int seed = 0;
+    if (seed == 0) {
+        seed = (unsigned int)time(NULL) ^ (unsigned int)(uintptr_t)&seed;
+    }
+    long most = 1000L << (tries < 4 ? tries : 4);
+    struct timespec pause = {0, (most / 2 + rand_r(&seed) % most) * 1000L};
+    nanosleep(&pause, NULL);
+}
+
 void murmur_atomic_commit(void) {
     Group *group = current_group;
     // The database commits first: a file put in place cannot be taken back.
     sql_group_commit(group);
+    atomic_put_in_place(group);
+}
+
+// Ends the group of an atomic block that finished, with a value
+// (`succeeded`) or a failure. Gives 1 when the block must run again: its
+// transaction conflicted with another, it is the thread's outermost group,
+// and it has had fewer than ATOMIC_TRIES tries. The group is then undone.
+int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
+    Group *group = current_group;
+    bool outermost = group->parent == NULL;
+    bool again_allowed = outermost && tries + 1 < ATOMIC_TRIES;
+    if (!succeeded) {
+        bool again = again_allowed && atomic_conflict;
+        murmur_atomic_abort();
+        if (again) {
+            atomic_conflict = false;
+            atomic_pause(tries);
+            atomic_retrying = true;
+        }
+        return again;
+    }
+    // A conflict at the commit: the transaction is rolled back already.
+    if (sql_group_commit(group) && outermost) {
+        if (!again_allowed) {
+            char message[128];
+            snprintf(message, sizeof message,
+                     "an atomic group's transaction conflicted with others %d times in a row",
+                     ATOMIC_TRIES);
+            raise_panic(copy_text(message));
+        }
+        murmur_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
+    atomic_put_in_place(group);
+    return 0;
+}
+
+// Leaving a function early from inside `depth` atomic blocks: when the
+// outermost of them is the thread's outermost group and its transaction
+// conflicted, undoes them all and gives 1, so that it runs again.
+int64_t murmur_atomic_retry(int64_t depth, int64_t tries) {
+    Group *group = current_group;
+    for (int64_t level = 1; level < depth && group != NULL; level++) {
+        group = group->parent;
+    }
+    if (group == NULL || group->parent != NULL || !atomic_conflict ||
+        tries + 1 >= ATOMIC_TRIES) {
+        return 0;
+    }
+    for (int64_t level = 0; level < depth; level++) {
+        murmur_atomic_abort();
+    }
+    atomic_conflict = false;
+    atomic_pause(tries);
+    atomic_retrying = true;
+    return 1;
+}
+
+static void atomic_put_in_place(Group *group) {
     current_group = group->parent;
+    if (group->parent == NULL) {
+        atomic_retrying = false;
+    }
     Group *parent = group->parent;
     Staged *staged = group->files;
     while (staged != NULL) {
@@ -1194,6 +1287,9 @@ void murmur_atomic_commit(void) {
 
 void murmur_atomic_abort(void) {
     Group *group = current_group;
+    if (group->parent == NULL) {
+        atomic_retrying = false;
+    }
     sql_group_abort(group);
     current_group = group->parent;
     Staged *staged = group->files;

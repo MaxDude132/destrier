@@ -1438,6 +1438,41 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// script, the message of the failure it passes up. In the function of a
     /// node, the value goes to the block's frame and the node returns 1.
     pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        // A failure that comes from a transaction conflicting with another
+        // runs the outermost atomic block again (the runtime decides, and
+        // then cancels the open blocks itself).
+        if let Some((start, tries, scopes)) = self.state().atomic_retry {
+            let i64_type = self.context.i64_type();
+            let depth = i64_type.const_int(self.state().atomic_depth as u64, false);
+            let tried = self.builder.build_load(i64_type, tries, "tries")?;
+            let again = self
+                .call_runtime("murmur_atomic_retry", &[depth.into(), tried])?
+                .expect("a value")
+                .into_int_value();
+            let again = self.builder.build_int_compare(
+                IntPredicate::NE,
+                again,
+                i64_type.const_zero(),
+                "",
+            )?;
+            let retry = self.append_block("atomic.retry");
+            let leave = self.append_block("atomic.leave");
+            self.builder.build_conditional_branch(again, retry, leave)?;
+            self.builder.position_at_end(retry);
+            let value_type = self.exit_value_type();
+            if let Some(ty) = value_type {
+                self.release(value, &ty)?;
+            }
+            self.release_locals_from(scopes)?;
+            let next = self.builder.build_int_add(
+                tried.into_int_value(),
+                i64_type.const_int(1, false),
+                "",
+            )?;
+            self.builder.build_store(tries, next)?;
+            self.builder.build_unconditional_branch(start)?;
+            self.builder.position_at_end(leave);
+        }
         // Leaving cancels the atomic blocks still open. The script's exit
         // ends the program, which throws their staged effects away anyway.
         if !matches!(self.state().returns, Returns::Script) {
@@ -1468,32 +1503,59 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// text from the start of the block, and puts them in place only when
     /// the block finishes with a value that is not a failure. An early exit
     /// cancels the block (see `leave_with_exit_value`).
+    ///
+    /// The outermost atomic block of a function runs again when its
+    /// database transaction conflicts with another one (Postgres runs it
+    /// `SERIALIZABLE`): nothing it did is visible yet, so a new try cannot be
+    /// told from a first one. The runtime decides, up to five tries.
     fn lower_atomic(&mut self, block: &Block, used: bool) -> Result<Value<'ctx>> {
+        let i64_type = self.context.i64_type();
+        let outermost = self.state().atomic_retry.is_none();
+        let tries = self.entry_alloca(&CType::Int)?;
+        self.builder.build_store(tries, i64_type.const_zero())?;
+        let start = self.append_block("atomic.start");
+        self.builder.build_unconditional_branch(start)?;
+        self.builder.position_at_end(start);
         self.call_runtime("murmur_atomic_begin", &[])?;
         self.state().atomic_depth += 1;
+        if outermost {
+            let scopes = self.state().scopes.len();
+            self.state().atomic_retry = Some((start, tries, scopes));
+        }
         // The block must finish before its effects are put in place, so its
         // last call cannot be a tail call.
         self.state().tail = false;
         let value = self.lower_block(block, used);
         self.state().atomic_depth -= 1;
-        let value = value?;
-        if let CType::Fallible(..) = &value.ty {
-            let present = self.is_present(value.value, &value.ty)?;
-            let commit = self.append_block("atomic.commit");
-            let abort = self.append_block("atomic.abort");
-            let done = self.append_block("atomic.done");
-            self.builder
-                .build_conditional_branch(present, commit, abort)?;
-            self.builder.position_at_end(commit);
-            self.call_runtime("murmur_atomic_commit", &[])?;
-            self.builder.build_unconditional_branch(done)?;
-            self.builder.position_at_end(abort);
-            self.call_runtime("murmur_atomic_abort", &[])?;
-            self.builder.build_unconditional_branch(done)?;
-            self.builder.position_at_end(done);
-        } else {
-            self.call_runtime("murmur_atomic_commit", &[])?;
+        if outermost {
+            self.state().atomic_retry = None;
         }
+        let value = value?;
+        let present = if let CType::Fallible(..) = &value.ty {
+            let present = self.is_present(value.value, &value.ty)?;
+            self.builder.build_int_z_extend(present, i64_type, "")?
+        } else {
+            i64_type.const_int(1, false)
+        };
+        let tried = self.builder.build_load(i64_type, tries, "tries")?;
+        let again = self
+            .call_runtime("murmur_atomic_end", &[present.into(), tried])?
+            .expect("a value")
+            .into_int_value();
+        let again =
+            self.builder
+                .build_int_compare(IntPredicate::NE, again, i64_type.const_zero(), "")?;
+        let retry = self.append_block("atomic.again");
+        let done = self.append_block("atomic.done");
+        self.builder.build_conditional_branch(again, retry, done)?;
+        self.builder.position_at_end(retry);
+        self.release(value.value, &value.ty)?;
+        let next =
+            self.builder
+                .build_int_add(tried.into_int_value(), i64_type.const_int(1, false), "")?;
+        self.builder.build_store(tries, next)?;
+        self.builder.build_unconditional_branch(start)?;
+        self.builder.position_at_end(done);
         Ok(value)
     }
 

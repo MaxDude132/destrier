@@ -1,0 +1,17 @@
+// Values an update cannot compute in SQL.
+from sql import sqlite, SqlError
+
+database D on sqlite(":memory:") {
+    table Book {
+        copies: Int
+        price: Float
+        note: String?
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Book.filter(Book.copies > 0).update(copies = Book.copies / 2)?
+    Book.filter(Book.copies > 0).update(copies = Book.price)?
+    Book.filter(Book.copies > 0).update(note = Book.note + "x")?
+}
+run()?

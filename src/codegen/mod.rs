@@ -221,6 +221,14 @@ struct FunctionState<'ctx> {
     /// How many `atomic` blocks are open at this point of the function: an
     /// early exit cancels each of them.
     atomic_depth: usize,
+    /// The outermost open `atomic` block of the function, which runs again
+    /// when its transaction conflicts with another: where it starts, the
+    /// slot counting its tries, and how many scopes were open before it.
+    atomic_retry: Option<(
+        inkwell::basic_block::BasicBlock<'ctx>,
+        PointerValue<'ctx>,
+        usize,
+    )>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -482,6 +490,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             declared: Vec::new(),
             node: None,
             atomic_depth: 0,
+            atomic_retry: None,
         });
     }
 
@@ -565,6 +574,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .rev()
             .flat_map(|scope| scope.iter().rev())
             .find(|local| local.name == name)
+    }
+
+    /// Releases the bindings of the scopes opened after the first `from`,
+    /// leaving them open: before an `atomic` block runs again.
+    fn release_locals_from(&mut self, from: usize) -> Result<()> {
+        let locals: Vec<Local<'ctx>> = self
+            .states
+            .last()
+            .expect("a function is being compiled")
+            .scopes
+            .iter()
+            .skip(from)
+            .flatten()
+            .filter(|local| local.owned)
+            .cloned()
+            .collect();
+        for local in locals.iter().rev() {
+            self.release(local.value, &local.ty)?;
+        }
+        Ok(())
+    }
+
+    /// The type of what `leave_with_exit_value` is given.
+    fn exit_value_type(&self) -> Option<CType> {
+        match self.states.last()?.returns.base() {
+            Returns::Known(ty) => Some(ty.clone()),
+            Returns::Script => Some(CType::String),
+            _ => None,
+        }
     }
 
     /// Releases every binding of the function, before leaving it early.
@@ -1071,6 +1109,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_atomic_begin" | "murmur_atomic_commit" | "murmur_atomic_abort" => {
                 void.fn_type(&[], false)
             }
+            "murmur_atomic_end" | "murmur_atomic_retry" => self
+                .context
+                .i64_type()
+                .fn_type(&[i64_type, i64_type], false),
             "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
             "murmur_release_edges" => void.fn_type(
                 &[

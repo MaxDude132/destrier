@@ -1,6 +1,6 @@
 # SQL databases
 
-`from sql import sqlite, postgres, SqlError`
+`from sql import sqlite, postgres, connect, SqlError`
 
 A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `mur`: a program needs no database library or client installed to run.
 
@@ -110,6 +110,19 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 }
 ```
 
+- `connect(url)`: either kind, chosen by the URL, so that one program can use SQLite in one place and Postgres in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or `postgres://...` (also `postgresql://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler checks every statement for both kinds of database; raw SQL that only one of them understands fails on the other when it runs.
+
+```murmur check
+from sql import connect, SqlError
+from system import environment
+
+database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
+    table User {
+        name: String
+    }
+}
+```
+
 - `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs. Files use write-ahead logging, so readers and a writer can work at once.
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `mur`.
@@ -135,7 +148,7 @@ A table's class has these functions. Those that run a statement give `... ! SqlE
 | `User.get(condition)` | `User ! SqlError` | The one row that matches; fails when none or several do |
 | `User.filter(condition)` | a query | The rows that match |
 | `User.exclude(condition)` | a query | The rows that do not |
-| `User.order_by(User.name, User.age.descending())` | a query | Sorted by these columns |
+| `User.order_by(User.name, User.age.descending())` | a query | Sorted by these columns, also through references (`Order.user.name`); `none` sorts first |
 | `User.limit(count)`, `User.skip(count)` | a query | At most `count` rows; leave the first `count` out |
 | `User.all()`, `.first()`, `.count()`, `.exists()` | as below | On the whole table |
 | `row.save()` | `User ! SqlError` | Writes every field of `row` (a copy made with `with`) to its row, found by id |
@@ -151,8 +164,31 @@ A query (`User.filter(...)`) can be narrowed further with the same `filter`, `ex
 | `get()` | `User ! SqlError`, the only row |
 | `count()` | `Int ! SqlError` |
 | `exists()` | `Bool ! SqlError` |
-| `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed |
+| `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed. A value may use the row's own columns: `update(stock = Item.stock - 1)` |
 | `delete()` | `Int ! SqlError`: deletes every matching row; gives how many |
+
+An `update` value that uses the row's columns is computed by the database, row by row, in the same statement: `Item.filter(Item.id == id).update(stock = Item.stock - count)` takes stock without reading it first, so two programs doing it at once cannot lose a change. It may use the table's own required columns, values of the program, `+`, `-` and `*` on numbers, `/` on `Float`s and `+` on `String`s.
+
+A query's type is the table's name followed by `.Query`, so a function can give one for its callers to narrow and run:
+
+```murmur check
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Order {
+        total: Float
+        paid: Bool = false
+    }
+}
+
+fun unpaid() -> Order.Query {
+    Order.exclude(Order.paid)
+}
+
+fun settle_small(limit: Float) -> Int ! SqlError {
+    unpaid().filter(Order.total < limit).update(paid = true)?
+}
+```
 
 Rows are values like any other: a row read is not tied to the database, and changing one is `row.with(age = 32).save()?`.
 
@@ -284,7 +320,7 @@ Tolkien: 2 books, 675 pages
 1 changed
 ```
 
-- The SQL must be a string literal: the compiler reads it. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
+- The SQL must be a string literal: the compiler reads it. Like any string, it may span lines. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
 - `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there.
 - `execute` gives the number of rows changed.
 - The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
@@ -338,6 +374,8 @@ run()?
 refused: Bank: no account matches
 70
 ```
+
+Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time. Postgres runs the block's transaction `SERIALIZABLE`: when it conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try.
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 
@@ -393,7 +431,7 @@ A migration lists steps, then may end with a `data` block:
 2. backfill: a `data` block gives every existing row its value;
 3. contract: the column is made required (`change User.age: Int`), and what is no longer declared is dropped.
 
-For a new required column without a default, the backfill gives each row a value it cannot guess: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
+For a new required column without a default, the backfill gives the rows a value it cannot guess, with one `update`: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
 
 ```murmur file=migrations/Shop/0002_add_user_age.mur
 // Written by `mur migrations make`.
@@ -410,10 +448,10 @@ migration Shop {
 
 migration Shop {
     data {
-        // Give every User row its age.
-        for row in User.all()? {
-            row.with(age = 18).save()?
-        }
+        // The rows that exist all get the same age, in one statement.
+        // For a value of each row's own, compute it from its columns
+        // (`age = User.other + 1`) or save the rows one by one.
+        User.filter(User.age == none).update(age = 18)?
     }
 }
 ```
@@ -479,3 +517,4 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 - Undoing a migration: a mistake is fixed by a new migration.
 - Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
+- Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.

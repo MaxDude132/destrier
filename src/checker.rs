@@ -2942,7 +2942,11 @@ impl Checker {
                 candidates.extend(BUILT_IN_FUNCTIONS);
                 let mut diagnostic = Diagnostic::error(format!("unknown name `{name}`"), span)
                     .with_label("not found");
-                if crate::modules::FILE_FUNCTIONS.contains(&name) {
+                if name.starts_with("TODO_") {
+                    diagnostic = diagnostic
+                        .with_label("a value to fill in")
+                        .with_help("`mur migrations make` left this for you: replace it with the value the rows that exist get");
+                } else if crate::modules::FILE_FUNCTIONS.contains(&name) {
                     diagnostic = diagnostic.with_help(format!(
                         "`{name}` is in the `files` module: add `from files import {name}`"
                     ));
