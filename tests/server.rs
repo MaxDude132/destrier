@@ -126,15 +126,20 @@ impl Served {
             "live.mur does not compile:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let mut command = Command::new(work.join("live"));
+        let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
+        Served::launch(work, "live", environment)
+    }
+
+    /// Runs the program `work/program`, already built, and waits for the
+    /// line saying where it listens.
+    fn launch(work: PathBuf, program: &str, environment: &[(&str, &str)]) -> Served {
+        let mut command = Command::new(work.join(program));
         command
             .current_dir(&work)
             .env("MURMUR_CHECK_LEAKS", "1")
+            .envs(environment.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if tls {
-            command.env("TEST_TLS", "1");
-        }
         let mut child = command.spawn().expect("the server starts");
         let stderr = child.stderr.take().unwrap();
         let (sender, errors) = mpsc::channel();
@@ -559,4 +564,47 @@ impl Drop for Guard {
 
 fn scopeguard(child: Child) -> Guard {
     Guard(child)
+}
+
+/// The example app of docs/deployment.md (deploy/example) takes its settings
+/// from the environment, migrates its database as it starts, answers its
+/// health check, and stops with code 0 on SIGTERM, as its Dockerfile expects.
+#[test]
+fn the_deployment_example_runs_from_its_environment() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = std::env::temp_dir().join(format!("murmur-server-deploy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .arg("build")
+        .arg(root.join("deploy/example/app.mur"))
+        .current_dir(&work)
+        .output()
+        .expect("the mur binary runs");
+    assert!(
+        built.status.success(),
+        "deploy/example/app.mur does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // The migrations are compiled in: the program runs without the folder.
+    let served = Served::launch(
+        work,
+        "app",
+        &[
+            ("PORT", "0"),
+            ("HOST", "127.0.0.1"),
+            ("DATABASE_URL", "sqlite:data.db"),
+            ("API_DOCS", "off"),
+        ],
+    );
+    let answer = served.get("/health");
+    assert_eq!((answer.status, answer.body.as_str()), (200, "ok"));
+    let answer = served.post("/notes", r#"{"text": "hello"}"#);
+    assert_eq!(answer.status, 201, "{}", answer.body);
+    assert_eq!(served.get("/notes").body, r#"[{"id":1,"text":"hello"}]"#);
+    assert_eq!(served.get("/docs").status, 404);
+    assert!(served.work.join("data.db").exists());
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    assert!(printed.contains("server: stopping"), "{printed}");
 }

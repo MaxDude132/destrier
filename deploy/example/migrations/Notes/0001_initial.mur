@@ -1,0 +1,7 @@
+// Written by `mur migrations make`.
+
+migration Notes {
+    create table Note {
+        text: String
+    }
+}

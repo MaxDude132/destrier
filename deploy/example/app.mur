@@ -1,0 +1,57 @@
+// A small web app set up the way docs/deployment.md describes: settings
+// from environment variables, a health check, and a database that applies
+// its migrations when the app starts.
+from server import Server, Tls
+from sql import connect
+from system import environment
+
+database Notes on connect(environment("DATABASE_URL") ?? "sqlite:notes.db") {
+    migrate on open
+    table Note {
+        text: String
+    }
+}
+
+app = Server(title = "Notes", docs = environment("API_DOCS") ?? "on" != "off")
+
+class NoteIn {
+    text: String
+}
+
+class Unavailable {
+    message: String
+
+    fun status() -> Int {
+        503
+    }
+}
+
+@app.get("/health", summary = "For load balancers and container health checks")
+fun health() -> String ! Unavailable {
+    match Note.count() {
+        Failure(error) => fail Unavailable("database: {error.message}")
+        _ => "ok"
+    }
+}
+
+@app.get("/notes")
+fun list() -> List<Note> ! Unavailable {
+    match Note.all() {
+        Failure(error) => fail Unavailable("database: {error.message}")
+        notes => notes
+    }
+}
+
+@app.post("/notes")
+fun add(note: NoteIn) -> Note ! Unavailable {
+    match Note.create(note.text) {
+        Failure(error) => fail Unavailable("database: {error.message}")
+        created => created
+    }
+}
+
+port = (environment("PORT") ?? "8000").to_int() ?? 8000
+host = environment("HOST") ?? "127.0.0.1"
+cert = environment("TLS_CERT")
+tls = cert ? Tls(cert, environment("TLS_KEY") ?? "key.pem") : none
+app.serve(port = port, host = host, tls = tls)?
