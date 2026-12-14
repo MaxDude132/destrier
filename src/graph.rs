@@ -52,6 +52,9 @@ pub enum Target {
     Pause,
     /// One file, named by its path, read or written.
     File(FilePath, FileUse),
+    /// One URL of the web, query included: GET and HEAD requests read it,
+    /// other requests write it.
+    Web(FilePath, FileUse),
     /// Whatever calling or consuming a parameter (or a field of it, or a
     /// method called on it) does. Known only at each call site, where the
     /// argument replaces it.
@@ -114,6 +117,7 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
         | (Target::Clock, Target::Clock)
         | (Target::Pause, Target::Pause) => Overlap::Same,
         (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
+        (Target::Web(first, _), Target::Web(second, _)) => url_overlap(first, second),
         _ => Overlap::Different,
     }
 }
@@ -122,7 +126,8 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
 /// unless both only read a file.
 pub fn conflict(first: &Target, second: &Target) -> Overlap {
     match (first, second) {
-        (Target::File(_, FileUse::Read), Target::File(_, FileUse::Read)) => Overlap::Different,
+        (Target::File(_, FileUse::Read), Target::File(_, FileUse::Read))
+        | (Target::Web(_, FileUse::Read), Target::Web(_, FileUse::Read)) => Overlap::Different,
         _ => overlap(first, second),
     }
 }
@@ -131,7 +136,29 @@ pub fn conflict(first: &Target, second: &Target) -> Overlap {
 /// target: it surely acts on the same target and is not a mere read, so
 /// every earlier conflicting effect already comes before it.
 fn ends_search(target: &Target, earlier: &Target) -> bool {
-    overlap(target, earlier) == Overlap::Same && !matches!(earlier, Target::File(_, FileUse::Read))
+    overlap(target, earlier) == Overlap::Same
+        && !matches!(
+            earlier,
+            Target::File(_, FileUse::Read) | Target::Web(_, FileUse::Read)
+        )
+}
+
+/// URLs are the same target only when their text is the same.
+fn url_overlap(first: &FilePath, second: &FilePath) -> Overlap {
+    match (first, second) {
+        (FilePath::Literal(first), FilePath::Literal(second)) => {
+            if first == second {
+                Overlap::Same
+            } else {
+                Overlap::Different
+            }
+        }
+        (FilePath::Parameter(first), FilePath::Parameter(second)) if first == second => {
+            Overlap::Same
+        }
+        (FilePath::Local(first), FilePath::Local(second)) if first == second => Overlap::Same,
+        _ => Overlap::Maybe,
+    }
 }
 
 fn path_overlap(first: &FilePath, second: &FilePath) -> Overlap {
@@ -1615,6 +1642,20 @@ impl<'a> Analyzer<'a> {
                     return value;
                 }
                 "code_of" | "character_of" => return value,
+                short @ ("http_read" | "http_write") => {
+                    let parameters = ["method".to_string(), "url".to_string()];
+                    let url = match line_up(&parameters, arguments)[1] {
+                        Some(index) => self.url_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let web_use = if short == "http_read" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(url, web_use));
+                    return value;
+                }
                 "system_seed" => {
                     // Reads the system's source of randomness.
                     let path = FilePath::Literal("/dev/urandom".to_string());
@@ -2221,6 +2262,16 @@ impl<'a> Analyzer<'a> {
                     };
                     result.insert(Target::File(path, *file_use));
                 }
+                Target::Web(FilePath::Parameter(index), web_use) => {
+                    let url = match call_site.slots.get(*index) {
+                        Some(Some(Slot {
+                            expression: Some(expression),
+                            ..
+                        })) => self.url_of(expression),
+                        _ => FilePath::Computed,
+                    };
+                    result.insert(Target::Web(url, *web_use));
+                }
                 other => {
                     result.insert(other.clone());
                 }
@@ -2311,6 +2362,26 @@ impl<'a> Analyzer<'a> {
             }
             if let Some(text) = &local.literal {
                 return FilePath::Literal(normalize_path(text));
+            }
+            return FilePath::Local(name.clone());
+        }
+        FilePath::Computed
+    }
+
+    /// How the URL an expression gives is known: like a path, but its text
+    /// is compared as written.
+    fn url_of(&self, expression: &Expression) -> FilePath {
+        if let Some(text) = string_literal(expression) {
+            return FilePath::Literal(text);
+        }
+        if let ExpressionKind::Name(name) = &expression.kind
+            && let Some(local) = self.lookup(name)
+        {
+            if let Some(index) = local.parameter {
+                return FilePath::Parameter(index);
+            }
+            if let Some(text) = &local.literal {
+                return FilePath::Literal(text.clone());
             }
             return FilePath::Local(name.clone());
         }
@@ -2444,6 +2515,9 @@ fn generalize(targets: &Targets) -> Targets {
             Target::File(FilePath::Parameter(_) | FilePath::Local(_), file_use) => {
                 Target::File(FilePath::Computed, *file_use)
             }
+            Target::Web(FilePath::Parameter(_) | FilePath::Local(_), web_use) => {
+                Target::Web(FilePath::Computed, *web_use)
+            }
             other => other.clone(),
         })
         .collect()
@@ -2457,6 +2531,7 @@ fn forget_locals(targets: &Targets) -> Targets {
             Target::File(FilePath::Local(_), file_use) => {
                 Target::File(FilePath::Computed, *file_use)
             }
+            Target::Web(FilePath::Local(_), web_use) => Target::Web(FilePath::Computed, *web_use),
             other => other.clone(),
         })
         .collect()
@@ -2470,6 +2545,9 @@ fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
             .map(|target| match target {
                 Target::File(FilePath::Local(name), file_use) if scope.contains_key(name) => {
                     Target::File(FilePath::Computed, *file_use)
+                }
+                Target::Web(FilePath::Local(name), web_use) if scope.contains_key(name) => {
+                    Target::Web(FilePath::Computed, *web_use)
                 }
                 other => other.clone(),
             })
@@ -2760,6 +2838,18 @@ impl Printer<'_> {
                 match file_use {
                     FileUse::Read => format!("{file} (read)"),
                     FileUse::Write => file,
+                }
+            }
+            Target::Web(url, web_use) => {
+                let web = match url {
+                    FilePath::Literal(url) => format!("url {url:?}"),
+                    FilePath::Parameter(index) => format!("url <{}>", self.parameter(*index)),
+                    FilePath::Local(name) => format!("url <{name}>"),
+                    FilePath::Computed => "url <computed>".to_string(),
+                };
+                match web_use {
+                    FileUse::Read => format!("{web} (read)"),
+                    FileUse::Write => web,
                 }
             }
             Target::Argument(access) => {

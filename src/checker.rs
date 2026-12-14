@@ -3857,6 +3857,19 @@ impl Checker {
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
+            "http_read" | "http_write" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        text("body"),
+                        ("milliseconds".to_string(), Type::Int),
+                    ],
+                    fallible(Type::String),
+                )
+            }
             "now" => {
                 let instant = match self.declarations.get("time.Instant") {
                     Some(Declaration::Class(id)) => Type::Class(*id),

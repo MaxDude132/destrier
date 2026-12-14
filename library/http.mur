@@ -1,0 +1,146 @@
+// HTTP requests. Each call returns the `Response`, or fails with an
+// `HttpError` when the request cannot be made or the server answers with a
+// status of 400 or more.
+//
+// Requests to the same URL (query included) keep their source order, except
+// that GET and HEAD requests may overlap one another, like reads of a file.
+// Requests to different URLs run concurrently.
+
+from time import Duration
+
+// What the server answered. Header names are lowercase; a header sent more
+// than once has its values joined with ", ".
+class Response {
+    status: Int
+    reason: String
+    headers: Map<String, String>
+    body: String
+
+    // The value of a header, by its name in any case.
+    fun header(name: String) -> String? {
+        self.headers.get(name.lowercase())
+    }
+}
+
+// Why a request failed: `status` and `body` are there when the server
+// answered with a status of 400 or more, and none when no answer came.
+class HttpError {
+    url: String
+    status: Int?
+    message: String
+    body: String?
+
+    fun to_string() -> String {
+        "{self.url}: {self.message}"
+    }
+}
+
+// A request to make with `send`. Start from `Request.get(url)` and the
+// others, then change what is needed: `request.with_header("Accept",
+// "text/plain")`, `request.with(timeout = Duration.of_seconds(5))`.
+class Request {
+    method: String
+    url: String
+    headers: Map<String, String>
+    body: String
+    timeout: Duration
+
+    fun get(url: String) -> Request {
+        Request("GET", url, Map(), "", Duration.of_seconds(30))
+    }
+
+    fun head(url: String) -> Request {
+        Request("HEAD", url, Map(), "", Duration.of_seconds(30))
+    }
+
+    fun post(url: String, body: String) -> Request {
+        Request("POST", url, Map(), body, Duration.of_seconds(30))
+    }
+
+    fun put(url: String, body: String) -> Request {
+        Request("PUT", url, Map(), body, Duration.of_seconds(30))
+    }
+
+    fun delete(url: String) -> Request {
+        Request("DELETE", url, Map(), "", Duration.of_seconds(30))
+    }
+
+    // The same request with one more header (or a new value for it).
+    fun with_header(name: String, value: String) -> Request {
+        self.with(headers = self.headers.with(name, value))
+    }
+}
+
+// GET: reads the resource at the URL.
+fun get(url: String) -> Response ! HttpError {
+    finish(url, http_read("GET", url, "", "", 30000))
+}
+
+// POST: sends the body to the URL.
+fun post(url: String, body: String) -> Response ! HttpError {
+    finish(url, http_write("POST", url, "", body, 30000))
+}
+
+// PUT: stores the body at the URL.
+fun put(url: String, body: String) -> Response ! HttpError {
+    finish(url, http_write("PUT", url, "", body, 30000))
+}
+
+// DELETE: removes the resource at the URL.
+fun delete(url: String) -> Response ! HttpError {
+    finish(url, http_write("DELETE", url, "", "", 30000))
+}
+
+// Makes any request. GET and HEAD count as reads of the URL, every other
+// method as a write.
+fun send(request: Request) -> Response ! HttpError {
+    url = request.url
+    method = request.method.uppercase()
+    headers = request.headers.entries().map(header_line).join("\n")
+    milliseconds = request.timeout.nanoseconds / 1000000
+    if method == "GET" || method == "HEAD" {
+        finish(url, http_read(method, url, headers, request.body, milliseconds))
+    } else {
+        finish(url, http_write(method, url, headers, request.body, milliseconds))
+    }
+}
+
+private fun header_line(header: Pair<String, String>) -> String {
+    "{header.first}: {header.second}"
+}
+
+// Turns what the runtime gives (the status code, the status line, the
+// header lines, an empty line, then the body) into a response or a failure.
+private fun finish(url: String, answer: String ! FileError) -> Response ! HttpError {
+    text = match answer {
+        Failure(error) => fail HttpError(url, none, error.message, none)
+        exchanged => exchanged
+    }
+    split = text.index_of("\n\n") ?? text.length()
+    head = text.slice(0, split).lines()
+    body = text.slice(split + 2, text.length())
+    status = (head.first() ?? "").to_int() ?? 0
+    status_line = head.get(1) ?? ""
+    reason = reason_of(status_line)
+    empty: Map<String, String> = Map()
+    headers = head.skip(2).fold(empty, add_header)
+    if status >= 400 {
+        message = if reason.is_empty() { "status {status}" } else { "{status} {reason}" }
+        fail HttpError(url, status, message, body)
+    }
+    Response(status, reason, headers, body)
+}
+
+// "HTTP/1.1 404 Not Found" gives "Not Found".
+private fun reason_of(status_line: String) -> String {
+    parts = status_line.split(" ")
+    parts.skip(2).join(" ")
+}
+
+private fun add_header(headers: Map<String, String>, line: String) -> Map<String, String> {
+    colon = line.index_of(":") ?? return headers
+    name = line.slice(0, colon).trim().lowercase()
+    value = line.slice(colon + 1, line.length()).trim()
+    earlier = headers.get(name)
+    headers.with(name, earlier ? "{earlier}, {value}" : value)
+}

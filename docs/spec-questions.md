@@ -469,3 +469,37 @@ Build step 5 (the thread pool) needed these.
       - `Int`s beyond 2^53 lose precision, because JSON numbers are read as `Float`.
     - The parser follows RFC 8259: one value, with white space around it; no trailing commas; no leading zeros; `\u` escapes including surrogate pairs.
     - How it works: the checker records each `parse<T>` and `to_json` call with its type; `src/json.rs` writes Murmur functions for each type (in a generated file `<json>`), points the calls at them and checks the program again. `mur check` and `mur graph` leave out library and generated code.
+
+70. **HTTP (decided in part).** Decided by Maxime on 2026-12-13:
+    - Requests to the same exact URL, query included, are one target (rejected: the same path ignoring the query; the same host).
+    - A status of 400 or more is a failure, not only a request that gets no answer (rejected: only network errors fail; one set of functions for each).
+    - Both forms exist: `get(url)`, `post(url, body)`, `put(url, body)` and `delete(url)` for everyday calls, and `send(request)` for full control (rejected: only one of the two).
+
+    ```murmur
+    from http import get, post, send, Request
+    from time import Duration
+
+    page = get("https://example.com/")?             // Response ! HttpError
+    print("{page.status} {page.header("content-type") ?? ""}")
+    saved = post("https://example.com/notes", "hello")?
+    request = Request.get("https://example.com/").with_header("Accept", "text/html")
+    print(send(request.with(timeout = Duration.of_seconds(5)))?.body)
+    ```
+
+    How the compiler reads the rest:
+    - `Response { status, reason, headers, body }`. Header names are lowercase in `headers`, and a header sent twice has its values joined with ", ". `header(name)` finds a header by its name in any case.
+    - `HttpError { url, status, message, body }`.
+      - For an error status, `status` and `body` hold what the server answered, and the message is the status line, like `404 Not Found`.
+      - When no answer came (no connection, a bad URL, a timeout), both are `none` and the message comes from libcurl.
+      - `to_string()` gives `url: message`.
+    - `Request { method, url, headers: Map<String, String>, body, timeout: Duration }`.
+      - Since Murmur has no default parameter values, the plain functions take no headers or timeout. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
+      - The method is sent in capitals.
+    - Bodies are text both ways. Redirects are followed, and compressed answers are decompressed.
+    - Effects: GET and HEAD read their URL, and other methods write it, with the same rule as files. Reads of one URL may overlap, and a write waits for every earlier read and write of it.
+      - A URL is compared as written, with no normalizing.
+      - `get`, `post`, `put` and `delete` with a literal URL, or a name for one, have their URL known at compile time.
+      - `send(request)` only knows its URL at run time, so it waits for earlier requests that may share it.
+    - Requests inside `atomic { }` happen right away, and a failed group does not undo them, since the server has already seen them.
+    - How it works: `library/http.mur` is written in Murmur. It calls two private compiler functions, `http_read` and `http_write`, which share one runtime function, `murmur_http`. That function loads libcurl with `dlopen` at the first request, so building a program needs neither curl's headers nor linking with it. A machine without libcurl gets a failure (`libcurl is not installed`), not a crash.
+    - Tests: `tests/http.rs` starts a small server in the test and runs `tests/http/requests.mur` against it with 1 and 4 threads.

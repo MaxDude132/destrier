@@ -130,6 +130,7 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         .arg(&runtime)
         .arg("-lm")
         .arg("-pthread")
+        .arg("-ldl")
         .output()
         .map_err(|error| {
             BuildError::Tool(format!(

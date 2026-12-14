@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
@@ -2384,6 +2385,205 @@ String *murmur_string_of_code(int64_t word) {
     char bytes[4];
     int64_t length = encode_character((uint32_t)code, bytes);
     return murmur_string_new(bytes, length);
+}
+
+// ----- Library: HTTP ---------------------------------------------------------
+
+// Requests go through libcurl, loaded when the first request is made, so
+// that building a program needs neither its headers nor linking with it.
+
+typedef void Curl;
+typedef struct CurlList CurlList;
+
+static struct {
+    void *(*easy_init)(void);
+    int (*easy_setopt)(Curl *, int, ...);
+    int (*easy_perform)(Curl *);
+    int (*easy_getinfo)(Curl *, int, ...);
+    void (*easy_cleanup)(Curl *);
+    const char *(*easy_strerror)(int);
+    CurlList *(*slist_append)(CurlList *, const char *);
+    void (*slist_free_all)(CurlList *);
+    int (*global_init)(long);
+    const char *problem;
+} curl;
+
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
+
+// Option and information numbers from curl.h, which are part of its stable
+// interface.
+enum {
+    CURL_WRITEDATA = 10001,
+    CURL_URL = 10002,
+    CURL_ERRORBUFFER = 10010,
+    CURL_POSTFIELDS = 10015,
+    CURL_HTTPHEADER = 10023,
+    CURL_HEADERDATA = 10029,
+    CURL_CUSTOMREQUEST = 10036,
+    CURL_WRITEFUNCTION = 20011,
+    CURL_HEADERFUNCTION = 20079,
+    CURL_POSTFIELDSIZE_LARGE = 30120,
+    CURL_NOBODY = 44,
+    CURL_FOLLOWLOCATION = 52,
+    CURL_NOSIGNAL = 99,
+    CURL_TIMEOUT_MS = 155,
+    CURL_ACCEPT_ENCODING = 10102,
+    CURL_RESPONSE_CODE = 0x200002,
+    CURL_GLOBAL_ALL = 3,
+};
+
+static void load_curl(void) {
+    const char *names[] = {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
+                           "libcurl.4.dylib", "libcurl.dylib", NULL};
+    void *library = NULL;
+    for (int i = 0; names[i] != NULL && library == NULL; i++) {
+        library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    }
+    if (library == NULL) {
+        curl.problem = "cannot make HTTP requests: libcurl is not installed";
+        return;
+    }
+#define CURL_FUNCTION(field, name)                                                       \
+    *(void **)&curl.field = dlsym(library, name);                                        \
+    if (curl.field == NULL) {                                                            \
+        curl.problem = "cannot make HTTP requests: libcurl lacks " name;                 \
+        return;                                                                          \
+    }
+    CURL_FUNCTION(easy_init, "curl_easy_init")
+    CURL_FUNCTION(easy_setopt, "curl_easy_setopt")
+    CURL_FUNCTION(easy_perform, "curl_easy_perform")
+    CURL_FUNCTION(easy_getinfo, "curl_easy_getinfo")
+    CURL_FUNCTION(easy_cleanup, "curl_easy_cleanup")
+    CURL_FUNCTION(easy_strerror, "curl_easy_strerror")
+    CURL_FUNCTION(slist_append, "curl_slist_append")
+    CURL_FUNCTION(slist_free_all, "curl_slist_free_all")
+    CURL_FUNCTION(global_init, "curl_global_init")
+#undef CURL_FUNCTION
+    if (curl.global_init(CURL_GLOBAL_ALL) != 0) {
+        curl.problem = "cannot make HTTP requests: libcurl did not start";
+    }
+}
+
+typedef struct {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} Buffer;
+
+static void buffer_add(Buffer *buffer, const char *bytes, size_t length) {
+    if (buffer->length + length + 1 > buffer->capacity) {
+        size_t capacity = buffer->capacity == 0 ? 1024 : buffer->capacity;
+        while (buffer->length + length + 1 > capacity) {
+            capacity *= 2;
+        }
+        buffer->bytes = realloc(buffer->bytes, capacity);
+        if (buffer->bytes == NULL) {
+            out_of_memory();
+        }
+        buffer->capacity = capacity;
+    }
+    memcpy(buffer->bytes + buffer->length, bytes, length);
+    buffer->length += length;
+    buffer->bytes[buffer->length] = '\0';
+}
+
+static size_t http_body(char *bytes, size_t size, size_t count, void *data) {
+    buffer_add(data, bytes, size * count);
+    return size * count;
+}
+
+// Keeps the header lines of the last response (redirects start over), one
+// per line without the line break; the status line comes first.
+static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
+    Buffer *buffer = data;
+    size_t length = size * count;
+    if (length >= 5 && memcmp(bytes, "HTTP/", 5) == 0) {
+        buffer->length = 0;
+    }
+    while (length > 0 && (bytes[length - 1] == '\n' || bytes[length - 1] == '\r')) {
+        length--;
+    }
+    if (length > 0) {
+        buffer_add(buffer, bytes, length);
+        buffer_add(buffer, "\n", 1);
+    }
+    return size * count;
+}
+
+// Makes one request. `headers` holds "Name: value" lines. On success, gives
+// the status code on the first line, then the status line and the header
+// lines of the response, an empty line, and the body; on failure, NULL with
+// the reason in `error`.
+String *murmur_http(String *method, String *url, String *headers, String *body,
+                    int64_t timeout_word, String **error) {
+    pthread_once(&curl_once, load_curl);
+    if (curl.problem != NULL) {
+        *error = string_from_c(curl.problem);
+        return NULL;
+    }
+    Curl *handle = curl.easy_init();
+    if (handle == NULL) {
+        *error = string_from_c("cannot start an HTTP request");
+        return NULL;
+    }
+    char problem[256] = "";
+    Buffer received = {0}, head = {0};
+    CurlList *list = NULL;
+    const char *line = headers->bytes;
+    while (*line != '\0') {
+        const char *end = strchr(line, '\n');
+        size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
+        char *copy = allocate_bytes(length + 1);
+        memcpy(copy, line, length);
+        copy[length] = '\0';
+        list = curl.slist_append(list, copy);
+        free(copy);
+        line += length + (end == NULL ? 0 : 1);
+    }
+    int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
+    curl.easy_setopt(handle, CURL_URL, url->bytes);
+    curl.easy_setopt(handle, CURL_NOSIGNAL, 1L);
+    curl.easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
+    curl.easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
+    curl.easy_setopt(handle, CURL_ERRORBUFFER, problem);
+    curl.easy_setopt(handle, CURL_HTTPHEADER, list);
+    curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_body);
+    curl.easy_setopt(handle, CURL_WRITEDATA, &received);
+    curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
+    curl.easy_setopt(handle, CURL_HEADERDATA, &head);
+    if (milliseconds > 0) {
+        curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
+    }
+    if (strcmp(method->bytes, "HEAD") == 0) {
+        curl.easy_setopt(handle, CURL_NOBODY, 1L);
+    } else if (strcmp(method->bytes, "GET") != 0) {
+        curl.easy_setopt(handle, CURL_CUSTOMREQUEST, method->bytes);
+        curl.easy_setopt(handle, CURL_POSTFIELDSIZE_LARGE, (long long)body->length);
+        curl.easy_setopt(handle, CURL_POSTFIELDS, body->bytes);
+    }
+    int code = curl.easy_perform(handle);
+    long status = 0;
+    curl.easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
+    curl.easy_cleanup(handle);
+    curl.slist_free_all(list);
+    if (code != 0) {
+        *error = string_from_c(problem[0] != '\0' ? problem : curl.easy_strerror(code));
+        free(received.bytes);
+        free(head.bytes);
+        return NULL;
+    }
+    Buffer result = {0};
+    char number[32];
+    int written = snprintf(number, sizeof number, "%ld\n", status);
+    buffer_add(&result, number, (size_t)written);
+    buffer_add(&result, head.bytes == NULL ? "" : head.bytes, head.length);
+    buffer_add(&result, "\n", 1);
+    buffer_add(&result, received.bytes == NULL ? "" : received.bytes, received.length);
+    String *text = murmur_string_new(result.bytes, (int64_t)result.length);
+    free(result.bytes);
+    free(received.bytes);
+    free(head.bytes);
+    return text;
 }
 
 // ----- Library: lists --------------------------------------------------------
