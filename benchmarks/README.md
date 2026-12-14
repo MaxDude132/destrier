@@ -34,3 +34,10 @@ is main at 1a6a498, "after" this folder's commit.
 | `library_json` | 5.490 | 4.228 | 193.8 | 3.665 |
 
 Timings vary by about 10% from run to run on this machine.
+
+### In-place appends
+
+After `List.append` started reusing a list nothing else holds (item 76 of
+docs/spec-questions.md), `library_json` went from 4.23 to 3.43 s on one
+thread and from 3.67 to 3.17 s on four; the other benchmarks did not change
+beyond noise.

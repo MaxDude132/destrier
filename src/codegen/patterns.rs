@@ -276,6 +276,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let (value, _) = self.subject(subject)?;
         let mut covered = (false, false);
         let mut branches = Vec::new();
+        let start_ownership = self.ownership();
+        let mut ownership = Vec::new();
         for arm in arms {
             // An arm for another class than the value's, in this copy of the
             // code: it can never run, and its bindings have no values.
@@ -344,11 +346,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 block: self.current_block(),
                 value: body,
             });
+            ownership.push(self.ownership());
+            self.set_ownership(&start_ownership);
             self.builder.position_at_end(next);
         }
         // The checker made sure the arms cover every case.
         self.builder.build_unreachable()?;
         self.start_dead_block();
+        self.join_ownership(&mut branches, &ownership)?;
         let result = self.finish_branches(branches, used, span)?;
         self.pop_scope()?;
         Ok(result)
