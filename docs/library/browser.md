@@ -126,6 +126,44 @@ print(page.send(Msg.Typed("Ada")).html())
 
 `html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
 
+## Drawings and icons (SVG)
+
+`svg` draws in the page: icons, charts, shapes. The page makes the `svg` element and everything inside it as SVG elements, so the browser draws them like an `<svg>` written in an HTML file. Inside a `foreignObject`, children are HTML again.
+
+```murmur
+from browser import Html, div, text, html_text, svg, path, circle, view_box, d, fill, stroke, stroke_width, width, height
+
+fun check<M>() -> Html<M> {
+    svg([view_box("0 0 24 24"), width("24"), height("24"), fill("none"), stroke("currentColor"), stroke_width("2")], [
+        circle([]),
+        path([d("M5 12 l5 5 l9 -9")]),
+    ])
+}
+
+print(html_text(div([], [check(), text("Saved")])))
+```
+
+```text output
+<div><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle></circle><path d="M5 12 l5 5 l9 -9"></path></svg>Saved</div>
+```
+
+| Function | Gives |
+| --- | --- |
+| `svg`, `g`, `defs` | `(attributes, children)`: a drawing, a group, definitions |
+| `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon` | `(attributes)`: that shape |
+| `svg_text(attributes, children)` | SVG's `<text>`: words drawn in the picture |
+| `element(tag, attributes, children)` | Any other SVG element (`"linearGradient"`, `"use"`, `"foreignObject"`) |
+
+| Attribute | |
+| --- | --- |
+| `view_box("0 0 24 24")` | The drawing's own coordinates (`viewBox`) |
+| `width`, `height` | Its size on the page |
+| `d(shape)` | A path's shape |
+| `fill`, `stroke`, `stroke_width` | Colors and outline; `"currentColor"` takes the text's color, so an icon follows the text around it |
+| `attribute(name, value)` | Any other (`attribute("cx", "12")`, `attribute("points", "0,0 4,4")`); names keep their case |
+
+An icon copied from an icon set is its `<path d="...">` lines written as `path([d("...")])`, in an `svg` with the same `viewBox`.
+
 ## Commands
 
 `update` gives a `Step`: the next state, and commands for the page to run (none by default). `Page(state, view, update, run = [...])` runs commands as the page starts, typically to load data.
@@ -136,6 +174,7 @@ print(page.send(Msg.Typed("Ada")).html())
 | `after(milliseconds, message)` | Sends `message` later |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `title(text)` | Sets the page's title |
+| `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
@@ -180,6 +219,71 @@ print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
 1
 <div>Hello<button>Another</button></div>
 ```
+
+## The page's head
+
+By default the page's title is the program's name and its head holds nothing else. `Page(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
+
+```murmur
+from browser import Page, Html, Step, Head, div, text, meta, meta_property, icon, link, stylesheet, script, inline_script, head_tag
+
+enum Msg {
+    Nothing
+}
+
+head = Head(
+    title = "Maxime Toussaint",
+    language = "fr",
+    tags = [
+        meta("description", "Développeur & auteur"),
+        meta_property("og:title", "Maxime Toussaint"),
+        icon("/static/favicon.png"),
+        link("preconnect", "https://fonts.googleapis.com"),
+        head_tag("link", ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""]),
+        stylesheet("https://fonts.googleapis.com/css2?family=Inter&display=swap"),
+        script("https://cdn.tailwindcss.com"),
+        inline_script("tailwind.config = \{ darkMode: 'class' }"),
+    ],
+)
+
+fun view(count: Int) -> Html<Msg> {
+    div([], [text("Hello")])
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count)
+}
+
+print(Page(0, view, update, head = head).test().head_html())
+```
+
+```text output
+<title>Maxime Toussaint</title>
+<meta name="description" content="Développeur &amp; auteur">
+<meta property="og:title" content="Maxime Toussaint">
+<link rel="icon" href="/static/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter&amp;display=swap">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config = { darkMode: 'class' }</script>
+
+```
+
+| Head function | Tag |
+| --- | --- |
+| `meta(name, content)` | `<meta name="..." content="...">` |
+| `meta_property(property, content)` | `<meta property="og:..." content="...">` |
+| `icon(href)` | `<link rel="icon" href="...">` |
+| `stylesheet(href)` | `<link rel="stylesheet" href="...">` |
+| `link(rel, href)` | any `<link>` |
+| `script(src)` | `<script src="..."></script>`, loaded before the page starts |
+| `inline_script(code)`, `inline_style(css)` | `<script>` or `<style>` written out in the head |
+| `head_tag(tag, attributes, text = "")` | any other tag; an attribute whose value is `""` is written bare (`crossorigin`) |
+
+The build writes the head into `index.html`, after the charset and viewport tags and before the page's script. So style sheets and scripts load before the first view (no flash of unstyled page), and crawlers and link previews, which do not run the program, still see the title and meta tags. For that, the head must be known when the page is built: write it with strings (interpolating only such values), `+`, lists, pairs and the head functions, directly in `Page(...)` or in a top-level name of the entry script. Anything else, such as a function's result, is a build error. To change the title or a meta tag as the page runs, give back the `title(text)` or `set_meta(name, content)` command from `update`.
+
+A `{` in a string starts an interpolation, so write `\{` for a literal brace in inline scripts and styles, as above. The text of an inline script or style cannot hold its own end tag (`</script`); load such code from a file with `script(src)` instead. `page.test().head_html()` gives the head as the build writes it, without the title when it is the program's name.
 
 ## Testing a page
 

@@ -113,14 +113,36 @@ function wasi(memory, out) {
 //
 // A node is a string (text) or [tag, attributes, children]. An attribute
 // `on:<event>` holds the number of the program's handler for that event.
+//
+// `<svg>` and everything in it are SVG elements: made in the SVG namespace,
+// or the browser does not draw them. A `<foreignObject>`'s children are HTML
+// again.
 
-function create(node, send) {
+const SVG = "http://www.w3.org/2000/svg";
+
+// Whether a child of `parent` named `tag` is an SVG element.
+function inSvg(parent, tag) {
+  if (tag === "svg") return true;
+  return (
+    parent != null &&
+    parent.namespaceURI === SVG &&
+    parent.localName !== "foreignObject"
+  );
+}
+
+function create(node, send, svg) {
   if (typeof node === "string") return document.createTextNode(node);
   const [tag, attributes, children] = node;
-  const element = document.createElement(tag);
+  const element =
+    svg || tag === "svg"
+      ? document.createElementNS(SVG, tag)
+      : document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
-  for (const child of children) element.appendChild(create(child, send));
+  const inside = element.namespaceURI === SVG && tag !== "foreignObject";
+  for (const child of children) {
+    element.appendChild(create(child, send, inside));
+  }
   return element;
 }
 
@@ -168,15 +190,16 @@ function setAttributes(element, old, attributes, send) {
 }
 
 function patch(parent, element, old, node, send) {
+  const svg = typeof node !== "string" && inSvg(parent, node[0]);
   if (old === undefined) {
-    parent.appendChild(create(node, send));
+    parent.appendChild(create(node, send, svg));
     return;
   }
   const sameKind =
     typeof old === typeof node &&
     (typeof node === "string" || (old[0] === node[0]));
   if (!sameKind) {
-    parent.replaceChild(create(node, send), element);
+    parent.replaceChild(create(node, send, svg), element);
     return;
   }
   if (typeof node === "string") {
@@ -346,6 +369,20 @@ function perform(command, send) {
     case "back":
       history.back();
       break;
+    case "meta": {
+      const name = command.name;
+      let tag = [...document.head.getElementsByTagName("meta")].find(
+        (each) => each.getAttribute("name") === name || each.getAttribute("property") === name,
+      );
+      if (!tag) {
+        // Open Graph tags (`og:title`, link previews) are properties.
+        tag = document.createElement("meta");
+        tag.setAttribute(name.startsWith("og:") ? "property" : "name", name);
+        document.head.appendChild(tag);
+      }
+      tag.setAttribute("content", command.content);
+      break;
+    }
   }
 }
 

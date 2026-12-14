@@ -37,7 +37,13 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// Whether the browser build's tools are here; says what is missing if not.
+/// Checked once: the tests run at the same time and would share its folder.
 fn tools() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HERE.get_or_init(check_tools)
+}
+
+fn check_tools() -> bool {
     let node = Command::new("node")
         .arg("--version")
         .output()
@@ -229,6 +235,64 @@ Page(0, view, update).start()
 }
 
 #[test]
+fn svg_elements_are_made_in_the_svg_namespace() {
+    if !tools() {
+        return;
+    }
+    let work = work("svg");
+    std::fs::write(
+        work.join("icon.mur"),
+        r#"from browser import Page, Html, Step, div, button, text, on_click, element, attribute
+from browser import svg, g, path, circle, rect, svg_text, view_box, d, fill, stroke_width, width, height
+
+enum Msg {
+    Toggle
+}
+
+fun icon(round: Bool) -> Html<Msg> {
+    shape = if round { circle([attribute("cx", "12"), attribute("r", "10")]) } else { path([d("M2 2 L22 22")]) }
+    svg([view_box("0 0 24 24"), width("24")], [
+        g([fill("currentColor"), stroke_width("2")], [shape, rect([height("4")])]),
+        svg_text([], [text("hi")]),
+        element("foreignObject", [], [div([], [text("html")])]),
+    ])
+}
+
+fun view(round: Bool) -> Html<Msg> {
+    div([], [icon(round), button([on_click(Msg.Toggle)], [text("toggle")])])
+}
+
+fun update(round: Bool, message: Msg) -> Step<Bool, Msg> {
+    Step(!round)
+}
+
+Page(false, view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(&work, "icon.mur", r#"[{"click":"toggle"}]"#);
+    // The fake DOM writes `xmlns` where an element's namespace is not its
+    // parent's: the `svg` and all inside it are SVG, the `foreignObject`'s
+    // children HTML again, and attribute names keep their case.
+    let svg = "http://www.w3.org/2000/svg";
+    let html = "http://www.w3.org/1999/xhtml";
+    assert_eq!(
+        shown[0],
+        format!(
+            r#"<div><svg xmlns="{svg}" viewBox="0 0 24 24" width="24"><g fill="currentColor" stroke-width="2"><path d="M2 2 L22 22"></path><rect height="4"></rect></g><text>hi</text><foreignObject><div xmlns="{html}">html</div></foreignObject></svg><button>toggle</button></div>"#
+        )
+    );
+    // A shape that replaces another inside the drawing is SVG too.
+    assert!(
+        shown[1].contains(
+            r#"<g fill="currentColor" stroke-width="2"><circle cx="12" r="10"></circle>"#
+        ),
+        "{}",
+        shown[1]
+    );
+}
+
+#[test]
 fn a_page_cannot_import_files() {
     let work = work("refused");
     std::fs::write(
@@ -329,6 +393,125 @@ fn a_server_serves_the_page_it_was_built_with() {
     assert_eq!(body, b"[]");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn a_page_sets_its_head() {
+    if !tools() {
+        return;
+    }
+    let work = work("head");
+    copy(
+        &root().join("tests/browser/head.mur"),
+        &work.join("head.mur"),
+    );
+    let shown = page(
+        &work,
+        "head.mur",
+        r#"[{"head":1},{"click":"rename"},{"head":1}]"#,
+    );
+    let index = std::fs::read_to_string(work.join("head-web/index.html")).unwrap();
+    for expected in [
+        "<html lang=\"fr\">",
+        "<title>Maxime · Portfolio</title>",
+        "<meta name=\"description\" content=\"Développeur &amp; &lt;auteur&gt;\">",
+        "<meta property=\"og:title\" content=\"Maxime\">",
+        "<link rel=\"icon\" href=\"/favicon.png\">",
+        "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>",
+        "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?family=Inter&amp;display=swap\">",
+        "<script src=\"https://cdn.tailwindcss.com\"></script>",
+        "<script>tailwind.config = { theme: {} }</script>",
+        "<style>body { margin: 0 }</style>\n  </head>",
+    ] {
+        assert!(index.contains(expected), "no {expected} in:\n{index}");
+    }
+    // The head's tags come before the page's script.
+    assert!(index.find("cdn.tailwindcss.com") < index.find("murmur.js"));
+    // At run time: the title and meta commands.
+    assert_eq!(shown[1], "title:  head: ", "{shown:?}");
+    assert_eq!(
+        shown[3],
+        "title: Renamed head: <meta name=\"description\" content=\"changed\"></meta>\
+         <meta property=\"og:image\" content=\"/a.png\"></meta>",
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_page_without_a_head_gets_the_default_one() {
+    if !tools() {
+        return;
+    }
+    let work = work("no-head");
+    copy(
+        &root().join("examples/counter.mur"),
+        &work.join("counter.mur"),
+    );
+    let built = mur(&work, &["build", "--target", "web", "counter.mur"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("counter-web/index.html")).unwrap();
+    assert!(index.contains("<html lang=\"en\">"), "{index}");
+    assert!(
+        index.contains("<title>counter</title>\n  </head>"),
+        "{index}"
+    );
+}
+
+#[test]
+fn a_head_known_only_at_run_time_is_refused() {
+    let work = work("late-head");
+    std::fs::write(
+        work.join("page.mur"),
+        r#"from browser import Page, Html, Step, Head, div, text, script
+
+fun view(count: Int) -> Html<Int> {
+    div([], [text("{count}")])
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count)
+}
+
+fun named() -> String {
+    "late"
+}
+
+Page(0, view, update, head = Head(title = named())).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    assert!(!built.status.success());
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        errors.contains("a page's head is written into index.html when the page is built")
+            && errors.contains("named()"),
+        "{errors}"
+    );
+    std::fs::write(
+        work.join("page.mur"),
+        r#"from browser import Page, Html, Step, Head, div, text, inline_script
+
+fun view(count: Int) -> Html<Int> {
+    div([], [text("{count}")])
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count)
+}
+
+Page(0, view, update, head = Head(tags = [inline_script("x = '</script>'")])).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    assert!(!built.status.success());
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(errors.contains("cannot hold `</script`"), "{errors}");
 }
 
 #[test]
@@ -477,7 +660,7 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     // HTML get the server's answers.
     let (status, body) = get_html(port, "/api/hello");
     assert!(status.contains("200"), "{status}");
-    assert_eq!(body, b"\"hi\"");
+    assert_eq!(body, b"hi");
     let (status, _, body) = get(port, "/blog/hello");
     assert!(status.contains("404"), "{status}");
     assert!(String::from_utf8_lossy(&body).contains("detail"));

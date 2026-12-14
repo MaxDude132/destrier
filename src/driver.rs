@@ -310,7 +310,12 @@ pub const NOT_IN_BROWSER: [&str; 6] = ["files", "system", "sql", "server", "http
 /// script `mur dev` uses to reload the page when the program changes. A
 /// page with routes is served at many paths (`/blog/hello`), so it loads
 /// its files from the site's root (`/murmur.js`), not from beside it.
-pub fn page_html(name: &str, reload: Option<u16>, rooted: bool) -> String {
+pub fn page_html(
+    name: &str,
+    reload: Option<u16>,
+    head: &crate::head::PageHead,
+    rooted: bool,
+) -> String {
     let (script, wasm) = if rooted { ("/", "/") } else { ("./", "") };
     let reload = match reload {
         Some(port) => format!(
@@ -318,14 +323,21 @@ pub fn page_html(name: &str, reload: Option<u16>, rooted: bool) -> String {
         ),
         None => String::new(),
     };
+    let title = crate::head::escape(if head.title.is_empty() {
+        name
+    } else {
+        &head.title
+    });
+    let language = crate::head::escape(head.language());
+    let tags = head.tags_html("    ");
     format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="{language}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{name}</title>
-  </head>
+    <title>{title}</title>
+{tags}  </head>
   <body>
     <div id="app"></div>
     <script type="module">
@@ -373,6 +385,7 @@ pub fn build_web(
     folder: &Path,
     name: &str,
     reload: Option<u16>,
+    head: &crate::head::PageHead,
 ) -> Result<(), BuildError> {
     let machine = web_machine()?;
     let context = Context::create();
@@ -438,7 +451,7 @@ pub fn build_web(
     };
     write("murmur.js", PAGE_SCRIPT)?;
     let rooted = !program.page_paths.is_empty();
-    let page = page_html(name, reload, rooted);
+    let page = page_html(name, reload, head, rooted);
     write("index.html", &page)?;
     if rooted {
         // Static hosts (GitHub Pages and others) answer a path they have no

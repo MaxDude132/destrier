@@ -122,11 +122,104 @@ fun a<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
     Html.Element("a", attributes, children)
 }
 
-// A link to another page of the site: `link(url_for(post, slug = "x"),
+// A link to another page of the site: `link_to(url_for(post, slug = "x"),
 // [text("Read")])`. Like any `a` with a same-site `href`, a click changes
-// the page without loading it again.
-fun link<M>(to: String, children: List<Html<M>>) -> Html<M> {
+// the page without loading it again. (`link` is the head's `<link>` tag.)
+fun link_to<M>(to: String, children: List<Html<M>>) -> Html<M> {
     Html.Element("a", [Attribute.Property("href", to)], children)
+}
+
+// ----- SVG -------------------------------------------------------------------
+//
+// Drawings and icons in the page. Everything inside `svg` is made as an SVG
+// element, so the browser draws it:
+//
+//     svg([view_box("0 0 24 24"), width("24"), height("24")], [
+//         path([d("M12 2 L22 22 L2 22 Z"), fill("currentColor")]),
+//     ])
+//
+// Other SVG elements go through `element` (`element("linearGradient", ...)`)
+// and other attributes through `attribute` (`attribute("cx", "12")`); names
+// keep their case.
+
+fun svg<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("svg", attributes, children)
+}
+
+// A group: its attributes (`fill`, `transform`) apply to its children.
+fun g<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("g", attributes, children)
+}
+
+fun defs<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("defs", attributes, children)
+}
+
+// A shape drawn by `d`.
+fun path<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("path", attributes, [])
+}
+
+fun circle<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("circle", attributes, [])
+}
+
+fun ellipse<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("ellipse", attributes, [])
+}
+
+fun rect<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("rect", attributes, [])
+}
+
+fun line<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("line", attributes, [])
+}
+
+fun polyline<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("polyline", attributes, [])
+}
+
+fun polygon<M>(attributes: List<Attribute<M>>) -> Html<M> {
+    Html.Element("polygon", attributes, [])
+}
+
+// SVG's `<text>`: words drawn at `x`, `y`.
+fun svg_text<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+    Html.Element("text", attributes, children)
+}
+
+// The drawing's own coordinates: `view_box("0 0 24 24")`.
+fun view_box<M>(value: String) -> Attribute<M> {
+    Attribute.Property("viewBox", value)
+}
+
+// A path's shape: `d("M4 12 L20 12")`.
+fun d<M>(value: String) -> Attribute<M> {
+    Attribute.Property("d", value)
+}
+
+// The color inside a shape: "none", "red", "currentColor" (the text's color).
+fun fill<M>(value: String) -> Attribute<M> {
+    Attribute.Property("fill", value)
+}
+
+// The color of a shape's outline.
+fun stroke<M>(value: String) -> Attribute<M> {
+    Attribute.Property("stroke", value)
+}
+
+fun stroke_width<M>(value: String) -> Attribute<M> {
+    Attribute.Property("stroke-width", value)
+}
+
+// An `svg`'s (or `img`'s) size on the page: "24", "2em", "100%".
+fun width<M>(value: String) -> Attribute<M> {
+    Attribute.Property("width", value)
+}
+
+fun height<M>(value: String) -> Attribute<M> {
+    Attribute.Property("height", value)
 }
 
 // ----- Attributes ------------------------------------------------------------
@@ -239,6 +332,7 @@ enum Command<M> {
     Go { url: String }
     Replace { url: String }
     Back
+    Meta { name: String, content: String }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -296,6 +390,12 @@ fun back<M>() -> Command<M> {
     Command.Back
 }
 
+// Sets the content of the head's `<meta>` tag named `name` (`description`,
+// or a property such as `og:title`), adding the tag if there is none.
+fun set_meta<M>(name: String, content: String) -> Command<M> {
+    Command.Meta(name, content)
+}
+
 // What `update` gives: the next state, and commands for the page to run.
 class Step<S, M> {
     state: S
@@ -319,6 +419,10 @@ class Page<S, M> {
     // annotated `@app.route(path)`, where `app` is this page. With routes,
     // `view` shows the URLs that none of them matches.
     routes: List<PageRoute<S, M>> = []
+    // The page's title, language and head tags. The build writes it into
+    // index.html, so it must be written out in the program: strings, lists,
+    // and the head functions below, or a top-level name bound to them.
+    head: Head = Head()
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -431,20 +535,20 @@ fun route_params(route: String, path: String) -> Map<String, String>? {
     if wanted.length() != given.length() {
         return none
     }
-    fill(wanted, given, 0, Map())
+    fill_params(wanted, given, 0, Map())
 }
 
 // The values of `wanted`'s `{name}` parts from `index` on, added to `found`.
-private fun fill(wanted: List<String>, given: List<String>, index: Int, found: Map<String, String>) -> Map<String, String>? {
+private fun fill_params(wanted: List<String>, given: List<String>, index: Int, found: Map<String, String>) -> Map<String, String>? {
     if index >= wanted.length() {
         return found
     }
     part = url_decode(given.get(index) ?? "")
     pattern = wanted.get(index) ?? ""
     if pattern.starts_with("\{") && pattern.ends_with("}") {
-        fill(wanted, given, index + 1, found.with(pattern.slice(1, pattern.length() - 1), part))
+        fill_params(wanted, given, index + 1, found.with(pattern.slice(1, pattern.length() - 1), part))
     } else if pattern == part {
-        fill(wanted, given, index + 1, found)
+        fill_params(wanted, given, index + 1, found)
     } else {
         none
     }
@@ -522,6 +626,12 @@ class PageTest<S, M> {
         }
     }
 
+    // The page's head as the build writes it into index.html (without the
+    // tags the build adds itself: charset, viewport and the page's script).
+    fun head_html() -> String {
+        head_text(self.page.head)
+    }
+
     // The view of the current state as HTML text.
     fun html() -> String {
         html_text(page_view(self.page, self.state, self.location))
@@ -560,6 +670,102 @@ fun html_text<M>(html: Html<M>) -> String {
             }
         }
     }
+}
+
+// ----- The page's head --------------------------------------------------------
+//
+//     head = Head(
+//         title = "Maxime Toussaint",
+//         tags = [
+//             meta("description", "Developer and writer"),
+//             icon("/static/favicon.png"),
+//             stylesheet("https://fonts.googleapis.com/css2?family=Inter"),
+//             script("https://cdn.tailwindcss.com"),
+//         ],
+//     )
+//     Page(Site(), view, update, head = head).start()
+
+// What goes in the page's `<head>`. An empty title is the program's name.
+class Head {
+    title: String = ""
+    // The `lang` of the page's `<html>`.
+    language: String = "en"
+    tags: List<HeadTag> = []
+}
+
+// A tag in the head: `<link rel="icon" href="...">`. `text` is what goes
+// between the start and end tags of a `script` or `style`, as written.
+class HeadTag {
+    tag: String
+    attributes: List<Pair<String, String>> = []
+    text: String = ""
+}
+
+// `<meta name="description" content="...">`.
+fun meta(name: String, content: String) -> HeadTag {
+    HeadTag("meta", ["name" -> name, "content" -> content])
+}
+
+// `<meta property="og:title" content="...">`, for link previews.
+fun meta_property(property: String, content: String) -> HeadTag {
+    HeadTag("meta", ["property" -> property, "content" -> content])
+}
+
+// `<link rel="stylesheet" href="...">`.
+fun stylesheet(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "stylesheet", "href" -> href])
+}
+
+// The page's icon: `<link rel="icon" href="...">`.
+fun icon(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "icon", "href" -> href])
+}
+
+// Any `<link>`: `link("preconnect", "https://fonts.gstatic.com")`.
+fun link(rel: String, href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> rel, "href" -> href])
+}
+
+// A script loaded from `src` before the page starts: `<script src="...">`.
+fun script(src: String) -> HeadTag {
+    HeadTag("script", ["src" -> src])
+}
+
+// A script written in the head: `<script>code</script>`.
+fun inline_script(code: String) -> HeadTag {
+    HeadTag("script", [], code)
+}
+
+// A style sheet written in the head: `<style>css</style>`.
+fun inline_style(css: String) -> HeadTag {
+    HeadTag("style", [], css)
+}
+
+// Any other tag: `head_tag("link", ["rel" -> "preconnect", "href" -> url, "crossorigin" -> ""])`.
+// An attribute with an empty value is written bare (`crossorigin`).
+fun head_tag(tag: String, attributes: List<Pair<String, String>>, text: String = "") -> HeadTag {
+    HeadTag(tag, attributes, text)
+}
+
+// The head's HTML, one tag a line, as the build writes it.
+private fun head_text(head: Head) -> String {
+    fun shown(found: String, each: Pair<String, String>) -> String {
+        if each.second == "" {
+            "{found} {each.first}"
+        } else {
+            "{found} {each.first}=\"{escape(each.second)}\""
+        }
+    }
+    fun tag_text(each: HeadTag) -> String {
+        opened = "<{each.tag}{each.attributes.fold("", shown)}>"
+        if ["meta", "link", "base"].contains(each.tag) {
+            "{opened}\n"
+        } else {
+            "{opened}{each.text}</{each.tag}>\n"
+        }
+    }
+    title = if head.title == "" { "" } else { "<title>{escape(head.title)}</title>\n" }
+    title + head.tags.map(tag_text).join("")
 }
 
 private fun escape(text: String) -> String {
@@ -798,6 +1004,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
         Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])
         Command.Back => object(["do" -> text_json("back")])
+        Command.Meta { name, content } => object(
+            ["do" -> text_json("meta"), "name" -> text_json(name), "content" -> text_json(content)],
+        )
     }
 }
 

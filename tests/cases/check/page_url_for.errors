@@ -1,22 +1,22 @@
 error: the URL of `/blog/{slug}` needs `slug`
-  --> errors/page_url_for.mur:15:10
+  --> check/page_url_for.mur:15:10
    |
 15 |     text(url_for(post))
    |          ^^^^^^^^^^^^^ a part of the path left out
    = help: give it by name: `url_for(post, slug = ...)`
 
 error: the route `/archive/{year}` has no value `pages`
-  --> errors/page_url_for.mur:20:40
+  --> check/page_url_for.mur:20:40
    |
 20 |     text(url_for(archive, year = 2024, pages = 2))
    |                                        ^^^^^ not one of the view's parameters
    = help: its values are `year`, `page`
 
 error: `missing` is not a page route
-  --> errors/page_url_for.mur:24:18
+  --> check/page_url_for.mur:24:18
    |
 24 |     text(url_for(missing))
    |                  ^^^^^^^ no `@app.route` on it
    = help: `url_for` gives the URL of a function annotated `@app.route(path)`
 
-3 errors found in errors/page_url_for.mur
+3 errors found in check/page_url_for.mur

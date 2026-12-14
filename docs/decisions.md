@@ -103,5 +103,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Sessions, sign-in, Argon2id, forms, CORS, rate limits | 2026-12-14 | [item 87](spec-questions.md#item-87) |
 | `map_failure` plus `?` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
 | Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `mur dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
+| SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
+| A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

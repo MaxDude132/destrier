@@ -1,6 +1,6 @@
 // A page with routes tried without a browser: `@app.route` views, the
 // `opened` message, `url_for`, and URLs no route matches.
-from browser import Page, Html, Step, Location, div, h1, text, link, url_for, go, location_of
+from browser import Page, Html, Step, Location, div, h1, text, link_to, url_for, go, location_of
 
 enum Msg {
     Opened { at: Location }
@@ -18,8 +18,8 @@ app = Page(Blog(), missing, update, opened = Msg.Opened)
 fun home(blog: Blog) -> Html<Msg> {
     div([], [
         h1([], [text("Home")]),
-        link(url_for(post, slug = "hello world"), [text("hello")]),
-        link(url_for(archive, year = 2024, page = 2), [text("2024")]),
+        link_to(url_for(post, slug = "hello world"), [text("hello")]),
+        link_to(url_for(archive, year = 2024, page = 2), [text("2024")]),
     ])
 }
 
