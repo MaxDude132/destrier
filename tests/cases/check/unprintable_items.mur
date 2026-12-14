@@ -1,0 +1,6 @@
+class Secret {
+    value: Int
+}
+
+print([Secret(1)])
+print(Map(1 -> Secret(2)))

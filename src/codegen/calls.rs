@@ -857,6 +857,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 text
             }
+            CType::List(_) | CType::Map(..) | CType::Set(_) => self
+                .container_text(&value, span)?
+                .expect("a list, map or set has a text"),
+            CType::Class(instance) if self.is_pair_instance(instance) => self
+                .container_text(&value, span)?
+                .expect("a pair has a text"),
             CType::Class(instance) if self.class_of(instance) == self.index_error => {
                 // `IndexError.to_string()`.
                 let layout = self.instances[instance].llvm;
@@ -1315,6 +1321,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     || self.class_of(*instance) == self.division_by_zero
                     || self.class_of(*instance) == self.float_error =>
             {
+                let value = self.own(receiver.clone(), owned)?;
+                return Ok(Some(self.text_of(value, span)?));
+            }
+            (CType::List(_) | CType::Map(..) | CType::Set(_), "to_string") => {
+                let value = self.own(receiver.clone(), owned)?;
+                return Ok(Some(self.text_of(value, span)?));
+            }
+            (CType::Class(instance), "to_string") if self.is_pair_instance(*instance) => {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));
             }

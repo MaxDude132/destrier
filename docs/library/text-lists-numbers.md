@@ -78,11 +78,14 @@ the|quick|fox
 
 ## `List<T>`
 
-Lists are written `[1, 2, 3]`. An empty list needs its type written somewhere: `empty: List<Int> = []`.
+Lists are written `[1, 2, 3]`. An empty list needs its type written somewhere: `empty: List<Int> = []`, unless the items next to it give it: `[[1, 2], []]` is a `List<List<Int>>`.
+
+A list whose items can be printed prints the way it is written: `print([1, 2])` shows `[1, 2]`. Strings inside are quoted, with `\"`, `\\`, `\n`, `\t` and `\{` escaped, absent items show as `none`, and other items use their own `to_string`. So `["a", none].to_string()` is `["a", none]`.
 
 | Method | Gives | Notes |
 | --- | --- | --- |
 | `list[index]` | `T ! IndexError` | Fails outside `0..length` |
+| `to_string()` | `String` | Only when the items can be printed |
 | `get(index)` | `T?` | `none` outside the list |
 | `length()` | `Int` | |
 | `is_empty()` | `Bool` | |
@@ -222,7 +225,7 @@ print((10 / 0) ?? -1)
 
 ## `Float`
 
-A 64-bit floating point number. It prints as the shortest text that reads back as the same number, always with a decimal point or an exponent: `3.0`, `0.1`, `1.5e+21`. Division by zero gives infinity or NaN.
+A 64-bit floating point number, written `2.5`, or with an exponent: `1.5e3`, `2e-8`, `6.02E+23` (a number with an exponent is always a `Float`). It prints as the shortest text that reads back as the same number, always with a decimal point or an exponent: `3.0`, `0.1`, `1.5e+21`. Division by zero gives infinity or NaN.
 
 | Method | Gives | Notes |
 | --- | --- | --- |

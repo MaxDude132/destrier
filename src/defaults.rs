@@ -53,13 +53,13 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         return (checked, diagnostics);
     }
     crate::sql::fetch::rewrite(program, sources, &checked);
-    checker::check_program(program)
+    check_defaults(program, sources)
 }
 
 /// Checks the program, writing the helpers for calls that leave arguments
 /// out.
 fn check_defaults(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = crate::values::check(program, sources);
     if !diagnostics.is_empty() || checked.default_requests.is_empty() {
         return (checked, diagnostics);
     }

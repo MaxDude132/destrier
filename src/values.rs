@@ -1,0 +1,262 @@
+//! Built-in functions and methods of built-in types used as values:
+//! `items.map(print)`, `names.filter(text.contains)` (spec-questions item 80).
+//!
+//! The type checker records each such use with its signature. For each one
+//! this module writes a small Murmur function that calls the built-in, then
+//! points the use at it: a built-in function becomes the wrapper's name, and
+//! `value.method` becomes the wrapper with `value` filled in first (the
+//! closure form local functions are lifted to). The program is then checked
+//! again with the wrappers. Generated code names the program's classes and
+//! the built-ins through placeholders (`Name3`), renamed after parsing.
+
+use crate::checker::{self, Checked, ValueRequest};
+use crate::diagnostic::Diagnostic;
+use crate::parser;
+use crate::source::{SourceFile, SourceMap};
+use crate::syntax::{ExpressionKind, Program};
+use crate::types::{Shape, Type, Types};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// Where the wrappers are shown to come from.
+pub const GENERATED_FILE: &str = "<built-in values>";
+
+/// The start of every wrapper's full name, which no program can write.
+pub const PREFIX: &str = "built_in.value.";
+
+/// What a use of a built-in as a value becomes.
+#[derive(Clone, Debug)]
+pub enum Replacement {
+    /// A built-in function: the wrapper's name.
+    Name(String),
+    /// `value.method`: the wrapper with `value` filled in.
+    Bound(String),
+}
+
+/// Checks the program, generating wrappers for the built-ins it uses as
+/// values first.
+pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = checker::check_program(program);
+    if !diagnostics.is_empty() || checked.value_requests.is_empty() {
+        return (checked, diagnostics);
+    }
+    let mut writer = Writer {
+        types: &checked.types,
+        source: String::new(),
+        names: HashMap::new(),
+        written: HashMap::new(),
+    };
+    let mut replacements = HashMap::new();
+    let mut problems = Vec::new();
+    for request in &checked.value_requests {
+        match writer.wrapper(request) {
+            Some(name) => {
+                let replacement = if request.receiver.is_some() {
+                    Replacement::Bound(name)
+                } else {
+                    Replacement::Name(name)
+                };
+                replacements.insert(request.span, replacement);
+            }
+            None => problems.push(
+                Diagnostic::error(
+                    format!("`{}` cannot be used as a value here", request.name),
+                    request.span,
+                )
+                .with_label("its types are not known here")
+                .with_help("call it inside a named function and pass that function instead"),
+            ),
+        }
+    }
+    if !problems.is_empty() {
+        return (checked, problems);
+    }
+    let base = sources.end() + 1;
+    let (mut generated, errors) = parser::parse_program_at(&writer.source, base);
+    sources
+        .files
+        .push(SourceFile::new(GENERATED_FILE, writer.source.clone()).at(base));
+    if !errors.is_empty() {
+        return (checked, errors);
+    }
+    let names = writer.names.clone();
+    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::replace_expressions(&mut program.items, &replacements);
+    program.items.extend(generated.items);
+    checker::check_program(program)
+}
+
+struct Writer<'a> {
+    types: &'a Types,
+    source: String,
+    /// Placeholder -> full name.
+    names: HashMap<String, String>,
+    /// Wrappers already written, by what they wrap, as full names.
+    written: HashMap<String, String>,
+}
+
+impl Writer<'_> {
+    /// A placeholder standing for a full name in generated code.
+    fn name(&mut self, full: &str) -> String {
+        if let Some((placeholder, _)) = self.names.iter().find(|(_, name)| *name == full) {
+            return placeholder.clone();
+        }
+        let placeholder = format!("Name{}", self.names.len());
+        self.names.insert(placeholder.clone(), full.to_string());
+        placeholder
+    }
+
+    /// Writes the wrapper for one use (once per built-in and types), and
+    /// gives its full name. `None` when a type cannot be written.
+    fn wrapper(&mut self, request: &ValueRequest) -> Option<String> {
+        let mut parameters = Vec::new();
+        let mut arguments = Vec::new();
+        if let Some(receiver) = &request.receiver {
+            parameters.push(format!("receiver: {}", self.type_text(receiver)?));
+        }
+        for (name, ty) in &request.parameters {
+            parameters.push(format!("{name}: {}", self.type_text(ty)?));
+            arguments.push(name.clone());
+        }
+        let result = match &request.return_type {
+            Type::Unit | Type::Never => String::new(),
+            other => format!(" -> {}", self.type_text(other)?),
+        };
+        let callee = match &request.receiver {
+            Some(_) => format!("receiver.{}", request.name),
+            None => self.name(&request.name),
+        };
+        let body = format!("{callee}({})", arguments.join(", "));
+        let key = format!("{}|{}|{body}", parameters.join(", "), result);
+        if let Some(full) = self.written.get(&key) {
+            return Some(full.clone());
+        }
+        let full = format!("{PREFIX}{}", self.written.len());
+        let placeholder = self.name(&full);
+        writeln!(
+            self.source,
+            "fun {placeholder}({}){result} {{\n    {body}\n}}\n",
+            parameters.join(", ")
+        )
+        .expect("writing to a string");
+        self.written.insert(key, full.clone());
+        Some(full)
+    }
+
+    /// The type as written in Murmur, or `None` for types that have no
+    /// written form (type parameters, `none`, `Never`).
+    fn type_text(&mut self, ty: &Type) -> Option<String> {
+        Some(match ty {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            Type::Unit => "Unit".to_string(),
+            Type::List(item) => format!("List<{}>", self.type_text(item)?),
+            Type::Generator(item) => format!("Generator<{}>", self.type_text(item)?),
+            Type::Set(item) => format!("Set<{}>", self.type_text(item)?),
+            Type::Map(key, value) => {
+                format!("Map<{}, {}>", self.type_text(key)?, self.type_text(value)?)
+            }
+            Type::Optional(inner) => match **inner {
+                Type::Fallible(..) | Type::Function(_) => format!("({})?", self.type_text(inner)?),
+                _ => format!("{}?", self.type_text(inner)?),
+            },
+            Type::Fallible(success, error) => {
+                let success_text = self.type_text(success)?;
+                let success_text = match **success {
+                    Type::Function(_) => format!("({success_text})"),
+                    _ => success_text,
+                };
+                format!("{success_text} ! {}", self.type_text(error)?)
+            }
+            Type::Class(id) => {
+                let info = &self.types.classes[*id];
+                match info.instance_of.clone() {
+                    Some((template, arguments)) => {
+                        let name = self.types.classes[template].name.clone();
+                        let mut texts = Vec::new();
+                        for argument in &arguments {
+                            texts.push(self.type_text(argument)?);
+                        }
+                        format!("{}<{}>", self.name(&name), texts.join(", "))
+                    }
+                    None if info.type_parameters.is_empty() => {
+                        let name = info.name.clone();
+                        self.name(&name)
+                    }
+                    None => return None,
+                }
+            }
+            Type::Enum(id) => {
+                let info = &self.types.enums[*id];
+                match info.instance_of.clone() {
+                    Some((template, arguments)) => {
+                        let name = self.types.enums[template].name.clone();
+                        let mut texts = Vec::new();
+                        for argument in &arguments {
+                            texts.push(self.type_text(argument)?);
+                        }
+                        format!("{}<{}>", self.name(&name), texts.join(", "))
+                    }
+                    None if info.type_parameters.is_empty() => {
+                        let name = info.name.clone();
+                        self.name(&name)
+                    }
+                    None => return None,
+                }
+            }
+            Type::Shape(shape) => self.shape_text(shape)?,
+            Type::Function(signature) => {
+                let mut texts = Vec::new();
+                for (_, parameter) in &signature.parameters {
+                    texts.push(self.type_text(parameter)?);
+                }
+                format!(
+                    "({}) -> {}",
+                    texts.join(", "),
+                    self.type_text(&signature.return_type)?
+                )
+            }
+            Type::Parameter(_) | Type::None | Type::Never | Type::Error => return None,
+        })
+    }
+
+    /// A shape written out in full: `{ name: String, fun to_string() -> String }`.
+    fn shape_text(&mut self, shape: &Shape) -> Option<String> {
+        let mut members = Vec::new();
+        for (name, ty) in &shape.fields {
+            members.push(format!("{name}: {}", self.type_text(ty)?));
+        }
+        for method in &shape.methods {
+            let mut parameters = Vec::new();
+            for (name, ty) in &method.parameters {
+                parameters.push(format!("{name}: {}", self.type_text(ty)?));
+            }
+            let result = match &method.return_type {
+                Type::Unit => String::new(),
+                other => format!(" -> {}", self.type_text(other)?),
+            };
+            members.push(format!(
+                "fun {}({}){result}",
+                method.name,
+                parameters.join(", ")
+            ));
+        }
+        Some(format!("{{ {} }}", members.join(", ")))
+    }
+}
+
+/// The expression a use becomes, given the use itself.
+pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<ExpressionKind> {
+    match (replacement, kind) {
+        (Replacement::Name(name), _) => Some(ExpressionKind::Name(name.clone())),
+        (Replacement::Bound(function), ExpressionKind::Field { object, .. }) => {
+            Some(ExpressionKind::Partial {
+                function: function.clone(),
+                captured: vec![(**object).clone()],
+            })
+        }
+        _ => None,
+    }
+}

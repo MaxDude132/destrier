@@ -1,0 +1,7 @@
+error: number too large
+ --> errors/float_too_large.mur:1:8
+  |
+1 | huge = 1e999
+  |        ^^^^^ this is larger than the largest `Float`
+
+1 error found in errors/float_too_large.mur

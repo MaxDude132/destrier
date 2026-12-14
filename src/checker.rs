@@ -48,6 +48,9 @@ pub struct Checked {
     /// The calls that leave out arguments with default values, for which
     /// helper functions are generated (see [`crate::defaults`]).
     pub default_requests: Vec<DefaultRequest>,
+    /// Built-in functions and methods used as values, for which wrapper
+    /// functions are generated (see [`crate::values`]).
+    pub value_requests: Vec<ValueRequest>,
     /// Reads of a field path narrowed by a presence check (`item.supplier`
     /// inside `item.supplier ? a : b`), by span: whether absence and whether
     /// failure are taken off the field's value.
@@ -60,6 +63,9 @@ pub struct Checked {
     /// of the field's name: the generated method that fetches the row
     /// (`fetch#user`). See [`crate::sql::fetch`].
     pub fetches: HashMap<Span, String>,
+    /// For each match arm, by the span of its pattern: whether the arms
+    /// above it covered absence and failure, so its bindings are narrowed.
+    pub match_covers: HashMap<Span, (bool, bool)>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -70,6 +76,20 @@ pub struct DefaultRequest {
     pub defaults: Defaults,
     /// For each parameter (or field), whether the call gives it.
     pub given: Vec<bool>,
+}
+
+/// A built-in function (`print`) or a method of a built-in type
+/// (`text.uppercase`) used as a value.
+#[derive(Clone, Debug)]
+pub struct ValueRequest {
+    /// The span of the name or of the whole `object.method`.
+    pub span: Span,
+    /// The function's full name (`print`, `files.read_file`), or the method.
+    pub name: String,
+    /// For a method: the type of the value it is taken from.
+    pub receiver: Option<Type>,
+    pub parameters: Vec<(String, Type)>,
+    pub return_type: Type,
 }
 
 /// One call needing JSON code generated for a type.
@@ -100,9 +120,11 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         local_functions: std::mem::take(&mut checker.local_functions),
         json_requests: std::mem::take(&mut checker.json_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
+        value_requests: std::mem::take(&mut checker.value_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
         fetches: std::mem::take(&mut checker.fetches),
+        match_covers: std::mem::take(&mut checker.match_covers),
     };
     (checked, checker.diagnostics)
 }
@@ -118,7 +140,8 @@ fn without_library(summary: &str) -> String {
                 .split_once(' ')
                 .map_or("", |(_, rest)| rest)
                 .trim_start();
-            hidden = crate::modules::is_library_name(name);
+            hidden =
+                crate::modules::is_library_name(name) || name.starts_with(crate::values::PREFIX);
         }
         if !hidden {
             out.push_str(line);
@@ -126,6 +149,22 @@ fn without_library(summary: &str) -> String {
         }
     }
     out
+}
+
+/// Whether methods taken from values of this type are built into the
+/// compiler (`text.uppercase`), rather than written in Murmur.
+fn is_built_in_value(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::String
+            | Type::List(_)
+            | Type::Map(..)
+            | Type::Set(_)
+            | Type::Generator(_)
+    )
 }
 
 /// The names of `name` and the parameters after it.
@@ -271,6 +310,8 @@ struct Cover {
     bool_false: bool,
     /// For a value of an enum: the variants covered, by position.
     variants: u128,
+    /// For a failure carrying an enum: the variants covered, by position.
+    failure_variants: u128,
 }
 
 impl Cover {
@@ -282,6 +323,7 @@ impl Cover {
             bool_true: true,
             bool_false: true,
             variants: 0,
+            failure_variants: 0,
         }
     }
 
@@ -292,6 +334,7 @@ impl Cover {
         self.bool_true |= other.bool_true;
         self.bool_false |= other.bool_false;
         self.variants |= other.variants;
+        self.failure_variants |= other.failure_variants;
         if self.bool_true && self.bool_false {
             self.success = true;
         }
@@ -377,7 +420,9 @@ struct Checker {
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
     default_requests: Vec<DefaultRequest>,
+    value_requests: Vec<ValueRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
+    match_covers: HashMap<Span, (bool, bool)>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -677,7 +722,7 @@ impl Checker {
                 (ty, Type::Never)
             };
             let what = if name == "Map" { "keys" } else { "items" };
-            match self.types.join(&key, &item_key) {
+            match self.types.join_mut(&key, &item_key) {
                 Some(joined) => key = joined,
                 None => {
                     self.error(
@@ -694,7 +739,7 @@ impl Checker {
                     key = Type::Error;
                 }
             }
-            match self.types.join(&value, &item_value) {
+            match self.types.join_mut(&value, &item_value) {
                 Some(joined) => value = joined,
                 None => {
                     self.error(
@@ -2414,7 +2459,7 @@ impl Checker {
                 let mut element = Type::Never;
                 for item in items {
                     let ty = self.expression(item, true);
-                    match self.types.join(&element, &ty) {
+                    match self.types.join_mut(&element, &ty) {
                         Some(joined) => element = joined,
                         None => {
                             let message = format!(
@@ -2462,7 +2507,7 @@ impl Checker {
             } => self.binary(*operator, left, right, span),
             ExpressionKind::Call { callee, arguments } => self.call(callee, arguments, span),
             ExpressionKind::Field { object, field } => {
-                let ty = self.field(object, field);
+                let ty = self.field(object, field, span);
                 self.narrowed_path(expression, ty)
             }
             ExpressionKind::Index { object, index } => {
@@ -2713,7 +2758,30 @@ impl Checker {
                 self.context.as_mut().expect("context").atomic_depth -= 1;
                 ty
             }
-            ExpressionKind::Partial { .. } => Type::Error,
+            // A built-in method used as a value, after its wrapper was
+            // generated: the wrapper with the value filled in first.
+            ExpressionKind::Partial { function, captured } => {
+                for value in captured {
+                    self.expression(value, true);
+                }
+                match self.declarations.get(function).copied() {
+                    Some(Declaration::Function(index)) => {
+                        let signature = &self.functions[index];
+                        Type::Function(Rc::new(Signature {
+                            defaults: None,
+                            name: "call".to_string(),
+                            parameters: signature
+                                .parameters
+                                .iter()
+                                .skip(captured.len())
+                                .cloned()
+                                .collect(),
+                            return_type: signature.return_type.clone(),
+                        }))
+                    }
+                    _ => Type::Error,
+                }
+            }
             ExpressionKind::Return(value) => {
                 self.note_lazy_exit(span, "`return`");
                 if self.context().atomic_depth > 0 {
@@ -2827,6 +2895,24 @@ impl Checker {
                         .with_help(format!("make one of its variants: `{name}.Variant(...)`")),
                 );
                 Type::Error
+            }
+            None if let Some(short) = crate::modules::built_in_function(name)
+                && let Some((parameters, return_type)) = self.built_in_signature(short) =>
+            {
+                // Passed around through a generated wrapper function.
+                self.value_requests.push(ValueRequest {
+                    span,
+                    name: name.to_string(),
+                    receiver: None,
+                    parameters: parameters.clone(),
+                    return_type: return_type.clone(),
+                });
+                Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: name.to_string(),
+                    parameters,
+                    return_type,
+                }))
             }
             None if let Some(short) = crate::modules::built_in_function(name) => {
                 self.error(
@@ -3251,7 +3337,7 @@ impl Checker {
                 return right_type;
             }
         };
-        match self.types.join(&success, &right_type) {
+        match self.types.join_mut(&success, &right_type) {
             Some(joined) => joined,
             None => {
                 let message = format!(
@@ -3443,13 +3529,16 @@ impl Checker {
             }
             Type::Fallible(..) => diagnostic
                 .with_help("it may be a failure: handle it with `?`, `??` or `match` first"),
+            Type::List(_) | Type::Set(_) | Type::Map(..) => diagnostic.with_help(
+                "a list, map or set prints when every item has a `fun to_string() -> String` method",
+            ),
             _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
     }
 
     fn join_branches(&mut self, first: &Type, second: &Type, span: Span, used: bool) -> Type {
-        match self.types.join(first, second) {
+        match self.types.join_mut(first, second) {
             Some(joined) => joined,
             None if !used => Type::Unit,
             None => {
@@ -3562,7 +3651,7 @@ impl Checker {
         None
     }
 
-    fn field(&mut self, object: &Expression, field: &Identifier) -> Type {
+    fn field(&mut self, object: &Expression, field: &Identifier, span: Span) -> Type {
         if self.unknown_enum_member(object, field) {
             return Type::Error;
         }
@@ -3615,6 +3704,23 @@ impl Checker {
             Some(Member::Field(ty)) => ty,
             // A bound method: `max.greeting` is a `() -> String` that
             // remembers `max`.
+            Some(Member::Method(signature)) if is_built_in_value(&object_type) => {
+                // A method of a built-in type: passed around through a
+                // generated wrapper that holds the value.
+                self.value_requests.push(ValueRequest {
+                    span,
+                    name: field.name.clone(),
+                    receiver: Some(object_type.clone()),
+                    parameters: signature.parameters.clone(),
+                    return_type: signature.return_type.clone(),
+                });
+                Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: signature.parameters,
+                    return_type: signature.return_type,
+                }))
+            }
             Some(Member::Method(signature)) => Type::Shape(Rc::new(Shape {
                 name: None,
                 fields: Vec::new(),
@@ -4204,6 +4310,47 @@ impl Checker {
 
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
+        if short == "to_json" {
+            let matched = self.match_arguments(
+                &[("value".to_string(), Type::Error)],
+                arguments,
+                span,
+                "`to_json`",
+            );
+            if let Some(Some((ty, value_span))) = matched.first() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                if self.require_json(&ty, value_span) {
+                    self.json_requests.push(JsonRequest {
+                        span,
+                        ty,
+                        reads: false,
+                    });
+                }
+            }
+            return Some(Type::String);
+        }
+        let (parameters, return_type) = self.built_in_signature(short)?;
+        if short == "print" {
+            // Check printability with the dedicated message.
+            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
+            if let Some(Some((ty, value_span))) = matched.first() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_printable(&ty, value_span, "printed");
+            }
+            return Some(Type::Unit);
+        }
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        Some(self.call_signature(&signature, arguments, span, &format!("`{name}`")))
+    }
+
+    /// The parameters and result of a built-in function, by its short name.
+    /// `None` for `to_json`, whose parameter can be of many types.
+    fn built_in_signature(&mut self, short: &str) -> Option<(Vec<(String, Type)>, Type)> {
         let file_error = self.file_error();
         let fallible =
             |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
@@ -4221,25 +4368,6 @@ impl Checker {
             ),
             "local_zone" => (Vec::new(), Type::String),
             "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
-            "to_json" => {
-                let matched = self.match_arguments(
-                    &[("value".to_string(), Type::Error)],
-                    arguments,
-                    span,
-                    "`to_json`",
-                );
-                if let Some(Some((ty, value_span))) = matched.first() {
-                    let (ty, value_span) = (ty.clone(), *value_span);
-                    if self.require_json(&ty, value_span) {
-                        self.json_requests.push(JsonRequest {
-                            span,
-                            ty,
-                            reads: false,
-                        });
-                    }
-                }
-                return Some(Type::String);
-            }
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
@@ -4286,22 +4414,7 @@ impl Checker {
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
             _ => return None,
         };
-        if short == "print" {
-            // Check printability with the dedicated message.
-            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
-            if let Some(Some((ty, value_span))) = matched.first() {
-                let (ty, value_span) = (ty.clone(), *value_span);
-                self.require_printable(&ty, value_span, "printed");
-            }
-            return Some(Type::Unit);
-        }
-        let signature = Signature {
-            defaults: None,
-            name: name.to_string(),
-            parameters,
-            return_type,
-        };
-        Some(self.call_signature(&signature, arguments, span, &format!("`{name}`")))
+        Some((parameters, return_type))
     }
 
     /// `with` on classes and the generic list methods `map`, `filter` and `fold`.
@@ -4864,6 +4977,9 @@ impl Checker {
                     error.as_ref()
                 },
             );
+            // Code generation narrows bindings the same way.
+            self.match_covers
+                .insert(arm.pattern.span, (covered.none, covered.failure));
             self.push_scope();
             let mut bindings = Vec::new();
             let cover = self.pattern(&arm.pattern, &remaining, &mut bindings);
@@ -4881,6 +4997,16 @@ impl Checker {
                     if count > 0 && count <= 128 && covered.variants.count_ones() as usize == count
                     {
                         covered.success = true;
+                    }
+                }
+                // The same for the enum a failure carries.
+                if let Some(Type::Enum(id)) = &error {
+                    let count = self.types.enums[*id].variants.len();
+                    if count > 0
+                        && count <= 128
+                        && covered.failure_variants.count_ones() as usize == count
+                    {
+                        covered.failure = true;
                     }
                 }
             }
@@ -4987,6 +5113,7 @@ impl Checker {
                 let inner_cover = self.pattern(inner, &error_type, bindings);
                 Cover {
                     failure: inner_cover.success,
+                    failure_variants: inner_cover.variants,
                     ..Cover::default()
                 }
             }

@@ -265,6 +265,8 @@ pub struct Generator<'ctx, 'program> {
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// `to_string` of one item, for printing lists, maps and sets.
+    text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
     bound_methods: HashMap<FunctionKey, FunctionValue<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
@@ -383,6 +385,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
+            text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
@@ -1217,6 +1220,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
             "murmur_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "murmur_string_quote" => pointer_return.fn_type(&[pointer], false),
+            "murmur_list_text" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_map_text" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_map_filter_keys" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type], false)
             }

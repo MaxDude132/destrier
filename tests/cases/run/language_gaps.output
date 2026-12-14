@@ -1,0 +1,29 @@
+1500.0
+2.0
+6.02e+23
+[1, 2, 3]
+["a", "b\"c", "line\nbreak"]
+[(1, 2), (3, 4)]
+12
+Map("a" -> 1, "b" -> 2)
+Set(1, 2, 3)
+1 -> "one"
+[1 -> (2 -> 3)]
+nested: [[1.5], []]
+[] Map() Set()
+[2, 0, 1]
+[Map("a" -> 1), Map()]
+10
+20
+HEY
+["mur", "rm"]
+["ab", "ababab"]
+fallback
+missing no such file.txt
+gone zero
+bad 1
+ok 3
+circle: 3.0
+square: 4.0
+["a.txt", "inner"]
+false
