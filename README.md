@@ -116,7 +116,7 @@ Things to know while writing a first script:
 - `mur check file.mur` shows the type the compiler inferred for every binding, and `mur graph file.mur` shows what each statement waits for.
 - `MURMUR_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MURMUR_STATS=1` prints how much ran in parallel when the program ends.
 
-For a step-by-step introduction, read [A tour of Murmur](docs/tutorial.md); the [standard library reference](docs/library/README.md) describes every built-in method and library module. The full language is described in the Murmur V1 spec; the examples under [tests/cases/run](tests/cases/run) are small programs with their expected output.
+For a step-by-step introduction, read [A tour of Murmur](docs/tutorial.md); the [standard library reference](docs/library/README.md) describes every built-in method and library module. The full language is described in the Murmur V1 spec. [examples/](examples) holds complete sample programs (a JSON tool, a CSV report, a time zone planner, a URL checker and more), and the files under [tests/cases/run](tests/cases/run) are small programs with their expected output.
 
 ## Programs of several files
 
@@ -384,6 +384,8 @@ To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
 `tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MURMUR_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MURMUR_STATS` to check that independent calls, and effects on different targets, really run at the same time.
 
+`tests/examples.rs` runs every program in `examples/` and compares its output with `tests/examples/<name>.output`, feeding it `tests/examples/<name>.input` when there is one (`MURMUR_BLESS=1 cargo test --test examples` records the output).
+
 `tests/graph_properties.rs` checks the dependency graph of every case that type checks against the ordering rule: it gives every target known only at run time random values, picks a branch for every `if`, `match` and presence block, drops the edges the runtime would drop, and checks that any two effects on the same target are still ordered.
 
 ## How programs run
@@ -459,6 +461,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/main.rs` | The `mur` command line tool |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
 | `tests/format.rs`, `tests/format` | The formatter on every case file (same tree, same comments, stable), and its own cases with their `.formatted` output |
+| `examples/`, `tests/examples.rs`, `tests/examples` | Sample programs, and the test that runs them with their input and expected output |
 | `tests/lsp.rs` | The language server driven as an editor would, over an in-memory connection |
 | `docs`, `tests/docs.rs` | The tutorial and the standard library reference; the test runs every example in them and checks its output |
 | `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

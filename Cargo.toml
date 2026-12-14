@@ -29,3 +29,8 @@ harness = false
 name = "docs"
 path = "tests/docs.rs"
 harness = false
+
+[[test]]
+name = "examples"
+path = "tests/examples.rs"
+harness = false

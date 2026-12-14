@@ -25,7 +25,6 @@ A failure is a `FileError { path, message }`, whose `to_string()` gives `path: m
 from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder
 
 create_folder("notes")?
-create_folder("notes/2026")?
 write_file("notes/todo.txt", "buy milk\n")?
 append_file("notes/todo.txt", "call Ada\n")?
 print(read_file("notes/todo.txt")?.lines().join(", "))
@@ -41,7 +40,7 @@ match read_file("missing.txt") {
 
 ```text output
 buy milk, call Ada
-2026 todo.txt
+todo.txt
 false
 missing.txt: No such file or directory
 ```

@@ -1,0 +1,4 @@
+checking 3 URLs
+<server>/first: 200, 20 characters
+<server>/second: 200, 21 characters
+<server>/missing: failed: <server>/missing: 404 Not Found
