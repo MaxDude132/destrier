@@ -1,0 +1,361 @@
+# SQL databases
+
+`from sql import sqlite, postgres, SqlError`
+
+A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `mur`: a program needs no database library or client installed to run.
+
+```murmur
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+        email: String unique
+        age: Int
+        active: Bool = true
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    ana = User.create("Ana", "ana@example.com", 31)?
+    User.create("Ben", "ben@example.com", 17, active = false)?
+    Order.create(ana.id, 12.5)?
+    Order.create(ana.id, 40.0)?
+    for user in User.filter(User.age >= 18).order_by(User.name).all()? {
+        print("{user.name} is {user.age}")
+    }
+    big = Order.filter(Order.total > 20.0 && Order.user.name == "Ana").count()?
+    print("{big} big order")
+}
+
+run()?
+```
+
+```text output
+Ana is 31
+1 big order
+```
+
+## Declaring a database
+
+```text
+database Name on location {
+    table Name { fields }
+    view name { "SELECT ..." }
+    trigger name before|after insert|update|delete on Table { "SQL; SQL" }
+}
+```
+
+**Tables.** Each table is a class named like the table, usable anywhere in the program (and importable from other files, like any class). Its fields are its columns:
+
+| Field type | SQLite column | Postgres column |
+| --- | --- | --- |
+| `Int` | `INTEGER` | `BIGINT` |
+| `Float` | `REAL` | `DOUBLE PRECISION` |
+| `String` | `TEXT` | `TEXT` |
+| `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
+| `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
+
+- Every table has an `id: Int` key, added for you and given by the database when a row is created.
+- `unique` after a field's type makes the column unique.
+- A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
+- In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
+- A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...).
+
+**References.** A field whose type is another table of the same database refers to one of its rows: `user: User` makes the column `user_id`, and the row's field `user_id: Int`. What happens to the referring rows when the row referred to is deleted is written after the type:
+
+| | When the user is deleted |
+| --- | --- |
+| `on delete cascade` | its orders are deleted too |
+| `on delete clear` | their `user_id` becomes `none` (the field must be optional: `user: User?`) |
+| `on delete restrict` (the default) | the delete fails while orders refer to it |
+
+**Views and triggers** are SQL, which the compiler reads to know which tables they reach (see [Effects](#effects-run-in-order-per-table)). A view can be read in raw SQL. A trigger's body is one or more statements separated by `;`, and may use `new` and `old`:
+
+```murmur check
+from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table Order {
+        total: Float
+    }
+    table Audit {
+        note: String
+    }
+    view BigOrder {
+        "SELECT id, total FROM \"order\" WHERE total > 100"
+    }
+    trigger audit after insert on Order {
+        "INSERT INTO audit (note) VALUES ('order ' || new.id)"
+    }
+}
+```
+
+## Where it lives
+
+The expression after `on` gives the database's place. It is read when the database is first used, so it can come from the environment:
+
+```murmur check
+from sql import postgres, SqlError
+from system import environment
+
+database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@localhost/shop") {
+    table User {
+        name: String
+    }
+}
+```
+
+- `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs. Files use write-ahead logging, so readers and a writer can work at once.
+- `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
+- `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `mur`.
+
+Each database keeps a pool of connections, shared by the statements that run at the same time.
+
+### The schema is checked
+
+The declaration is the database's schema: the compiler knows every table, reference, view and trigger, and so every table a statement can reach. When a program first uses a database:
+
+- if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
+- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there.
+
+Changing a declared schema therefore needs a database that matches it; migrations are not part of this version.
+
+## Rows: the table functions
+
+A table's class has these functions. Those that run a statement give `... ! SqlError`.
+
+| Function | Gives | Notes |
+| --- | --- | --- |
+| `User.create(name, email, age)` | `User ! SqlError` | Adds a row; arguments in field order, defaulted and optional ones may be left out or named; a reference takes the id (`Order.create(user_id, total)`) |
+| `User.get(condition)` | `User ! SqlError` | The one row that matches; fails when none or several do |
+| `User.filter(condition)` | a query | The rows that match |
+| `User.exclude(condition)` | a query | The rows that do not |
+| `User.order_by(User.name, User.age.descending())` | a query | Sorted by these columns |
+| `User.limit(count)`, `User.skip(count)` | a query | At most `count` rows; leave the first `count` out |
+| `User.all()`, `.first()`, `.count()`, `.exists()` | as below | On the whole table |
+| `row.save()` | `User ! SqlError` | Writes every field of `row` (a copy made with `with`) to its row, found by id |
+| `row.delete()` | `Int ! SqlError` | Deletes its row; gives the number deleted |
+| `order.user` | `User ! SqlError` | The row a reference refers to, fetched (see below) |
+
+A query (`User.filter(...)`) can be narrowed further with the same `filter`, `exclude`, `order_by`, `limit` and `skip`, and is run by one of:
+
+| Method | Gives |
+| --- | --- |
+| `all()` | `List<User> ! SqlError` |
+| `first()` | `User? ! SqlError` |
+| `get()` | `User ! SqlError`, the only row |
+| `count()` | `Int ! SqlError` |
+| `exists()` | `Bool ! SqlError` |
+| `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed |
+| `delete()` | `Int ! SqlError`: deletes every matching row; gives how many |
+
+Rows are values like any other: a row read is not tied to the database, and changing one is `row.with(age = 32).save()?`.
+
+### Conditions
+
+A condition is a Murmur expression about the table's columns, written with the table's name: `User.age >= 18`. The compiler turns it into SQL, and every value in it into a bound parameter, so a value never becomes part of the SQL text.
+
+- Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
+- `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
+- On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included) and `is_empty()`.
+- Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep.
+- Values may be any expression that does not mention the table: `User.age > limit + 1`.
+
+```murmur
+from sql import sqlite, SqlError
+
+database School on sqlite(":memory:") {
+    table Student {
+        name: String
+        grade: Int
+        nickname: String?
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Student.create("Alice", 90, nickname = "Al")?
+    Student.create("Bob", 72)?
+    Student.create("Carla", 85)?
+    passing = 80
+    good = Student.filter(Student.grade >= passing).exclude(Student.nickname == none).all()?
+    print(good.map(name_of).join(", "))
+    raised = Student.filter(Student.name.starts_with("B")).update(grade = 75)?
+    print("raised {raised}")
+    best = Student.order_by(Student.grade.descending()).first()?
+    print(best ? best.name : "nobody")
+}
+
+fun name_of(student: Student) -> String {
+    student.name
+}
+
+run()?
+```
+
+```text output
+Alice
+raised 1
+Alice
+```
+
+### References are fetched
+
+Reading a reference of a row fetches the row it refers to: `order.user` is a `User ! SqlError`, read from the database when the expression runs. No `get` is needed.
+
+In a `for` loop over a list of rows, reading a reference of the loop's row would run one query per row. The compiler sees it and fetches all the rows the loop needs before it starts, with one query, then reads them from there:
+
+```murmur
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    ana = User.create("Ana")?
+    ben = User.create("Ben")?
+    Order.create(ana.id, 12.5)?
+    Order.create(ben.id, 8.0)?
+    Order.create(ana.id, 40.0)?
+    // Two queries in all: the orders, then their users.
+    for order in Order.order_by(Order.total).all()? {
+        print("{order.total} for {order.user?.name}")
+    }
+}
+
+run()?
+```
+
+```text output
+8.0 for Ben
+12.5 for Ana
+40.0 for Ana
+```
+
+This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, to see what a program sends.
+
+## Raw SQL
+
+`Shop.query(sql)` runs a statement that gives rows, and `Shop.execute(sql)` one that changes them:
+
+```murmur
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Author {
+        name: String
+    }
+    table Book {
+        author: Author on delete cascade
+        title: String
+        pages: Int
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    tolkien = Author.create("Tolkien")?
+    Book.create(tolkien.id, "The Hobbit", 310)?
+    Book.create(tolkien.id, "Silmarillion", 365)?
+    minimum = 300
+    rows = Library.query("SELECT a.name AS author, count(*) AS books, sum(b.pages) AS pages FROM book b JOIN author a ON a.id = b.author_id WHERE b.pages > {minimum} GROUP BY a.name")?
+    for row in rows {
+        print("{row.author}: {row.books} books, {row.pages ?? 0} pages")
+    }
+    changed = Library.execute("UPDATE book SET pages = pages + {10} WHERE title LIKE {"The %"}")?
+    print("{changed} changed")
+}
+
+run()?
+```
+
+```text output
+Tolkien: 2 books, 675 pages
+1 changed
+```
+
+- The SQL must be a string literal: the compiler reads it. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
+- `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there.
+- `execute` gives the number of rows changed.
+- The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
+
+At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres is checked once, against its catalog, when the program connects.
+
+## Effects run in order per table
+
+Each table of each database is an effect target, like a file. Reads of a table may run at the same time as other reads of it; a write waits for every earlier read and write of the table, and later reads wait for it. Statements on different tables run at the same time. What a statement reaches includes what follows from the schema: deleting a user also writes the orders that cascade, a trigger's statements count as part of the statement that fires it, reading a view reads its tables, and a query through references reads the tables referred to.
+
+`mur graph` shows them: `table Shop.user (read)`, `table Shop.order`.
+
+## Atomic blocks are transactions
+
+Inside `atomic { }`, the statements on a database run in one transaction: committed when the block ends, rolled back if it fails, along with its prints and files (see the [tutorial](../tutorial.md)). An `atomic` block inside another is a savepoint.
+
+```murmur
+from sql import sqlite, SqlError
+
+database Bank on sqlite(":memory:") {
+    table Account {
+        owner: String unique
+        balance: Int
+    }
+}
+
+fun transfer(from: String, to: String, amount: Int) -> Unit ! SqlError {
+    atomic {
+        source = Account.get(Account.owner == from)?
+        target = Account.get(Account.owner == to)?
+        source.with(balance = source.balance - amount).save()?
+        target.with(balance = target.balance + amount).save()?
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Account.create("ana", 100)?
+    Account.create("ben", 20)?
+    transfer("ana", "ben", 30)?
+    match transfer("ana", "nobody", 10) {
+        Failure(problem) => print("refused: {problem}")
+        _ => print("done")
+    }
+    print(Account.get(Account.owner == "ana")?.balance)
+}
+
+run()?
+```
+
+```text output
+refused: Bank: no account matches
+70
+```
+
+An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
+
+## Errors
+
+Every failure is a `SqlError`:
+
+```murmur check
+class SqlError {
+    database: String
+    message: String
+}
+```
+
+Its `to_string()` is `"database: message"`, with the database's own message: `Shop: UNIQUE constraint failed: user.email` on SQLite, `Shop: duplicate key value violates unique constraint "user_email_key" (Key (email)=(a@x.com) already exists.)` on Postgres. A database that cannot be reached or does not match its schema fails each statement that uses it with a `SqlError`, too.
+
+## Not in this version
+
+- Migrations: a changed schema needs a database that matches it.
+- Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
+- Fetching ahead for loops written as `map` with a function, rather than `for`.

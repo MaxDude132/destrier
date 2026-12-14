@@ -291,10 +291,18 @@ int64_t murmur_string_length(String *string) {
 // decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
 String *murmur_float_to_string(double value) {
     char text[64];
-    for (int precision = 1; precision <= 17; precision++) {
+    int precision = 1;
+    for (; precision <= 17; precision++) {
         snprintf(text, sizeof text, "%.*g", precision, value);
         if (strtod(text, NULL) == value) {
             break;
+        }
+    }
+    // Whole numbers below 10^17 keep all their digits: 40.0, not 4e+01.
+    if (isfinite(value) && value != 0.0) {
+        int exponent = (int)floor(log10(fabs(value)));
+        if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
+            snprintf(text, sizeof text, "%.*g", exponent + 1, value);
         }
     }
     if (strpbrk(text, ".enai") == NULL) {
