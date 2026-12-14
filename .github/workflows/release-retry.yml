@@ -1,0 +1,38 @@
+name: Release retry
+
+# GitHub sometimes finds no free macOS Apple Silicon runner within 15 minutes
+# and cancels that build ("The job was not acquired by Runner ... capacity
+# constraints"), which fails the whole release. This runs the cancelled jobs
+# of a failed release again, up to twice. A build that actually failed is left
+# alone. LLVM is cached by then, so a retry takes minutes.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Run the cancelled builds again
+        run: |
+          conclusions=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("build")) | .conclusion')
+          echo "$conclusions"
+          if echo "$conclusions" | grep -qx failure; then
+            echo "A build failed on its own; not retrying."
+          elif echo "$conclusions" | grep -qx cancelled; then
+            gh api -X POST "repos/$GH_REPO/actions/runs/$RUN/rerun-failed-jobs"
+            echo "Retrying the cancelled builds of run $RUN."
+          fi
