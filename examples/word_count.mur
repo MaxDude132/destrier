@@ -25,7 +25,7 @@ fun by_count(entry: Pair<String, Int>) -> Int {
 }
 
 fun row(entry: Pair<String, Int>) -> String {
-    "{entry.second.to_string().pad_start(3, " ")}  {entry.first}"
+    "{entry.second.to_string().pad_start(3)}  {entry.first}"
 }
 
 path = read_line() ?? "examples/data/poem.txt"

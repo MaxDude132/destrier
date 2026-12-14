@@ -1,0 +1,4 @@
+class Size {
+    width: Int = 1
+    height: Int
+}

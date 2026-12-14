@@ -1,4 +1,4 @@
-// Library methods added after the sample programs (spec-questions item 72).
+// Library methods added after the sample programs (spec-questions item 73).
 
 class Person {
     name: String
@@ -37,8 +37,10 @@ print(12.0.to_string_with(-1))
 print((1.0 / 0.0).to_string_with(2))
 
 // Padding to a width in characters.
-print("[{"ab".pad_start(5, " ")}] [{"ab".pad_end(5, ".")}] [{"7".pad_start(3, "0")}]")
+print("[{"ab".pad_start(5)}] [{"ab".pad_end(5, ".")}] [{"7".pad_start(3, "0")}]")
 print("[{"héllo".pad_start(3, "x")}] [{"é".pad_start(4, "ab")}] [{"x".pad_end(3, "")}]")
+
+print("[{"x".pad_end(3, fill = "-")}] [{"y".pad_start(width = 2)}]")
 
 // Words.
 print("  the  quick\tbrown\n fox  ".words().join("|"))

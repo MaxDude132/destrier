@@ -83,6 +83,9 @@ impl Printer {
                             field.name.name,
                             type_text(&field.type_expression)
                         ));
+                        if let Some(default) = &field.default {
+                            printer.nested(|printer| printer.labelled("Default", default));
+                        }
                     }
                     for method in &class.methods {
                         printer.function(method);
@@ -123,7 +126,19 @@ impl Printer {
             type_parameters_text(&function.type_parameters),
             parameters_text(&function.parameters)
         ));
-        self.nested(|printer| printer.block_contents(&function.body));
+        self.nested(|printer| {
+            for parameter in &function.parameters {
+                if let Parameter::Named {
+                    name,
+                    default: Some(default),
+                    ..
+                } = parameter
+                {
+                    printer.labelled(&format!("Default {}", name.name), default);
+                }
+            }
+            printer.block_contents(&function.body)
+        });
     }
 
     fn block_contents(&mut self, block: &Block) {
@@ -341,7 +356,13 @@ fn parameters_text(parameters: &[Parameter]) -> String {
             Parameter::Named {
                 name,
                 type_expression,
-            } => format!("{}: {}", name.name, type_text(type_expression)),
+                default,
+            } => format!(
+                "{}: {}{}",
+                name.name,
+                type_text(type_expression),
+                if default.is_some() { " = ..." } else { "" }
+            ),
         })
         .collect::<Vec<_>>()
         .join(", ")

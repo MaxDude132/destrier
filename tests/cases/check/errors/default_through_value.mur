@@ -1,0 +1,8 @@
+fun add(left: Int, right: Int = 1) -> Int {
+    left + right
+}
+
+increment = add
+print(add(1))
+print(increment(1))
+print(add(right = 2))

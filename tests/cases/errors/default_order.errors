@@ -1,0 +1,9 @@
+error: parameter `height` needs a default value
+ --> errors/default_order.mur:1:26
+  |
+1 | fun area(width: Int = 1, height: Int) -> Int {
+  |                          ^^^^^^ no default
+  |          ^^^^^ this parameter before it has one
+  = help: parameters with default values come after all the others
+
+1 error found in errors/default_order.mur

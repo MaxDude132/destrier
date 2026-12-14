@@ -77,12 +77,43 @@ pub struct Signature {
     pub name: String,
     pub parameters: Vec<(String, Type)>,
     pub return_type: Type,
+    /// Set when some parameters have default values, which a call may
+    /// leave out.
+    pub defaults: Option<Rc<Defaults>>,
+}
+
+/// Which declaration's default values a call that leaves arguments out
+/// uses, and how many arguments it must give. The compiler writes a helper
+/// function for each set of arguments left out (see [`crate::defaults`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Defaults {
+    pub owner: DefaultsOwner,
+    /// The parameters (or fields) before the first one with a default.
+    pub required: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DefaultsOwner {
+    /// A top-level function, by its full name.
+    Function(String),
+    /// A function written in a class body.
+    Method { class: String, method: String },
+    /// A function written in an enum body: the item `Enum.method`.
+    EnumFunction { enumeration: String, method: String },
+    /// A class's constructor, for its fields' default values.
+    Constructor(String),
+    /// A library method built into the compiler, which fills in the values
+    /// itself (`pad_start`'s `fill`): no helper is written.
+    BuiltIn,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ClassInfo {
     pub name: String,
     pub fields: Vec<(String, Type)>,
+    /// Set when some fields have default values, which a constructor may
+    /// leave out. Only on the class as declared, not on its instances.
+    pub defaults: Option<Rc<Defaults>>,
     /// Methods with `self`.
     pub methods: Vec<Signature>,
     /// Methods without `self`, called as `Class.method()`.
@@ -145,6 +176,7 @@ impl Members {
 /// Builds a method signature with parameters.
 fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signature {
     Signature {
+        defaults: None,
         name: name.to_string(),
         parameters: parameters
             .iter()
@@ -154,9 +186,25 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
     }
 }
 
+/// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
+fn padding(name: &str) -> Signature {
+    Signature {
+        defaults: Some(Rc::new(Defaults {
+            owner: DefaultsOwner::BuiltIn,
+            required: 1,
+        })),
+        ..taking(
+            name,
+            &[("width", Type::Int), ("fill", Type::String)],
+            Type::String,
+        )
+    }
+}
+
 /// Builds a method signature without parameters.
 fn method(name: &str, return_type: Type) -> Signature {
     Signature {
+        defaults: None,
         name: name.to_string(),
         parameters: Vec::new(),
         return_type,
@@ -272,16 +320,8 @@ impl Types {
                         Type::String,
                     ),
                     taking("repeat", &[("times", Type::Int)], Type::String),
-                    taking(
-                        "pad_start",
-                        &[("width", Type::Int), ("fill", Type::String)],
-                        Type::String,
-                    ),
-                    taking(
-                        "pad_end",
-                        &[("width", Type::Int), ("fill", Type::String)],
-                        Type::String,
-                    ),
+                    padding("pad_start"),
+                    padding("pad_end"),
                     taking(
                         "slice",
                         &[("start", Type::Int), ("end", Type::Int)],
@@ -1165,6 +1205,7 @@ impl Types {
             .map(|(name, ty)| (name.clone(), self.substitute(ty, bindings)))
             .collect();
         Signature {
+            defaults: signature.defaults.clone(),
             name: signature.name.clone(),
             parameters,
             return_type: self.substitute(&signature.return_type, bindings),
@@ -1260,6 +1301,7 @@ impl Types {
                     return None;
                 }
                 Some(Signature {
+                    defaults: None,
                     name: signature.name.clone(),
                     parameters: signature.parameters.clone(),
                     return_type: wider(&signature.return_type, &other.return_type)?,

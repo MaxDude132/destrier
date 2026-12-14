@@ -45,6 +45,19 @@ pub struct Checked {
     /// The calls `parse<T>(text)` and `to_json(value)` of the `json` module,
     /// for which code is generated (see [`crate::json`]).
     pub json_requests: Vec<JsonRequest>,
+    /// The calls that leave out arguments with default values, for which
+    /// helper functions are generated (see [`crate::defaults`]).
+    pub default_requests: Vec<DefaultRequest>,
+}
+
+/// One call leaving out arguments that have default values.
+#[derive(Clone, Debug)]
+pub struct DefaultRequest {
+    /// The span of the whole call.
+    pub span: Span,
+    pub defaults: Defaults,
+    /// For each parameter (or field), whether the call gives it.
+    pub given: Vec<bool>,
 }
 
 /// One call needing JSON code generated for a type.
@@ -74,6 +87,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
         json_requests: std::mem::take(&mut checker.json_requests),
+        default_requests: std::mem::take(&mut checker.default_requests),
     };
     (checked, checker.diagnostics)
 }
@@ -97,6 +111,47 @@ fn without_library(summary: &str) -> String {
         }
     }
     out
+}
+
+/// The names of `name` and the parameters after it.
+fn later_parameters(parameters: &[Parameter], name: &str) -> Vec<String> {
+    parameters
+        .iter()
+        .filter_map(|parameter| match parameter {
+            Parameter::Named { name, .. } => Some(name.name.clone()),
+            Parameter::SelfParameter(_) => None,
+        })
+        .skip_while(|parameter| parameter != name)
+        .collect()
+}
+
+/// A function used as a value: its default values stay with the
+/// declaration, so calls through the value give every argument.
+fn without_defaults(signature: &Signature) -> Rc<Signature> {
+    Rc::new(Signature {
+        defaults: None,
+        ..signature.clone()
+    })
+}
+
+/// The defaults of a function written in an enum body, called on the enum:
+/// `skipped` is 1 when `self` is left out of the parameters.
+fn enum_defaults(signature: &Signature, enumeration: &str, skipped: usize) -> Option<Rc<Defaults>> {
+    let defaults = signature.defaults.as_ref()?;
+    let DefaultsOwner::Function(name) = &defaults.owner else {
+        return Some(defaults.clone());
+    };
+    let method = name
+        .strip_prefix(&format!("{enumeration}."))
+        .unwrap_or(name)
+        .to_string();
+    Some(Rc::new(Defaults {
+        owner: DefaultsOwner::EnumFunction {
+            enumeration: enumeration.to_string(),
+            method,
+        },
+        required: defaults.required - skipped,
+    }))
 }
 
 /// Binding names and their inferred types, in order.
@@ -306,6 +361,7 @@ struct Checker {
     annotations: HashMap<Span, Type>,
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
+    default_requests: Vec<DefaultRequest>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -381,6 +437,7 @@ impl Checker {
                 }
                 Item::Function(function) => {
                     self.functions.push(Rc::new(Signature {
+                        defaults: None,
                         name: function.name.name.clone(),
                         parameters: Vec::new(),
                         return_type: Type::Error,
@@ -467,6 +524,7 @@ impl Checker {
                 ("message".to_string(), Type::String),
             ],
             methods: vec![Signature {
+                defaults: None,
                 name: "to_string".to_string(),
                 parameters: Vec::new(),
                 return_type: Type::String,
@@ -484,6 +542,7 @@ impl Checker {
                 ("length".to_string(), Type::Int),
             ],
             methods: vec![Signature {
+                defaults: None,
                 name: "to_string".to_string(),
                 parameters: Vec::new(),
                 return_type: Type::String,
@@ -498,6 +557,7 @@ impl Checker {
             name: "KeyError".to_string(),
             fields: vec![("key".to_string(), Type::String)],
             methods: vec![Signature {
+                defaults: None,
                 name: "to_string".to_string(),
                 parameters: Vec::new(),
                 return_type: Type::String,
@@ -512,6 +572,7 @@ impl Checker {
             name: "DivisionByZero".to_string(),
             fields: vec![("dividend".to_string(), Type::Int)],
             methods: vec![Signature {
+                defaults: None,
                 name: "to_string".to_string(),
                 parameters: Vec::new(),
                 return_type: Type::String,
@@ -526,6 +587,7 @@ impl Checker {
             name: "FloatError".to_string(),
             fields: vec![("value".to_string(), Type::Float)],
             methods: vec![Signature {
+                defaults: None,
                 name: "to_string".to_string(),
                 parameters: Vec::new(),
                 return_type: Type::String,
@@ -798,13 +860,17 @@ impl Checker {
                             );
                         }
                     }
+                    let defaults = enum_defaults(&signature, &enumeration.name.name, 1);
                     self.types.enums[id].methods.push(Signature {
+                        defaults,
                         name: method.name.clone(),
                         parameters: signature.parameters[1..].to_vec(),
                         return_type: signature.return_type,
                     });
                 } else {
+                    let defaults = enum_defaults(&signature, &enumeration.name.name, 0);
                     self.types.enums[id].static_methods.push(Signature {
+                        defaults,
                         name: method.name.clone(),
                         parameters: signature.parameters,
                         return_type: signature.return_type,
@@ -1045,7 +1111,33 @@ impl Checker {
             }
             methods.push(signature);
         }
+        let mut required = None;
+        for (index, field) in class.fields.iter().enumerate() {
+            match (&field.default, required) {
+                (Some(_), None) => required = Some(index),
+                (None, Some(first)) => {
+                    let first: &Field = &class.fields[first];
+                    self.error(
+                        Diagnostic::error(
+                            format!("field `{}` needs a default value", field.name.name),
+                            field.name.span,
+                        )
+                        .with_label("no default")
+                        .with_related(first.name.span, "this field before it has one")
+                        .with_help("fields with default values come after all the others"),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let defaults = required.map(|required| {
+            Rc::new(Defaults {
+                owner: DefaultsOwner::Constructor(class.name.name.clone()),
+                required,
+            })
+        });
         let info = &mut self.types.classes[id];
+        info.defaults = defaults;
         info.fields = fields;
         info.exposed = exposed;
         info.methods = methods;
@@ -1079,8 +1171,32 @@ impl Checker {
         };
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
+        let required = function
+            .parameters
+            .iter()
+            .filter(|parameter| matches!(parameter, Parameter::Named { .. }))
+            .position(|parameter| {
+                matches!(
+                    parameter,
+                    Parameter::Named {
+                        default: Some(_),
+                        ..
+                    }
+                )
+            });
+        let defaults = required.map(|required| {
+            let owner = match class {
+                Some(id) => DefaultsOwner::Method {
+                    class: self.types.classes[id].name.clone(),
+                    method: function.name.name.clone(),
+                },
+                None => DefaultsOwner::Function(function.name.name.clone()),
+            };
+            Rc::new(Defaults { owner, required })
+        });
         (
             Signature {
+                defaults,
                 name: function.name.name.clone(),
                 parameters,
                 return_type,
@@ -1162,6 +1278,7 @@ impl Checker {
                 Parameter::Named {
                     name,
                     type_expression,
+                    ..
                 } => {
                     let ty = self.resolve_type(type_expression, declarations);
                     if let Some(previous) = names.insert(name.name.clone(), name.span) {
@@ -1221,6 +1338,7 @@ impl Checker {
                                 continue;
                             }
                             shape.methods.push(Signature {
+                                defaults: None,
                                 name: method.name.name.clone(),
                                 parameters,
                                 return_type,
@@ -1254,6 +1372,7 @@ impl Checker {
                     name: None,
                     fields: Vec::new(),
                     methods: vec![Signature {
+                        defaults: None,
                         name: "call".to_string(),
                         parameters,
                         return_type,
@@ -1618,6 +1737,7 @@ impl Checker {
                     let before = self.type_parameters.len();
                     let own = self.types.classes[class_index].type_parameters.clone();
                     self.type_parameters.extend(own);
+                    self.check_field_defaults(class, class_index);
                     for method in &class.methods {
                         let info = &self.types.classes[class_index];
                         let signature = info
@@ -1706,12 +1826,17 @@ impl Checker {
             }));
         }
         for parameter in &function.parameters {
-            if let Parameter::Named { name, .. } = parameter
+            if let Parameter::Named { name, default, .. } = parameter
                 && let Some((_, ty)) = signature
                     .parameters
                     .iter()
                     .find(|(parameter, _)| *parameter == name.name)
             {
+                // A default value sees the parameters before it.
+                if let Some(default) = default {
+                    let later = later_parameters(&function.parameters, &name.name);
+                    self.check_default(default, ty, &name.name, &later);
+                }
                 let index = self.push_local(&name.name, ty.clone(), name.span, None);
                 // Parameters are the caller's business: an unused fallible
                 // parameter is not an ignored failure.
@@ -1727,6 +1852,76 @@ impl Checker {
         let context = self.context.take().expect("function context");
         self.function_bindings
             .insert((class, function.name.name.clone()), context.bindings);
+    }
+
+    /// Checks the default value of a parameter or a field against its type.
+    fn check_default(
+        &mut self,
+        default: &Expression,
+        expected: &Type,
+        name: &str,
+        later: &[String],
+    ) {
+        let errors = self.diagnostics.len();
+        let ty = self.expression(default, true);
+        // Naming one that comes after is the likely mistake.
+        for diagnostic in &mut self.diagnostics[errors..] {
+            if let Some(unknown) = diagnostic
+                .message
+                .strip_prefix("unknown name `")
+                .and_then(|rest| rest.strip_suffix('`'))
+                && later.iter().any(|name| name == unknown)
+            {
+                diagnostic.label = "comes later".to_string();
+                diagnostic.help = vec![format!(
+                    "a default value can only use what comes before it: move `{unknown}` before `{name}`"
+                )];
+            }
+        }
+        if !self.types.fits(&ty, expected) {
+            self.mismatch(
+                &ty,
+                expected,
+                default.span,
+                &format!("the default value of `{name}`"),
+            );
+        }
+    }
+
+    /// Checks the default values of a class's fields, each with the fields
+    /// before it in view, as if they were parameters of the constructor.
+    fn check_field_defaults(&mut self, class: &Class, class_index: ClassId) {
+        if class.fields.iter().all(|field| field.default.is_none()) {
+            return;
+        }
+        let fields = self.types.classes[class_index].fields.clone();
+        self.context = Some(Context {
+            return_type: Type::Class(class_index),
+            is_script: false,
+            self_class: None,
+            bindings: Vec::new(),
+            atomic_depth: 0,
+        });
+        self.locals.clear();
+        self.consumed.clear();
+        self.scopes = vec![Vec::new()];
+        for field in &class.fields {
+            let Some((_, ty)) = fields.iter().find(|(name, _)| *name == field.name.name) else {
+                continue;
+            };
+            if let Some(default) = &field.default {
+                let later: Vec<String> = class
+                    .fields
+                    .iter()
+                    .skip_while(|other| other.name.name != field.name.name)
+                    .map(|other| other.name.name.clone())
+                    .collect();
+                self.check_default(default, ty, &field.name.name, &later);
+            }
+            let index = self.push_local(&field.name.name, ty.clone(), field.name.span, None);
+            self.locals[index].used = true;
+        }
+        self.context = None;
     }
 
     /// Checks what a body gives back against the declared return type.
@@ -2516,7 +2711,9 @@ impl Checker {
             return self.locals[index].ty.clone();
         }
         match self.declarations.get(name).copied() {
-            Some(Declaration::Function(index)) => Type::Function(self.functions[index].clone()),
+            Some(Declaration::Function(index)) => {
+                Type::Function(without_defaults(&self.functions[index]))
+            }
             Some(Declaration::Class(_)) => {
                 self.error(
                     Diagnostic::error(format!("`{name}` is a class, not a value"), span)
@@ -2639,7 +2836,29 @@ impl Checker {
     /// the bindings around it in view.
     fn local_function(&mut self, function: &Function) {
         let key = function.name.span;
-        let (signature, _) = self.signature(function, &[], None);
+        let (mut signature, _) = self.signature(function, &[], None);
+        if signature.defaults.take().is_some()
+            && let Some(default) =
+                function
+                    .parameters
+                    .iter()
+                    .find_map(|parameter| match parameter {
+                        Parameter::Named {
+                            default: Some(default),
+                            ..
+                        } => Some(default),
+                        _ => None,
+                    })
+        {
+            self.error(
+                Diagnostic::error(
+                    "a function inside a body cannot have default values yet",
+                    default.span,
+                )
+                .with_label("default value")
+                .with_help("move the function to the top level, or pass every argument"),
+            );
+        }
         let before = self.locals.len();
         self.bind(
             &function.name.name,
@@ -3265,7 +3484,7 @@ impl Checker {
                 .iter()
                 .find(|method| method.name == field.name)
             {
-                return Type::Function(Rc::new(signature.clone()));
+                return Type::Function(without_defaults(signature));
             }
             let diagnostic = if info.methods.iter().any(|method| method.name == field.name) {
                 Diagnostic::error(
@@ -3296,6 +3515,7 @@ impl Checker {
                 name: None,
                 fields: Vec::new(),
                 methods: vec![Signature {
+                    defaults: None,
                     name: "call".to_string(),
                     parameters: signature.parameters,
                     return_type: signature.return_type,
@@ -3500,7 +3720,12 @@ impl Checker {
             return Type::Error;
         }
         match self.callable(ty) {
-            Some(signature) => self.call_signature(&signature, arguments, span, description),
+            // Default values belong to the declaration: a call through a
+            // value gives every argument.
+            Some(mut signature) => {
+                signature.defaults = None;
+                self.call_signature(&signature, arguments, span, description)
+            }
             None => {
                 self.error(
                     Diagnostic::error(
@@ -3541,7 +3766,13 @@ impl Checker {
         description: &str,
     ) -> Type {
         let parameters = signature.parameters.clone();
-        let matched = self.match_arguments(&parameters, arguments, span, description);
+        let matched = self.match_arguments_with_defaults(
+            &parameters,
+            arguments,
+            span,
+            description,
+            signature.defaults.as_ref(),
+        );
         // A generic function: its type parameters come from the arguments.
         let signature = if self.types.is_generic_signature(signature) {
             let mut bindings = Vec::new();
@@ -3584,6 +3815,21 @@ impl Checker {
         span: Span,
         description: &str,
     ) -> Vec<Option<(Type, Span)>> {
+        self.match_arguments_with_defaults(parameters, arguments, span, description, None)
+    }
+
+    /// Like [`Checker::match_arguments`], for a declaration whose last
+    /// parameters have default values: a call may leave those out. Records
+    /// the call when it does, for [`crate::defaults`].
+    fn match_arguments_with_defaults(
+        &mut self,
+        parameters: &[(String, Type)],
+        arguments: &[Argument],
+        span: Span,
+        description: &str,
+        defaults: Option<&Rc<Defaults>>,
+    ) -> Vec<Option<(Type, Span)>> {
+        let required = defaults.map_or(parameters.len(), |defaults| defaults.required);
         let mut matched: Vec<Option<(Type, Span)>> = vec![None; parameters.len()];
         for (position, argument) in arguments.iter().enumerate() {
             let ty = self.expression(&argument.value, true);
@@ -3643,9 +3889,21 @@ impl Checker {
         let missing: Vec<String> = parameters
             .iter()
             .zip(&matched)
+            .take(required)
             .filter(|(_, argument)| argument.is_none())
             .map(|((name, _), _)| format!("`{name}`"))
             .collect();
+        if let Some(defaults) = defaults
+            && defaults.owner != DefaultsOwner::BuiltIn
+            && missing.is_empty()
+            && matched.iter().any(Option::is_none)
+        {
+            self.default_requests.push(DefaultRequest {
+                span,
+                defaults: (**defaults).clone(),
+                given: matched.iter().map(Option::is_some).collect(),
+            });
+        }
         if !missing.is_empty() {
             let noun = if missing.len() == 1 {
                 "argument"
@@ -3669,7 +3927,17 @@ impl Checker {
         // Fields are passed like function arguments: positional ones in
         // declaration order, then named ones.
         let description = format!("`{}`", info.name);
-        let matched = self.match_arguments(&info.fields, arguments, span, &description);
+        let defaults = match info.instance_of {
+            Some((template, _)) => self.types.classes[template].defaults.clone(),
+            None => info.defaults.clone(),
+        };
+        let matched = self.match_arguments_with_defaults(
+            &info.fields,
+            arguments,
+            span,
+            &description,
+            defaults.as_ref(),
+        );
         // A generic class: its type arguments come from the field values,
         // like a generic function's from its arguments.
         let (class, fields) = if info.type_parameters.is_empty() || info.instance_of.is_some() {
@@ -3741,6 +4009,7 @@ impl Checker {
             _ => Type::Error,
         };
         let signature = Signature {
+            defaults: None,
             name: "parse".to_string(),
             parameters: vec![("text".to_string(), Type::String)],
             return_type: Type::Fallible(Box::new(ty.clone()), Box::new(error)),
@@ -3895,6 +4164,7 @@ impl Checker {
             return Some(Type::Unit);
         }
         let signature = Signature {
+            defaults: None,
             name: name.to_string(),
             parameters,
             return_type,
@@ -4124,6 +4394,7 @@ impl Checker {
             ) => Some(self.list_test_method(element, field, arguments, span)),
             (Type::List(element), "with_index") => {
                 let signature = Signature {
+                    defaults: None,
                     name: "with_index".to_string(),
                     parameters: Vec::new(),
                     return_type: Type::Error,
@@ -4134,6 +4405,7 @@ impl Checker {
             }
             (Type::List(element), "present") => {
                 let signature = Signature {
+                    defaults: None,
                     name: "present".to_string(),
                     parameters: Vec::new(),
                     return_type: Type::Error,
@@ -4166,6 +4438,7 @@ impl Checker {
             (Type::List(element), "to_map") => {
                 let element = (**element).clone();
                 let signature = Signature {
+                    defaults: None,
                     name: "to_map".to_string(),
                     parameters: Vec::new(),
                     return_type: Type::Error,
@@ -4198,6 +4471,7 @@ impl Checker {
             }
             (Type::Map(key, value), "entries") => {
                 let signature = Signature {
+                    defaults: None,
                     name: "entries".to_string(),
                     parameters: Vec::new(),
                     return_type: Type::Error,
@@ -4309,6 +4583,7 @@ impl Checker {
             );
         }
         let signature = Signature {
+            defaults: None,
             name: method.to_string(),
             parameters,
             return_type,
@@ -4846,6 +5121,9 @@ impl Checker {
                         writeln!(out, "  {name}: {}", self.display(ty)).unwrap();
                     }
                     for method in &class.methods {
+                        if crate::defaults::is_helper(&method.name.name) {
+                            continue;
+                        }
                         let signature = info
                             .methods
                             .iter()
@@ -4862,6 +5140,9 @@ impl Checker {
                         }
                     }
                     class_index += 1;
+                }
+                Item::Function(function) if crate::defaults::is_helper(&function.name.name) => {
+                    function_index += 1;
                 }
                 Item::Function(function) => {
                     let signature = &self.functions[function_index];

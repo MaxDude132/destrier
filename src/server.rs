@@ -501,6 +501,9 @@ impl<'p> Index<'p> {
                     index.classes.insert(class.name.name.clone(), class);
                     for field in &class.fields {
                         index.type_expression(&field.type_expression);
+                        if let Some(default) = &field.default {
+                            index.expression(default, class.span);
+                        }
                     }
                     for method in &class.methods {
                         index.function(method, method.span);
@@ -539,8 +542,12 @@ impl<'p> Index<'p> {
             if let Parameter::Named {
                 name,
                 type_expression,
+                default,
             } = parameter
             {
+                if let Some(default) = default {
+                    self.expression(default, scope);
+                }
                 if name.name != "self" {
                     self.local(&name.name, name.span, scope);
                 }

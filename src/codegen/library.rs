@@ -221,15 +221,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "pad_start" | "pad_end" => {
-                let Some(values) = self.arguments_of(
-                    &["width", "fill"],
-                    &[CType::Int, CType::String],
-                    arguments,
-                    span,
-                )?
-                else {
+                // `fill` defaults to a space.
+                let has_fill = arguments.len() > 1
+                    || arguments.iter().any(|argument| {
+                        argument
+                            .name
+                            .as_ref()
+                            .is_some_and(|name| name.name == "fill")
+                    });
+                let (names, hints): (&[&str], &[CType]) = if has_fill {
+                    (&["width", "fill"], &[CType::Int, CType::String])
+                } else {
+                    (&["width"], &[CType::Int])
+                };
+                let Some(mut values) = self.arguments_of(names, hints, arguments, span)? else {
                     return Ok(Some(self.never_value()));
                 };
+                if !has_fill {
+                    values.push(Value {
+                        value: self.string_literal(" ").into(),
+                        ty: CType::String,
+                    });
+                }
                 let width = self.plain_number(&values[0])?;
                 let at_start = self.flag(name == "pad_start");
                 let padded = self.call_runtime_value(

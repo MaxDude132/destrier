@@ -1,0 +1,20 @@
+Hello, Max!
+Bye, Max.
+Hello, Max?
+3..9
+3..4
+0
+7
+5
+42
+10
+GET a.example x3
+send b.example x0
+GET c.example x5
+GET d.example x3
+box
+crate
+circle 2.0
+circle 1.0
+square 1.0
+no item 0

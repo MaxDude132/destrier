@@ -42,10 +42,15 @@ pub fn resolve(program: &mut Program) {
     let resolver = Resolver { members };
     for item in &mut program.items {
         match item {
-            Item::Function(function) => resolver.block(&mut function.body),
+            Item::Function(function) => resolver.function(function),
             Item::Class(class) => {
+                for field in &mut class.fields {
+                    if let Some(default) = &mut field.default {
+                        resolver.expression(default);
+                    }
+                }
                 for method in &mut class.methods {
-                    resolver.block(&mut method.body);
+                    resolver.function(method);
                 }
             }
             Item::Statement(statement) => resolver.statement(statement),
@@ -83,8 +88,22 @@ impl Resolver {
         match statement {
             Statement::Binding { value, .. } => self.expression(value),
             Statement::Expression(expression) => self.expression(expression),
-            Statement::Function(function) => self.block(&mut function.body),
+            Statement::Function(function) => self.function(function),
         }
+    }
+
+    /// The body, and the parameters' default values.
+    fn function(&self, function: &mut Function) {
+        for parameter in &mut function.parameters {
+            if let Parameter::Named {
+                default: Some(default),
+                ..
+            } = parameter
+            {
+                self.expression(default);
+            }
+        }
+        self.block(&mut function.body);
     }
 
     fn expression(&self, expression: &mut Expression) {

@@ -17,6 +17,9 @@ print(get("{base}/moved")?.body)
 
 typed = Request.get("{base}/typed").with_header("Accept", "application/json")
 print(send(typed)?.body)
+accept = Map("Accept" -> "application/json")
+print(get("{base}/typed", headers = accept, timeout = Duration.of_seconds(5))?.body)
+print(post("{base}/typed", "x", headers = accept)?.body)
 patched = send(Request("patch", "{base}/items/2", Map(), "plum", Duration.of_seconds(5)))?
 print(patched.body)
 print(send(Request.head("{base}/hello"))?.body.is_empty())

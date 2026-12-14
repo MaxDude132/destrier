@@ -1,0 +1,774 @@
+# A tour of Murmur
+
+This tutorial walks through Murmur from installing the compiler to splitting a program into modules. Every example is a whole program that you can paste into a file and run with `mur run`; the output shown under it is what it prints. (The repository's tests run every example in this folder, so they stay correct as the compiler changes.)
+
+Murmur's ideas in one paragraph: code reads top to bottom, but it runs in parallel. Every computation starts as soon as the values it needs exist, and effects on the same target (the console, one file, one URL) still happen in the order they are written. Nothing can be changed after it is made. Types are shapes, checked when the program is compiled. A value that may be missing is a `T?`, a value that may have failed is a `T ! E`, and the compiler makes you handle both. There is no `null`, there are no exceptions, and there is no `async`.
+
+1. [Install the compiler](#install-the-compiler)
+2. [Hello, world](#hello-world)
+3. [Bindings](#bindings)
+4. [Functions](#functions)
+5. [Lists and loops](#lists-and-loops)
+6. [Classes and shapes](#classes-and-shapes)
+7. [Enums](#enums)
+8. [Match](#match)
+9. [Missing values: `T?`](#missing-values-t)
+10. [Failures: `T ! E`](#failures-t--e)
+11. [Automatic concurrency](#automatic-concurrency)
+12. [Atomic blocks](#atomic-blocks)
+13. [Modules](#modules)
+14. [Where to go next](#where-to-go-next)
+
+## Install the compiler
+
+The compiler, `mur`, is written in Rust and generates native code through LLVM 18. You need:
+
+- Rust 1.88 or newer, from [rustup.rs](https://rustup.rs).
+- LLVM 18 with its development files. On Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev`. On macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`.
+- A C compiler (`cc`), which builds the small runtime linked into every program.
+- Optionally libcurl, which programs load when they make their first web request.
+
+Then build it from a clone of the repository and put it on your `PATH`:
+
+```sh
+git clone https://github.com/maxdude132/maxlang.git
+cd maxlang
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+mur --help
+```
+
+## Hello, world
+
+Write this in `hello.mur`:
+
+```murmur
+print("Hello, world")
+```
+
+```text output
+Hello, world
+```
+
+Run it with `mur run hello.mur`, which compiles the program to a temporary native executable and runs it. `mur build hello.mur` writes the executable next to the file instead (`./hello`).
+
+A file is a script: its top-level statements are the program. There is no `main` function, and functions and classes may be declared anywhere in the file, before or after the code that uses them.
+
+The other commands you will use while learning:
+
+| Command | What it does |
+| --- | --- |
+| `mur check file.mur` | Type checks the program and prints the type inferred for every binding |
+| `mur graph file.mur` | Prints what each statement waits for (see [Automatic concurrency](#automatic-concurrency)) |
+| `mur format file.mur` | Rewrites the file in the one Murmur style |
+| `mur lsp` | The language server, for editors (see the main README) |
+
+## Bindings
+
+`name = value` binds a name to a value. There is no `let`, `var` or `const`: every binding is immutable, and no value can ever change.
+
+```murmur
+name = "Ada"
+born = 1815
+age = 2026 - born
+print("{name} would be {age}")          // `{...}` puts any expression in a string
+print("Next year: {age + 1}")
+pi = 3.14159
+print(pi * 2.0)                         // Int and Float never mix silently
+print(age.to_float() * pi)
+loud = true
+print(!loud && age > 100)
+```
+
+```text output
+Ada would be 211
+Next year: 212
+6.28318
+662.87549
+false
+```
+
+Since nothing changes, a name cannot be bound twice while it is still in scope. Pick a new name instead; the compiler rejects the second binding:
+
+```murmur error
+count = 1
+count = count + 1
+```
+
+```text output
+error: `count` is already bound
+ --> example.mur:2:1
+  |
+2 | count = count + 1
+  | ^^^^^ bound again here
+1 | count = 1
+  | ^^^^^ first bound here
+  = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
+
+1 error found in example.mur
+```
+
+The basic types are `Int` (whole numbers of any size: they never overflow), `Float`, `Bool`, `String` and `Unit` (no meaningful value). Comments are `// to the end of the line` and `/* between markers */`.
+
+## Functions
+
+A function declares the type of each parameter and, unless it returns nothing, its return type. The last expression of the body is the value returned; `return` leaves early.
+
+```murmur
+fun area(width: Float, height: Float) -> Float {
+    width * height
+}
+
+fun greet(name: String) {
+    print("Hello, {name}")
+}
+
+fun sign(number: Int) -> String {
+    if number < 0 {
+        return "negative"
+    }
+    if number == 0 { "zero" } else { "positive" }
+}
+
+greet("Max")
+print(area(2.0, 3.5))
+print(area(width = 1.5, height = 2.0))   // named arguments
+print(sign(-4))
+```
+
+```text output
+Hello, Max
+7.0
+3.0
+negative
+```
+
+`if` is an expression, and so are `match`, `for` and blocks. Calls may name their arguments; positional ones come first.
+
+Functions are values. Pass one by name where a function type such as `(Int) -> Int` is expected. There are no anonymous lambdas: declare a small function inside the body instead. A local function can read the bindings around it, so it works as a closure.
+
+```murmur
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun apply_twice(transform: (Int) -> Int, value: Int) -> Int {
+    transform(transform(value))
+}
+
+fun scale(numbers: List<Int>, factor: Int) -> List<Int> {
+    fun times_factor(number: Int) -> Int { number * factor }
+    numbers.map(times_factor)
+}
+
+fun text(number: Int) -> String {
+    "{number}"
+}
+
+print(apply_twice(square, 3))
+print(scale([1, 2, 3], 10).map(text).join(", "))
+```
+
+```text output
+81
+10, 20, 30
+```
+
+Tail calls never grow the stack, so recursion works as a loop of any length.
+
+## Lists and loops
+
+Lists are written `[1, 2, 3]`. Like everything else they never change: methods such as `append` and `sorted` return a new list. A list cannot be printed directly; `join` turns a list of strings into one string, so the examples map numbers to text first.
+
+```murmur
+fun is_even(number: Int) -> Bool { number % 2 == 0 }
+fun double(number: Int) -> Int { number * 2 }
+fun add(total: Int, number: Int) -> Int { total + number }
+fun text(number: Int) -> String { "{number}" }
+fun show(numbers: List<Int>) -> String { numbers.map(text).join(", ") }
+
+numbers = [5, 3, 8, 1]
+more = numbers.append(4)
+print(show(numbers))                    // unchanged
+print(show(more.sorted()))
+print(show(more.filter(is_even).map(double)))
+print(more.fold(0, add))
+print(more.length())
+print(["pear", "fig"].join(" and "))
+```
+
+```text output
+5, 3, 8, 1
+1, 3, 4, 5, 8
+16, 8
+21
+5
+pear and fig
+```
+
+There is no `while` loop, since without mutation its condition could never change. Loop with `for` over a list or a range, with list methods, or with recursion. A `for` statement runs at once; a `for` used as a value is a lazy `Generator` that runs when something consumes it, here `.to_list()`:
+
+```murmur
+fun text(number: Int) -> String { "{number}" }
+
+for n in 1..=3 {                        // 1..=3 includes 3; 1..3 does not
+    print("{n} squared is {n * n}")
+}
+
+squares = for n in 1..6 { n * n }       // nothing has run yet
+print(squares.to_list().map(text).join(" "))
+```
+
+```text output
+1 squared is 1
+2 squared is 4
+3 squared is 9
+1 4 9 16 25
+```
+
+A list item is read with `items[index]`, which can fail (see [Failures](#failures-t--e)), or with `items.get(index)`, which gives a `T?` (see [Missing values](#missing-values-t)). The [text, lists and numbers reference](library/text-lists-numbers.md) lists every method.
+
+## Classes and shapes
+
+A class has fields and methods. Every class gets a constructor taking its fields, positionally or by name. Inside a method, the object is `self`, which is never written as a parameter.
+
+```murmur
+class User {
+    name: String
+    age: Int
+
+    fun greeting() -> String {
+        "Hello, {self.name}"
+    }
+
+    fun is_adult() -> Bool {
+        self.age >= 18
+    }
+
+    // No `self` in the body: called on the class, `User.guest()`.
+    fun guest() -> User {
+        User("Guest", 0)
+    }
+}
+
+max = User(name = "Max", age = 30)
+print(max.greeting())
+print(max.is_adult())
+older = max.with(age = 31)               // a copy with one field changed
+print("{max.age} then {older.age}")
+print(User.guest().name)
+```
+
+```text output
+Hello, Max
+true
+30 then 31
+Guest
+```
+
+Fields never change. `with` makes a copy with some fields replaced. There is no inheritance: reuse comes from composition, and from shapes.
+
+A type is a shape: the fields and methods a value must have. Any value with those members fits, whatever class made it. `type` gives a shape a name, and `&` combines two.
+
+```murmur
+type Named = {
+    name: String
+}
+
+class User {
+    name: String
+    age: Int
+}
+
+class Dog {
+    name: String
+    breed: String
+}
+
+fun describe(thing: Named) -> String {
+    "This is {thing.name}"
+}
+
+print(describe(User(name = "Max", age = 30)))
+print(describe(Dog(name = "Rex", breed = "beagle")))
+```
+
+```text output
+This is Max
+This is Rex
+```
+
+Passing a value without a `name` field, such as `describe(42)`, is a compile error that says what is missing. A class name used as a type means its shape too, so any value with a `User`'s fields and methods fits `User`.
+
+A few methods have a special meaning. `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, and `to_bool()` lets a value be an `if` condition.
+
+```murmur
+class Point {
+    x: Int
+    y: Int
+
+    fun to_string() -> String { "({self.x}, {self.y})" }
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+}
+
+origin = Point(0, 0)
+print(origin)
+print("moved to {origin.with(x = 3)}")
+print(origin == Point(0, 0))
+```
+
+```text output
+(0, 0)
+moved to (3, 0)
+true
+```
+
+`expose` makes the fields and methods of a field part of the class itself, which gives composition the convenience of inheritance:
+
+```murmur
+class User {
+    name: String
+
+    fun greeting() -> String { "Hello, {self.name}" }
+}
+
+class Account {
+    expose owner: User
+    balance: Int
+}
+
+account = Account(owner = User("Ada"), balance = 100)
+print(account.greeting())                // account.owner.greeting()
+print(account.name)
+```
+
+```text output
+Hello, Ada
+Ada
+```
+
+Classes, functions and enums can be generic, with their type parameters declared: `class Box<T> { value: T }`, `fun first<T>(items: List<T>) -> T?`. Calls never write type arguments; the compiler works them out.
+
+## Enums
+
+An enum is a closed set of variants, and each variant is a class of its own, with its own fields. Variant names belong to the enum: `Shape.Circle`. A `fun` in the enum body works on any of its variants.
+
+```murmur
+enum Shape {
+    Circle { radius: Float }
+    Rectangle { width: Float, height: Float }
+    Empty
+
+    fun area() -> Float {
+        match self {
+            Shape.Circle { radius } => 3.14159 * radius * radius
+            Shape.Rectangle { width, height } => width * height
+            Shape.Empty => 0.0
+        }
+    }
+}
+
+shapes = [Shape.Circle(radius = 1.0), Shape.Rectangle(2.0, 3.0), Shape.Empty]
+for shape in shapes {
+    print(shape.area())
+}
+```
+
+```text output
+3.14159
+6.0
+0.0
+```
+
+A `match` on a `Shape` must cover every variant; leaving one out is a compile error that names it.
+
+## Match
+
+`match` compares a value with patterns, top to bottom, and runs the first arm that fits. It is an expression, and the compiler rejects it unless every possible value is covered.
+
+```murmur
+fun describe(number: Int) -> String {
+    match number {
+        0 => "zero"
+        1..=9 => "small"
+        n if n < 0 => "negative"
+        _ => "large"
+    }
+}
+
+class User {
+    name: String
+    age: Int
+}
+
+fun label(user: User) -> String {
+    match user {
+        User { name, age } if age >= 18 => "{name} is an adult"
+        User { name, .. } => "{name} is a minor"
+    }
+}
+
+print(describe(7))
+print(describe(-3))
+print(describe(1000))
+print(label(User("Ada", 36)))
+print(label(User("Bo", 9)))
+```
+
+```text output
+small
+negative
+large
+Ada is an adult
+Bo is a minor
+```
+
+Patterns are literals (`0`, `"yes"`, `true`), ranges of whole numbers (`1..=9`), names that bind the value (`n`), the wildcard `_`, classes with their fields (`User { name, .. }`, where `..` ignores the other fields), enum variants, `none`, and `Failure(...)` (next sections). `pattern if condition` adds a guard. `value is Pattern` tests one pattern and gives a `Bool`.
+
+## Missing values: `T?`
+
+There is no null. A value that may be missing has the type `T?`: it is either a `T` or `none`. Nothing wraps the value, so a present value is just the value. An `if` without an `else` gives a `T?`.
+
+```murmur
+class User {
+    name: String
+
+    fun to_string() -> String { "User {self.name}" }
+}
+
+fun find_user(id: Int) -> User? {
+    if id == 1 { User("Max") }
+}
+
+user = find_user(1)
+user? {
+    print("found {user.name}")
+} else {
+    print("nobody")
+}
+
+missing = find_user(2)
+print(missing ?? User("Guest"))
+print(missing ? missing.name : "no name")
+print(missing is none)
+
+fun first_letter(id: Int) -> String? {
+    user = find_user(id)?
+    user.name.slice(0, 1)
+}
+
+print(first_letter(1) ?? "-")
+print(first_letter(2) ?? "-")
+```
+
+```text output
+found Max
+User Guest
+no name
+true
+M
+-
+```
+
+The tools for an optional value:
+
+| Write | Meaning |
+| --- | --- |
+| `value? { ... } else { ... }` | Run the block when the value is there; inside it the name has the plain type |
+| `value ?? fallback` | The value, or the fallback when it is missing |
+| `value ? a : b` | `a` when the value is there (it is narrowed inside `a`), else `b` |
+| `value?` | In a function returning `U?`, return `none` at once when the value is missing |
+| `value is none` | `true` when it is missing |
+
+`?` always asks "is it there?", never "is it true?". A `Bool` is chosen on with `if`.
+
+The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block.
+
+## Failures: `T ! E`
+
+A function that can fail returns `T ! E`: a `T`, or a failure carrying an error of type `E`. It returns plain values when it succeeds and leaves with `fail error` when it does not. There are no exceptions, and nothing wraps the value.
+
+```murmur
+fun parse_age(text: String) -> Int ! String {
+    age = text.to_int() ?? fail "not a number: {text}"
+    if age < 0 {
+        fail "negative age: {age}"
+    }
+    age
+}
+
+fun total_age(first: String, second: String) -> Int ! String {
+    a = parse_age(first)?                 // on failure, total_age fails too
+    b = parse_age(second)?
+    a + b
+}
+
+print(total_age("30", "12") ?? 0)
+print(total_age("30", "twelve") ?? 0)
+
+match parse_age("-5") {
+    Failure(message) => print("failed: {message}")
+    age => print("age {age}")
+}
+```
+
+```text output
+42
+0
+failed: negative age: -5
+```
+
+Handle a failure the same ways as a missing value: `?` passes it up to the caller, `??` gives a fallback, `value ? a : b` chooses, and `match` with a `Failure(error)` arm reads the error. Ignoring a value that may have failed is a compile error, so a failure can never be dropped by accident:
+
+```murmur error
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+parse_age("30")
+```
+
+```text output
+error: this can fail, but the failure is ignored
+ --> example.mur:5:1
+  |
+5 | parse_age("30")
+  | ^^^^^^^^^^^^^^^ this is `Int ! String`
+  = help: pass it up with `?`, give a fallback with `??`, or handle it with `match`
+
+1 error found in example.mur
+```
+
+The error can be any type. A class makes errors that carry details and can be matched on:
+
+```murmur
+class TooLarge {
+    limit: Int
+    actual: Int
+
+    fun to_string() -> String { "{self.actual} is over the limit of {self.limit}" }
+}
+
+fun check(size: Int) -> Int ! TooLarge {
+    if size > 100 { fail TooLarge(limit = 100, actual = size) }
+    size
+}
+
+match check(250) {
+    Failure(error) => print("too large by {error.actual - error.limit}")
+    size => print("fine: {size}")
+}
+```
+
+```text output
+too large by 150
+```
+
+The top level of a script may pass failures up too. The program then stops, prints `error:` and the error's `to_string()` on standard error, and exits with code 1:
+
+```murmur fails
+fun parse_age(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+print("before")
+age = parse_age("abc")?
+print("age {age}")
+```
+
+```text output
+error: not a number: abc
+```
+
+A few built-in operations can fail too. `items[5]` is a `T ! IndexError`, `map[key]` a `V ! KeyError`, and `a / b` and `a % b` on `Int`s a `Int ! DivisionByZero` (unless the divisor is a literal other than zero, as in `n / 2`).
+
+```murmur
+items = [10, 20, 30]
+print(items[1]?)
+print(items[5] ?? -1)
+print(items.get(5) ?? -1)
+
+fun average(numbers: List<Int>) -> Int ! DivisionByZero {
+    (numbers.sum() / numbers.length())?
+}
+
+print(average([1, 2, 6]) ?? 0)
+empty: List<Int> = []
+print(match average(empty) {
+    Failure(error) => error.to_string()
+    value => value.to_string()
+})
+```
+
+```text output
+20
+-1
+-1
+3
+division by zero
+```
+
+Real bugs stop the program with a panic instead: `panic("message")`, recursion deeper than the stack, running out of memory. A panic prints `panic:` and the message and exits with code 101. It cannot be caught.
+
+## Automatic concurrency
+
+There is no `async`, `await`, thread or future in Murmur. The compiler builds a dependency graph of each block, and a thread pool runs every statement as soon as the values it reads exist. In this program the two `fibonacci` calls run on two cores at once, and the first `print` does not wait for either:
+
+```murmur
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+a = fibonacci(30)          // starts at once
+b = fibonacci(31)          // runs at the same time as a
+print("computing...")      // does not wait for a or b
+print("sum: {a + b}")      // waits for both
+```
+
+```text output
+computing...
+sum: 2178309
+```
+
+This is safe because nothing is ever mutated: two statements cannot race on the same value. What still needs an order is effects, the things a program does to the outside world. Every effect acts on a target:
+
+- `print` and `read_line` act on the console;
+- file functions act on one file (a folder counts as the files inside it);
+- web requests act on one URL;
+- `now()` acts on the clock.
+
+Effects on the same target happen in the order they are written, so the console output and each file's contents are exactly what a one-thread run gives. Effects on different targets may happen at the same time. The compiler infers all of this; a function is effectful simply because it does something effectful.
+
+```murmur
+from files import write_file, read_file
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+a = fibonacci(25)
+b = fibonacci(26)
+write_file("a.txt", "{a}")?          // waits for a only
+write_file("b.txt", "{b}")?          // waits for b only, alongside a.txt
+print("a.txt holds {read_file("a.txt")?}")   // waits for the write of a.txt
+print("b.txt holds {read_file("b.txt")?}")   // and the print before it
+```
+
+```text output
+a.txt holds 75025
+b.txt holds 121393
+```
+
+`mur graph file.mur` prints what each statement waits for and why. For the program above:
+
+```text
+fun fibonacci
+  effects: none
+  4: if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+
+top level
+  effects: console, file "a.txt" (read), file "a.txt", file "b.txt" (read), file "b.txt"
+  7: a = fibonacci(25)
+  8: b = fibonacci(26)
+  9: write_file("a.txt", "{a}")?
+     effects: file "a.txt"
+     after: 7 (a)
+     may leave early
+  10: write_file("b.txt", "{b}")?
+      effects: file "b.txt"
+      after: 8 (b)
+      may leave early
+  11: print("a.txt holds {read_file("a.txt")?}")
+      effects: console, file "a.txt" (read)
+      after: 9 (file "a.txt" (read))
+      may leave early
+  12: print("b.txt holds {read_file("b.txt")?}")
+      effects: console, file "b.txt" (read)
+      after: 10 (file "b.txt" (read)), 11 (console)
+      may leave early
+```
+
+Some details worth knowing:
+
+- When a statement leaves early (a `?` that fails, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after it may already have run.
+- Loops use the pool too: `map` and `filter` with a function that has no effects compute many items at once, and the output is still that of a one-thread run.
+- `MURMUR_THREADS=1` runs a program on one thread; by default there is one thread per core. `MURMUR_STATS=1` prints how much ran in parallel.
+
+## Atomic blocks
+
+Effects on different targets are independent, so a failure halfway through can leave some done and others not. When several effects must happen together or not at all, put them in an `atomic` block. File changes inside it are staged, printed text is held back, and everything takes effect only when the whole block succeeds.
+
+```murmur
+from files import write_file, read_file, file_exists
+
+fun save_pair(first: String, second: String, fail_halfway: Bool) -> Unit ! String {
+    atomic {
+        write_file("one.txt", first) ?? fail "cannot write one.txt"
+        if fail_halfway {
+            fail "stopped halfway"
+        }
+        write_file("two.txt", second) ?? fail "cannot write two.txt"
+        print("saved both")
+    }
+}
+
+save_pair("1", "2", true) ?? print("first try failed")
+print(file_exists("one.txt"))
+save_pair("1", "2", false)?
+print(read_file("one.txt")? + read_file("two.txt")?)
+```
+
+```text output
+first try failed
+false
+saved both
+12
+```
+
+The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back.
+
+## Modules
+
+A program can span several files. `from a.b import x, y` reads the file `a/b.mur` and brings in the names `x` and `y`. Module paths start from the folder of the script given to `mur`. A leading dot looks next to the importing file instead, and each extra dot goes one folder up. Everything at the top level of a file can be imported unless it is marked `private`.
+
+```murmur file=geometry/shapes.mur
+from .numbers import double
+
+class Circle {
+    radius: Float
+}
+
+fun area(circle: Circle) -> Float {
+    double(half_area(circle.radius))
+}
+
+private fun half_area(radius: Float) -> Float {
+    1.5 * radius * radius
+}
+```
+
+```murmur file=geometry/numbers.mur
+fun double(value: Float) -> Float {
+    value * 2.0
+}
+```
+
+With those two files in a `geometry` folder, the main script:
+
+```murmur
+from geometry.shapes import Circle, area
+
+print(area(Circle(radius = 2.0)))
+```
+
+```text output
+12.0
+```
+
+Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.mur`) makes that import an error until one of them is renamed.
+
+## Where to go next
+
+- The [standard library reference](library/README.md) describes every built-in method and every library module.
+- [spec-questions.md](spec-questions.md) records every design decision in detail, with the reasoning.
+- The programs under [tests/cases/run](../tests/cases/run) are small examples with their expected output.

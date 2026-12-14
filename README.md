@@ -113,10 +113,11 @@ Things to know while writing a first script:
 - Nothing is ever changed in place: `name = value` makes a new binding, and a name cannot be bound twice in the same scope. Build new values instead (`older = max.with(age = 31)`), and loop with `for`, `fold` or recursion.
 - There is no `async` or `await`. Each statement starts as soon as the bindings it reads exist; `print`s, and reads and writes of the same file, still happen in the order they are written, so the output is the same as if everything ran in order.
 - A failure passed up at the top level (`parse_age("x")?`) prints `error: not a number: x` and exits with code 1. A panic (`panic("...")`, an index out of bounds, an `Int` overflow) prints `panic: ...` and exits with code 101.
+- Parameters and class fields can have default values, written after the type: `fun greet(name: String, greeting: String = "Hello")`, `retries: Int = 3`. A call or a constructor may leave them out, or give only some by name (`greet("Max", greeting = "Hi")`). A default can use the parameters or fields before it and is worked out at each call. Defaults come after everything without one.
 - `mur check file.mur` shows the type the compiler inferred for every binding, and `mur graph file.mur` shows what each statement waits for.
 - `MURMUR_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MURMUR_STATS=1` prints how much ran in parallel when the program ends.
 
-The full language is described in the Murmur V1 spec. [examples/](examples) holds complete sample programs (a JSON tool, a CSV report, a time zone planner, a URL checker and more), and the files under [tests/cases/run](tests/cases/run) are small programs with their expected output.
+For a step-by-step introduction, read [A tour of Murmur](docs/tutorial.md); the [standard library reference](docs/library/README.md) describes every built-in method and library module. The full language is described in the Murmur V1 spec. [examples/](examples) holds complete sample programs (a JSON tool, a CSV report, a time zone planner, a URL checker and more), and the files under [tests/cases/run](tests/cases/run) are small programs with their expected output.
 
 ## Programs of several files
 
@@ -209,7 +210,7 @@ colors = Set("red", "green", "red")
 print(colors.length())                    // 2
 ```
 
-The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64, 65 and 72 of [docs/spec-questions.md](docs/spec-questions.md).
+The details (positions count characters, `slice` clamps, which items `sorted` accepts) are in items 64, 65 and 73 of [docs/spec-questions.md](docs/spec-questions.md).
 
 ## Library modules
 
@@ -228,7 +229,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 from files import append_file, list_folder, create_folder
 from path import join, extension
 
-create_folder("logs/2026")?                       // makes missing folders too
+create_folder("logs")?                            // makes missing parents too
 append_file(join("logs", "today.txt"), "started\n")?
 for name in list_folder("logs")? {                // names, sorted
     print("{name}: {extension(name) ?? "folder"}")
@@ -254,7 +255,7 @@ print(to_json(user))                                  // {"name":"Ada","tags":["
 print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
 ```
 
-HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases, and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
+HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases and take optional `headers` and `timeout` (`get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`), and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
 
 ```murmur
 from http import get, send, Request
@@ -380,6 +381,8 @@ git diff tests/cases                       # check they are right
 
 To run only some cases, pass a filter: `cargo test --test cases -- match`.
 
+`tests/docs.rs` runs every Murmur example in [docs](docs) with `mur run` and compares its output with the `text output` block under it. Examples that make web requests are skipped unless `MURMUR_DOCS_NETWORK` is set.
+
 `tests/parallel.rs` tests the thread pool. It runs every program under `tests/cases/run` many times with 1, 2, 4 and 8 threads and checks that each run prints exactly the expected output and frees every value (set `MURMUR_STRESS_RUNS` to change the number of runs, 25 by default), and it runs the programs under `tests/parallel` with `MURMUR_STATS` to check that independent calls, and effects on different targets, really run at the same time.
 
 `tests/examples.rs` runs every program in `examples/` and compares its output with `tests/examples/<name>.output`, feeding it `tests/examples/<name>.input` when there is one (`MURMUR_BLESS=1 cargo test --test examples` records the output).
@@ -461,4 +464,5 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `tests/format.rs`, `tests/format` | The formatter on every case file (same tree, same comments, stable), and its own cases with their `.formatted` output |
 | `examples/`, `tests/examples.rs`, `tests/examples` | Sample programs, and the test that runs them with their input and expected output |
 | `tests/lsp.rs` | The language server driven as an editor would, over an in-memory connection |
+| `docs`, `tests/docs.rs` | The tutorial and the standard library reference; the test runs every example in them and checks its output |
 | `tests/parallel.rs`, `tests/parallel` | Stress runs of every program with several thread counts, and checks that work overlaps |

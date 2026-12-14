@@ -49,7 +49,7 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. The
 
 7. **Mixing named and positional arguments.** Allowed, positional arguments first: `add(1, b = 2)` is fine, `add(a = 1, 2)` is an error.
 
-8. **Fields with defaults.** Not in V1. `name: String = "x"` in a class is an error saying so.
+8. **Fields with defaults.** No longer an open question: fields and parameters can have default values since item 72.
 
 ### Ambiguities
 
@@ -493,7 +493,7 @@ Build step 5 (the thread pool) needed these.
       - When no answer came (no connection, a bad URL, a timeout), both are `none` and the message comes from libcurl.
       - `to_string()` gives `url: message`.
     - `Request { method, url, headers: Map<String, String>, body, timeout: Duration }`.
-      - Since Murmur has no default parameter values, the plain functions take no headers or timeout. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
+      - Decided by Maxime on 2026-12-14, with default values (item 72): `get`, `post`, `put` and `delete` take optional `headers: Map<String, String>` (none by default) and `timeout: Duration` (30 seconds by default), as in `get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`. Their URL stays known at compile time. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
       - The method is sent in capitals.
     - Bodies are text both ways. Redirects are followed, and compressed answers are decompressed.
     - Effects: GET and HEAD read their URL, and other methods write it, with the same rule as files. Reads of one URL may overlap, and a write waits for every earlier read and write of it.
@@ -518,9 +518,41 @@ Build step 5 (the thread pool) needed these.
     - `fold` used as a counting loop needs a parameter for the item it ignores (`turn` in `examples/dice.mur`).
     - `" 12".to_int()` is absent: numbers are not trimmed.
 
-72. **Library additions from the sample programs (decided; item 71, question 6).** Decided by Maxime on 2026-12-14: all six. How the compiler reads them (names and details are my proposals):
+72. **Default values (decided in part).** Decided by Maxime on 2026-12-14: parameters and class fields can have default values, Kotlin style, written after the type (rejected: constants only; defaulted parameters anywhere in the list).
+
+    ```murmur
+    fun connect(host: String, port: Int = 80, secure: Bool = port == 443) -> String {
+        "{host}:{port} secure={secure}"
+    }
+
+    class Request {
+        url: String
+        method: String = "GET"
+        retries: Int = if method == "GET" { 3 } else { 0 }
+    }
+
+    connect("example.com")                  // port 80, secure false
+    connect("example.com", 443)             // secure true
+    connect("example.com", secure = true)   // skip `port` by naming `secure`
+    Request("example.com", retries = 1)
+    ```
+
+    - A default is any expression. It can use the parameters (or fields) before it, and a method's default can use `self`. It is worked out at each call, after the arguments the call gives, so a default with an effect has it at each call that leaves the argument out.
+    - Parameters and fields with defaults come after all the others; a required one after a defaulted one is an error. A call gives positional arguments first, then named ones (item 7), so naming a later parameter skips the ones in between.
+
+    How the compiler reads the rest:
+    - A default's type must fit its parameter. `?` in a default passes a failure up from the function being called, like `?` in its body. Naming a later parameter in a default is an error that says so.
+    - Defaults belong to the declaration, not to its type. A function used as a value (`increment = add`), a function type and anything called through its `call` method take every argument. A class whose method has defaults still fits a shape whose method lists the same parameters.
+    - Shapes cannot give defaults, for fields or methods.
+    - A function declared inside a body cannot have defaults yet: the error says to move it to the top level.
+    - `with` copies are unchanged: fields left out keep the copied value, not the default.
+    - Reading a class from JSON (`parse<T>`) still needs every field in the text; using field defaults for missing keys could come later.
+    - `mur check` shows signatures without the default values.
+    - How it works (`src/defaults.rs`): the checker records each call that leaves arguments out, with the declaration and which arguments it gives. For each pair the compiler writes a helper beside the declaration, named with `#` (`connect#100`), that takes the given arguments, binds the others to their defaults in order, and calls the declaration with all of them; the call is pointed at it and the program is checked again. The effect graph and code generation see ordinary functions, so a default that names a file (`file: String = "log.txt"`) orders calls by that file. Helpers are left out of `mur check` and `mur graph`.
+
+73. **Library additions from the sample programs (decided; item 71, question 6).** Decided by Maxime on 2026-12-14: all six. How the compiler reads them (names and details are my proposals):
     - `Float.to_string_with(decimals)` gives exactly `decimals` digits after the point (none for 0; below 0 counts as 0, above 100 as 100). It rounds the number's shortest decimal form, the digits `to_string` shows, half away from zero like `round()`: `2.5` gives `3`, `1.005` with 2 decimals gives `1.01` (C's `printf` would give `2` and `1.00`). It never gives `-0.00`. Infinity and NaN read as `to_string` gives them.
-    - `String.pad_start(width, fill)` and `pad_end(width, fill)` add characters of `fill` before or after the text until it is `width` characters long, repeating `fill` and cutting it as needed (`"é".pad_start(4, "ab")` is `abaé`). Since Murmur has no default parameter values, `fill` is always written (`" "` for spaces). A text already that long, or an empty `fill`, comes back unchanged.
+    - `String.pad_start(width, fill = " ")` and `pad_end(width, fill = " ")` add characters of `fill` before or after the text until it is `width` characters long, repeating `fill` and cutting it as needed (`"é".pad_start(4, "ab")` is `abaé`). `fill` defaults to a space (item 72); for a built-in method the compiler fills it in itself, with no helper function. A text already that long, or an empty `fill`, comes back unchanged.
     - `String.words()` splits at runs of white space (space, tab, line breaks) and drops empty pieces.
     - `List.with_index()` gives `List<Pair<Int, T>>`: each item with its position from 0 as `first`.
     - `List.sorted_by_descending(key)` sorts largest key first and, like `sorted_by`, keeps items with equal keys in their order.
@@ -529,6 +561,7 @@ Build step 5 (the thread pool) needed these.
     ```murmur
     print(3.14159.to_string_with(2))                      // 3.14
     print("7".pad_start(3, "0"))                          // 007
+    print("ab".pad_end(4) + "|")                          // ab  |
     print("  a  b ".words().join(","))                    // a,b
     print(["a", "b"].with_index().map(numbered).join(" ")) // 0:a 1:b
     print(people.sorted_by_descending(age_of).map(name_of).join(" "))

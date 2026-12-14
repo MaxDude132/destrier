@@ -71,24 +71,46 @@ class Request {
     }
 }
 
+// The plain functions below take optional `headers` and a `timeout`
+// (30 seconds by default): `get(url, headers = Map("Accept" -> "text/plain"),
+// timeout = Duration.of_seconds(5))`.
+
 // GET: reads the resource at the URL.
-fun get(url: String) -> Response ! HttpError {
-    finish(url, http_read("GET", url, "", "", 30000))
+fun get(
+    url: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    finish(url, http_read("GET", url, header_text(headers), "", milliseconds(timeout)))
 }
 
 // POST: sends the body to the URL.
-fun post(url: String, body: String) -> Response ! HttpError {
-    finish(url, http_write("POST", url, "", body, 30000))
+fun post(
+    url: String,
+    body: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    finish(url, http_write("POST", url, header_text(headers), body, milliseconds(timeout)))
 }
 
 // PUT: stores the body at the URL.
-fun put(url: String, body: String) -> Response ! HttpError {
-    finish(url, http_write("PUT", url, "", body, 30000))
+fun put(
+    url: String,
+    body: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    finish(url, http_write("PUT", url, header_text(headers), body, milliseconds(timeout)))
 }
 
 // DELETE: removes the resource at the URL.
-fun delete(url: String) -> Response ! HttpError {
-    finish(url, http_write("DELETE", url, "", "", 30000))
+fun delete(
+    url: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    finish(url, http_write("DELETE", url, header_text(headers), "", milliseconds(timeout)))
 }
 
 // Makes any request. GET and HEAD count as reads of the URL, every other
@@ -96,13 +118,22 @@ fun delete(url: String) -> Response ! HttpError {
 fun send(request: Request) -> Response ! HttpError {
     url = request.url
     method = request.method.uppercase()
-    headers = request.headers.entries().map(header_line).join("\n")
-    milliseconds = request.timeout.nanoseconds / 1000000
+    headers = header_text(request.headers)
+    waited = milliseconds(request.timeout)
     if method == "GET" || method == "HEAD" {
-        finish(url, http_read(method, url, headers, request.body, milliseconds))
+        finish(url, http_read(method, url, headers, request.body, waited))
     } else {
-        finish(url, http_write(method, url, headers, request.body, milliseconds))
+        finish(url, http_write(method, url, headers, request.body, waited))
     }
+}
+
+// Headers as the runtime takes them: one `Name: value` line each.
+private fun header_text(headers: Map<String, String>) -> String {
+    headers.entries().map(header_line).join("\n")
+}
+
+private fun milliseconds(timeout: Duration) -> Int {
+    timeout.nanoseconds / 1000000
 }
 
 private fun header_line(header: Pair<String, String>) -> String {

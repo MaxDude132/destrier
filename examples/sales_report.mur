@@ -71,7 +71,7 @@ fun problem(row: Row) -> String? {
 }
 
 fun report(entry: Pair<String, Float>) -> String {
-    "{entry.first.pad_end(6, " ")} {entry.second.to_string_with(2).pad_start(8, " ")}"
+    "{entry.first.pad_end(6)} {entry.second.to_string_with(2).pad_start(8)}"
 }
 
 lines = read_file("examples/data/sales.csv")?.lines().skip(1)
