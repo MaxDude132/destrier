@@ -1380,7 +1380,10 @@ impl Checker {
             TypeKind::Pack(name) => {
                 self.error(
                     Diagnostic::error(
-                        format!("`...{}` is an argument pack, allowed only in an annotation's function", name.name),
+                        format!(
+                            "`...{}` is an argument pack, allowed only in an annotation's function",
+                            name.name
+                        ),
                         ty.span,
                     )
                     .with_label("not expanded"),
@@ -2846,8 +2849,11 @@ impl Checker {
             }
             ExpressionKind::Spread(inner) => {
                 self.error(
-                    Diagnostic::error("`...` passes an argument pack, in a function with one", span)
-                        .with_label("no argument pack here"),
+                    Diagnostic::error(
+                        "`...` passes an argument pack, in a function with one",
+                        span,
+                    )
+                    .with_label("no argument pack here"),
                 );
                 self.expression(inner, true);
                 Type::Error

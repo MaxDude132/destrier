@@ -1103,8 +1103,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_stream" => {
                 let [connection, text] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
-                let sent =
-                    self.call_runtime_value("murmur_server_stream", &[connection.value, text.value])?;
+                let sent = self
+                    .call_runtime_value("murmur_server_stream", &[connection.value, text.value])?;
                 self.release(connection.value, &CType::Int)?;
                 self.release(text.value, &CType::String)?;
                 Value {

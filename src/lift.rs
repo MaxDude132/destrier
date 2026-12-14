@@ -309,9 +309,7 @@ impl Lifter<'_> {
             }
             ExpressionKind::PassUp(inner)
             | ExpressionKind::Fail(inner)
-            | ExpressionKind::Spread(inner) => {
-                self.expression(inner, outer)
-            }
+            | ExpressionKind::Spread(inner) => self.expression(inner, outer),
             ExpressionKind::Presence {
                 subject,
                 then_block,

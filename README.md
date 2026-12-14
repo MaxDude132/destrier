@@ -256,6 +256,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 | `sql` | `sqlite`, `postgres`, `SqlError`, with `database` declarations |
+| `server` | `Server`, `Router`, `Header`, `Cookie`, `Query`, `depends`, `Invalid`, `Reply`, `Tls`, `publish`, `ServerError`: web APIs from annotated functions (`@app.get("/users/{id}")`), see [docs/library/server.md](docs/library/server.md) |
 
 ```murmur
 from files import append_file, list_folder, create_folder
@@ -379,6 +380,7 @@ mur format --check src   # list the files that are not formatted; exit code 1 if
 mur lsp                  # the language server, for editors (see Editor support)
 mur migrations make program.mur  # write the migrations of its databases' changed schemas
 mur migrate program.mur  # apply its databases' pending migrations (docs/library/sql.md)
+mur openapi program.mur  # print the OpenAPI document of its web server (docs/library/server.md)
 ```
 
 `mur format` has no options: every Murmur file is laid out the same way. Four spaces of indentation and lines up to 100 columns; brackets that do not fit put one item per line with a trailing comma; a long chain of method calls puts each call on its own line; a body written on one line stays on one line when it holds a single statement and fits. Blank lines (at most one in a row) and comments are kept, and comments after code on neighbouring lines are lined up. Parentheses are only kept where the meaning needs them, or around arithmetic inside a range. The formatter never changes what a program means: the tests check that the syntax tree and the comments of every case file survive formatting, and that formatting twice changes nothing.

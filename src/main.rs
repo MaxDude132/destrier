@@ -169,7 +169,10 @@ fn main() -> ExitCode {
                     let value = serde_json::from_str(document).unwrap_or(serde_json::Value::Null);
                     all.insert(name.clone(), value);
                 }
-                println!("{}", pretty_json(&serde_json::Value::Object(all).to_string()));
+                println!(
+                    "{}",
+                    pretty_json(&serde_json::Value::Object(all).to_string())
+                );
                 ExitCode::SUCCESS
             }
         },

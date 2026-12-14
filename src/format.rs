@@ -887,6 +887,16 @@ impl Formatter<'_> {
                 Parameter::SelfParameter(_) => None,
                 // An enum method's `self: Shape`, added by the parser.
                 Parameter::Named { name, .. } if name.name == "self" => None,
+                // A rest parameter: `...arguments: Arguments`.
+                Parameter::Named {
+                    name,
+                    type_expression:
+                        TypeExpression {
+                            kind: TypeKind::Pack(pack),
+                            ..
+                        },
+                    ..
+                } => Some(text(format!("...{}: {}", name.name, pack.name))),
                 Parameter::Named {
                     name,
                     type_expression,

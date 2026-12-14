@@ -88,7 +88,10 @@ pub fn generate(
     if apps.is_empty() {
         let mut diagnostics = Vec::new();
         for route in &collected.routes {
-            diagnostics.push(Diagnostic::error("no app to attach this route to", route.span));
+            diagnostics.push(Diagnostic::error(
+                "no app to attach this route to",
+                route.span,
+            ));
         }
         return diagnostics;
     }
@@ -113,13 +116,16 @@ pub fn generate(
                     .program_functions
                     .insert(function.name.name.clone(), function.clone());
                 if let Some((owner, _)) = function.name.name.rsplit_once('.') {
-                    generator
-                        .enum_methods
-                        .insert((owner.to_string(), short_name(&function.name.name).to_string()));
+                    generator.enum_methods.insert((
+                        owner.to_string(),
+                        short_name(&function.name.name).to_string(),
+                    ));
                 }
             }
             Item::Class(class) => {
-                generator.classes.insert(class.name.name.clone(), class.clone());
+                generator
+                    .classes
+                    .insert(class.name.name.clone(), class.clone());
             }
             _ => {}
         }
@@ -139,7 +145,14 @@ pub fn generate(
     }
     for app in apps.iter().filter(|app| app.kind == AppKind::Server) {
         let mut gathered = Gathered::default();
-        generator.gather(app, "", &by_name, &collected, &mut gathered, &mut Vec::new());
+        generator.gather(
+            app,
+            "",
+            &by_name,
+            &collected,
+            &mut gathered,
+            &mut Vec::new(),
+        );
         let function = generator.app(app, gathered);
         app_functions.insert(app.name.name.clone(), function);
     }
@@ -189,10 +202,18 @@ pub fn generate(
         diagnostics.extend(errors);
         return diagnostics;
     }
-    crate::modules::rename_items(&mut generated.items, generator.names.clone(), HashMap::new());
+    crate::modules::rename_items(
+        &mut generated.items,
+        generator.names.clone(),
+        HashMap::new(),
+    );
     program.items.extend(generated.items);
     // The functions written as syntax: settings and default values.
-    for function in generator.settings.drain(..).chain(generator.defaults.drain(..)) {
+    for function in generator
+        .settings
+        .drain(..)
+        .chain(generator.defaults.drain(..))
+    {
         program.items.push(Item::Function(function));
     }
     crate::enums::resolve(program);
@@ -260,7 +281,10 @@ fn strip_markers(program: &mut Program) {
                     if let Some((_, inner)) = marker(type_expression) {
                         *type_expression = inner;
                     }
-                    if default.as_ref().is_some_and(|default| dependency(default).is_some()) {
+                    if default
+                        .as_ref()
+                        .is_some_and(|default| dependency(default).is_some())
+                    {
                         *default = None;
                     }
                 }
@@ -381,12 +405,15 @@ impl Generator {
     fn routers_of(&mut self, app: &App) -> Vec<String> {
         let mut names = Vec::new();
         for argument in &app.arguments {
-            if argument.name.as_ref().is_some_and(|name| name.name == "routers") {
-                if let ExpressionKind::List(items) = &argument.value.kind {
-                    for item in items {
-                        if let ExpressionKind::Name(name) = &item.kind {
-                            names.push(name.clone());
-                        }
+            if argument
+                .name
+                .as_ref()
+                .is_some_and(|name| name.name == "routers")
+                && let ExpressionKind::List(items) = &argument.value.kind
+            {
+                for item in items {
+                    if let ExpressionKind::Name(name) = &item.kind {
+                        names.push(name.clone());
                     }
                 }
             }
@@ -396,16 +423,22 @@ impl Generator {
 
     /// A literal string argument of an app or annotation, by name.
     fn literal_argument(&mut self, arguments: &[Argument], name: &str) -> Option<(String, Span)> {
-        let argument = arguments
-            .iter()
-            .find(|argument| argument.name.as_ref().is_some_and(|given| given.name == name))?;
+        let argument = arguments.iter().find(|argument| {
+            argument
+                .name
+                .as_ref()
+                .is_some_and(|given| given.name == name)
+        })?;
         match string_literal(&argument.value) {
             Some(text) => Some((text, argument.value.span)),
             None => {
                 self.error(
-                    Diagnostic::error(format!("`{name}` must be written as a string"), argument.value.span)
-                        .with_label("not a literal")
-                        .with_help("the compiler reads it to place the routes"),
+                    Diagnostic::error(
+                        format!("`{name}` must be written as a string"),
+                        argument.value.span,
+                    )
+                    .with_label("not a literal")
+                    .with_help("the compiler reads it to place the routes"),
                 );
                 None
             }
@@ -424,8 +457,11 @@ impl Generator {
     ) {
         if trail.contains(&app.name.name) {
             self.error(
-                Diagnostic::error(format!("`{}` includes itself", app.name.name), app.name.span)
-                    .with_label("a router cycle"),
+                Diagnostic::error(
+                    format!("`{}` includes itself", app.name.name),
+                    app.name.span,
+                )
+                .with_label("a router cycle"),
             );
             return;
         }
@@ -441,10 +477,19 @@ impl Generator {
         let router_tags: Vec<String> = app
             .arguments
             .iter()
-            .find(|argument| argument.name.as_ref().is_some_and(|name| name.name == "tags"))
+            .find(|argument| {
+                argument
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.name == "tags")
+            })
             .map(|argument| string_list(&argument.value))
             .unwrap_or_default();
-        for route in collected.routes.iter().filter(|route| route.app == app.name.name) {
+        for route in collected
+            .routes
+            .iter()
+            .filter(|route| route.app == app.name.name)
+        {
             if let Some(mut placed) = self.place(route, &prefix) {
                 for tag in &router_tags {
                     if !placed.tags.contains(tag) {
@@ -454,29 +499,49 @@ impl Generator {
                 gathered.routes.push(placed);
             }
         }
-        for middleware in collected.middleware.iter().filter(|layer| layer.app == app.name.name) {
+        for middleware in collected
+            .middleware
+            .iter()
+            .filter(|layer| layer.app == app.name.name)
+        {
             if app.kind == AppKind::Router {
                 self.error(
-                    Diagnostic::error("middleware goes on the server, not on a router", middleware.span)
-                        .with_label("on a router")
-                        .with_help("it runs around every request: attach it with `@app.middleware`"),
+                    Diagnostic::error(
+                        "middleware goes on the server, not on a router",
+                        middleware.span,
+                    )
+                    .with_label("on a router")
+                    .with_help("it runs around every request: attach it with `@app.middleware`"),
                 );
             } else {
                 gathered.middleware.push(middleware.clone());
             }
         }
-        for socket in collected.sockets.iter().filter(|socket| socket.app == app.name.name) {
-            let path = match socket.arguments.first().and_then(|argument| string_literal(&argument.value)) {
+        for socket in collected
+            .sockets
+            .iter()
+            .filter(|socket| socket.app == app.name.name)
+        {
+            let path = match socket
+                .arguments
+                .first()
+                .and_then(|argument| string_literal(&argument.value))
+            {
                 Some(path) => path,
                 None => {
                     self.error(
-                        Diagnostic::error("a websocket's path must be written as a string", socket.span)
-                            .with_label("no literal path"),
+                        Diagnostic::error(
+                            "a websocket's path must be written as a string",
+                            socket.span,
+                        )
+                        .with_label("no literal path"),
                     );
                     continue;
                 }
             };
-            gathered.sockets.push((join_paths(&prefix, &path), socket.clone()));
+            gathered
+                .sockets
+                .push((join_paths(&prefix, &path), socket.clone()));
         }
         for router in self.routers_of(app) {
             match apps.get(&router) {
@@ -496,7 +561,11 @@ impl Generator {
 
     /// A route with its full path, options and parameters worked out.
     fn place(&mut self, route: &Route, prefix: &str) -> Option<Placed> {
-        let Some(first) = route.arguments.first().filter(|argument| argument.name.is_none()) else {
+        let Some(first) = route
+            .arguments
+            .first()
+            .filter(|argument| argument.name.is_none())
+        else {
             self.error(
                 Diagnostic::error("a route needs its path first", route.span)
                     .with_label("no path")
@@ -506,9 +575,12 @@ impl Generator {
         };
         let Some(own_path) = path_literal(&first.value) else {
             self.error(
-                Diagnostic::error("a route's path must be written as a string", first.value.span)
-                    .with_label("not a literal")
-                    .with_help("parts in braces name parameters: `\"/users/{id}\"`"),
+                Diagnostic::error(
+                    "a route's path must be written as a string",
+                    first.value.span,
+                )
+                .with_label("not a literal")
+                .with_help("parts in braces name parameters: `\"/users/{id}\"`"),
             );
             return None;
         };
@@ -546,16 +618,22 @@ impl Generator {
         }
         let path_names: Vec<String> = path
             .split('/')
-            .filter_map(|part| part.strip_prefix('{').and_then(|part| part.strip_suffix('}')))
+            .filter_map(|part| {
+                part.strip_prefix('{')
+                    .and_then(|part| part.strip_suffix('}'))
+            })
             .map(str::to_string)
             .collect();
         let inputs = self.inputs(&route.parameters, &path_names, route.span)?;
         for name in &path_names {
             if !inputs.iter().any(|input| &input.name == name) {
                 self.error(
-                    Diagnostic::error(format!("the path names `{name}`, which is not a parameter"), first.value.span)
-                        .with_label("unused")
-                        .with_help(format!("add a parameter `{name}` to the handler")),
+                    Diagnostic::error(
+                        format!("the path names `{name}`, which is not a parameter"),
+                        first.value.span,
+                    )
+                    .with_label("unused")
+                    .with_help(format!("add a parameter `{name}` to the handler")),
                 );
             }
         }
@@ -572,7 +650,12 @@ impl Generator {
     }
 
     /// What each parameter reads.
-    fn inputs(&mut self, parameters: &[Parameter], path_names: &[String], span: Span) -> Option<Vec<Input>> {
+    fn inputs(
+        &mut self,
+        parameters: &[Parameter],
+        path_names: &[String],
+        span: Span,
+    ) -> Option<Vec<Input>> {
         let mut inputs = Vec::new();
         let mut bodies = 0;
         for parameter in parameters {
@@ -652,8 +735,11 @@ impl Generator {
                 }
                 if matches!(inner.kind, TypeKind::Optional(_)) {
                     self.error(
-                        Diagnostic::error("a request body cannot be optional yet", type_expression.span)
-                            .with_label("optional"),
+                        Diagnostic::error(
+                            "a request body cannot be optional yet",
+                            type_expression.span,
+                        )
+                        .with_label("optional"),
                     );
                     continue;
                 }
@@ -696,7 +782,11 @@ impl Generator {
                     list,
                 } => {
                     if *list {
-                        format!("{}(context, \"{}\")", self.server(&format!("read_{kind}s")), input.name)
+                        format!(
+                            "{}(context, \"{}\")",
+                            self.server(&format!("read_{kind}s")),
+                            input.name
+                        )
                     } else if *optional {
                         format!(
                             "{}(context, \"{location}\", \"{}\")",
@@ -730,7 +820,11 @@ impl Generator {
                     let helper = self.default_function(owner, index, inputs, default);
                     let present = match &input.source {
                         Source::Value { location, .. } => {
-                            format!("{}(context, \"{location}\", \"{}\")", self.server("has"), input.name)
+                            format!(
+                                "{}(context, \"{location}\", \"{}\")",
+                                self.server("has"),
+                                input.name
+                            )
                         }
                         _ => "!context.request.body.trim().is_empty()".to_string(),
                     };
@@ -771,7 +865,13 @@ impl Generator {
 
     /// A function giving a parameter's default value, written as syntax:
     /// it takes the parameters before it.
-    fn default_function(&mut self, owner: &str, index: usize, inputs: &[Input], default: &Expression) -> String {
+    fn default_function(
+        &mut self,
+        owner: &str,
+        index: usize,
+        inputs: &[Input],
+        default: &Expression,
+    ) -> String {
         let full = format!("{owner}#default{}", index + 1);
         let placeholder = self.name(&full);
         let span = default.span;
@@ -815,7 +915,10 @@ impl Generator {
         self.dependencies.insert(function.to_string(), name.clone());
         let Some(declaration) = self.program_functions.get(function).cloned() else {
             let span = Span::at(0);
-            self.error(Diagnostic::error(format!("`depends` needs a function, and `{function}` is not one"), span));
+            self.error(Diagnostic::error(
+                format!("`depends` needs a function, and `{function}` is not one"),
+                span,
+            ));
             return name;
         };
         let inputs = self
@@ -828,7 +931,9 @@ impl Generator {
         writeln!(
             out,
             "fun {name}(context: {context}) -> ({} ! {failed}) {{",
-            success.as_ref().map_or("()".to_string(), |ty| self.type_text(ty))
+            success
+                .as_ref()
+                .map_or("()".to_string(), |ty| self.type_text(ty))
         )
         .unwrap();
         let passed = self.read_inputs(function, &inputs, &mut out);
@@ -875,7 +980,11 @@ impl Generator {
         let failed = self.server("Failed");
         let response = self.name("http.Response");
         let mut out = String::new();
-        writeln!(out, "fun {name}(context: {context}) -> ({response} ! {failed}) {{").unwrap();
+        writeln!(
+            out,
+            "fun {name}(context: {context}) -> ({response} ! {failed}) {{"
+        )
+        .unwrap();
         let passed = self.read_inputs(&placed.route.handler, &placed.inputs, &mut out);
         let (success, error) = split_fallible(placed.route.return_type.as_ref());
         let handler = self.name(&placed.route.handler);
@@ -886,9 +995,17 @@ impl Generator {
                 .inputs
                 .iter()
                 .enumerate()
-                .map(|(index, input)| format!("argument{}: {}", index + 1, self.type_text(&input.type_expression)))
+                .map(|(index, input)| {
+                    format!(
+                        "argument{}: {}",
+                        index + 1,
+                        self.type_text(&input.type_expression)
+                    )
+                })
                 .collect();
-            let arguments: Vec<String> = (1..=placed.inputs.len()).map(|index| format!("argument{index}")).collect();
+            let arguments: Vec<String> = (1..=placed.inputs.len())
+                .map(|index| format!("argument{index}"))
+                .collect();
             let result = placed
                 .route
                 .return_type
@@ -907,7 +1024,9 @@ impl Generator {
             handler
         };
         let call = format!("{callee}({})", passed.join(", "));
-        let answer = |generator: &mut Generator, value: &str| generator.answer(placed, success.as_ref(), value);
+        let answer = |generator: &mut Generator, value: &str| {
+            generator.answer(placed, success.as_ref(), value)
+        };
         match &error {
             Some(error_type) => {
                 self.require_status(error_type, placed.route.span);
@@ -968,7 +1087,10 @@ impl Generator {
             ),
             _ => {
                 let to_json = self.name("json.to_json");
-                format!("{}({status}, {to_json}({value}))", self.server("json_response"))
+                format!(
+                    "{}({status}, {to_json}({value}))",
+                    self.server("json_response")
+                )
             }
         }
     }
@@ -997,14 +1119,24 @@ impl Generator {
                 otherwise.to_string()
             }
         };
-        let open = on(self, "on_open", "state.on_open()", &format!("{reply}(state = state)"));
+        let open = on(
+            self,
+            "on_open",
+            "state.on_open()",
+            &format!("{reply}(state = state)"),
+        );
         let topic = on(
             self,
             "on_topic",
             "state.on_topic(event.topic, event.text)",
             &format!("{reply}(state = state, send = [event.text])"),
         );
-        let close = on(self, "on_close", "state.on_close()", &format!("{reply}(state = state)"));
+        let close = on(
+            self,
+            "on_close",
+            "state.on_close()",
+            &format!("{reply}(state = state)"),
+        );
         writeln!(
             self.source,
             "fun {name}(event: {event}) -> {step} {{
@@ -1043,7 +1175,12 @@ impl Generator {
         let arguments: Vec<Argument> = app
             .arguments
             .iter()
-            .filter(|argument| !argument.name.as_ref().is_some_and(|name| name.name == "routers"))
+            .filter(|argument| {
+                !argument
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.name == "routers")
+            })
             .cloned()
             .collect();
         let span = app.span;
@@ -1098,7 +1235,8 @@ impl Generator {
             sockets.push(format!("{socket_class}(\"{}\", {handler})", escape(path)));
         }
         let document = openapi::document(app, &gathered, &self.classes);
-        self.documents.push((app.name.name.clone(), document.clone()));
+        self.documents
+            .push((app.name.name.clone(), document.clone()));
         let app_class = self.server("App");
         let route_list = self.typed_list(&routes, "empty_routes");
         let request = self.name("http.Request");
@@ -1160,7 +1298,9 @@ fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static str, bool, b
 }
 
 /// `T ! E` as (T, E); `T` as (T, none); nothing as (none, none).
-fn split_fallible(type_expression: Option<&TypeExpression>) -> (Option<TypeExpression>, Option<TypeExpression>) {
+fn split_fallible(
+    type_expression: Option<&TypeExpression>,
+) -> (Option<TypeExpression>, Option<TypeExpression>) {
     match type_expression {
         None => (None, None),
         Some(TypeExpression {
@@ -1231,13 +1371,21 @@ fn string_list(expression: &Expression) -> Vec<String> {
 fn join_paths(prefix: &str, path: &str) -> String {
     let prefix = prefix.trim_end_matches('/');
     let joined = if path.is_empty() || path == "/" {
-        if prefix.is_empty() { "/".to_string() } else { prefix.to_string() }
+        if prefix.is_empty() {
+            "/".to_string()
+        } else {
+            prefix.to_string()
+        }
     } else if path.starts_with('/') {
         format!("{prefix}{path}")
     } else {
         format!("{prefix}/{path}")
     };
-    if joined.starts_with('/') { joined } else { format!("/{joined}") }
+    if joined.starts_with('/') {
+        joined
+    } else {
+        format!("/{joined}")
+    }
 }
 
 /// Text inside a Murmur string literal.

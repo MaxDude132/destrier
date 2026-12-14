@@ -417,10 +417,14 @@ impl Parser {
         let mut annotations = Vec::new();
         while self.eat(&TokenKind::At) {
             annotations.push(self.postfix()?);
-            if !self.at(&TokenKind::Newline) && !self.at(&TokenKind::At) && !self.at(&TokenKind::Fun) && !self.at(&TokenKind::Class) {
-                return Err(self
-                    .expected("a new line after the annotation")
-                    .with_help("an annotation is `@name` or `@name(arguments)`, before `fun` or `class`"));
+            if !self.at(&TokenKind::Newline)
+                && !self.at(&TokenKind::At)
+                && !self.at(&TokenKind::Fun)
+                && !self.at(&TokenKind::Class)
+            {
+                return Err(self.expected("a new line after the annotation").with_help(
+                    "an annotation is `@name` or `@name(arguments)`, before `fun` or `class`",
+                ));
             }
             self.skip_newlines();
         }

@@ -192,7 +192,14 @@ class App {
         split = request.url.index_of("?")
         path = split ? request.url.slice(0, split) : request.url
         query = split ? request.url.slice(split + 1, request.url.length()) : ""
-        response = self.handle(Context(0, request, path, Map(), query_of(query)))
+        // Header names in small letters, as the runtime gives them.
+        fun lower(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
+            found.with(header.first.lowercase(), header.second)
+        }
+        empty: Map<String, String> = Map()
+        headers = request.headers.entries().fold(empty, lower)
+        given = request.with(headers = headers)
+        response = self.handle(Context(0, given, path, Map(), query_of(query)))
         // Over the network, the runtime leaves out the body of a HEAD answer.
         if request.method.uppercase() == "HEAD" { response.with(body = "") } else { response }
     }
@@ -222,14 +229,19 @@ class App {
             return Response(200, "OK", Map("content-type" -> "application/json"), self.openapi)
         }
         if self.settings.docs && path == "/docs" {
-            return Response(200, "OK", Map("content-type" -> "text/html; charset=utf-8"), docs_page(self.settings.title))
+            return Response(
+                200,
+                "OK",
+                Map("content-type" -> "text/html; charset=utf-8"),
+                docs_page(self.settings.title),
+            )
         }
         parts = path.split("/")
         fun fits(route: Route) -> Bool {
             path_values(route.path.split("/"), parts) ? true : false
         }
         fun fits_method(route: Route) -> Bool {
-            fits(route) && (route.method == method || (method == "HEAD" && route.method == "GET"))
+            fits(route) && (route.method == method || method == "HEAD" && route.method == "GET")
         }
         found = self.routes.find(fits_method)
         found? {
@@ -275,7 +287,12 @@ class App {
 
     fun socket_raw(given: List<String>) -> String {
         index = (given.get(2) ?? "0").to_int() ?? 0
-        event = SocketEvent(given.get(3) ?? "", given.get(4) ?? "", given.get(5) ?? "", given.get(6) ?? "")
+        event = SocketEvent(
+            given.get(3) ?? "",
+            given.get(4) ?? "",
+            given.get(5) ?? "",
+            given.get(6) ?? "",
+        )
         match self.sockets.get(index) {
             none => field("") + field("1") + field("") + field("") + field("") + field("")
             socket => {
@@ -365,7 +382,12 @@ fun typed_response(status: Int, media_type: String, body: String) -> Response {
 
 // A streamed answer: each text the generator gives is sent as it comes.
 // For `app.test`, the texts are joined into one body.
-fun stream(context: Context, status: Int, media_type: String, chunks: Generator<String>) -> Response {
+fun stream(
+    context: Context,
+    status: Int,
+    media_type: String,
+    chunks: Generator<String>,
+) -> Response {
     fun send(sent: String, chunk: String) -> String {
         if context.connection == 0 {
             sent + chunk
@@ -492,7 +514,11 @@ fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
 fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
     match value {
         Failure(error) => {
-            where = if error.path.starts_with("$.") { error.path.slice(2, error.path.length()) } else { "" }
+            where = if error.path.starts_with("$.") {
+                error.path.slice(2, error.path.length())
+            } else {
+                ""
+            }
             fail Problem("body", where, error.message)
         }
         body => body
@@ -575,7 +601,10 @@ private fun not_empty(text: String) -> Bool {
 
 // Alternating names and values, by name.
 private fun pairs_of(items: List<String>) -> Map<String, List<String>> {
-    fun add(found: Map<String, List<String>>, pair: Pair<Int, String>) -> Map<String, List<String>> {
+    fun add(
+        found: Map<String, List<String>>,
+        pair: Pair<Int, String>,
+    ) -> Map<String, List<String>> {
         if pair.first % 2 == 1 {
             return found
         }
@@ -642,7 +671,12 @@ private fun socket_path(socket: Socket) -> String {
 
 // A JSON answer with a `detail` message.
 private fun problem(status: Int, reason: String, message: String) -> Response {
-    Response(status, reason, Map("content-type" -> "application/json"), "\{\"detail\":{to_json(message)}}")
+    Response(
+        status,
+        reason,
+        Map("content-type" -> "application/json"),
+        "\{\"detail\":{to_json(message)}}",
+    )
 }
 
 fun reason_for(status: Int) -> String {

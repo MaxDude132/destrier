@@ -1257,8 +1257,8 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             visit(index, f);
         }
         ExpressionKind::PassUp(inner)
-            | ExpressionKind::Fail(inner)
-            | ExpressionKind::Spread(inner) => visit(inner, f),
+        | ExpressionKind::Fail(inner)
+        | ExpressionKind::Spread(inner) => visit(inner, f),
         ExpressionKind::Presence {
             subject,
             then_block,

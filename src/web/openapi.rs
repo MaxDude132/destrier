@@ -12,7 +12,12 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
     let setting = |name: &str, fallback: &str| {
         app.arguments
             .iter()
-            .find(|argument| argument.name.as_ref().is_some_and(|given| given.name == name))
+            .find(|argument| {
+                argument
+                    .name
+                    .as_ref()
+                    .is_some_and(|given| given.name == name)
+            })
             .and_then(|argument| string_literal(&argument.value))
             .unwrap_or_else(|| fallback.to_string())
     };
@@ -37,7 +42,8 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
                     } else {
                         input.name.clone()
                     };
-                    let required = *location == "path" || (!optional && !list && input.default.is_none());
+                    let required =
+                        *location == "path" || (!optional && !list && input.default.is_none());
                     parameters.push(json!({
                         "name": name,
                         "in": location,
@@ -57,13 +63,22 @@ pub fn document(app: &App, gathered: &Gathered, classes: &HashMap<String, Class>
             }
         }
         let (success, error) = match placed.route.return_type.as_ref().map(|ty| &ty.kind) {
-            Some(TypeKind::Fallible { success, error }) => (Some((**success).clone()), Some((**error).clone())),
+            Some(TypeKind::Fallible { success, error }) => {
+                (Some((**success).clone()), Some((**error).clone()))
+            }
             Some(_) => (placed.route.return_type.clone(), None),
             None => (None, None),
         };
         let mut responses = Map::new();
-        let success_text = success.as_ref().map(type_text).unwrap_or_else(|| "()".to_string());
-        let status = if success_text == "()" && placed.status == 200 { 204 } else { placed.status };
+        let success_text = success
+            .as_ref()
+            .map(type_text)
+            .unwrap_or_else(|| "()".to_string());
+        let status = if success_text == "()" && placed.status == 200 {
+            204
+        } else {
+            placed.status
+        };
         let content = match success_text.as_str() {
             "()" | "http.Response" => None,
             "String" | "Generator<String>" => Some(json!({
@@ -172,15 +187,22 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn schema(&mut self, type_expression: &TypeExpression) -> Value {
         match &type_expression.kind {
-            TypeKind::Optional(inner) => json!({ "anyOf": [self.schema(inner), { "type": "null" }] }),
-            TypeKind::Named { name, arguments } => match (name.name.as_str(), arguments.as_slice()) {
+            TypeKind::Optional(inner) => {
+                json!({ "anyOf": [self.schema(inner), { "type": "null" }] })
+            }
+            TypeKind::Named { name, arguments } => match (name.name.as_str(), arguments.as_slice())
+            {
                 ("Int", []) => json!({ "type": "integer" }),
                 ("Float", []) => json!({ "type": "number" }),
                 ("String", []) => json!({ "type": "string" }),
                 ("Bool", []) => json!({ "type": "boolean" }),
                 ("List", [item]) => json!({ "type": "array", "items": self.schema(item) }),
-                ("Set", [item]) => json!({ "type": "array", "uniqueItems": true, "items": self.schema(item) }),
-                ("Map", [_, value]) => json!({ "type": "object", "additionalProperties": self.schema(value) }),
+                ("Set", [item]) => {
+                    json!({ "type": "array", "uniqueItems": true, "items": self.schema(item) })
+                }
+                ("Map", [_, value]) => {
+                    json!({ "type": "object", "additionalProperties": self.schema(value) })
+                }
                 (class, []) if self.classes.contains_key(class) => {
                     let key = short(class).to_string();
                     if !self.schemas.contains_key(&key) {
@@ -190,8 +212,13 @@ impl Writer<'_> {
                         let mut properties = Map::new();
                         let mut required = Vec::new();
                         for field in &declaration.fields {
-                            properties.insert(field.name.name.clone(), self.schema(&field.type_expression));
-                            if field.default.is_none() && !matches!(field.type_expression.kind, TypeKind::Optional(_)) {
+                            properties.insert(
+                                field.name.name.clone(),
+                                self.schema(&field.type_expression),
+                            );
+                            if field.default.is_none()
+                                && !matches!(field.type_expression.kind, TypeKind::Optional(_))
+                            {
                                 required.push(field.name.name.clone());
                             }
                         }

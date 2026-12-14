@@ -1151,7 +1151,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "murmur_server_run" => pointer_return.fn_type(
-                &[pointer, i64_type, pointer, pointer, pointer, pointer, pointer, pointer],
+                &[
+                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, pointer,
+                ],
                 false,
             ),
             "murmur_server_publish" => void.fn_type(&[pointer, pointer], false),

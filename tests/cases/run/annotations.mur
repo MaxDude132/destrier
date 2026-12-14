@@ -6,10 +6,10 @@ fun logged<Arguments, R>(handler: (...Arguments) -> R) -> (...Arguments) -> R {
     wrapped
 }
 
-fun retry<Arguments, R, E>(handler: (...Arguments) -> R ! E, times: Int) -> (...Arguments) -> R ! E {
+fun retry<Arguments, R, E>(action: (...Arguments) -> R ! E, times: Int) -> (...Arguments) -> R ! E {
     fun attempt(...arguments: Arguments) -> R ! E {
         fun go(left: Int) -> R ! E {
-            match handler(...arguments) {
+            match action(...arguments) {
                 Failure(error) => if left <= 1 { fail error } else { go(left - 1) }
                 value => value
             }

@@ -784,6 +784,39 @@ saved both
 
 The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back.
 
+## Annotations
+
+An annotation wraps a function in another one. `@logged` above `fun add` means that `add` is what `logged(add)` gives: `logged` takes the function and gives one to use in its place. An annotation with arguments, `@retry(3)`, passes them after the function: `retry(add, 3)`.
+
+So that one wrapper fits functions of any parameters, it takes them as an argument pack: `Arguments` stands for the whole list of parameter types, `(...Arguments) -> R` for a function taking them, `...arguments: Arguments` for a parameter taking them all, and `handler(...arguments)` passes them on. The annotated function keeps its own signature, defaults and names included.
+
+```murmur
+fun logged<Arguments, R>(handler: (...Arguments) -> R) -> (...Arguments) -> R {
+    fun wrapped(...arguments: Arguments) -> R {
+        print("calling")
+        handler(...arguments)
+    }
+    wrapped
+}
+
+@logged
+fun add(a: Int, b: Int = 10) -> Int {
+    a + b
+}
+
+print(add(1, 2))
+print(add(5))
+```
+
+```text output
+calling
+3
+calling
+15
+```
+
+Annotations apply from the bottom up: `@logged` above `@retry(3)` logs each call of the retrying function. A function with an argument pack can only be used as an annotation. The `server` module's routes are annotations too: `@app.get("/users/{id}")` (see [web servers](library/server.md)).
+
 ## Modules
 
 A program can span several files. `from a.b import x, y` reads the file `a/b.mur` and brings in the names `x` and `y`. Module paths start from the folder of the script given to `mur`. A leading dot looks next to the importing file instead, and each extra dot goes one folder up. Everything at the top level of a file can be imported unless it is marked `private`.
@@ -827,5 +860,6 @@ Only the entry script has statements that run; imported files only declare funct
 ## Where to go next
 
 - The [standard library reference](library/README.md) describes every built-in method and every library module.
+- [Web servers](library/server.md) builds an HTTP API from annotated functions.
 - [spec-questions.md](spec-questions.md) records every design decision in detail, with the reasoning.
 - The programs under [tests/cases/run](../tests/cases/run) are small examples with their expected output.

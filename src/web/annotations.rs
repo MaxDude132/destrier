@@ -178,7 +178,9 @@ impl Expander<'_> {
         let file = self.sources.file(function.span.start);
         let (name, text, old_base) = (file.name.clone(), file.text.clone(), file.base);
         let base = self.sources.end() + 1;
-        self.sources.files.push(SourceFile::new(name, text).at(base));
+        self.sources
+            .files
+            .push(SourceFile::new(name, text).at(base));
         let mut copy = function.clone();
         Shift(base as isize - old_base as isize).function(&mut copy);
         copy
@@ -192,8 +194,12 @@ impl Expander<'_> {
         let length = text.len();
         text.push_str(&" ".repeat(count + 1));
         let base = self.sources.end() + 1;
-        self.sources.files.push(SourceFile::new(name, text).at(base));
-        (0..count).map(|index| Span::new(base, base + length + index)).collect()
+        self.sources
+            .files
+            .push(SourceFile::new(name, text).at(base));
+        (0..count)
+            .map(|index| Span::new(base, base + length + index))
+            .collect()
     }
 
     fn error(&mut self, diagnostic: Diagnostic) {
@@ -262,9 +268,12 @@ impl Expander<'_> {
                             });
                         }
                         _ => self.error(
-                            Diagnostic::error("a class takes only `@app.websocket(path)`", annotation.span)
-                                .with_label("not a websocket route")
-                                .with_help("annotations that wrap go on functions"),
+                            Diagnostic::error(
+                                "a class takes only `@app.websocket(path)`",
+                                annotation.span,
+                            )
+                            .with_label("not a websocket route")
+                            .with_help("annotations that wrap go on functions"),
                         ),
                     }
                 }
@@ -277,9 +286,12 @@ impl Expander<'_> {
     fn function(&mut self, annotations: Vec<Expression>, mut function: Function) {
         if !function.type_parameters.is_empty() {
             self.error(
-                Diagnostic::error("a generic function cannot have annotations", function.name.span)
-                    .with_label("generic")
-                    .with_help("annotate a function with concrete types that calls this one"),
+                Diagnostic::error(
+                    "a generic function cannot have annotations",
+                    function.name.span,
+                )
+                .with_label("generic")
+                .with_help("annotate a function with concrete types that calls this one"),
             );
             self.new_items.push(Item::Function(function));
             return;
@@ -350,9 +362,12 @@ impl Expander<'_> {
                                 .join(", ")
                         );
                         self.error(
-                            Diagnostic::error(format!("an app has no annotation `{member}` like this"), annotation.span)
-                                .with_label("not a route")
-                                .with_help(help),
+                            Diagnostic::error(
+                                format!("an app has no annotation `{member}` like this"),
+                                annotation.span,
+                            )
+                            .with_label("not a route")
+                            .with_help(help),
                         );
                     }
                 }
@@ -362,7 +377,15 @@ impl Expander<'_> {
                 }) => {
                     links += 1;
                     let next = link_name(links);
-                    match self.link(&wrapper, &arguments, &annotation, &current, &next, &function, &return_type) {
+                    match self.link(
+                        &wrapper,
+                        &arguments,
+                        &annotation,
+                        &current,
+                        &next,
+                        &function,
+                        &return_type,
+                    ) {
                         Some(link) => {
                             return_type = link.return_type.clone();
                             self.new_items.push(Item::Function(link));
@@ -396,9 +419,14 @@ impl Expander<'_> {
         let parameters = &original.parameters;
         let Some(declaration) = self.functions.get(wrapper).cloned() else {
             self.error(
-                Diagnostic::error(format!("there is no function `{wrapper}` to annotate with"), span)
-                    .with_label("not a function")
-                    .with_help("an annotation names a function that takes the annotated function first"),
+                Diagnostic::error(
+                    format!("there is no function `{wrapper}` to annotate with"),
+                    span,
+                )
+                .with_label("not a function")
+                .with_help(
+                    "an annotation names a function that takes the annotated function first",
+                ),
             );
             return None;
         };
@@ -417,8 +445,11 @@ impl Expander<'_> {
             [pack] => self.specialize(&declaration, pack, &parameter_types),
             _ => {
                 self.error(
-                    Diagnostic::error("a function can have only one argument pack", declaration.name.span)
-                        .with_label("several packs"),
+                    Diagnostic::error(
+                        "a function can have only one argument pack",
+                        declaration.name.span,
+                    )
+                    .with_label("several packs"),
                 );
                 return None;
             }
@@ -426,7 +457,9 @@ impl Expander<'_> {
         let wrapped_type = match declaration.parameters.first() {
             Some(Parameter::Named {
                 type_expression, ..
-            }) if matches!(type_expression.kind, TypeKind::Function { .. }) => type_expression.clone(),
+            }) if matches!(type_expression.kind, TypeKind::Function { .. }) => {
+                type_expression.clone()
+            }
             _ => {
                 self.error(
                     Diagnostic::error(format!("`{wrapper}` cannot be an annotation"), span)
@@ -487,10 +520,9 @@ impl Expander<'_> {
                 parameters: given,
                 return_type,
             } if given.len() == parameter_types.len()
-                && given
-                    .iter()
-                    .zip(&parameter_types)
-                    .all(|(given, wanted)| type_text(&given.type_expression) == type_text(wanted)) =>
+                && given.iter().zip(&parameter_types).all(|(given, wanted)| {
+                    type_text(&given.type_expression) == type_text(wanted)
+                }) =>
             {
                 (**return_type).clone()
             }
@@ -509,13 +541,17 @@ impl Expander<'_> {
                 return None;
             }
         };
-        if let Some(unbound) = variables.iter().find(|variable| {
-            mentions(&link_return, variable) && !bindings.contains_key(*variable)
-        }) {
+        if let Some(unbound) = variables
+            .iter()
+            .find(|variable| mentions(&link_return, variable) && !bindings.contains_key(*variable))
+        {
             self.error(
-                Diagnostic::error(format!("cannot tell what `{unbound}` is in `{wrapper}`"), span)
-                    .with_label("type unknown")
-                    .with_related(declaration.name.span, "declared here"),
+                Diagnostic::error(
+                    format!("cannot tell what `{unbound}` is in `{wrapper}`"),
+                    span,
+                )
+                .with_label("type unknown")
+                .with_related(declaration.name.span, "declared here"),
             );
             return None;
         }
@@ -543,7 +579,9 @@ impl Expander<'_> {
         let passed: Vec<Argument> = parameters
             .iter()
             .filter_map(|parameter| match parameter {
-                Parameter::Named { name: parameter, .. } => Some(parameter.name.clone()),
+                Parameter::Named {
+                    name: parameter, ..
+                } => Some(parameter.name.clone()),
                 Parameter::SelfParameter(_) => None,
             })
             .map(|parameter| Argument {
@@ -597,7 +635,12 @@ impl Expander<'_> {
     }
 
     /// A copy of `function` with its argument pack replaced by `types`.
-    fn specialize(&mut self, function: &Function, pack: &str, types: &[TypeExpression]) -> Function {
+    fn specialize(
+        &mut self,
+        function: &Function,
+        pack: &str,
+        types: &[TypeExpression],
+    ) -> Function {
         let key = (
             function.name.name.clone(),
             types.iter().map(type_text).collect::<Vec<_>>().join(", "),
@@ -653,7 +696,9 @@ impl Packer {
 impl Visitor for Packer {
     fn type_expression(&mut self, type_expression: &mut TypeExpression) {
         if let TypeKind::Function { parameters, .. } = &mut type_expression.kind
-            && parameters.iter().any(|parameter| self.is_pack(&parameter.type_expression))
+            && parameters
+                .iter()
+                .any(|parameter| self.is_pack(&parameter.type_expression))
         {
             let mut expanded = Vec::new();
             for parameter in parameters.drain(..) {
@@ -703,8 +748,7 @@ impl Visitor for Packer {
         let mut expanded = Vec::new();
         for argument in arguments.drain(..) {
             match &argument.value.kind {
-                ExpressionKind::Spread(inner)
-                    if matches!(&inner.kind, ExpressionKind::Name(name) if self.rest.contains(name)) =>
+                ExpressionKind::Spread(inner) if matches!(&inner.kind, ExpressionKind::Name(name) if self.rest.contains(name)) =>
                 {
                     let ExpressionKind::Name(rest) = &inner.kind else {
                         unreachable!()
@@ -774,7 +818,10 @@ fn unify(
             unify(pattern_success, success, variables, bindings)
                 && unify(pattern_error, error, variables, bindings)
         }
-        (TypeKind::Intersection(pattern_left, pattern_right), TypeKind::Intersection(left, right)) => {
+        (
+            TypeKind::Intersection(pattern_left, pattern_right),
+            TypeKind::Intersection(left, right),
+        ) => {
             unify(pattern_left, left, variables, bindings)
                 && unify(pattern_right, right, variables, bindings)
         }
@@ -789,9 +836,17 @@ fn unify(
             },
         ) => {
             pattern_parameters.len() == parameters.len()
-                && pattern_parameters.iter().zip(parameters).all(|(pattern, actual)| {
-                    unify(&pattern.type_expression, &actual.type_expression, variables, bindings)
-                })
+                && pattern_parameters
+                    .iter()
+                    .zip(parameters)
+                    .all(|(pattern, actual)| {
+                        unify(
+                            &pattern.type_expression,
+                            &actual.type_expression,
+                            variables,
+                            bindings,
+                        )
+                    })
                 && unify(pattern_return, return_type, variables, bindings)
         }
         _ => type_text(pattern) == type_text(actual),
@@ -799,7 +854,10 @@ fn unify(
 }
 
 /// `type_expression` with bound type parameters replaced.
-fn substitute(type_expression: &TypeExpression, bindings: &HashMap<String, TypeExpression>) -> TypeExpression {
+fn substitute(
+    type_expression: &TypeExpression,
+    bindings: &HashMap<String, TypeExpression>,
+) -> TypeExpression {
     struct Substitute<'a>(&'a HashMap<String, TypeExpression>);
     impl Visitor for Substitute<'_> {
         fn type_expression(&mut self, type_expression: &mut TypeExpression) {

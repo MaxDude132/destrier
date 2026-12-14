@@ -130,9 +130,13 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
     // A program that runs SQL gets the runtime's SQL part, one that serves
     // the server part, and both the bundled libraries (SQLite, Mbed TLS).
     let uses_sql = module.get_function("murmur_sql_run").is_some();
-    let uses_server = ["murmur_server_run", "murmur_server_publish", "murmur_server_stream"]
-        .iter()
-        .any(|name| module.get_function(name).is_some());
+    let uses_server = [
+        "murmur_server_run",
+        "murmur_server_publish",
+        "murmur_server_stream",
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
     let mut extra = Vec::new();
     let mut source = RUNTIME.to_string();
     if uses_sql {

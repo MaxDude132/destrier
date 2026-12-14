@@ -53,7 +53,11 @@ const LIBRARY: [(&str, &str); 7] = [
 const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 10] = [
     ("http", &["http_read", "http_write"], true),
     ("sql", &["sql_run"], true),
-    ("server", &["server_run", "server_publish", "server_stream"], true),
+    (
+        "server",
+        &["server_run", "server_publish", "server_stream"],
+        true,
+    ),
     ("json", &["to_json"], false),
     ("json", &["code_of", "character_of"], true),
     ("files", &FILE_FUNCTIONS, false),

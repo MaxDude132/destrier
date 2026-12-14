@@ -583,7 +583,14 @@ impl Server {
                     ));
                 }
                 Item::App(app) => {
-                    symbols.push(symbol(&text, &app.name.name, 13, app.span, app.name.span, Vec::new()));
+                    symbols.push(symbol(
+                        &text,
+                        &app.name.name,
+                        13,
+                        app.span,
+                        app.name.span,
+                        Vec::new(),
+                    ));
                 }
                 Item::Statement(_) | Item::Import(_) | Item::Annotated(_) => {}
             }
@@ -938,9 +945,7 @@ impl<'p> Index<'p> {
             }
             ExpressionKind::PassUp(inner)
             | ExpressionKind::Fail(inner)
-            | ExpressionKind::Spread(inner) => {
-                self.expression(inner, scope)
-            }
+            | ExpressionKind::Spread(inner) => self.expression(inner, scope),
             ExpressionKind::Presence {
                 subject,
                 then_block,

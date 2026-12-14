@@ -2344,8 +2344,8 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             collect_names(index, names);
         }
         ExpressionKind::PassUp(inner)
-            | ExpressionKind::Fail(inner)
-            | ExpressionKind::Spread(inner) => collect_names(inner, names),
+        | ExpressionKind::Fail(inner)
+        | ExpressionKind::Spread(inner) => collect_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,

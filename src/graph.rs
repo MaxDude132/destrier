@@ -1738,7 +1738,11 @@ impl<'a> Analyzer<'a> {
                 short @ ("server_publish" | "server_stream") => {
                     // Messages to websockets, and the chunks of a streamed
                     // answer, keep their order.
-                    let target = if short == "server_publish" { "#topics" } else { "#stream" };
+                    let target = if short == "server_publish" {
+                        "#topics"
+                    } else {
+                        "#stream"
+                    };
                     value.effects.insert(Target::Web(
                         FilePath::Literal(target.to_string()),
                         FileUse::Write,
@@ -2776,10 +2780,8 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(index, names);
         }
         ExpressionKind::PassUp(inner)
-            | ExpressionKind::Fail(inner)
-            | ExpressionKind::Spread(inner) => {
-            expression_names(inner, names)
-        }
+        | ExpressionKind::Fail(inner)
+        | ExpressionKind::Spread(inner) => expression_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,

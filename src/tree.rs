@@ -111,7 +111,7 @@ impl Printer {
                 ));
             }
             Item::Annotated(annotated) => {
-                self.line("Annotated".to_string());
+                self.line("Annotated");
                 self.nested(|printer| {
                     for annotation in &annotated.annotations {
                         printer.labelled("Annotation", annotation);

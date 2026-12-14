@@ -1,0 +1,562 @@
+//! Tests of the `server` library module over a real network: a program is
+//! built, serves on a free port, and the tests talk to it the way clients
+//! do (raw HTTP/1.1, websocket frames, curl for HTTPS when it is there).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid
+from system import environment
+from files import append_file, write_file
+from http import Request, Response
+
+app = Server(title = "Live", files = Map("/static" -> "public"))
+
+class User {
+    name: String
+    age: Int
+
+    fun validate() -> User ! Invalid {
+        if self.age < 0 { fail Invalid("age must not be negative", field = "age") } else { self }
+    }
+}
+
+class NotFound {
+    message: String
+
+    fun status() -> Int {
+        404
+    }
+}
+
+@app.middleware
+fun tag(request: Request, next: (Request) -> Response) -> Response {
+    response = next(request)
+    response.with(headers = response.headers.with("x-tag", "seen"))
+}
+
+@app.get("/hello/{name}")
+fun hello(name: String, loud: Bool = false, agent: Header<String>? = none) -> String {
+    greeting = if loud { "HELLO {name.uppercase()}" } else { "hello {name}" }
+    match agent {
+        none => greeting
+        given => "{greeting} ({given})"
+    }
+}
+
+@app.post("/users")
+fun create(user: User) -> User {
+    append_file("users.log", "{user.name}\n") ?? ()
+    publish("room", "new user {user.name}")
+    user
+}
+
+@app.get("/users/{id}")
+fun show(id: Int) -> User ! NotFound {
+    if id == 1 { User("Ada", 36) } else { fail NotFound("no user {id}") }
+}
+
+@app.get("/count", media_type = "text/plain")
+fun count(to: Int = 5) -> Generator<String> {
+    for n in 1..=to { "{n}\n" }
+}
+
+@app.get("/boom")
+fun boom() -> String {
+    write_file("boom.txt", "should not exist") ?? ()
+    panic("kaboom")
+}
+
+@app.websocket("/chat")
+class Chat {
+    said: Int = 0
+
+    fun on_open() -> Reply<Chat> {
+        Reply(self, send = ["welcome"], join = ["room"])
+    }
+
+    fun on_message(text: String) -> Reply<Chat> {
+        next = self.with(said = self.said + 1)
+        if text == "bye" {
+            Reply(next, send = ["see you"], close = true)
+        } else {
+            Reply(next, send = ["you said {text} ({next.said})"], publish = [Pair("room", text)])
+        }
+    }
+
+    fun on_topic(topic: String, text: String) -> Reply<Chat> {
+        Reply(self, send = ["[{topic}] {text}"])
+    }
+}
+
+tls = if (environment("TEST_TLS") ?? "").is_empty() { none } else { Tls("cert.pem", "key.pem") }
+app.serve(port = 0, tls = tls)?
+"#;
+
+/// A running server, stopped when dropped.
+struct Served {
+    child: Child,
+    port: u16,
+    work: PathBuf,
+    errors: mpsc::Receiver<String>,
+}
+
+impl Served {
+    fn start(name: &str, tls: bool) -> Served {
+        let work =
+            std::env::temp_dir().join(format!("murmur-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("public/sub")).expect("a temporary directory");
+        std::fs::write(work.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+        std::fs::write(work.join("public/sub/style.css"), "body {}\n").unwrap();
+        std::fs::write(work.join("secret.txt"), "do not serve\n").unwrap();
+        std::fs::write(work.join("live.mur"), PROGRAM).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+            .arg("build")
+            .arg("live.mur")
+            .current_dir(&work)
+            .output()
+            .expect("the mur binary runs");
+        assert!(
+            built.status.success(),
+            "live.mur does not compile:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let mut command = Command::new(work.join("live"));
+        command
+            .current_dir(&work)
+            .env("MURMUR_CHECK_LEAKS", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if tls {
+            command.env("TEST_TLS", "1");
+        }
+        let mut child = command.spawn().expect("the server starts");
+        let stderr = child.stderr.take().unwrap();
+        let (sender, errors) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let first = errors
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the server says where it listens");
+        let port = first
+            .rsplit(':')
+            .next()
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| panic!("no port in `{first}`"));
+        Served {
+            child,
+            port,
+            work,
+            errors,
+        }
+    }
+
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+    }
+
+    /// Sends raw request text on a new connection that the request closes,
+    /// and gives everything the server answered.
+    fn raw(&self, request: &str) -> String {
+        let mut stream = self.connect();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        String::from_utf8_lossy(&answer).replace("\r\n", "\n")
+    }
+
+    fn get(&self, path: &str) -> Answer {
+        Answer::parse(&self.raw(&format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        )))
+    }
+
+    fn post(&self, path: &str, body: &str) -> Answer {
+        Answer::parse(&self.raw(&format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )))
+    }
+
+    /// Stops the server as Ctrl-C would, and gives its exit code and what it
+    /// printed on standard error.
+    fn stop(mut self) -> (i32, String) {
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("kill runs");
+        let status = self.child.wait().expect("the server stops");
+        let mut printed = String::new();
+        while let Ok(line) = self.errors.recv_timeout(Duration::from_secs(2)) {
+            printed.push_str(&line);
+            printed.push('\n');
+        }
+        (status.code().unwrap_or(-1), printed)
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.work);
+    }
+}
+
+struct Answer {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Answer {
+    fn parse(text: &str) -> Answer {
+        let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_else(|| panic!("not an HTTP answer: {text:?}"));
+        Answer {
+            status,
+            head: head.to_lowercase(),
+            body: body.to_string(),
+        }
+    }
+}
+
+#[test]
+fn routes_answer_over_the_network() {
+    let served = Served::start("routes", false);
+    let answer = served.get("/hello/max");
+    assert_eq!((answer.status, answer.body.as_str()), (200, "hello max"));
+    assert!(answer.head.contains("x-tag: seen"), "{}", answer.head);
+    assert!(
+        answer.head.contains("content-type: text/plain"),
+        "{}",
+        answer.head
+    );
+    assert_eq!(served.get("/hello/max%20b?loud=yes").body, "HELLO MAX B");
+    let answer = Answer::parse(
+        &served
+            .raw("GET /hello/a HTTP/1.1\r\nHost: test\r\nAgent: curl\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(answer.body, "hello a (curl)");
+    let answer = served.get("/hello/max?loud=maybe");
+    assert_eq!(answer.status, 422);
+    assert!(
+        answer.body.contains("\"location\":\"query\""),
+        "{}",
+        answer.body
+    );
+    assert_eq!(served.get("/users/1").body, "{\"name\":\"Ada\",\"age\":36}");
+    let answer = served.get("/users/2");
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (404, "{\"message\":\"no user 2\"}")
+    );
+    let answer = served.post("/users", "{\"name\":\"Bo\",\"age\":-1}");
+    assert_eq!(answer.status, 422);
+    assert!(
+        answer.body.contains("age must not be negative"),
+        "{}",
+        answer.body
+    );
+    assert_eq!(
+        served.post("/users", "{\"name\":\"Bo\",\"age\":3}").status,
+        201
+    );
+    assert_eq!(served.get("/nowhere").status, 404);
+    let answer = Answer::parse(&served.raw(
+        "PUT /users/1 HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ));
+    assert_eq!(answer.status, 405);
+    assert!(answer.head.contains("allow: get"), "{}", answer.head);
+    let answer = Answer::parse(
+        &served.raw("HEAD /users/1 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(answer.status, 200);
+    assert!(
+        answer.head.contains("content-length: 23"),
+        "{}",
+        answer.head
+    );
+    assert_eq!(answer.body, "");
+    assert!(served.get("/openapi.json").body.contains("\"/users/{id}\""));
+    assert!(served.get("/docs").body.contains("swagger-ui"));
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    assert!(printed.contains("server: stopping"), "{printed}");
+    assert!(!printed.contains("leak"), "{printed}");
+}
+
+#[test]
+fn connections_are_kept_alive_and_bodies_may_be_chunked() {
+    let served = Served::start("keep_alive", false);
+    let text = served.raw(concat!(
+        "POST /users HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "5\r\n{\"nam\r\n10\r\ne\":\"Di\",\"age\":7}\r\n0\r\n\r\n",
+        "GET /hello/a HTTP/1.1\r\nHost: test\r\n\r\n",
+        "GET /hello/b HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    ));
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 3, "{text}");
+    assert!(text.contains("{\"name\":\"Di\",\"age\":7}"), "{text}");
+    assert!(text.contains("hello a"), "{text}");
+    assert!(text.ends_with("hello b"), "{text}");
+    // A request that is not HTTP is refused.
+    let answer = Answer::parse(&served.raw("NONSENSE\r\n\r\n"));
+    assert_eq!(answer.status, 400);
+}
+
+#[test]
+fn answers_stream_and_static_files_are_served() {
+    let served = Served::start("files", false);
+    let text = served.raw("GET /count?to=3 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    let answer = Answer::parse(&text);
+    assert!(answer.head.contains("transfer-encoding: chunked"), "{text}");
+    assert_eq!(answer.body, "2\n1\n\n2\n2\n\n2\n3\n\n0\n\n");
+    let answer = served.get("/static/");
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (200, "<h1>hi</h1>\n")
+    );
+    assert!(
+        answer.head.contains("content-type: text/html"),
+        "{}",
+        answer.head
+    );
+    let answer = served.get("/static/sub/style.css");
+    assert!(
+        answer.head.contains("content-type: text/css"),
+        "{}",
+        answer.head
+    );
+    // No way out of the folder.
+    assert_eq!(served.get("/static/../secret.txt").status, 404);
+    assert_eq!(served.get("/static/%2e%2e/secret.txt").status, 404);
+    assert_eq!(served.get("/static/missing.txt").status, 404);
+}
+
+#[test]
+fn a_panic_is_a_500_and_undoes_the_handler() {
+    let served = Served::start("panic", false);
+    assert_eq!(served.get("/boom").status, 500);
+    assert!(!served.work.join("boom.txt").exists());
+    assert_eq!(served.get("/hello/after").body, "hello after");
+}
+
+#[test]
+fn concurrent_writes_to_one_file_are_all_kept() {
+    let served = Served::start("concurrent", false);
+    let port = served.port;
+    let threads: Vec<_> = (0..40)
+        .map(|index| {
+            std::thread::spawn(move || {
+                let body = format!("{{\"name\":\"n{index}\",\"age\":1}}");
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                write!(
+                    stream,
+                    "POST /users HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                let mut answer = String::new();
+                let _ = stream.read_to_string(&mut answer);
+                Answer::parse(&answer.replace("\r\n", "\n")).status
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), 201);
+    }
+    let log = std::fs::read_to_string(served.work.join("users.log")).unwrap();
+    let mut names: Vec<&str> = log.lines().collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 40, "{log}");
+}
+
+// ----- Websockets ---------------------------------------------------------------
+
+fn socket(served: &Served) -> TcpStream {
+    let mut stream = served.connect();
+    stream
+        .write_all(
+            b"GET /chat HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // The accept value of RFC 6455's example key.
+    assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
+    stream
+}
+
+fn send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    let mask = [1u8, 2, 3, 4];
+    let mut frame = vec![0x80 | opcode];
+    if payload.len() < 126 {
+        frame.push(0x80 | payload.len() as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(
+        payload
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| byte ^ mask[index % 4]),
+    );
+    stream.write_all(&frame).unwrap();
+}
+
+fn read_frame(stream: &mut TcpStream) -> (u8, String) {
+    let (opcode, payload) = read_frame_bytes(stream);
+    (opcode, String::from_utf8_lossy(&payload).into_owned())
+}
+
+fn read_frame_bytes(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).unwrap();
+    let mut length = (head[1] & 0x7F) as usize;
+    if length == 126 {
+        let mut size = [0u8; 2];
+        stream.read_exact(&mut size).unwrap();
+        length = u16::from_be_bytes(size) as usize;
+    } else if length == 127 {
+        let mut size = [0u8; 8];
+        stream.read_exact(&mut size).unwrap();
+        length = u64::from_be_bytes(size) as usize;
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).unwrap();
+    (head[0] & 0x0F, payload)
+}
+
+#[test]
+fn websockets_reply_and_share_topics() {
+    let served = Served::start("websockets", false);
+    let mut one = socket(&served);
+    let mut two = socket(&served);
+    assert_eq!(read_frame(&mut one), (1, "welcome".to_string()));
+    assert_eq!(read_frame(&mut two), (1, "welcome".to_string()));
+    send_frame(&mut one, 1, b"hi");
+    assert_eq!(read_frame(&mut one).1, "you said hi (1)");
+    assert_eq!(read_frame(&mut one).1, "[room] hi");
+    assert_eq!(read_frame(&mut two).1, "[room] hi");
+    // A message in two frames.
+    let mut first = vec![0x01u8, 0x80 | 3, 0, 0, 0, 0];
+    first.extend_from_slice(b"abc");
+    one.write_all(&first).unwrap();
+    send_frame(&mut one, 0, b"def");
+    assert_eq!(read_frame(&mut one).1, "you said abcdef (2)");
+    assert_eq!(read_frame(&mut one).1, "[room] abcdef");
+    assert_eq!(read_frame(&mut two).1, "[room] abcdef");
+    // An HTTP handler publishes too.
+    assert_eq!(
+        served.post("/users", "{\"name\":\"Cy\",\"age\":5}").status,
+        201
+    );
+    assert_eq!(read_frame(&mut one).1, "[room] new user Cy");
+    assert_eq!(read_frame(&mut two).1, "[room] new user Cy");
+    send_frame(&mut one, 9, b"ping");
+    assert_eq!(read_frame(&mut one), (10, "ping".to_string()));
+    send_frame(&mut one, 1, b"bye");
+    assert_eq!(read_frame(&mut one).1, "see you");
+    assert_eq!(read_frame(&mut one).0, 8);
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    // The open socket is closed as the server stops ("going away").
+    assert_eq!(read_frame_bytes(&mut two), (8, vec![0x03, 0xE9]));
+}
+
+// ----- HTTPS ----------------------------------------------------------------------
+
+fn tool(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+#[test]
+fn https_serves_with_a_certificate() {
+    if !tool("openssl") || !tool("curl") {
+        eprintln!("skipped: needs openssl and curl");
+        return;
+    }
+    let served = Served::start("https", false);
+    let work: &Path = &served.work;
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem",
+        ])
+        .args(["-out", "cert.pem", "-days", "2", "-subj", "/CN=localhost"])
+        .current_dir(work)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let secure = Command::new(work.join("live"))
+        .current_dir(work)
+        .env("TEST_TLS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut secure = scopeguard(secure);
+    let mut lines = BufReader::new(secure.0.stderr.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    assert!(first.contains("https://"), "{first}");
+    let port = first.rsplit(':').next().unwrap().split(' ').next().unwrap();
+    let fetched = Command::new("curl")
+        .args(["-sk", &format!("https://127.0.0.1:{port}/hello/tls")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&fetched.stdout), "hello tls");
+}
+
+/// Kills the child when dropped.
+struct Guard(Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn scopeguard(child: Child) -> Guard {
+    Guard(child)
+}
