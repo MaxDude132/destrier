@@ -1692,7 +1692,9 @@ impl<'a> Analyzer<'a> {
                 }
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
-                "code_of" | "character_of" | "arguments" | "environment" => return value,
+                "code_of" | "character_of" | "arguments" | "environment" | "server_fields" => {
+                    return value;
+                }
                 "sql_run" => {
                     // The database's name and the tables the compiler
                     // worked out, as `user:r order:w`, are literals in the

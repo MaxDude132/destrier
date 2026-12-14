@@ -318,3 +318,69 @@ fn sqlite_atomic_race() {
     race(&work, "sqlite:race.db");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// An atomic block that only reads a SQLite database begins a plain
+/// transaction, which does not take the database's write lock; one that may
+/// write, even through a function value, takes it at once.
+#[test]
+fn sqlite_reading_blocks_do_not_lock() {
+    const BLOCKS: &str = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("blocks.db") {
+    table Item {
+        name: String
+    }
+}
+
+fun add(name: String) -> Item ! SqlError {
+    Item.create(name)
+}
+
+fun apply(change: (String) -> Item ! SqlError) -> Item ! SqlError {
+    change("b")
+}
+
+fun run() -> () ! SqlError {
+    atomic { add("a")? }
+    print(atomic { Item.count()? })
+    atomic { apply(add)? }
+    print(atomic { Item.filter(Item.name == "a").count()? })
+    atomic {
+        count = Item.count()?
+        Item.create("item {count}")?
+    }
+}
+
+run()?
+"#;
+    let work = work("blocks");
+    let program = build(&work, "blocks", BLOCKS);
+    let output = Command::new(&program)
+        .current_dir(&work)
+        .env("MURMUR_SQL_LOG", "1")
+        .env("MURMUR_CHECK_LEAKS", "1")
+        .output()
+        .expect("the program runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n1\n");
+    let begins: Vec<String> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("sql Shop: BEGIN"))
+        .map(|line| line.to_string())
+        .collect();
+    assert_eq!(
+        begins,
+        [
+            "sql Shop: BEGIN IMMEDIATE",
+            "sql Shop: BEGIN",
+            "sql Shop: BEGIN IMMEDIATE",
+            "sql Shop: BEGIN",
+            "sql Shop: BEGIN IMMEDIATE",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -946,6 +946,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "answer".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
+            "server_fields" => vec!["text".into()],
             "server_stream" => vec!["connection".into(), "text".into()],
             "sql_run" => vec![
                 "name".into(),
@@ -1091,6 +1092,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: problem,
                     ty: CType::String,
+                }
+            }
+            "server_fields" => {
+                let text = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let fields =
+                    self.call_runtime_value("murmur_server_fields", &[text.value, info.into()])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: fields,
+                    ty: CType::List(Rc::new(CType::String)),
                 }
             }
             "server_publish" => {

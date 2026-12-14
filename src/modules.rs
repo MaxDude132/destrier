@@ -55,7 +55,12 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 10] = [
     ("sql", &["sql_run"], true),
     (
         "server",
-        &["server_run", "server_publish", "server_stream"],
+        &[
+            "server_run",
+            "server_publish",
+            "server_stream",
+            "server_fields",
+        ],
         true,
     ),
     ("json", &["to_json"], false),

@@ -635,18 +635,9 @@ private fun field(text: String) -> String {
     "{text.length()}:{text}"
 }
 
-// The fields of a text made of fields.
+// The fields of a text made of fields (read by the runtime, in one pass).
 private fun fields(text: String) -> List<String> {
-    fun from(rest: String, found: List<String>) -> List<String> {
-        if rest.is_empty() {
-            return found
-        }
-        colon = rest.index_of(":") ?? return found
-        size = rest.slice(0, colon).to_int() ?? return found
-        end = colon + 1 + size
-        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
-    }
-    from(text, [])
+    server_fields(text)
 }
 
 private fun encode_response(response: Response) -> String {

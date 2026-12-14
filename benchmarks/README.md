@@ -41,3 +41,84 @@ After `List.append` started reusing a list nothing else holds (item 76 of
 docs/spec-questions.md), `library_json` went from 4.23 to 3.43 s on one
 thread and from 3.67 to 3.17 s on four; the other benchmarks did not change
 beyond noise.
+
+## Web server
+
+`server/app.mur` is an app with one route per kind of load, and
+`server/run.py` builds it, starts it and puts load on it with
+`server/load.c`, a small epoll client (Linux only) built with `cc`:
+
+```sh
+cargo build --release
+python3 benchmarks/server/run.py                  # every scenario, 5 s each, median of 3
+python3 benchmarks/server/run.py --seconds 10 database json
+```
+
+| Scenario | What it stresses |
+| --- | --- |
+| `json` | `GET /json`: a small object as JSON, 64 keep-alive connections |
+| `database` | `GET /items/{id}`: one SQLite row by key, ids 1 to 1000 in turn, 64 connections |
+| `connections` | `GET /json` on 1,000 keep-alive connections |
+| `websocket` | a websocket echoing 32-character messages, 64 sockets |
+| `body_text` | `POST /echo`: a 1 MB text body, sent back, 16 connections |
+| `body_json` | `POST /upload`: a 1 MB JSON body read into a class, 16 connections |
+
+The client runs on half the cores (`LOAD_THREADS` to change it) and the app
+on the others, so the numbers are what one machine serves itself, not what
+the server could do alone. Each connection sends its next request as soon as
+the last answer is in.
+
+### Results
+
+4-core cloud container, 5 s per scenario, median of 3 runs. Requests (or
+websocket messages) per second, and latency in milliseconds. "Before" is the
+server module as first merged (88283d7), "after" this folder's commit.
+
+| Scenario | Per second before | after | p50 before | after | p99 before | after | max before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json` | 34,093 | 97,509 | 1.44 | 0.56 | 8.74 | 3.78 | 24 | 21 |
+| `database` | 23,515 | 68,604 | 0.34 | 0.73 | 35.88 | 5.02 | 431 | 23 |
+| `connections` | 25,205 | 82,301 | 27.3 | 11.4 | 96.6 | 23.6 | 1,102 | 112 |
+| `websocket` | 57,622 | 130,960 | 0.86 | 0.42 | 5.74 | 2.00 | 21 | 9 |
+| `body_text` | 277 | 1,049 | 55.7 | 13.5 | 98.8 | 37.1 | 191 | 108 |
+| `body_json` | 3 | 78 | 5,671 | 196 | 7,291 | 359 | 7,291 | 405 |
+
+(`body_json` before: one 30-second run, since no request finished within 5
+seconds.)
+
+What made the difference, in order of effect (item 86 of
+docs/spec-questions.md):
+
+- **Live-object counting.** A connection's thread is outside the thread
+  pool, and every such thread counted allocations in the same slot, with an
+  atomic add: one cache line written by every connection on every
+  allocation. It now counts in a thread-local, added to the total when the
+  thread ends. This alone roughly tripled `json`.
+- **Read-only transactions.** Every handler is atomic, and on SQLite an
+  atomic block began `BEGIN IMMEDIATE`, which takes the write lock: reads
+  ran one at a time, and those that found the lock taken slept in SQLite's
+  busy handler (up to 100 ms a try, hence the 431 ms worst case). A block
+  the compiler sees cannot write the database now begins a plain `BEGIN`
+  and reads a snapshot alongside the others. Blocks that may write wait for
+  each other inside the program and are woken as soon as the one before
+  ends.
+- **JSON strings.** `parse` built each string one character at a time, by
+  appending to a list it could not reuse (the statement ran as a task, which
+  borrows its inputs), so each string cost the square of its length; it
+  now adds each run of plain characters at once. `characters()` also stopped
+  allocating a string per ASCII character. `parse<T>` of the 1 MB body went
+  from 0.84 s to 0.05 s, and `library_json` above from 2.76 to 1.65 s on one
+  thread (peak memory 279 to 97 MB).
+- **Large bodies.** The request reached Murmur as length-prefixed fields that
+  a Murmur function split by slicing the rest of the text once per field,
+  counting characters each time; the runtime now splits it in one pass
+  (`server_fields`), and counting characters reads 8 bytes at a time.
+- **Smaller things.** The request log line is one `write` instead of a
+  `fprintf` that locks `stderr`; `stdout` is flushed after a request only
+  when the handler printed; a keep-alive connection reads the next request
+  without a `poll` first when it has already arrived.
+
+Not changed: each connection still has a thread of its own. With 1,000
+connections the server holds 1,000 threads, which works (`connections`
+above) but costs memory and scheduling; an event loop handing requests to
+the pool would be the next step if that matters.

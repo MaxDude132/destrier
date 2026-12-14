@@ -24,6 +24,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
 #include <stdarg.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -147,27 +150,86 @@ static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
 }
 
 // Adds text as a field: its length in characters, `:`, then the text, with
-// each byte that is not part of well-formed UTF-8 replaced by U+FFFD.
+// each byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs
+// of well-formed text are copied whole.
 static void web_field(WebText *text, const char *bytes, size_t length) {
-    WebText clean = {0};
-    size_t characters = 0;
+    const unsigned char *at = (const unsigned char *)bytes;
     size_t index = 0;
+    // The usual case, well-formed text, is counted and copied at once.
     while (index < length) {
-        size_t sequence = web_utf8_sequence((const unsigned char *)bytes + index, length - index);
+        if (at[index] < 0x80) {
+            index++;
+            continue;
+        }
+        size_t sequence = web_utf8_sequence(at + index, length - index);
         if (sequence == 0) {
+            break;
+        }
+        index += sequence;
+    }
+    if (index == length) {
+        web_add_format(text, "%lld:", (long long)utf8_characters(bytes, (int64_t)length));
+        web_add(text, bytes, length);
+        return;
+    }
+    WebText clean = {0};
+    web_add(&clean, bytes, index);
+    size_t characters = (size_t)utf8_characters(bytes, (int64_t)index);
+    while (index < length) {
+        size_t start = index;
+        while (index < length) {
+            size_t sequence = at[index] < 0x80 ? 1 : web_utf8_sequence(at + index, length - index);
+            if (sequence == 0) {
+                break;
+            }
+            index += sequence;
+            characters++;
+        }
+        web_add(&clean, bytes + start, index - start);
+        if (index < length) {
             web_add(&clean, "\xEF\xBF\xBD", 3);
             index++;
-        } else {
-            web_add(&clean, bytes + index, sequence);
-            index += sequence;
+            characters++;
         }
-        characters++;
     }
     web_add_format(text, "%zu:", characters);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
     }
     free(clean.bytes);
+}
+
+// The byte just past `characters` characters of UTF-8 from `cursor`, or NULL
+// when the text ends first.
+static const char *web_skip_characters(const char *cursor, const char *end, size_t characters) {
+    // Whole words of 8 bytes while the field ends after them.
+    while (characters > 8 && end - cursor >= 16) {
+        uint64_t word;
+        memcpy(&word, cursor, 8);
+        size_t starts = (size_t)starts_in_word(word);
+        if (starts >= characters) {
+            break;
+        }
+        // The word's first byte starts a character (`cursor` always does).
+        // Its last characters may go on past it: they are counted once
+        // the continuation bytes after it are skipped below.
+        characters -= starts;
+        cursor += 8;
+        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+            cursor++;
+        }
+    }
+    while (characters > 0) {
+        if (cursor >= end) {
+            return NULL;
+        }
+        cursor++;
+        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+            cursor++;
+        }
+        characters--;
+    }
+    return cursor;
 }
 
 static void web_field_c(WebText *text, const char *bytes) {
@@ -192,20 +254,29 @@ static bool web_read_field(const char **at, const char *end, const char **bytes,
     }
     cursor++;
     const char *start = cursor;
-    while (characters > 0) {
-        if (cursor >= end) {
-            return false;
-        }
-        cursor++;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-        characters--;
+    cursor = web_skip_characters(cursor, end, characters);
+    if (cursor == NULL) {
+        return false;
     }
     *bytes = start;
     *length = (size_t)(cursor - start);
     *at = cursor;
     return true;
+}
+
+// `server_fields(text)`: the fields of a text made of fields, as a list of
+// strings (library/server.mur reads requests with it). Stops at the first
+// part that is not a field.
+List *murmur_server_fields(String *text, const TypeInfo *info) {
+    Pieces pieces = {0};
+    const char *at = text->bytes;
+    const char *end = text->bytes + text->length;
+    const char *item;
+    size_t item_length;
+    while (web_read_field(&at, end, &item, &item_length)) {
+        pieces_add(&pieces, info, item, (int64_t)item_length);
+    }
+    return pieces_finish(&pieces, info);
 }
 
 // The fields of a text, as copies.
@@ -667,7 +738,7 @@ static int web_wait(WebConnection *connection, int milliseconds, bool watch_stop
 // Receives more bytes into the buffer. False when the connection ended,
 // failed, timed out or the server stops (if `watch_stop`).
 static bool web_fill(WebConnection *connection, int milliseconds, bool watch_stop) {
-    if (connection->failed || web_wait(connection, milliseconds, watch_stop) != 1) {
+    if (connection->failed) {
         return false;
     }
     if (connection->start > 0) {
@@ -686,12 +757,27 @@ static bool web_fill(WebConnection *connection, int milliseconds, bool watch_sto
     long received;
     size_t room = connection->capacity - connection->end;
     if (connection->tls != NULL) {
+        if (web_wait(connection, milliseconds, watch_stop) != 1) {
+            return false;
+        }
         received = murmur_tls_receive(connection->tls,
                                       (unsigned char *)connection->buffer + connection->end, room);
     } else {
+        // What has already arrived is taken without a poll first: with
+        // keep-alive, the next request is often there.
         do {
-            received = (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
+            received = (long)recv(connection->socket, connection->buffer + connection->end, room,
+                                  MSG_DONTWAIT);
         } while (received < 0 && errno == EINTR);
+        if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (web_wait(connection, milliseconds, watch_stop) != 1) {
+                return false;
+            }
+            do {
+                received =
+                    (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
+            } while (received < 0 && errno == EINTR);
+        }
     }
     if (received <= 0) {
         connection->failed = true;
@@ -1717,11 +1803,46 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
 
 // ----- A connection's thread ------------------------------------------------------------
 
+// One line on standard error per request, written with one call: no lock
+// on `stderr` for the connections' threads to wait on.
 static void web_log(WebConnection *connection, const char *method, const char *path, int status,
                     int64_t started) {
     double milliseconds = (double)(now() - started) / 1e6;
-    fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
-            milliseconds);
+    char line[1024];
+    int length = snprintf(line, sizeof line, "server: %s %s %s %d %.1f ms\n", connection->address,
+                          method, path, status, milliseconds);
+    if (length < 0) {
+        return;
+    }
+    if ((size_t)length >= sizeof line) {
+        // A long path: as before, through stdio.
+        fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
+                milliseconds);
+        return;
+    }
+    const char *at = line;
+    while (length > 0) {
+        ssize_t written = write(STDERR_FILENO, at, (size_t)length);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            return;
+        }
+        at += written;
+        length -= (int)written;
+    }
+}
+
+// Writes out what the handler printed. Only when there is something:
+// `fflush` takes the lock on `stdout`, which every connection would wait on.
+static void web_flush_output(void) {
+#ifdef __GLIBC__
+    if (__fpending(stdout) == 0) {
+        return;
+    }
+#endif
+    fflush(stdout);
 }
 
 static void *web_connection_main(void *argument) {
@@ -1796,7 +1917,7 @@ static void *web_connection_main(void *argument) {
             web_turn_end();
         }
         web_log(connection, request.method, request.path, status, started);
-        fflush(stdout);
+        web_flush_output();
         web_request_free(&request);
         if (!keep_alive) {
             break;
@@ -1812,6 +1933,7 @@ static void *web_connection_main(void *argument) {
     pthread_mutex_destroy(&connection->queue_lock);
     free(connection->buffer);
     free(connection);
+    serial_thread_end();
     pthread_mutex_lock(&web_lock);
     web_active--;
     pthread_cond_broadcast(&web_changed);
