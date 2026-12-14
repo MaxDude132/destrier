@@ -493,7 +493,7 @@ Build step 5 (the thread pool) needed these.
       - When no answer came (no connection, a bad URL, a timeout), both are `none` and the message comes from libcurl.
       - `to_string()` gives `url: message`.
     - `Request { method, url, headers: Map<String, String>, body, timeout: Duration }`.
-      - The plain functions take no headers or timeout (written before default values existed, item 71). `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
+      - Decided by Maxime on 2026-12-14, with default values (item 71): `get`, `post`, `put` and `delete` take optional `headers: Map<String, String>` (none by default) and `timeout: Duration` (30 seconds by default), as in `get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`. Their URL stays known at compile time. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
       - The method is sent in capitals.
     - Bodies are text both ways. Redirects are followed, and compressed answers are decompressed.
     - Effects: GET and HEAD read their URL, and other methods write it, with the same rule as files. Reads of one URL may overlap, and a write waits for every earlier read and write of it.

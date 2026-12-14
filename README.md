@@ -255,7 +255,7 @@ print(to_json(user))                                  // {"name":"Ada","tags":["
 print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
 ```
 
-HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases, and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
+HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases and take optional `headers` and `timeout` (`get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`), and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
 
 ```murmur
 from http import get, send, Request

@@ -6,6 +6,8 @@ PUT /items/1 fig
 204
 GET /hello accept=*/*
 GET /typed accept=application/json
+GET /typed accept=application/json
+POST /typed x
 PATCH /items/2 plum
 true
 BASE/missing: 404 Not Found (404, no such thing)
