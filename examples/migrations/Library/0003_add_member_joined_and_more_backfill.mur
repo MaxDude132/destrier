@@ -1,0 +1,12 @@
+// Written by `mur migrations make`.
+// Backfill: gives the rows that exist their values. Replace each TODO_ value.
+
+migration Library {
+    data {
+        // The year joined was first kept in 2024: members from before
+        // count from then.
+        for row in Member.all()? {
+            row.with(joined = 2024).save()?
+        }
+    }
+}

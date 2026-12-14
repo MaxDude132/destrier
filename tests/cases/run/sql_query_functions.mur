@@ -1,0 +1,33 @@
+// A function may give a query, which its callers narrow and run like any
+// other: `update` must know its table even when another table has the same
+// column.
+from sql import sqlite, SqlError
+
+database Work on sqlite(":memory:") {
+    table Task {
+        title: String
+        done: Bool = false
+    }
+    table Chore {
+        title: String
+        done: Bool = false
+    }
+}
+
+fun open_tasks() -> Task.Query {
+    Task.exclude(Task.done)
+}
+
+fun run() -> Unit ! SqlError {
+    Task.create("write")?
+    Task.create("test")?
+    Chore.create("sweep")?
+    print(open_tasks().count()?)
+    print(open_tasks().filter(Task.title == "write").update(done = true)?)
+    pending = open_tasks()
+    print(pending.update(done = true)?)
+    print(open_tasks().exists()?)
+    print(Chore.exclude(Chore.done).count()?)
+}
+
+run()?

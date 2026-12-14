@@ -1,0 +1,34 @@
+Day 1:
+  lent Dune to ana@example.com, due day 15
+  lent Kindred to ben@example.com, due day 15
+  refused: every copy of Kindred is out
+  lent Dune to chloe@example.com, due day 15
+  refused: every copy of Dune is out
+  refused: no member dan@example.com
+Day 5:
+  lent Solaris to ana@example.com, due day 19
+  lent The Left Hand of Darkness to ana@example.com, due day 19
+  refused: Ana Lima already holds 3 books
+  1 book brought back
+  lent Kindred to chloe@example.com, due day 19
+On loan, day 20:
+  Dune with Ana Lima, due day 15 (late)
+  Dune with Chloé Martin, due day 15 (late)
+  Solaris with Ana Lima, due day 19 (late)
+  The Left Hand of Darkness with Ana Lima, due day 19 (late)
+  Kindred with Chloé Martin, due day 19 (late)
+On the shelf:
+  Dune: 0
+  Kindred: 0
+  Solaris: 2
+  The Left Hand of Darkness: 0
+Reminders, day 20:
+  to ana@example.com: Dune is 5 days late
+  to chloe@example.com: Dune is 5 days late
+  to ana@example.com: Solaris is 1 days late
+  to ana@example.com: The Left Hand of Darkness is 1 days late
+  to chloe@example.com: Kindred is 1 days late
+Chloé leaves: 1 member, 3 loans still open
+Members:
+  Ana Lima <ana@example.com>, since 2021
+  Ben Okafor <ben.okafor@example.com>, since 2023

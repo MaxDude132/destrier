@@ -220,8 +220,17 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     let mut rewriter = Rewriter {
         generator: &mut generator,
         scopes: Vec::new(),
+        functions: HashMap::new(),
         errors: Vec::new(),
     };
+    for item in &program.items {
+        if let Item::Function(function) = item
+            && let Some(return_type) = &function.return_type
+            && let Some(table) = rewriter.table_of_type(return_type)
+        {
+            rewriter.functions.insert(function.name.name.clone(), table);
+        }
+    }
     for item in &mut program.items {
         rewriter.item(item);
     }
@@ -989,6 +998,9 @@ struct Rewriter<'g, 'a> {
     generator: &'g mut Generator<'a>,
     /// Names bound to a table or one of its queries, innermost scope last.
     scopes: Vec<HashMap<String, TableId>>,
+    /// Top-level functions that return a table's rows or one of its
+    /// queries (`fun open_loans() -> Loan.Query`).
+    functions: HashMap<String, TableId>,
     errors: Vec<Diagnostic>,
 }
 
@@ -1115,6 +1127,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     ) =>
                 {
                     self.table_of(object)
+                }
+                ExpressionKind::Name(name) if self.lookup(name).is_none() => {
+                    self.functions.get(name).copied()
                 }
                 _ => None,
             },

@@ -154,6 +154,27 @@ A query (`User.filter(...)`) can be narrowed further with the same `filter`, `ex
 | `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed |
 | `delete()` | `Int ! SqlError`: deletes every matching row; gives how many |
 
+A query's type is the table's name followed by `.Query`, so a function can give one for its callers to narrow and run:
+
+```murmur check
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Order {
+        total: Float
+        paid: Bool = false
+    }
+}
+
+fun unpaid() -> Order.Query {
+    Order.exclude(Order.paid)
+}
+
+fun settle_small(limit: Float) -> Int ! SqlError {
+    unpaid().filter(Order.total < limit).update(paid = true)?
+}
+```
+
 Rows are values like any other: a row read is not tied to the database, and changing one is `row.with(age = 32).save()?`.
 
 ### Conditions
