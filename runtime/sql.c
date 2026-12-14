@@ -261,7 +261,8 @@ static char *unexpected_message(Expected *expected) {
 
 // ----- Connections and pools ------------------------------------------------------
 
-enum { DRIVER_SQLITE, DRIVER_POSTGRES };
+// DRIVER_INVALID: a `connect` URL of no known kind; every use fails.
+enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_INVALID };
 
 typedef struct Connection {
     int driver;
@@ -311,7 +312,9 @@ static Database *database_for(const char *name, const char *driver, const char *
         database = allocate_bytes(sizeof(Database));
         memset(database, 0, sizeof(Database));
         database->name = copy_text(name);
-        database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES : DRIVER_SQLITE;
+        database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES
+                           : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
+                                                           : DRIVER_INVALID;
         database->address = copy_text(address);
         database->single =
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
@@ -447,8 +450,12 @@ static char *connection_take(Database *database, const char *schema, Connection 
         connection = allocate_bytes(sizeof(Connection));
         memset(connection, 0, sizeof(Connection));
         connection->driver = database->driver;
-        error = database->driver == DRIVER_SQLITE ? sqlite_connect(database, connection)
-                                                  : postgres_connect(database, connection);
+        error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
+                : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
+                                                      : text_format(
+                                                            "unknown database URL `%s`: it starts "
+                                                            "with sqlite: or postgres://",
+                                                            database->address);
         if (error != NULL) {
             free(connection);
             connection = NULL;
@@ -504,7 +511,19 @@ typedef struct Transaction {
     // the savepoint for a group inside it.
     int savepoint;
     struct Transaction *next;
+    // Holds the session lock that makes a try again run alone.
+    bool alone;
 } Transaction;
+
+#define ATOMIC_LOCK "1836413549"
+
+// Ends a transaction's connection: gives back the lock it ran alone with.
+static void transaction_unlock(Transaction *transaction) {
+    if (transaction->alone) {
+        free(driver_command(transaction->connection,
+                            "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
+    }
+}
 
 static _Atomic int savepoint_count = 0;
 
@@ -541,15 +560,33 @@ static char *group_connection(Database *database, const char *schema, Connection
         if (error != NULL) {
             return error;
         }
-        const char *begin =
-            database->driver == DRIVER_SQLITE ? "BEGIN IMMEDIATE" : "BEGIN";
-        error = driver_command(connection, begin);
+        // SQLite lets one writing transaction run at a time; Postgres checks
+        // that the transactions running together give what one after the
+        // other would, and fails one that does not (it then runs again).
+        const char *begin = database->driver == DRIVER_SQLITE
+                                ? "BEGIN IMMEDIATE"
+                                : "BEGIN ISOLATION LEVEL SERIALIZABLE";
+        // Every atomic transaction on Postgres first takes a lock shared
+        // with the others. One running again after a conflict takes the
+        // same lock alone before it begins, so that it waits for those
+        // running to end and new ones wait for it: a block that keeps
+        // meeting others (a row everyone changes) still gets through.
+        bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
+        error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
+                      : NULL;
+        if (error == NULL) {
+            error = driver_command(connection, begin);
+        }
+        if (error == NULL && database->driver == DRIVER_POSTGRES) {
+            error = driver_command(connection,
+                                   "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
+        }
         if (error != NULL) {
             connection_give_back(database, connection, true);
             return error;
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
-        *transaction = (Transaction){database, connection, 0, chain[first]->transactions};
+        *transaction = (Transaction){database, connection, 0, chain[first]->transactions, alone};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -562,16 +599,20 @@ static char *group_connection(Database *database, const char *schema, Connection
             return error;
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
-        *transaction = (Transaction){database, connection, number, chain[index]->transactions};
+        *transaction =
+            (Transaction){database, connection, number, chain[index]->transactions, false};
         chain[index]->transactions = transaction;
     }
     *out = connection;
     return NULL;
 }
 
-static void sql_group_commit(Group *group) {
+// Gives true when the commit failed because the transaction conflicted
+// with another: it is rolled back, and the block can run again.
+static bool sql_group_commit(Group *group) {
     Transaction *transaction = group->transactions;
     group->transactions = NULL;
+    bool conflict = false;
     while (transaction != NULL) {
         Transaction *next = transaction->next;
         char statement[64];
@@ -581,25 +622,45 @@ static void sql_group_commit(Group *group) {
         } else {
             snprintf(statement, sizeof statement, "COMMIT");
         }
-        char *error = driver_command(transaction->connection, statement);
+        // After a conflict the transaction can only be rolled back (a
+        // COMMIT would roll it back without an error).
+        char *error = atomic_conflict ? copy_text("conflict")
+                                      : driver_command(transaction->connection, statement);
+        if (error != NULL && atomic_conflict) {
+            // A savepoint of a transaction that failed: the outermost
+            // group finds it at its own commit.
+            free(error);
+            if (transaction->savepoint == 0) {
+                free(driver_command(transaction->connection, "ROLLBACK"));
+                transaction_unlock(transaction);
+                connection_give_back(transaction->database, transaction->connection, false);
+            }
+            conflict = true;
+            free(transaction);
+            transaction = next;
+            continue;
+        }
         if (error != NULL) {
             char *message = text_format("an atomic group could not commit its transaction on "
                                         "%s: %s",
                                         transaction->database->name, error);
             free(error);
             if (transaction->savepoint == 0) {
-                driver_command(transaction->connection, "ROLLBACK");
+                free(driver_command(transaction->connection, "ROLLBACK"));
+                transaction_unlock(transaction);
                 connection_give_back(transaction->database, transaction->connection, true);
             }
             free(transaction);
             raise_panic(message);
         }
         if (transaction->savepoint == 0) {
+            transaction_unlock(transaction);
             connection_give_back(transaction->database, transaction->connection, false);
         }
         free(transaction);
         transaction = next;
     }
+    return conflict;
 }
 
 static void sql_group_abort(Group *group) {
@@ -617,6 +678,7 @@ static void sql_group_abort(Group *group) {
             free(driver_command(transaction->connection, statement));
         } else {
             char *error = driver_command(transaction->connection, "ROLLBACK");
+            transaction_unlock(transaction);
             connection_give_back(transaction->database, transaction->connection, error != NULL);
             free(error);
         }
@@ -1397,8 +1459,16 @@ static char *postgres_error(const unsigned char *body, size_t length, char *code
             message = value;
         } else if (field == 'D') {
             detail = value;
-        } else if (field == 'C' && code != NULL) {
-            snprintf(code, 6, "%s", value);
+        } else if (field == 'C') {
+            if (code != NULL) {
+                snprintf(code, 6, "%s", value);
+            }
+            // A serializable transaction that conflicts with another: its
+            // atomic block runs again (runtime.c).
+            if (current_group != NULL &&
+                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0)) {
+                atomic_conflict = true;
+            }
         }
     }
     if (detail != NULL) {

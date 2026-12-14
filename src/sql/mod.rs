@@ -119,7 +119,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 databases[0].location.span,
             )
             .with_label("where it lives")
-            .with_help("import the location's function: `from sql import sqlite` (or `postgres`)"),
+            .with_help("import the location's function: `from sql import sqlite` (or `postgres`, or `connect` for a URL)"),
         );
     }
     for schema in &schemas {

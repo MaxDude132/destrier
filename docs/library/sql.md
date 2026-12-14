@@ -1,6 +1,6 @@
 # SQL databases
 
-`from sql import sqlite, postgres, SqlError`
+`from sql import sqlite, postgres, connect, SqlError`
 
 A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `mur`: a program needs no database library or client installed to run.
 
@@ -104,6 +104,19 @@ from sql import postgres, SqlError
 from system import environment
 
 database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@localhost/shop") {
+    table User {
+        name: String
+    }
+}
+```
+
+- `connect(url)`: either kind, chosen by the URL, so that one program can use SQLite in one place and Postgres in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or `postgres://...` (also `postgresql://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler checks every statement for both kinds of database; raw SQL that only one of them understands fails on the other when it runs.
+
+```murmur check
+from sql import connect, SqlError
+from system import environment
+
+database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
     table User {
         name: String
     }
@@ -361,6 +374,8 @@ run()?
 refused: Bank: no account matches
 70
 ```
+
+Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time. Postgres runs the block's transaction `SERIALIZABLE`: when it conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try.
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 

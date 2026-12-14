@@ -1,19 +1,21 @@
-// A small lending library kept in a SQLite database: members borrow books,
-// bring them back, and get reminded when they are late.
+// A small lending library kept in a database: members borrow books, bring
+// them back, and get reminded when they are late.
 //
 //     mur run examples/library.mur
 //
-// The database lives in memory unless LIBRARY_DB names a file. Its schema is
-// the `database` block below; how it got there is in
+// The database is SQLite in memory unless LIBRARY_DATABASE names another:
+// `sqlite:library.db` for a file, or `postgres://user:password@host/name`.
+// Its schema is the `database` block below; how it got there is in
 // examples/migrations/Library/, written by `mur migrations make` and applied
-// when the database opens (`migrate on open`). With a file, the program can be
-// run again and again: it adds the books and members only once.
+// when the database opens (`migrate on open`). With a database that stays,
+// the program can be run again and again: it adds the books and members only
+// once.
 //
-//     LIBRARY_DB=/tmp/library.db mur run examples/library.mur
-from sql import sqlite, SqlError
+//     LIBRARY_DATABASE=sqlite:/tmp/library.db mur run examples/library.mur
+from sql import connect, SqlError
 from system import environment
 
-database Library on sqlite(environment("LIBRARY_DB") ?? ":memory:") {
+database Library on connect(environment("LIBRARY_DATABASE") ?? "sqlite::memory:") {
     migrate on open
     table Member {
         name: String
@@ -77,8 +79,8 @@ fun open_loans() -> Loan.Query {
 }
 
 // Lends a book, or says why not. The checks and the new loan are one
-// transaction, so two desks lending the last copy cannot both succeed
-// (SQLite lets one writing transaction run at a time).
+// transaction, so two desks lending the last copy cannot both succeed: on
+// Postgres, the block of the second runs again and sees the first's loan.
 fun lend(email: String, title: String, today: Int) -> Loan ! Problem {
     atomic {
         member = Member.filter(Member.email == email).first()? ?? fail Refusal("no member {email}")

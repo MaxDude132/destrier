@@ -138,7 +138,14 @@ fn sqlite_files_keep_their_schema() {
 #[test]
 fn sqlite_pool_and_threads() {
     let work = work("threads");
-    for name in ["sql_models", "sql_references", "sql_atomic", "sql_raw"] {
+    for name in [
+        "sql_models",
+        "sql_references",
+        "sql_atomic",
+        "sql_raw",
+        "sql_query_functions",
+        "sql_update_order",
+    ] {
         let (source, expected) = case(name);
         let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));
         for threads in [1, 4] {
@@ -182,7 +189,14 @@ fn postgres() {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    for name in ["sql_models", "sql_references", "sql_atomic", "sql_raw"] {
+    for name in [
+        "sql_models",
+        "sql_references",
+        "sql_atomic",
+        "sql_raw",
+        "sql_query_functions",
+        "sql_update_order",
+    ] {
         let (source, expected) = case(name);
         let source = source
             .replace("sqlite(\":memory:\")", &location)
@@ -230,5 +244,77 @@ fn postgres() {
         "{errors}"
     );
     clear();
+    race(&work, &url);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Programs that each add 1 to one row many times at once, reading it
+/// first, inside `atomic`: no addition may be lost, and none may fail. On
+/// Postgres the blocks that conflict run again.
+const RACE: &str = r#"from sql import connect, SqlError
+from system import environment
+
+database Race on connect(environment("RACE_DATABASE") ?? "sqlite:race.db") {
+    table Counter {
+        name: String unique
+        value: Int
+    }
+}
+
+fun bump() -> Unit ! SqlError {
+    atomic {
+        counter = Counter.get(Counter.name == "hits")?
+        counter.with(value = counter.value + 1).save()?
+    }
+}
+
+fun run(times: Int) -> Unit ! SqlError {
+    for _ in 0..times {
+        bump()?
+    }
+}
+
+if !(environment("RACE_SETUP") is none) {
+    Counter.create("hits", 0)?
+}
+run((environment("RACE_TIMES") ?? "0").to_int() ?? 0)?
+print(Counter.get(Counter.name == "hits")?.value)
+"#;
+
+fn race(work: &Path, url: &str) {
+    let program = build(work, "race", RACE);
+    let start = |setup: bool, times: usize| {
+        let mut command = Command::new(&program);
+        command
+            .current_dir(work)
+            .env("RACE_DATABASE", url)
+            .env("RACE_TIMES", times.to_string())
+            .env("MURMUR_CHECK_LEAKS", "1")
+            .stdout(std::process::Stdio::null());
+        if setup {
+            command.env("RACE_SETUP", "1");
+        }
+        command.spawn().expect("the program runs")
+    };
+    let setup = start(true, 0).wait_with_output().expect("it ends");
+    assert!(setup.status.success());
+    let runs: Vec<_> = (0..4).map(|_| start(false, 100)).collect();
+    for child in runs {
+        let output = child.wait_with_output().expect("it ends");
+        assert!(output.status.success(), "a run failed on {url}");
+    }
+    let output = Command::new(&program)
+        .current_dir(work)
+        .env("RACE_DATABASE", url)
+        .output()
+        .expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "400\n", "on {url}");
+}
+
+#[test]
+fn sqlite_atomic_race() {
+    let work = work("race");
+    race(&work, "sqlite:race.db");
     let _ = std::fs::remove_dir_all(&work);
 }
