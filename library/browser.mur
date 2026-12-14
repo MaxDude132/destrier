@@ -322,6 +322,7 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     Remove { key: String }
     Title { text: String }
+    Meta { name: String, content: String }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -361,6 +362,12 @@ fun title<M>(text: String) -> Command<M> {
     Command.Title(text)
 }
 
+// Sets the content of the head's `<meta>` tag named `name` (`description`,
+// or a property such as `og:title`), adding the tag if there is none.
+fun set_meta<M>(name: String, content: String) -> Command<M> {
+    Command.Meta(name, content)
+}
+
 // What `update` gives: the next state, and commands for the page to run.
 class Step<S, M> {
     state: S
@@ -376,6 +383,10 @@ class Page<S, M> {
     view: (S) -> Html<M>
     update: (S, M) -> Step<S, M>
     run: List<Command<M>> = []
+    // The page's title, language and head tags. The build writes it into
+    // index.html, so it must be written out in the program: strings, lists,
+    // and the head functions below, or a top-level name bound to them.
+    head: Head = Head()
     // The paths `mur build --target web` writes ready-made HTML for, so
     // that search engines and link previews see the page's content.
     paths: List<String> = ["/"]
@@ -406,6 +417,12 @@ class PageTest<S, M> {
         PageTest(self.page, step.state, step.run)
     }
 
+    // The page's head as the build writes it into index.html (without the
+    // tags the build adds itself: charset, viewport and the page's script).
+    fun head_html() -> String {
+        head_text(self.page.head)
+    }
+
     // The view of the current state as HTML text.
     fun html() -> String {
         html_text(self.page.view(self.state))
@@ -433,6 +450,102 @@ fun html_text<M>(html: Html<M>) -> String {
             }
         }
     }
+}
+
+// ----- The page's head --------------------------------------------------------
+//
+//     head = Head(
+//         title = "Maxime Toussaint",
+//         tags = [
+//             meta("description", "Developer and writer"),
+//             icon("/static/favicon.png"),
+//             stylesheet("https://fonts.googleapis.com/css2?family=Inter"),
+//             script("https://cdn.tailwindcss.com"),
+//         ],
+//     )
+//     Page(Site(), view, update, head = head).start()
+
+// What goes in the page's `<head>`. An empty title is the program's name.
+class Head {
+    title: String = ""
+    // The `lang` of the page's `<html>`.
+    language: String = "en"
+    tags: List<HeadTag> = []
+}
+
+// A tag in the head: `<link rel="icon" href="...">`. `text` is what goes
+// between the start and end tags of a `script` or `style`, as written.
+class HeadTag {
+    tag: String
+    attributes: List<Pair<String, String>> = []
+    text: String = ""
+}
+
+// `<meta name="description" content="...">`.
+fun meta(name: String, content: String) -> HeadTag {
+    HeadTag("meta", ["name" -> name, "content" -> content])
+}
+
+// `<meta property="og:title" content="...">`, for link previews.
+fun meta_property(property: String, content: String) -> HeadTag {
+    HeadTag("meta", ["property" -> property, "content" -> content])
+}
+
+// `<link rel="stylesheet" href="...">`.
+fun stylesheet(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "stylesheet", "href" -> href])
+}
+
+// The page's icon: `<link rel="icon" href="...">`.
+fun icon(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "icon", "href" -> href])
+}
+
+// Any `<link>`: `link("preconnect", "https://fonts.gstatic.com")`.
+fun link(rel: String, href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> rel, "href" -> href])
+}
+
+// A script loaded from `src` before the page starts: `<script src="...">`.
+fun script(src: String) -> HeadTag {
+    HeadTag("script", ["src" -> src])
+}
+
+// A script written in the head: `<script>code</script>`.
+fun inline_script(code: String) -> HeadTag {
+    HeadTag("script", [], code)
+}
+
+// A style sheet written in the head: `<style>css</style>`.
+fun inline_style(css: String) -> HeadTag {
+    HeadTag("style", [], css)
+}
+
+// Any other tag: `head_tag("link", ["rel" -> "preconnect", "href" -> url, "crossorigin" -> ""])`.
+// An attribute with an empty value is written bare (`crossorigin`).
+fun head_tag(tag: String, attributes: List<Pair<String, String>>, text: String = "") -> HeadTag {
+    HeadTag(tag, attributes, text)
+}
+
+// The head's HTML, one tag a line, as the build writes it.
+private fun head_text(head: Head) -> String {
+    fun shown(found: String, each: Pair<String, String>) -> String {
+        if each.second == "" {
+            "{found} {each.first}"
+        } else {
+            "{found} {each.first}=\"{escape(each.second)}\""
+        }
+    }
+    fun tag_text(each: HeadTag) -> String {
+        opened = "<{each.tag}{each.attributes.fold("", shown)}>"
+        if ["meta", "link", "base"].contains(each.tag) {
+            "{opened}\n"
+        } else {
+            "{opened}{each.text}</{each.tag}>\n"
+        }
+    }
+    title = if head.title == "" { "" } else { "<title>{escape(head.title)}</title>\n" }
+    title + head.tags.map(tag_text).join("")
 }
 
 private fun escape(text: String) -> String {
@@ -641,6 +754,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         ])
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
+        Command.Meta { name, content } => object(
+            ["do" -> text_json("meta"), "name" -> text_json(name), "content" -> text_json(content)],
+        )
     }
 }
 
@@ -671,7 +787,9 @@ private fun bool_json(value: Bool) -> Json {
 // Built natively, a page program renders itself for search engines and link
 // previews (the runtime sends `render\n<path>\n<base>`): its first view as
 // HTML, after the fetches it starts with when `base` names a server to ask.
-// The answer is the head's HTML on the first line, then the view's. The
+// The answer is the number of the head's lines, those lines (the page's
+// `head`, with the title and `<meta>` tags its commands set), then the
+// view's HTML. The
 // view carries what those fetches gave, as JSON, so that the page in the
 // browser gets the same answers without asking again, and comes to the
 // same state.
@@ -681,6 +799,8 @@ private class Settled<S> {
     state: S
     // The last title a command set; empty when none did.
     title: String
+    // The `<meta>` tags commands set, by name, in order.
+    metas: List<Pair<String, String>>
     // What the fetches gave, in order.
     replay: List<Json>
 }
@@ -692,19 +812,51 @@ private fun fetch_limit() -> Int {
 
 private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> String {
     empty: List<Json> = []
-    settled = settle(page, Settled(page.state, "", empty), page.run, base)
-    head = if settled.title.is_empty() {
-        ""
-    } else {
-        "<title>{escape(settled.title.replace("\n", " "))}</title>"
-    }
+    no_metas: List<Pair<String, String>> = []
+    settled = settle(page, Settled(page.state, "", no_metas, empty), page.run, base)
+    title = if settled.title.is_empty() { page.head.title } else { settled.title.replace("\n", " ") }
+    tags = settled.metas.fold(page.head.tags, with_meta)
+    head = head_text(page.head.with(title = title, tags = tags))
+    // `head_text` ends each tag with a line break.
+    head_lines = head.split("\n").length() - 1
     replay = if settled.replay.is_empty() {
         ""
     } else {
         json = array_json(settled.replay).to_string().replace("<", "\\u003c")
         "<script type=\"application/json\" id=\"murmur-replay\">{json}</script>"
     }
-    "{head}\n{html_text(page.view(settled.state))}{replay}"
+    "{head_lines}\n{head}{html_text(page.view(settled.state))}{replay}"
+}
+
+// `tags` with the `<meta>` tag named `meta.first` (a name, or a property
+// such as `og:title`) holding `meta.second`, as the page's script does it.
+private fun with_meta(tags: List<HeadTag>, meta: Pair<String, String>) -> List<HeadTag> {
+    fun names(attribute: Pair<String, String>) -> Bool {
+        (attribute.first == "name" || attribute.first == "property") && attribute.second == meta.first
+    }
+    fun same(tag: HeadTag) -> Bool {
+        tag.tag == "meta" && !attribute_matches(tag.attributes, names).is_empty()
+    }
+    fun replaced(tag: HeadTag) -> HeadTag {
+        if same(tag) {
+            fun content(attribute: Pair<String, String>) -> Pair<String, String> {
+                if attribute.first == "content" { "content" -> meta.second } else { attribute }
+            }
+            tag.with(attributes = tag.attributes.map(content))
+        } else {
+            tag
+        }
+    }
+    if tags.filter(same).is_empty() {
+        kind = if meta.first.starts_with("og:") { "property" } else { "name" }
+        tags.append(HeadTag("meta", [kind -> meta.first, "content" -> meta.second]))
+    } else {
+        tags.map(replaced)
+    }
+}
+
+private fun attribute_matches(attributes: List<Pair<String, String>>, wanted: (Pair<String, String>) -> Bool) -> List<Pair<String, String>> {
+    attributes.filter(wanted)
 }
 
 // Runs `run` ahead of time: its titles, and its fetches (each one's message
@@ -713,6 +865,7 @@ private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Comman
     fun each(found: Settled<S>, command: Command<M>) -> Settled<S> {
         match command {
             Command.Title { text } => found.with(title = text)
+            Command.Meta { name, content } => found.with(metas = found.metas.append(name -> content))
             Command.Fetch { method, url, body, headers, done } => {
                 if base.is_empty() || found.replay.length() >= fetch_limit() {
                     found

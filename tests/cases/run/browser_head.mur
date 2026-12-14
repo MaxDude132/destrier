@@ -1,0 +1,44 @@
+// A page's head as the build writes it, without a browser.
+from browser import Page,
+    Html,
+    Step,
+    Head,
+    div,
+    text,
+    meta,
+    meta_property,
+    stylesheet,
+    icon,
+    link,
+    script,
+    inline_script,
+    inline_style,
+    head_tag
+
+fun view(count: Int) -> Html<Int> {
+    div([], [text("{count}")])
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+print(Page(0, view, update).test().head_html() == "")
+head = Head(
+    title = "Tom & Jerry",
+    tags = [
+        meta("description", "a \"quoted\" <b>"),
+        meta_property("og:title", "Tom"),
+        icon("/icon.png"),
+        link("preconnect", "https://fonts.gstatic.com"),
+        head_tag(
+            "link",
+            ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""],
+        ),
+        stylesheet("/site.css?a=1&b=2"),
+        script("https://cdn.tailwindcss.com"),
+        inline_script("tailwind.config = \{}"),
+        inline_style("body \{ margin: 0 }"),
+    ],
+)
+print(Page(0, view, update, head = head).test().head_html())

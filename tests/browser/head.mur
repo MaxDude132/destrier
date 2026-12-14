@@ -1,0 +1,62 @@
+// A page with its own head (tests/browser.rs, a_page_sets_its_head).
+from browser import Page,
+    Html,
+    Step,
+    Head,
+    div,
+    button,
+    text,
+    on_click,
+    title,
+    set_meta,
+    meta,
+    meta_property,
+    stylesheet,
+    icon,
+    link,
+    script,
+    inline_script,
+    inline_style,
+    head_tag
+
+enum Msg {
+    Rename
+}
+
+name = "Maxime"
+
+head = Head(
+    title = "{name} · Portfolio",
+    language = "fr",
+    tags = [
+        meta("description", "Développeur & <auteur>"),
+        meta_property("og:title", name),
+        icon("/favicon.png"),
+        link("preconnect", "https://fonts.googleapis.com"),
+        head_tag(
+            "link",
+            ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""],
+        ),
+        stylesheet("https://fonts.googleapis.com/css2?family=Inter&display=swap"),
+        script("https://cdn.tailwindcss.com"),
+        inline_script("tailwind.config = \{ theme: \{} }"),
+        inline_style("body \{ margin: 0 }"),
+    ],
+)
+
+fun view(count: Int) -> Html<Msg> {
+    div([], [text("{count}"), button([on_click(Msg.Rename)], [text("rename")])])
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(
+        count + 1,
+        run = [
+            title("Renamed"),
+            set_meta("description", "changed"),
+            set_meta("og:image", "/a.png"),
+        ],
+    )
+}
+
+Page(0, view, update, head = head).start()

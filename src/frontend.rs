@@ -9,7 +9,7 @@
 use crate::diagnostic::{Diagnostic, render_all};
 use crate::driver::{self, BuildError, NOT_IN_BROWSER};
 use crate::source::SourceMap;
-use crate::{json, lift, modules};
+use crate::{head, json, lift, modules};
 use std::path::{Path, PathBuf};
 
 /// What a page build gives.
@@ -23,6 +23,8 @@ pub struct Built {
     pub renderer: Option<Vec<u8>>,
     /// The ready-made HTML of each of the page's `paths`.
     pub ready: Vec<ReadyPage>,
+    /// The page's head, as written in the program.
+    pub head: head::PageHead,
 }
 
 /// A path's HTML, rendered when the page was built.
@@ -73,17 +75,22 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
     if !refused.is_empty() {
         return Err(render_all(&refused, &sources));
     }
+    // Read as written (checking adds default arguments), but reported once
+    // the program is known to be well typed, so that a mistake in the head
+    // is reported as a type error first.
+    let head = head::read(&program);
     let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
     if !diagnostics.is_empty() {
         return Err(render_all(&diagnostics, &sources));
     }
+    let head = head.map_err(|problems| render_all(&problems, &sources))?;
     lift::lift(&mut program, &mut checked);
     let name = stem(Path::new(path));
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     };
-    driver::build_web(&program, &checked, folder, &name, reload).map_err(shown)?;
+    driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
     // `mur dev` rebuilds on each save: it skips the native build.
     if reload.is_some() {
         return Ok(Built {
@@ -91,6 +98,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
             files,
             renderer: None,
             ready: Vec::new(),
+            head,
         });
     }
     let work = driver::WorkDirectory::new().map_err(shown)?;
@@ -112,6 +120,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
         let html = driver::page_html(
             &name,
             None,
+            &head,
             &root,
             Some(&driver::Ready {
                 head: &page.head,
@@ -134,6 +143,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
         files,
         renderer: Some(renderer),
         ready,
+        head,
     })
 }
 
@@ -172,10 +182,20 @@ fn render_paths(renderer: &Path) -> Result<Vec<ReadyPage>, String> {
             continue;
         }
         let answer = run(&path)?.unwrap_or_default();
-        let (head, view) = answer.split_once('\n').unwrap_or((&answer, ""));
+        // The number of the head's lines, the head, then the view.
+        let (count, rest) = answer.split_once('\n').unwrap_or((&answer, ""));
+        let count: usize = count.trim().parse().unwrap_or(0);
+        let mut head = String::new();
+        let mut view = rest;
+        for _ in 0..count {
+            let (line, after) = view.split_once('\n').unwrap_or((view, ""));
+            head.push_str(line);
+            head.push('\n');
+            view = after;
+        }
         ready.push(ReadyPage {
             path,
-            head: head.to_string(),
+            head,
             view: view.to_string(),
         });
     }
@@ -309,13 +329,14 @@ pub fn embedded_files(
         if built.ready.is_empty() {
             files.push((
                 "/index.html".to_string(),
-                driver::page_html(name, reload, "/", None).into_bytes(),
+                driver::page_html(name, reload, &built.head, "/", None).into_bytes(),
             ));
         }
         for ready in &built.ready {
             let html = driver::page_html(
                 name,
                 reload,
+                &built.head,
                 "/",
                 Some(&driver::Ready {
                     head: &ready.head,
@@ -336,11 +357,19 @@ pub fn embedded_files(
             };
             files.push((
                 "!page".to_string(),
-                driver::page_html(name, reload, "/", Some(&room)).into_bytes(),
+                driver::page_html(name, reload, &built.head, "/", Some(&room)).into_bytes(),
             ));
             files.push((
                 "!title".to_string(),
-                format!("<title>{name}</title>").into_bytes(),
+                format!(
+                    "<title>{}</title>",
+                    head::escape(if built.head.title.is_empty() {
+                        name
+                    } else {
+                        &built.head.title
+                    })
+                )
+                .into_bytes(),
             ));
             files.push(("!renderer".to_string(), renderer));
         }

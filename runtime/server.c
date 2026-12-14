@@ -1884,7 +1884,7 @@ static const char *web_media_type(const char *path) {
 //
 // The page's program, built natively too (`!renderer`), renders a path's
 // HTML: run with MURMUR_PAGE_RENDER=<path>, it prints the head's HTML on
-// one line, then the view's, after making its first fetches against this
+// its lines (the head's line count first), then the view's, after making its first fetches against this
 // server (MURMUR_PAGE_BASE). That goes into the page (`!page`, \x01 for the
 // head, \x02 for the view). Search engines and link previews then see the
 // content; the program in the browser takes over from there.
@@ -2094,21 +2094,30 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
     if (rendered == NULL && !connection->head_only) {
         return false;
     }
-    const char *head = rendered != NULL ? rendered : "";
-    size_t head_length = 0;
-    while (head_length < length && head[head_length] != '\n') {
-        head_length++;
+    // The number of the head's lines, the head, then the view.
+    const char *text = rendered != NULL ? rendered : "0\n";
+    size_t text_length = rendered != NULL ? length : 2;
+    const char *end = text + text_length;
+    long lines = strtol(text, NULL, 10);
+    const char *head = memchr(text, '\n', text_length);
+    head = head == NULL ? end : head + 1;
+    const char *view = head;
+    for (long line = 0; line < lines && view < end; line++) {
+        const char *next = memchr(view, '\n', (size_t)(end - view));
+        view = next == NULL ? end : next + 1;
     }
-    const char *view = head_length < length ? head + head_length + 1 : head + length;
-    size_t view_length = (size_t)(head + length - view);
-    if (head_length == 0) {
-        head = (const char *)title->bytes;
-        head_length = title->length;
-    }
+    size_t head_length = (size_t)(view - head);
+    size_t view_length = (size_t)(end - view);
+    // A head without a title gets the page's.
+    bool titled = memmem(head, head_length, "<title>", 7) != NULL;
     WebText body = {0};
     for (size_t at = 0; at < page->length; at++) {
         unsigned char byte = page->bytes[at];
         if (byte == 1) {
+            if (!titled) {
+                web_add(&body, (const char *)title->bytes, title->length);
+                web_add(&body, "\n    ", 5);
+            }
             web_add(&body, head, head_length);
         } else if (byte == 2) {
             web_add(&body, view, view_length);

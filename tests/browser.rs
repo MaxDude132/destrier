@@ -244,7 +244,7 @@ fn a_page_built_for_the_web_has_its_html_ready() {
     let work = work("ready");
     std::fs::write(
         work.join("site.mur"),
-        r#"from browser import Page, Html, Step, div, h1, p, text, title
+        r#"from browser import Page, Html, Step, Head, div, h1, p, text, title, set_meta, meta
 
 enum Msg {
     Nothing
@@ -259,7 +259,9 @@ fun update(name: String, message: Msg) -> Step<String, Msg> {
 }
 
 print("starting")
-Page("Max", view, update, run = [title("Max's <site>")], paths = ["/", "/about/", "/blog/first"]).start()
+head = Head(title = "Site", tags = [meta("description", "static"), meta("author", "Max")])
+start = [title("Max's <site>"), set_meta("description", "rendered"), set_meta("og:title", "Max")]
+Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/blog/first"]).start()
 "#,
     )
     .unwrap();
@@ -281,7 +283,21 @@ Page("Max", view, update, run = [title("Max's <site>")], paths = ["/", "/about/"
         index.contains("<title>Max's &lt;site&gt;</title>"),
         "{index}"
     );
-    assert!(!index.contains("<title>site</title>"), "{index}");
+    assert!(!index.contains("<title>Site</title>"), "{index}");
+    // The head's tags, with the ones the first commands set.
+    assert!(
+        index.contains(r#"<meta name="description" content="rendered">"#)
+            && !index.contains("static"),
+        "{index}"
+    );
+    assert!(
+        index.contains(r#"<meta name="author" content="Max">"#),
+        "{index}"
+    );
+    assert!(
+        index.contains(r#"<meta property="og:title" content="Max">"#),
+        "{index}"
+    );
     assert!(index.contains("from \"./murmur.js\""), "{index}");
     let about = std::fs::read_to_string(folder.join("about/index.html")).unwrap();
     assert!(
@@ -573,4 +589,123 @@ fn a_server_serves_the_page_it_was_built_with() {
     assert!(String::from_utf8_lossy(&body).contains("added later"));
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn a_page_sets_its_head() {
+    if !tools() {
+        return;
+    }
+    let work = work("head");
+    copy(
+        &root().join("tests/browser/head.mur"),
+        &work.join("head.mur"),
+    );
+    let shown = page(
+        &work,
+        "head.mur",
+        r#"[{"head":1},{"click":"rename"},{"head":1}]"#,
+    );
+    let index = std::fs::read_to_string(work.join("head-web/index.html")).unwrap();
+    for expected in [
+        "<html lang=\"fr\">",
+        "<title>Maxime · Portfolio</title>",
+        "<meta name=\"description\" content=\"Développeur &amp; &lt;auteur&gt;\">",
+        "<meta property=\"og:title\" content=\"Maxime\">",
+        "<link rel=\"icon\" href=\"/favicon.png\">",
+        "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>",
+        "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?family=Inter&amp;display=swap\">",
+        "<script src=\"https://cdn.tailwindcss.com\"></script>",
+        "<script>tailwind.config = { theme: {} }</script>",
+        "<style>body { margin: 0 }</style>\n  </head>",
+    ] {
+        assert!(index.contains(expected), "no {expected} in:\n{index}");
+    }
+    // The head's tags come before the page's script.
+    assert!(index.find("cdn.tailwindcss.com") < index.find("murmur.js"));
+    // At run time: the title and meta commands.
+    assert_eq!(shown[1], "title:  head: ", "{shown:?}");
+    assert_eq!(
+        shown[3],
+        "title: Renamed head: <meta name=\"description\" content=\"changed\"></meta>\
+         <meta property=\"og:image\" content=\"/a.png\"></meta>",
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_page_without_a_head_gets_the_default_one() {
+    if !tools() {
+        return;
+    }
+    let work = work("no-head");
+    copy(
+        &root().join("examples/counter.mur"),
+        &work.join("counter.mur"),
+    );
+    let built = mur(&work, &["build", "--target", "web", "counter.mur"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("counter-web/index.html")).unwrap();
+    assert!(index.contains("<html lang=\"en\">"), "{index}");
+    assert!(
+        index.contains("<title>counter</title>\n  </head>"),
+        "{index}"
+    );
+}
+
+#[test]
+fn a_head_known_only_at_run_time_is_refused() {
+    let work = work("late-head");
+    std::fs::write(
+        work.join("page.mur"),
+        r#"from browser import Page, Html, Step, Head, div, text, script
+
+fun view(count: Int) -> Html<Int> {
+    div([], [text("{count}")])
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count)
+}
+
+fun named() -> String {
+    "late"
+}
+
+Page(0, view, update, head = Head(title = named())).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    assert!(!built.status.success());
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        errors.contains("a page's head is written into index.html when the page is built")
+            && errors.contains("named()"),
+        "{errors}"
+    );
+    std::fs::write(
+        work.join("page.mur"),
+        r#"from browser import Page, Html, Step, Head, div, text, inline_script
+
+fun view(count: Int) -> Html<Int> {
+    div([], [text("{count}")])
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count)
+}
+
+Page(0, view, update, head = Head(tags = [inline_script("x = '</script>'")])).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    assert!(!built.status.success());
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(errors.contains("cannot hold `</script`"), "{errors}");
 }
