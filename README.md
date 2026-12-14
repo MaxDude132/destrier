@@ -219,6 +219,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | Module | Functions |
 | --- | --- |
 | `files` | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`, `create_folder` |
+| `system` | `arguments`, `environment` |
 | `path` | `join`, `parts`, `name`, `parent`, `extension`, `stem`, `is_absolute`, `normalize` |
 | `json` | `parse`, `parse<T>`, `to_json`, `Json`, `JsonError` |
 | `http` | `get`, `post`, `put`, `delete`, `send`, `Request`, `Response`, `HttpError` |

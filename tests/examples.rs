@@ -1,7 +1,8 @@
 //! Runs the sample programs in `examples/` and compares what they print with
 //! `tests/examples/<name>.output`. A `tests/examples/<name>.input` file is
 //! given to the program on standard input. Programs run from the repository
-//! root, as the examples' comments say, with `MURMUR_CHECK_LEAKS` set.
+//! root, as the examples' comments say, with `MURMUR_CHECK_LEAKS` set, and
+//! get the lines of `tests/examples/<name>.arguments` as their arguments.
 //!
 //! `fetch_status.mur` is run against a small server started by the test; the
 //! server's address and the timings it prints are left out of the comparison.
@@ -62,9 +63,18 @@ fn check(root: &Path, name: &str, bless: bool) -> Result<(), String> {
             .unwrap_or_default()
     };
 
+    let program_arguments: Vec<String> = std::fs::read_to_string(
+        root.join("tests/examples")
+            .join(format!("{name}.arguments")),
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_string)
+    .collect();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mur"))
         .arg("run")
         .arg(format!("examples/{name}.mur"))
+        .args(&program_arguments)
         .current_dir(root)
         .env("MURMUR_CHECK_LEAKS", "1")
         .stdin(Stdio::piped())

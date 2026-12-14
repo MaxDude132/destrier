@@ -5,7 +5,7 @@ its library. Run them from the repository root:
 
 | Program | What it shows | Run it with |
 | --- | --- | --- |
-| [word_count.mur](word_count.mur) | strings, maps, `fold`, `sorted_by` | `echo examples/data/poem.txt \| mur run examples/word_count.mur` |
+| [word_count.mur](word_count.mur) | command-line arguments, strings, maps, `fold`, `sorted_by_descending` | `mur run examples/word_count.mur examples/data/poem.txt 3` |
 | [inventory.mur](inventory.mur) | `parse<T>` and `to_json` on classes, the `Json` enum | `mur run examples/inventory.mur` |
 | [sales_report.mur](sales_report.mur) | CSV lines, failures as values, an enum of good and bad rows | `mur run examples/sales_report.mur` |
 | [meeting_planner.mur](meeting_planner.mur) | time zones, dates, weekdays | `mur run examples/meeting_planner.mur` |
