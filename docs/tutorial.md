@@ -630,6 +630,31 @@ division by zero
 
 Real bugs stop the program with a panic instead: `panic("message")`, recursion deeper than the stack, running out of memory. A panic prints `panic:` and the message and exits with code 101. It cannot be caught.
 
+For many values that may fail, the first failure wins in two ways. A `for` expression consumed at once with `.to_list()` may use `?`, which leaves the function as it would in a `for` statement, and `all_or_failure()` turns a `List<T ! E>` into a `List<T> ! E`:
+
+```murmur
+fun parse_all(texts: List<String>) -> List<Int> ! String {
+    (for text in texts {
+        text.to_int() ?? fail "not a number: {text}"
+    }).to_list()
+}
+
+fun parse_one(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+print(parse_all(["1", "2"])?.sum())
+print(match ["3", "x", "y"].map(parse_one).all_or_failure() {
+    Failure(message) => message
+    numbers => "{numbers.sum()}"
+})
+```
+
+```text output
+3
+not a number: x
+```
+
 ## Automatic concurrency
 
 There is no `async`, `await`, thread or future in Murmur. The compiler builds a dependency graph of each block, and a thread pool runs every statement as soon as the values it reads exist. In this program the two `fibonacci` calls run on two cores at once, and the first `print` does not wait for either:

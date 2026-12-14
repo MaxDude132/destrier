@@ -20,7 +20,7 @@ use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::syntax::*;
 use crate::types::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -52,6 +52,10 @@ pub struct Checked {
     /// inside `item.supplier ? a : b`), by span: whether absence and whether
     /// failure are taken off the field's value.
     pub narrowed_fields: HashMap<Span, (bool, bool)>,
+    /// `for` expressions consumed at once by `.to_list()` whose body may
+    /// leave the function (`?`, `return`, `fail`), by span. They run as a
+    /// loop in place instead of as a generator.
+    pub eager_fors: HashSet<Span>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -93,6 +97,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         json_requests: std::mem::take(&mut checker.json_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
+        eager_fors: std::mem::take(&mut checker.eager_fors),
     };
     (checked, checker.diagnostics)
 }
@@ -377,6 +382,10 @@ struct Checker {
     /// `return`, `fail` and `?` found in its body. They are errors if the
     /// `for` turns out to be a lazy generator.
     lazy_exits: Vec<Vec<(Span, &'static str)>>,
+    /// `for` expressions consumed at once by `.to_list()`, by span: their
+    /// body may leave the function.
+    consumed_fors: HashSet<Span>,
+    eager_fors: HashSet<Span>,
 }
 
 impl Checker {
@@ -2661,7 +2670,15 @@ impl Checker {
                 if used {
                     let exits = self.lazy_exits.pop().unwrap_or_default();
                     let lazy = !matches!(body_type, Type::Unit | Type::Never);
-                    if lazy {
+                    let consumed = self.consumed_fors.contains(&span);
+                    if lazy && consumed && !exits.is_empty() {
+                        // Consumed at once: a way out leaves the function
+                        // around it, as from a `for` statement.
+                        self.eager_fors.insert(span);
+                        if let Some(outer) = self.lazy_exits.last_mut() {
+                            outer.extend(exits);
+                        }
+                    } else if lazy {
                         for (exit_span, construct) in exits {
                             self.error(
                                 Diagnostic::error(
@@ -2669,7 +2686,7 @@ impl Checker {
                                     exit_span,
                                 )
                                 .with_label("the body runs later, when the generator is consumed")
-                                .with_help("use a `for` statement, or handle absence and failure inside the body, for example with `??`"),
+                                .with_help("consume it at once with `.to_list()`, use a `for` statement, or handle absence and failure inside the body, for example with `??`"),
                             );
                         }
                     } else if let Some(outer) = self.lazy_exits.last_mut() {
@@ -3665,6 +3682,14 @@ impl Checker {
     }
 
     fn call(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
+        // `(for item in items { ... }).to_list()` runs the loop at once.
+        if let ExpressionKind::Field { object, field } = &callee.kind
+            && field.name == "to_list"
+            && arguments.is_empty()
+            && matches!(object.kind, ExpressionKind::For { .. })
+        {
+            self.consumed_fors.insert(object.span);
+        }
         if let ExpressionKind::TypeApplied { name, types } = &callee.kind {
             return self.type_applied_call(name, types, arguments, span);
         }
@@ -4475,6 +4500,36 @@ impl Checker {
                 self.call_signature(&signature, arguments, span, "`.with_index`");
                 let pair = self.pair_type(Type::Int, (**element).clone());
                 Some(Type::List(Box::new(pair)))
+            }
+            (Type::List(element), "all_or_failure") => {
+                let signature = Signature {
+                    defaults: None,
+                    name: "all_or_failure".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.all_or_failure`");
+                match &**element {
+                    Type::Fallible(success, error) => Some(Type::Fallible(
+                        Box::new(Type::List(success.clone())),
+                        error.clone(),
+                    )),
+                    Type::Never | Type::Error => Some(Type::List(element.clone())),
+                    other => {
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "`.all_or_failure` needs a list of items that may fail, but the list holds `{}`",
+                                    self.display(other)
+                                ),
+                                field.span,
+                            )
+                            .with_label("never fails")
+                            .with_help("no item can fail: use the list as it is"),
+                        );
+                        Some(Type::Error)
+                    }
+                }
             }
             (Type::List(element), "present") => {
                 let signature = Signature {

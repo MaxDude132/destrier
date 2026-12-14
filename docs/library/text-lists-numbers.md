@@ -114,6 +114,7 @@ Some methods only exist for some items:
 | `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)) | `Set<T>` |
 | `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
 | `present()` | `T?` | `List<T>`: the items that are there |
+| `all_or_failure()` | `T ! E` | `List<T> ! E`: every item, or the first failure |
 
 Methods taking a function take a named function or a local function; there are no anonymous lambdas.
 

@@ -29,13 +29,6 @@ fun read_note(folder: String, file: String) -> Note ! FileError {
     Note(file, title_of(file, text), text.lines().length())
 }
 
-// Every note, or the first failure. (A lazy `for` cannot use `?`, so this
-// walks the list by hand.)
-fun read_notes(folder: String, names: List<String>, done: List<Note>) -> List<Note> ! FileError {
-    first = names.first()
-    first ? read_notes(folder, names.skip(1), done.append(read_note(folder, first)?)) : done
-}
-
 fun index_line(note: Note) -> String {
     "- [{note.title}]({note.file}) ({note.lines} lines)"
 }
@@ -43,7 +36,9 @@ fun index_line(note: Note) -> String {
 source = "examples/data/notes"
 output = "/tmp/murmur-note-index"
 names = list_folder(source)?.filter(is_markdown)
-notes = read_notes(source, names, [])?
+notes = (for name in names {
+    read_note(source, name)?
+}).to_list()
 index = "# Index\n\n{notes.map(index_line).join("\n")}\n"
 atomic {
     create_folder(output)?

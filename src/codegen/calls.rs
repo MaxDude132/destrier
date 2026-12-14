@@ -78,6 +78,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        if let ExpressionKind::Field { object, field } = &callee.kind
+            && field.name == "to_list"
+            && let ExpressionKind::For {
+                variable,
+                iterable,
+                body,
+            } = &object.kind
+            && self.checked.eager_fors.contains(&object.span)
+        {
+            return self.lower_eager_for(variable, iterable, body, span);
+        }
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
         {
