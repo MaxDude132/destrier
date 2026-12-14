@@ -36,6 +36,7 @@ mod parallel;
 mod patterns;
 mod pipeline;
 mod recursion;
+mod reuse;
 pub mod types;
 
 use crate::checker::Checked;
@@ -53,7 +54,7 @@ use inkwell::types::{
 use inkwell::values::{
     BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
 
@@ -269,6 +270,12 @@ pub struct Generator<'ctx, 'program> {
     strings: HashMap<String, PointerValue<'ctx>>,
 
     states: Vec<FunctionState<'ctx>>,
+    /// Names read for the last time, by the span of the `Name` expression
+    /// (see reuse.rs), for the function bodies lowered so far.
+    last_uses: HashSet<Span>,
+    /// Set while lowering a library method whose receiver is a binding read
+    /// for the last time: the method may take the binding's reference.
+    consumable_receiver: Option<String>,
     /// The dependency graph of every block, by the block's span (the default
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
@@ -371,6 +378,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
             states: Vec::new(),
+            last_uses: HashSet::new(),
+            consumable_receiver: None,
             plans,
             pure_functions,
             counter: 0,
@@ -1101,6 +1110,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "murmur_string_characters"
             | "murmur_string_words"
             | "murmur_list_append"
+            | "murmur_list_append_owned"
             | "murmur_list_append_all"
             | "murmur_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
             "murmur_string_trim" | "murmur_string_case" | "murmur_string_repeat" => {
@@ -2148,6 +2158,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let return_type = instance.return_type.clone();
         self.begin_function(instance.function, Returns::Known(return_type.clone()));
         self.state().declared = self.callable_signature(key.callable).parameters;
+        reuse::last_uses(&item.body, &mut self.last_uses);
         self.push_scope();
         for (index, (name, ty)) in parameter_names(item)
             .iter()

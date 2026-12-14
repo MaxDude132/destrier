@@ -36,6 +36,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
 
 // ----- Objects and reference counting --------------------------------------
 
@@ -2844,6 +2849,47 @@ List *murmur_list_append(List *list, void *item) {
     return longer;
 }
 
+// The bytes a block from `malloc` really holds, or 0 when unknown.
+static size_t usable_bytes(void *memory) {
+#if defined(__GLIBC__)
+    return malloc_usable_size(memory);
+#elif defined(__APPLE__)
+    return malloc_size(memory);
+#else
+    (void)memory;
+    return 0;
+#endif
+}
+
+// Like `murmur_list_append`, but `list` is owned and given up (the compiler
+// passes a binding read for the last time, see src/codegen/reuse.rs). When
+// nothing else holds it (its count is 1), the item is added in place: the
+// list grows into the room its memory block has, or doubles, so that
+// building a list one item at a time takes linear time. Nothing else can
+// see the change.
+List *murmur_list_append_owned(List *list, void *item) {
+    if (atomic_load_explicit(&list->header.count, memory_order_acquire) != 1) {
+        List *longer = murmur_list_append(list, item);
+        murmur_release(list);
+        return longer;
+    }
+    int64_t size = list->element->size;
+    size_t needed = sizeof(List) + (size_t)((list->length + 1) * size);
+    if (usable_bytes(list) < needed) {
+        size_t grown = sizeof(List) + (size_t)(list->length * 2 * size);
+        if (grown < needed) {
+            grown = needed;
+        }
+        list = realloc(list, grown);
+        if (list == NULL) {
+            out_of_memory();
+        }
+    }
+    memcpy(list->data + list->length * size, item, (size_t)size);
+    list->length++;
+    return list;
+}
+
 List *murmur_list_append_all(List *list, List *other) {
     if (other->length == 0) {
         murmur_retain(list);
@@ -4383,7 +4429,7 @@ static void run_ready_helpers(InOrder *run, int32_t node) {
 // Runs a block's nodes in source order on this thread, returning like
 // `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
 // panic in a node goes straight up: the nodes before it are done, and the
-// ones after it would be skipped. One run in 16 times each node, to learn
+// ones after it would be skipped. One run in 64 times each node, to learn
 // what the pool could gain.
 static int32_t run_in_order(const BlockInfo *info, void *frame) {
     if (statistics) {
@@ -4395,7 +4441,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
     }
     int32_t count = info->node_count;
     int32_t helper_count = count - info->statement_count;
-    bool timed = info->profile != NULL && (tick & 15) == 0;
+    bool timed = info->profile != NULL && (tick & 63) == 0;
     // Room for the helpers' counts and, when measured, two numbers a node.
     size_t bytes = (size_t)helper_count * sizeof(int32_t) +
                    (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);

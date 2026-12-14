@@ -1,0 +1,49 @@
+// A list a binding holds for the last time grows in place (reuse.rs); the
+// result is the same as copying, whoever else holds the list.
+fun build(items: List<Int>, n: Int) -> List<Int> {
+    if n == 0 {
+        return items
+    }
+    build(items.append(n), n - 1)
+}
+
+fun pick(items: List<Int>, flag: Bool) -> List<Int> {
+    if flag { items.append(1) } else { items }
+}
+
+fun arms(items: List<Int>, n: Int) -> List<Int> {
+    match n {
+        0 => items
+        1 => items.append(10)
+        _ => items.append(20).append(30)
+    }
+}
+
+fun twice(items: List<Int>) -> Int {
+    longer = items.append(5)
+    longer.length() + items.length()
+}
+
+fun early(items: List<Int>, stop: Bool) -> List<Int> {
+    if stop {
+        return items.append(99)
+    }
+    items.append(0).append(items.length())
+}
+
+shared = [1, 2, 3]
+grown = build(shared, 5)
+print(grown.sum())
+print(shared.sum())
+kept = pick(shared, true)
+print("{kept.length()} {shared.length()}")
+print(pick([7], false).sum())
+print(arms(shared, 0).sum())
+print(arms(shared, 1).sum())
+print(arms(shared, 2).sum())
+print(twice([1]))
+print(early(shared, true).sum())
+print(early(shared, false).sum())
+print(shared.sum())
+big = build([], 100000)
+print(big.length())
