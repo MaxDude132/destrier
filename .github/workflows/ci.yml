@@ -17,4 +17,11 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Start Postgres for the sql tests
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE USER murmur WITH PASSWORD 'secret';"
+          sudo -u postgres createdb -O murmur murmur_test
       - run: cargo test
+        env:
+          MURMUR_POSTGRES_URL: postgres://murmur:secret@localhost/murmur_test

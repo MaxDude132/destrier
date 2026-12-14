@@ -1,0 +1,36 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    alice = User.create("Alice")?
+    bob = User.create("Bob")?
+    Order.create(alice.id, 1.0)?
+    Order.create(bob.id, 2.0)?
+    Order.create(alice.id, 3.0)?
+    first = Order.first()?
+    first? {
+        print("first by {first.user?.name}")
+    }
+    for order in Order.order_by(Order.total).all()? {
+        print("{order.total} {order.user?.name}")
+    }
+    orders = Order.all()?
+    for order in orders {
+        if order.total > 2.5 {
+            renamed = order.user?.with(name = "Al").save()?
+            print("renamed {renamed.name}")
+        }
+        print("again {order.user?.name}")
+    }
+}
+
+run()?

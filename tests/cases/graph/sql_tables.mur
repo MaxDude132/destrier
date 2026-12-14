@@ -1,0 +1,21 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+// Reads of one table overlap; a write waits for earlier reads and writes.
+fun run() -> Unit ! SqlError {
+    users = User.count()?
+    orders = Order.count()?
+    names = User.all()?
+    ana = User.create("ana")?
+    Order.create(ana.id, 3.5)?
+    print("{users} {orders} {names.length()}")
+}

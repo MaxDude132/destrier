@@ -1,0 +1,49 @@
+from sql import sqlite, SqlError
+
+database Bank on sqlite(":memory:") {
+    table Account {
+        owner: String unique
+        balance: Int
+    }
+}
+
+// Moves money between accounts: both changes happen, or neither.
+fun transfer(from: String, to: String, amount: Int) -> Unit ! SqlError {
+    atomic {
+        source = Account.get(Account.owner == from)?
+        target = Account.get(Account.owner == to)?
+        if source.balance < amount {
+            fail SqlError("Bank", "{from} has only {source.balance}")
+        }
+        source.with(balance = source.balance - amount).save()?
+        print("taken from {from}")
+        target.with(balance = target.balance + amount).save()?
+    }
+}
+
+fun balances() -> String ! SqlError {
+    accounts = Account.order_by(Account.owner).all()?
+    accounts.map(describe).join(", ")
+}
+
+fun describe(account: Account) -> String {
+    "{account.owner} {account.balance}"
+}
+
+fun run() -> Unit ! SqlError {
+    Account.create("ana", 100)?
+    Account.create("ben", 20)?
+    transfer("ana", "ben", 30)?
+    print(balances()?)
+    match transfer("ben", "ana", 500) {
+        Failure(problem) => print("refused: {problem}")
+        _ => print("moved")
+    }
+    match transfer("ana", "nobody", 10) {
+        Failure(problem) => print("refused: {problem}")
+        _ => print("moved")
+    }
+    print(balances()?)
+}
+
+run()?

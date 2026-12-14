@@ -568,11 +568,11 @@ impl Schema {
             if operation == Operation::Read {
                 continue;
             }
-            if matches!(operation, Operation::Insert | Operation::Update) {
-                for column in &self.tables[index].columns {
-                    if let Some(reference) = &column.reference {
-                        work.push((self.tables[reference.table].sql.clone(), Operation::Read));
-                    }
+            // Checking references reads the rows referred to (SQLite does
+            // so for deletes too).
+            for column in &self.tables[index].columns {
+                if let Some(reference) = &column.reference {
+                    work.push((self.tables[reference.table].sql.clone(), Operation::Read));
                 }
             }
             for trigger in &self.triggers {
@@ -580,7 +580,8 @@ impl Schema {
                     work.extend(trigger.touches.iter().cloned());
                 }
             }
-            // The rows that refer to this table's rows.
+            // The rows that refer to this table's rows (SQLite looks at
+            // them even when a row is added).
             for child in &self.tables {
                 for column in &child.columns {
                     let Some(reference) = &column.reference else {
@@ -729,6 +730,9 @@ impl Schema {
         let text = |value: &str| format!("('{}')", value.replace('\'', "''"));
         let mut names: Vec<String> = self.tables.iter().map(|table| text(&table.sql)).collect();
         names.extend(self.views.iter().map(|view| text(&view.sql)));
+        if names.is_empty() {
+            names.push("(NULL)".to_string());
+        }
         let query = format!(
             "WITH relation AS (SELECT c.oid, c.relname, c.relkind FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \

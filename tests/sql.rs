@@ -1,0 +1,234 @@
+//! Tests of the `sql` library module that the cases in `tests/cases` cannot
+//! make: databases kept in files between runs, several threads sharing a
+//! pool of connections, and Postgres.
+//!
+//! The Postgres tests run the `run/sql_*` cases against the server named by
+//! `MURMUR_POSTGRES_URL` (`postgres://user:password@localhost/name`); they
+//! are skipped when it is not set. They drop everything the user owns in
+//! that database first, so give them a database of their own.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn cases() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/run")
+}
+
+/// A fresh folder for one test.
+fn work(name: &str) -> PathBuf {
+    let work = std::env::temp_dir().join(format!("murmur-sql-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    work
+}
+
+/// Builds `source` as `name` in `work`, then runs it.
+fn build(work: &Path, name: &str, source: &str) -> PathBuf {
+    let file = work.join(format!("{name}.mur"));
+    std::fs::write(&file, source).expect("the program is written");
+    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .arg("build")
+        .arg(&file)
+        .current_dir(work)
+        .output()
+        .expect("the mur binary runs");
+    assert!(
+        built.status.success(),
+        "{name}.mur does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    work.join(name)
+}
+
+fn run(work: &Path, program: &Path, threads: usize) -> Output {
+    Command::new(program)
+        .current_dir(work)
+        .env("MURMUR_THREADS", threads.to_string())
+        .env("MURMUR_CHECK_LEAKS", "1")
+        .output()
+        .expect("the program runs")
+}
+
+fn case(name: &str) -> (String, String) {
+    let source = std::fs::read_to_string(cases().join(format!("{name}.mur"))).expect("the case");
+    let output =
+        std::fs::read_to_string(cases().join(format!("{name}.output"))).expect("its output");
+    (source, output)
+}
+
+const SHOP: &str = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table User {
+        name: String unique
+    }
+COLUMNS}
+
+fun run() -> Unit ! SqlError {
+    User.create("ana")?
+    print(User.count()?)
+EXTRA}
+
+run()?
+"#;
+
+fn shop(columns: &str, extra: &str) -> String {
+    SHOP.replace("COLUMNS", columns).replace("EXTRA", extra)
+}
+
+#[test]
+fn sqlite_files_keep_their_schema() {
+    let work = work("schema");
+    let first = build(&work, "first", &shop("", ""));
+    let output = run(&work, &first, 1);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    // The file now holds the tables: the same schema opens it again (and the
+    // unique name refuses the second `ana`).
+    let output = run(&work, &first, 1);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("UNIQUE constraint failed: user.name"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Another schema does not.
+    let changed = build(
+        &work,
+        "changed",
+        &shop("    table Order {\n        user: User\n    }\n", ""),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        errors.contains(
+            "does not match the schema declared for Shop: it has no CREATE TABLE \"order\""
+        ),
+        "{errors}"
+    );
+
+    // Nor does a trigger the schema does not declare.
+    std::fs::remove_file(work.join("shop.db")).expect("the database file");
+    let trigger = build(
+        &work,
+        "trigger",
+        &shop(
+            "",
+            "    Shop.execute(\"CREATE TRIGGER sneaky AFTER INSERT ON \\\"user\\\" BEGIN SELECT 1; END\", tables = [])?\n",
+        ),
+    );
+    let output = run(&work, &trigger, 1);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&work, &first, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("it has a trigger sneaky on table user"),
+        "{errors}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The cases again, on a database file shared by a pool of connections,
+/// with one thread and with several.
+#[test]
+fn sqlite_pool_and_threads() {
+    let work = work("threads");
+    for name in ["sql_models", "sql_references", "sql_atomic", "sql_raw"] {
+        let (source, expected) = case(name);
+        let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));
+        for threads in [1, 4] {
+            for _ in 0..3 {
+                let _ = std::fs::remove_file(work.join("cases.db"));
+                let output = run(&work, &program, threads);
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    expected,
+                    "{name} with {threads} threads; errors:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "{name} with {threads} threads");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn postgres() {
+    let Ok(url) = std::env::var("MURMUR_POSTGRES_URL") else {
+        eprintln!("skipped: set MURMUR_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let work = work("postgres");
+    let location = format!("postgres({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])?\n}}\n\nrun()?\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for name in ["sql_models", "sql_references", "sql_atomic", "sql_raw"] {
+        let (source, expected) = case(name);
+        let source = source
+            .replace("sqlite(\":memory:\")", &location)
+            .replace("from sql import sqlite, ", "from sql import postgres, ");
+        let program = build(&work, name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{name} on Postgres with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{name} on Postgres");
+        }
+    }
+
+    // The schema is checked against the database's catalog.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("it has no column user.age bigint not null"),
+        "{errors}"
+    );
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}

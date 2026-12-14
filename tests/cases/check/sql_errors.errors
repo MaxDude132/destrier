@@ -1,0 +1,27 @@
+error: table `User` has no column `height`
+  --> check/sql_errors.mur:11:22
+   |
+11 |     User.filter(User.height > 3).all()?
+   |                      ^^^^^^ not a column
+
+error: the compiler can read SELECT, INSERT, UPDATE and DELETE statements, not PRAGMA
+  --> check/sql_errors.mur:12:19
+   |
+12 |     Shop.execute("PRAGMA optimize")?
+   |                   ^ in this SQL
+   = help: list the tables it may change: `execute("...", tables = [User])`
+
+error: no column `nam` here
+  --> check/sql_errors.mur:13:24
+   |
+13 |     Shop.query("SELECT nam FROM user")?
+   |                        ^ in this SQL
+
+error: the SQL must be written as a string here
+  --> check/sql_errors.mur:14:16
+   |
+14 |     Shop.query(limit)?
+   |                ^^^^^ not a string literal
+   = help: the compiler reads the statement to know the tables it touches and the rows it gives; put values in with `{value}`
+
+4 errors found in check/sql_errors.mur

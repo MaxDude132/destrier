@@ -1,0 +1,8 @@
+error: an `atomic` block can use only one database
+  --> check/sql_atomic_databases.mur:16:12
+   |
+16 |     atomic {
+   |            ^ uses `Shop` and `Logs`
+   = help: each database commits on its own, so no block can make two of them change together; use one `atomic` block per database
+
+1 error found in check/sql_atomic_databases.mur

@@ -118,6 +118,7 @@ fn run(text: &str, catalog: &Catalog, scopes: Vec<Vec<Source>>) -> Result<Analys
         scopes,
         ctes: Vec::new(),
         unknown: HashMap::new(),
+        last_sources: Vec::new(),
     };
     let columns = parser.statement()?;
     parser.eat_symbol(";");
@@ -366,6 +367,8 @@ struct Parser<'a> {
     ctes: Vec<Relation>,
     /// Parameters seen whose type is not known yet, with where.
     unknown: HashMap<usize, usize>,
+    /// The sources of the `SELECT` just read, for its `ORDER BY`.
+    last_sources: Vec<Source>,
 }
 
 type Result<T> = std::result::Result<T, Problem>;
@@ -630,11 +633,14 @@ impl Parser<'_> {
         }
         // ORDER BY may name the result's columns.
         if self.at_keyword("order") {
+            let sources = std::mem::take(&mut self.last_sources);
+            self.scopes.push(sources);
             self.scopes.push(vec![Source {
                 name: String::new(),
                 columns: columns.clone(),
             }]);
             let result = self.order_by();
+            self.scopes.pop();
             self.scopes.pop();
             result?;
         }
@@ -689,7 +695,8 @@ impl Parser<'_> {
         self.skip_result_list()?;
         self.scopes.push(Vec::new());
         let result = self.select_rest(list_start);
-        self.scopes.pop();
+        // ORDER BY may also name the columns of the tables read.
+        self.last_sources = self.scopes.pop().unwrap_or_default();
         result
     }
 
