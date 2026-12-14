@@ -4441,7 +4441,7 @@ impl Checker {
                 })
             }
             other => Some(format!(
-                "JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values and classes made of those, not `{}`",
+                "JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values, and classes and enums made of those, not `{}`",
                 self.display(other)
             )),
         }
