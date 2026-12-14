@@ -1,0 +1,8 @@
+date,region,product,units,unit_price
+2026-11-02,north,lamp,3,19.99
+2026-11-02,south,chair,1,49.5
+2026-11-03,north,desk,2,120
+2026-11-04,east,lamp,five,19.99
+2026-11-05,south,lamp,4,19.99
+2026-11-05,west,chair
+2026-11-06,east,desk,1,115
