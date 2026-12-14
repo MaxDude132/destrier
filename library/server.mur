@@ -192,7 +192,9 @@ class App {
         split = request.url.index_of("?")
         path = split ? request.url.slice(0, split) : request.url
         query = split ? request.url.slice(split + 1, request.url.length()) : ""
-        self.handle(Context(0, request, path, Map(), query_of(query)))
+        response = self.handle(Context(0, request, path, Map(), query_of(query)))
+        // Over the network, the runtime leaves out the body of a HEAD answer.
+        if request.method.uppercase() == "HEAD" { response.with(body = "") } else { response }
     }
 
     // The request through the middleware, then the route.
@@ -235,7 +237,7 @@ class App {
             answer = found.handle(context.with(parameters = values))
             match answer {
                 Failure(failed) => failed.response
-                response => if method == "HEAD" { response.with(body = "") } else { response }
+                response => response
             }
         } else {
             if self.routes.any(fits) {

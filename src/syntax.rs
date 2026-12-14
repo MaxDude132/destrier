@@ -14,6 +14,9 @@ pub struct Program {
     /// The migrations of the declared databases, found and replayed by the
     /// module loader.
     pub migrations: Vec<crate::sql::migrate::DatabaseMigrations>,
+    /// The OpenAPI document of each web server app (`app = Server(...)`),
+    /// by the app's name, once the apps are expanded.
+    pub openapi: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -67,6 +67,9 @@ static void *allocate_bytes(size_t size) {
 // (see "The thread pool" below).
 #define MAXIMUM_THREADS 256
 static _Thread_local int thread_index;
+// Set on threads outside the pool that run Murmur code (a web server's
+// connections, server.c): their blocks run in order, on the thread.
+static _Thread_local bool serial_thread;
 
 // Objects allocated and not yet freed, checked at the end of the program
 // when the environment variable MURMUR_CHECK_LEAKS is set. Each thread
@@ -81,6 +84,10 @@ static LiveCount live_objects[MAXIMUM_THREADS];
 
 static inline void count_live(int64_t change) {
     _Atomic int64_t *count = &live_objects[thread_index].count;
+    if (serial_thread) {
+        atomic_fetch_add_explicit(count, change, memory_order_relaxed);
+        return;
+    }
     atomic_store_explicit(count, atomic_load_explicit(count, memory_order_relaxed) + change,
                           memory_order_relaxed);
 }
@@ -1030,6 +1037,33 @@ static void sql_group_abort(Group *group) {
     (void)group;
 }
 #endif
+// Programs that use the `server` module are built with server.c, where the
+// handlers of concurrent requests claim the files they write, in the order
+// the requests arrived (see there), and publishes wait for the group to
+// commit.
+#ifdef MURMUR_SERVER
+static bool server_claim(const char *normalized);
+static bool server_must_retry(void);
+static void server_turn_done(void);
+static void server_group_done(Group *group, Group *parent, bool committed);
+#else
+static bool server_claim(const char *normalized) {
+    (void)normalized;
+    return true;
+}
+static bool server_must_retry(void) {
+    return false;
+}
+static void server_turn_done(void) {}
+static void server_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
+// What a file write gives when another request's claim on the file stands in
+// the way: the group runs again.
+#define CLAIM_CONFLICT "another request is writing this file; the handler runs again"
 static char *normalized_path(const char *path);
 
 // Temporary files not yet renamed or removed, removed at exit (a panic or a
@@ -1174,6 +1208,15 @@ int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
         }
         return again;
     }
+    // A request that arrived earlier needs a file this one claimed: it
+    // gives way, before anything is committed.
+    if (outermost && server_must_retry() && again_allowed) {
+        murmur_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
     // A conflict at the commit: the transaction is rolled back already.
     if (sql_group_commit(group) && outermost) {
         if (!again_allowed) {
@@ -1281,6 +1324,10 @@ static void atomic_put_in_place(Group *group) {
     } else if (group->printed_length > 0) {
         fwrite(group->printed, 1, group->printed_length, stdout);
     }
+    server_group_done(group, parent, true);
+    if (parent == NULL) {
+        server_turn_done();
+    }
     free(group->printed);
     free(group);
 }
@@ -1292,6 +1339,10 @@ void murmur_atomic_abort(void) {
     }
     sql_group_abort(group);
     current_group = group->parent;
+    server_group_done(group, group->parent, false);
+    if (group->parent == NULL) {
+        server_turn_done();
+    }
     Staged *staged = group->files;
     while (staged != NULL) {
         Staged *next = staged->next;
@@ -1422,6 +1473,11 @@ String *murmur_write_file(String *path, String *contents) {
                 staged = other;
             }
         }
+        if (staged == NULL && find_staged(current_group, normalized) == NULL &&
+            !server_claim(normalized)) {
+            free(normalized);
+            return string_from_c(CLAIM_CONFLICT);
+        }
         if (staged != NULL) {
             free(normalized);
         } else {
@@ -1496,7 +1552,14 @@ String *murmur_append_file(String *path, String *contents) {
         return NULL;
     }
     // Inside a group: the file as the group sees it, plus the new text,
-    // written to the group's temporary file.
+    // written to the group's temporary file. Claimed first, so that what it
+    // reads is not about to change.
+    char *claimed = normalized_path(path->bytes);
+    bool allowed = find_staged(current_group, claimed) != NULL || server_claim(claimed);
+    free(claimed);
+    if (!allowed) {
+        return string_from_c(CLAIM_CONFLICT);
+    }
     String *error = NULL;
     String *old = murmur_read_file(path, &error);
     if (old == NULL) {
@@ -1529,6 +1592,10 @@ String *murmur_delete_file(String *path) {
     }
     char *normalized = normalized_path(path->bytes);
     Staged *seen = find_staged(current_group, normalized);
+    if (seen == NULL && !server_claim(normalized)) {
+        free(normalized);
+        return string_from_c(CLAIM_CONFLICT);
+    }
     struct stat information;
     if (seen != NULL ? seen->deleted : stat(path->bytes, &information) != 0) {
         int error = seen != NULL ? ENOENT : errno;
@@ -4578,7 +4645,7 @@ static inline void ensure_pool(void) {
 // so a block whose work grew (or whose first calls were the short ones of a
 // recursion) gets another chance.
 static bool should_run_in_parallel(const BlockInfo *info) {
-    if (thread_count <= 1 ||
+    if (thread_count <= 1 || serial_thread ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
         in_atomic_group()) {
         return false;
@@ -4968,7 +5035,7 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
     ensure_pool();
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
-    bool parallel = thread_count > 1 && batch->count >= 2 &&
+    bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
                     atomic_load(&queued) < thread_count &&
                     (runs < 4 || average * batch->count >= WORTH_SPLITTING);
     int64_t started = now();

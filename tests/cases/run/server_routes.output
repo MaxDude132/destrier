@@ -1,0 +1,12 @@
+200 {"id":3,"name":"Ada"}
+200 {"id":3,"name":"Ada Lovelace"}
+404 {"message":"no user 30"}
+422 {"detail":[{"location":"path","field":"id","message":"\"abc\" is not a whole number"}]}
+404 {"detail":"no route for /nothing"}
+405 {"detail":"method POST is not allowed here"}
+200 hello Max
+200 hello world
+201 {"id":7,"name":"Bob by ada"}
+401 {"message":"bad token"}
+422 {"detail":[{"location":"body","field":"name","message":"a name is needed"}]}
+422 {"detail":[{"location":"body","field":"name","message":"expected text, found null or nothing"}]}

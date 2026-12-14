@@ -1,0 +1,10 @@
+error: `Missing` needs `fun status() -> Int` to be sent as an answer
+  --> check/errors/server_failure_without_status.mur:10:32
+   |
+10 | fun thing(id: Int) -> String ! Missing {
+   |                                ^^^^^^^ no status
+ 9 | @app.get("/things/{id}")
+   |  ^^^^^^^^^^^^^^^^^^^^^^^ a handler or dependency failing with it
+   = help: give the class a method saying which HTTP status it is, like `fun status() -> Int { 404 }`
+
+1 error found in check/errors/server_failure_without_status.mur

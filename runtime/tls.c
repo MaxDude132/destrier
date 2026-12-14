@@ -1,8 +1,10 @@
-// TLS and the hashes Postgres sign-in needs, over the bundled Mbed TLS.
+// TLS and the hashes Postgres sign-in and websockets need, over the bundled
+// Mbed TLS.
 //
 // Compiled with Mbed TLS when `mur` is built (see build.rs), so that the
-// runtime's SQL part (sql.c), compiled with each program, needs none of
-// Mbed TLS's headers: it uses only the functions below.
+// runtime's SQL and server parts (sql.c, server.c), compiled with each
+// program, need none of Mbed TLS's headers: they use only the functions
+// below.
 
 #include <errno.h>
 #include <pthread.h>
@@ -13,13 +15,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "mbedtls/base64.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/md.h"
 #include "mbedtls/md5.h"
 #include "mbedtls/net_sockets.h"
+#include "mbedtls/pk.h"
 #include "mbedtls/pkcs5.h"
+#include "mbedtls/sha1.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
@@ -80,6 +85,20 @@ int murmur_pbkdf2_sha256(const unsigned char *password, size_t password_length,
 
 void murmur_md5(const unsigned char *input, size_t length, unsigned char out[16]) {
     mbedtls_md5(input, length, out);
+}
+
+void murmur_sha1(const unsigned char *input, size_t length, unsigned char out[20]) {
+    mbedtls_sha1(input, length, out);
+}
+
+// Base64 of `length` bytes into `out`, which has room for 4 * ((length + 2)
+// / 3) + 1 bytes, ending with a NUL.
+void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room) {
+    size_t written = 0;
+    if (mbedtls_base64_encode((unsigned char *)out, room, &written, input, length) != 0) {
+        written = 0;
+    }
+    out[written] = '\0';
 }
 
 // ----- TLS ----------------------------------------------------------------------------
@@ -280,4 +299,104 @@ long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length) {
         }
         return received < 0 ? -1 : received;
     }
+}
+
+// Bytes already received and decrypted, waiting to be read.
+long murmur_tls_pending(MurmurTls *tls) {
+    return (long)mbedtls_ssl_get_bytes_avail(&tls->ssl);
+}
+
+// ----- TLS for servers ------------------------------------------------------------
+
+// What every connection of a server shares: its certificate chain and key.
+typedef struct MurmurTlsServer {
+    mbedtls_ssl_config config;
+    mbedtls_x509_crt chain;
+    mbedtls_pk_context key;
+} MurmurTlsServer;
+
+void murmur_tls_server_end(MurmurTlsServer *server) {
+    if (server == NULL) {
+        return;
+    }
+    mbedtls_ssl_config_free(&server->config);
+    mbedtls_x509_crt_free(&server->chain);
+    mbedtls_pk_free(&server->key);
+    free(server);
+}
+
+// Reads a server's certificate chain and private key (PEM files). On
+// failure, returns NULL and sets `*error`.
+MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key, char **error) {
+    pthread_once(&random_once, random_start);
+    if (random_ready != 0) {
+        *error = tls_failure("cannot seed the random generator for TLS", random_ready);
+        return NULL;
+    }
+    MurmurTlsServer *server = calloc(1, sizeof(MurmurTlsServer));
+    if (server == NULL) {
+        *error = NULL;
+        return NULL;
+    }
+    mbedtls_ssl_config_init(&server->config);
+    mbedtls_x509_crt_init(&server->chain);
+    mbedtls_pk_init(&server->key);
+    char doing[600];
+    int result = mbedtls_x509_crt_parse_file(&server->chain, certificate);
+    if (result != 0) {
+        snprintf(doing, sizeof doing, "cannot read the certificate %s", certificate);
+        *error = tls_failure(doing, result);
+        murmur_tls_server_end(server);
+        return NULL;
+    }
+    result = mbedtls_pk_parse_keyfile(&server->key, key, NULL, random_bytes, NULL);
+    if (result != 0) {
+        snprintf(doing, sizeof doing, "cannot read the private key %s", key);
+        *error = tls_failure(doing, result);
+        murmur_tls_server_end(server);
+        return NULL;
+    }
+    result = mbedtls_ssl_config_defaults(&server->config, MBEDTLS_SSL_IS_SERVER,
+                                         MBEDTLS_SSL_TRANSPORT_STREAM,
+                                         MBEDTLS_SSL_PRESET_DEFAULT);
+    if (result == 0) {
+        mbedtls_ssl_conf_rng(&server->config, random_bytes, NULL);
+        result = mbedtls_ssl_conf_own_cert(&server->config, &server->chain, &server->key);
+    }
+    if (result != 0) {
+        snprintf(doing, sizeof doing, "cannot use the certificate %s with the key %s",
+                 certificate, key);
+        *error = tls_failure(doing, result);
+        murmur_tls_server_end(server);
+        return NULL;
+    }
+    return server;
+}
+
+// Starts TLS on an accepted connection; NULL when the handshake failed.
+MurmurTls *murmur_tls_accept(MurmurTlsServer *server, int socket) {
+    MurmurTls *tls = calloc(1, sizeof(MurmurTls));
+    if (tls == NULL) {
+        return NULL;
+    }
+    tls->socket = socket;
+    mbedtls_ssl_init(&tls->ssl);
+    mbedtls_ssl_config_init(&tls->config);  // unused: the server's is shared
+    mbedtls_x509_crt_init(&tls->roots);
+    if (mbedtls_ssl_setup(&tls->ssl, &server->config) != 0) {
+        murmur_tls_end(tls);
+        return NULL;
+    }
+    mbedtls_ssl_set_bio(&tls->ssl, tls, tls_send, tls_receive, NULL);
+    int result;
+    while ((result = mbedtls_ssl_handshake(&tls->ssl)) != 0) {
+        if (result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            mbedtls_ssl_free(&tls->ssl);
+            mbedtls_ssl_config_free(&tls->config);
+            mbedtls_x509_crt_free(&tls->roots);
+            free(tls);
+            return NULL;
+        }
+    }
+    return tls;
 }

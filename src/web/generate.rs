@@ -104,6 +104,7 @@ pub fn generate(
         diagnostics: Vec::new(),
         settings: Vec::new(),
         defaults: Vec::new(),
+        documents: Vec::new(),
     };
     for item in &program.items {
         match item {
@@ -158,6 +159,7 @@ pub fn generate(
     if !diagnostics.is_empty() {
         return diagnostics;
     }
+    program.openapi = std::mem::take(&mut generator.documents);
 
     // The program: markers and dependencies taken out of parameters, uses
     // of apps replaced, app declarations removed.
@@ -203,7 +205,18 @@ fn short_name(name: &str) -> &str {
 
 /// Whether a type is one of the server module's markers (`Header<T>`...),
 /// and which.
-fn marker(type_expression: &TypeExpression) -> Option<(&'static str, &TypeExpression)> {
+/// `Header<String>?` is read as `Header<String?>`.
+fn marker(type_expression: &TypeExpression) -> Option<(&'static str, TypeExpression)> {
+    if let TypeKind::Optional(inner) = &type_expression.kind {
+        let (location, value) = marker(inner)?;
+        return Some((
+            location,
+            TypeExpression {
+                kind: TypeKind::Optional(Box::new(value)),
+                span: type_expression.span,
+            },
+        ));
+    }
     if let TypeKind::Named { name, arguments } = &type_expression.kind
         && arguments.len() == 1
     {
@@ -213,7 +226,7 @@ fn marker(type_expression: &TypeExpression) -> Option<(&'static str, &TypeExpres
             "server.Query" => "query",
             _ => return None,
         };
-        return Some((location, &arguments[0]));
+        return Some((location, arguments[0].clone()));
     }
     None
 }
@@ -245,7 +258,7 @@ fn strip_markers(program: &mut Program) {
                 } = parameter
                 {
                     if let Some((_, inner)) = marker(type_expression) {
-                        *type_expression = inner.clone();
+                        *type_expression = inner;
                     }
                     if default.as_ref().is_some_and(|default| dependency(default).is_some()) {
                         *default = None;
@@ -320,6 +333,8 @@ struct Generator {
     settings: Vec<Function>,
     /// Default values of parameters, as functions written as syntax.
     defaults: Vec<Function>,
+    /// Each server's OpenAPI document, by the server's name.
+    documents: Vec<(String, String)>,
 }
 
 impl Generator {
@@ -570,7 +585,7 @@ impl Generator {
                 continue;
             };
             let (location, inner) = match marker(type_expression) {
-                Some((location, inner)) => (Some(location), inner.clone()),
+                Some((location, inner)) => (Some(location), inner),
                 None => (None, type_expression.clone()),
             };
             if let Some(function) = default.as_ref().and_then(dependency) {
@@ -1083,6 +1098,7 @@ impl Generator {
             sockets.push(format!("{socket_class}(\"{}\", {handler})", escape(path)));
         }
         let document = openapi::document(app, &gathered, &self.classes);
+        self.documents.push((app.name.name.clone(), document.clone()));
         let app_class = self.server("App");
         let route_list = self.typed_list(&routes, "empty_routes");
         let request = self.name("http.Request");

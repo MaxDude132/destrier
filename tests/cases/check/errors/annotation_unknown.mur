@@ -1,0 +1,6 @@
+@cached
+fun slow(n: Int) -> Int {
+    n * 2
+}
+
+print(slow(2))

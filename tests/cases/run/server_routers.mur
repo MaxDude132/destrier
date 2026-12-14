@@ -1,0 +1,32 @@
+from server import Server
+from http import Request, Response
+from modules.api.users import users
+
+app = Server(title = "Multi", routers = [users])
+
+@app.middleware
+fun timing(request: Request, next: (Request) -> Response) -> Response {
+    response = next(request)
+    response.with(headers = response.headers.with("x-seen", "yes"))
+}
+
+@app.get("/numbers", media_type = "text/csv")
+fun numbers(count: Int = 3) -> Generator<String> {
+    for n in 1..=count { "{n}," }
+}
+
+@app.get("/raw")
+fun raw() -> Response {
+    Response(302, "Found", Map("location" -> "/users/1"), "")
+}
+
+fun see(response: Response) {
+    print("{response.status} {response.headers.get("x-seen") ?? "-"} {response.body}")
+}
+
+see(app.test(Request.get("/users/5")))
+see(app.test(Request.delete("/users/5")))
+see(app.test(Request.get("/numbers?count=4")))
+see(app.test(Request.get("/raw")))
+see(app.test(Request.head("/users/5")))
+print(app.test(Request.get("/openapi.json")).body)

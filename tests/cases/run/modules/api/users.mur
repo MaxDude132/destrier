@@ -1,0 +1,13 @@
+from server import Router
+
+users = Router(prefix = "/users", tags = ["users"])
+
+@users.get("/{id}", summary = "One user")
+fun show(id: Int) -> String {
+    "user {id}"
+}
+
+@users.delete("/{id}")
+fun remove(id: Int) {
+    print("removing {id}")
+}

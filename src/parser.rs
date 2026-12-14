@@ -342,6 +342,7 @@ impl Parser {
             items,
             private,
             migrations: Vec::new(),
+            openapi: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -398,7 +399,10 @@ impl Parser {
                 if word == "from"
                     && matches!(
                         self.nth_kind(1),
-                        TokenKind::Identifier(_) | TokenKind::Dot | TokenKind::DotDot
+                        TokenKind::Identifier(_)
+                            | TokenKind::Dot
+                            | TokenKind::DotDot
+                            | TokenKind::Ellipsis
                     ) =>
             {
                 Ok(Item::Import(self.import()?))
@@ -448,6 +452,8 @@ impl Parser {
                 level += 1;
             } else if self.eat(&TokenKind::DotDot) {
                 level += 2;
+            } else if self.eat(&TokenKind::Ellipsis) {
+                level += 3;
             } else {
                 break;
             }

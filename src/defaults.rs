@@ -49,6 +49,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
             items: Vec::new(),
             private: Vec::new(),
             migrations: Vec::new(),
+            openapi: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

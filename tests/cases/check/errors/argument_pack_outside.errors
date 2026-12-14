@@ -1,0 +1,7 @@
+error: `...Int` is an argument pack, allowed only in an annotation's function
+ --> check/errors/argument_pack_outside.mur:1:11
+  |
+1 | fun total(...numbers: Int) -> Int {
+  |           ^^^^^^^^^^^^^^^ not expanded
+
+1 error found in check/errors/argument_pack_outside.mur

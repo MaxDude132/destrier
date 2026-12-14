@@ -1,0 +1,75 @@
+from server import Server, Header, depends, Invalid
+from http import Request, Response
+
+app = Server(title = "Shop")
+
+class User {
+    id: Int
+    name: String
+}
+
+class NewUser {
+    name: String
+
+    fun validate() -> NewUser ! Invalid {
+        if self.name.is_empty() {
+            fail Invalid("a name is needed", field = "name")
+        }
+        self
+    }
+}
+
+class NotFound {
+    message: String
+
+    fun status() -> Int {
+        404
+    }
+}
+
+class Unauthorized {
+    message: String
+
+    fun status() -> Int {
+        401
+    }
+}
+
+fun current_user(token: Header<String>) -> String ! Unauthorized {
+    if token == "secret" { "ada" } else { fail Unauthorized("bad token") }
+}
+
+@app.get("/users/{id}")
+fun show(id: Int, full: Bool = false) -> User ! NotFound {
+    if id > 10 {
+        fail NotFound("no user {id}")
+    }
+    User(id, if full { "Ada Lovelace" } else { "Ada" })
+}
+
+@app.post("/users")
+fun create(user: NewUser, who: String = depends(current_user)) -> User {
+    User(7, "{user.name} by {who}")
+}
+
+@app.get("/hello")
+fun hello(name: String = "world") -> String {
+    "hello {name}"
+}
+
+fun see(response: Response) {
+    print("{response.status} {response.body}")
+}
+
+see(app.test(Request.get("/users/3")))
+see(app.test(Request.get("/users/3?full=true")))
+see(app.test(Request.get("/users/30")))
+see(app.test(Request.get("/users/abc")))
+see(app.test(Request.get("/nothing")))
+see(app.test(Request.post("/users/3", "")))
+see(app.test(Request.get("/hello?name=Max")))
+see(app.test(Request.get("/hello")))
+see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "secret")))
+see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "nope")))
+see(app.test(Request.post("/users", "\{\"name\": \"\"}").with_header("token", "secret")))
+see(app.test(Request.post("/users", "\{}").with_header("token", "secret")))

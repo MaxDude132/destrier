@@ -1,0 +1,9 @@
+from server import Server, Router
+
+app = Server()
+extra = Router(prefix = "/extra")
+
+@extra.get("/")
+fun home() -> String {
+    "home"
+}
