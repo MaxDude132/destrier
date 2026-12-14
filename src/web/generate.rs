@@ -1046,14 +1046,9 @@ impl Generator {
         match error {
             Some(error) => {
                 self.require_status(&error, declaration.name.span);
-                let to_json = self.name("json.to_json");
-                let failure = self.server("failure");
+                let arm = self.failure_arm(&error, &inputs);
                 writeln!(out, "    match {call} {{").unwrap();
-                writeln!(
-                    out,
-                    "        Failure(error) => fail {failure}(error.status(), {to_json}(error))"
-                )
-                .unwrap();
+                writeln!(out, "        {arm}").unwrap();
                 writeln!(out, "        value => value").unwrap();
                 writeln!(out, "    }}").unwrap();
             }
@@ -1062,6 +1057,31 @@ impl Generator {
         writeln!(out, "}}\n").unwrap();
         self.source.push_str(&out);
         name
+    }
+
+    /// The match arm answering a handler's or dependency's failure: its
+    /// status and its JSON, or for `server.Invalid` the 422 list, placed
+    /// where the parameter it names is read from.
+    fn failure_arm(&mut self, error: &TypeExpression, inputs: &[Input]) -> String {
+        if type_text(error) == "server.Invalid" {
+            let places: Vec<String> = inputs
+                .iter()
+                .filter_map(|input| match &input.source {
+                    Source::Value { location, .. } => {
+                        Some(format!("\"{}\" -> \"{location}\"", input.name))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let answer = self.server("invalid_failure");
+            return format!(
+                "Failure(error) => fail {answer}(error, [{}])",
+                places.join(", ")
+            );
+        }
+        let to_json = self.name("json.to_json");
+        let failure = self.server("failure");
+        format!("Failure(error) => fail {failure}(error.status(), {to_json}(error))")
     }
 
     /// Reports a failure type without `fun status(self) -> Int`.
@@ -1134,15 +1154,10 @@ impl Generator {
         match &error {
             Some(error_type) => {
                 self.require_status(error_type, placed.route.span);
-                let to_json = self.name("json.to_json");
-                let failure = self.server("failure");
+                let arm = self.failure_arm(error_type, &placed.inputs);
                 let success_answer = answer(self, "value");
                 writeln!(out, "    match {call} {{").unwrap();
-                writeln!(
-                    out,
-                    "        Failure(error) => fail {failure}(error.status(), {to_json}(error))"
-                )
-                .unwrap();
+                writeln!(out, "        {arm}").unwrap();
                 writeln!(out, "        value => {success_answer}").unwrap();
                 writeln!(out, "    }}").unwrap();
             }

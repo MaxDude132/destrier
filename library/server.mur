@@ -65,10 +65,21 @@ fun depends<F>(dependency: F) -> F {
 
 // What a class's `fun validate(self) -> Self ! Invalid` fails with, when a
 // request body is well formed but not acceptable.
+//
+// A handler or dependency may fail with it too, for any of its parameters:
+// the answer is the same 422 list a body's problems get.
 class Invalid {
     message: String
-    // The field at fault, if one is.
+    // The field or parameter at fault, if one is.
     field: String = ""
+    // "path", "query", "header", "cookie" or "body"; left empty, it is
+    // where the parameter named by `field` is read from: "body" for any
+    // other field, "request" when no field is named.
+    location: String = ""
+
+    fun status() -> Int {
+        422
+    }
 }
 
 // One problem with a request, in the 422 answer's list.
@@ -78,6 +89,8 @@ class Problem {
     // The parameter, or the body's field ("" for the whole body).
     field: String
     message: String
+    // Further problems found with the same body.
+    also: List<Problem> = []
 }
 
 // What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
@@ -333,7 +346,7 @@ fun sure<T>(ready: Bool, value: T ! Problem) -> T {
 fun problems_of<T>(value: T ! Problem) -> List<Problem> {
     none_found: List<Problem> = []
     match value {
-        Failure(problem) => [problem]
+        Failure(problem) => [Problem(problem.location, problem.field, problem.message)] + problem.also
         _ => none_found
     }
 }
@@ -358,10 +371,28 @@ fun ready(problems: List<Problem>) -> Bool ! Failed {
 // The 422 answer for a request's problems.
 fun invalid(problems: List<Problem>) -> Failed {
     fun item(problem: Problem) -> String {
-        to_json(problem)
+        shown: { location: String, field: String, message: String } = problem
+        to_json(shown)
     }
     body = "\{\"detail\":[{problems.map(item).join(",")}]}"
     Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+}
+
+// A handler's `Invalid` as the 422 answer; `places` says where each of its
+// parameters is read from.
+fun invalid_failure(error: Invalid, places: List<Pair<String, String>>) -> Failed {
+    fun named(place: Pair<String, String>) -> Bool {
+        place.first == error.field
+    }
+    location = if !error.location.is_empty() {
+        error.location
+    } else {
+        match places.find(named) {
+            none => if error.field.is_empty() { "request" } else { "body" }
+            place => place.second
+        }
+    }
+    invalid([Problem(location, error.field, error.message)])
 }
 
 fun failure(status: Int, body: String) -> Failed {
@@ -514,12 +545,16 @@ fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
 fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
     match value {
         Failure(error) => {
-            where = if error.path.starts_with("$.") {
-                error.path.slice(2, error.path.length())
-            } else {
-                ""
+            fun problem(found: JsonError) -> Problem {
+                where = if found.path.starts_with("$.") {
+                    found.path.slice(2, found.path.length())
+                } else {
+                    ""
+                }
+                Problem("body", where, found.message)
             }
-            fail Problem("body", where, error.message)
+            first = problem(error)
+            fail Problem(first.location, first.field, first.message, also = error.also.map(problem))
         }
         body => body
     }
@@ -529,7 +564,10 @@ fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
 fun validated<T>(value: T ! Problem, check: (T) -> T ! Invalid) -> T ! Problem {
     body = value?
     match check(body) {
-        Failure(invalid) => fail Problem("body", invalid.field, invalid.message)
+        Failure(invalid) => {
+            location = if invalid.location.is_empty() { "body" } else { invalid.location }
+            fail Problem(location, invalid.field, invalid.message)
+        }
         checked => checked
     }
 }

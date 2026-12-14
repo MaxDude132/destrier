@@ -1,0 +1,56 @@
+// Every problem of a body at once, and `Invalid` from a handler or a
+// dependency, answered as the same 422 list.
+from server import Server, Header, Invalid, depends
+from http import Request, Response
+
+app = Server()
+
+class Point {
+    x: Int
+    y: Int
+}
+
+class Shape {
+    name: String
+    points: Int
+    corner: Point
+    notes: String = ""
+
+    fun validate() -> Shape ! Invalid {
+        if self.points < 0 { fail Invalid("cannot be negative", field = "points") }
+        self
+    }
+}
+
+fun version(accept_version: Header<Int>) -> Int ! Invalid {
+    if accept_version > 2 { fail Invalid("no such version", field = "accept_version") }
+    accept_version
+}
+
+@app.post("/shapes")
+fun add(shape: Shape) -> String {
+    shape.name
+}
+
+@app.get("/shapes")
+fun list(page: Int = 1, size: Int = 20, v: Int = depends(version)) -> String ! Invalid {
+    if page < 1 { fail Invalid("must be 1 or more", field = "page") }
+    if size > 100 { fail Invalid("must be at most 100", field = "size") }
+    if page > 50 { fail Invalid("too far", field = "page", location = "cookie") }
+    if page == 7 { fail Invalid("unlucky") }
+    "page {page} of {size}, v{v}"
+}
+
+fun see(response: Response) {
+    print("{response.status} {response.body}")
+}
+
+see(app.test(Request.post("/shapes", "\{\"points\": \"many\", \"corner\": \{\"x\": 1}, \"notes\": 3}")))
+see(app.test(Request.post("/shapes", "\{\"name\": \"t\", \"points\": -1, \"corner\": \{\"x\": 1, \"y\": 2}}")))
+see(app.test(Request.post("/shapes", "\{\"name\": \"t\", \"points\": 3, \"corner\": \{\"x\": 1, \"y\": 2}}")))
+see(app.test(Request.get("/shapes?page=2").with_header("accept-version", "1")))
+see(app.test(Request.get("/shapes?page=0").with_header("accept-version", "1")))
+see(app.test(Request.get("/shapes?size=500").with_header("accept-version", "1")))
+see(app.test(Request.get("/shapes?page=60").with_header("accept-version", "1")))
+see(app.test(Request.get("/shapes?page=7").with_header("accept-version", "1")))
+see(app.test(Request.get("/shapes").with_header("accept-version", "3")))

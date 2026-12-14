@@ -3197,6 +3197,17 @@ impl Checker {
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Remainder => {
+                // `+` joins two lists into a new one.
+                if operator == BinaryOperator::Add
+                    && let (Type::List(_), Type::List(_)) = (&left_type, &right_type)
+                {
+                    if self.types.fits(&right_type, &left_type) {
+                        return left_type;
+                    }
+                    if self.types.fits(&left_type, &right_type) {
+                        return right_type;
+                    }
+                }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
                 if same
                     && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
@@ -3244,6 +3255,17 @@ impl Checker {
                 Type::Error
             }
             BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                // An optional compares with a value of its type, or with
+                // another optional: absence equals only absence.
+                let (left_type, right_type) = match (&left_type, &right_type) {
+                    (Type::Optional(left_inner), Type::Optional(right_inner)) => {
+                        ((**left_inner).clone(), (**right_inner).clone())
+                    }
+                    (Type::Optional(left_inner), _) => ((**left_inner).clone(), right_type),
+                    (_, Type::Optional(right_inner)) => (left_type, (**right_inner).clone()),
+                    _ => (left_type, right_type),
+                };
+                let same = left_type == right_type;
                 let basic = same
                     && matches!(
                         left_type,

@@ -67,3 +67,5 @@ print(to_json(error))
 document = app.test(Request.get("/openapi.json")).body
 print(document.contains("\"name\":\"token\""))
 print(document.contains("\"401\":\{\"content\""))
+// The shape `ApiError` is listed as the classes that fit it.
+print(document.contains("\"404\":\{\"content\""))

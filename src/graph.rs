@@ -1243,6 +1243,13 @@ impl<'a> Analyzer<'a> {
                     BinaryOperator::Default => {
                         value.value = left_value.value.join(&right_value.value);
                     }
+                    BinaryOperator::Add
+                        if matches!(self.type_of(expression), Some(Type::List(_))) =>
+                    {
+                        value.value = list_of(
+                            left_value.value.element().join(&right_value.value.element()),
+                        );
+                    }
                     _ => {}
                 }
             }

@@ -255,7 +255,31 @@ impl Generator<'_> {
                     .defaults
                     .as_ref()
                     .map_or(class_fields.len(), |defaults| defaults.required);
+                // Every field is read before any problem is passed up, so
+                // that all of them are reported together.
                 let mut body = format!("    fields = {fields}(value, path)?\n");
+                let errors = self.helper("errors_of");
+                let failed = self.helper("failed_fields");
+                let has_field = self.helper("has_field");
+                let mut checks = Vec::new();
+                for (index, (field, field_type)) in class_fields.iter().enumerate() {
+                    let read = self.reader(field_type);
+                    let read = format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
+                    if index < required {
+                        let _ = writeln!(body, "    read{index} = {read}");
+                        checks.push(format!("{errors}(read{index})"));
+                    } else {
+                        let error_type = self.helper("JsonError");
+                        let _ = writeln!(
+                            body,
+                            "    empty{index}: List<{error_type}> = []\n    check{index} = if {has_field}(fields, \"{field}\") {{ {errors}({read}) }} else {{ empty{index} }}"
+                        );
+                        checks.push(format!("check{index}"));
+                    }
+                }
+                if !checks.is_empty() {
+                    let _ = writeln!(body, "    {failed}([{}])?", checks.join(", "));
+                }
                 let mut arguments = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     let read = self.reader(field_type);
@@ -268,16 +292,12 @@ impl Generator<'_> {
                         );
                     }
                     if index >= required {
-                        let has_field = self.helper("has_field");
                         let _ = writeln!(
                             body,
                             "    field{index} = if {has_field}(fields, \"{field}\") {{ {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")? }} else {{ defaulted.{field} }}"
                         );
                     } else {
-                        let _ = writeln!(
-                            body,
-                            "    field{index} = {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")?"
-                        );
+                        let _ = writeln!(body, "    field{index} = read{index}?");
                     }
                     arguments.push(format!("{field} = field{index}"));
                 }

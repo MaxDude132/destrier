@@ -874,6 +874,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             });
         }
         let result = match operator {
+            BinaryOperator::Add if matches!(left_value.ty, CType::List(_)) => {
+                let checked = self.checked.expression_types.get(&span).cloned();
+                let Some(list_type) = checked.as_ref().and_then(|ty| self.concretize(ty)) else {
+                    return Err(CodegenError::new(
+                        "code generation cannot pick concrete types for this `+`",
+                        span,
+                    ));
+                };
+                // Both lists stay borrowed; the joined list is new.
+                let (left_list, left_converted) = self.list_operand(&left_value, &list_type, span)?;
+                let (right_list, right_converted) =
+                    self.list_operand(&right_value, &list_type, span)?;
+                let joined =
+                    self.call_runtime_value("murmur_list_append_all", &[left_list, right_list])?;
+                if left_converted {
+                    self.release(left_list, &list_type)?;
+                }
+                if right_converted {
+                    self.release(right_list, &list_type)?;
+                }
+                Value {
+                    value: joined,
+                    ty: list_type,
+                }
+            }
             BinaryOperator::Divide | BinaryOperator::Remainder
                 if left_value.ty == CType::Int && !right.is_nonzero_integer_literal() =>
             {
@@ -1076,6 +1101,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         right_owned: bool,
         span: Span,
     ) -> Result<IntValue<'ctx>> {
+        if matches!(left.ty, CType::Optional(_)) || matches!(right.ty, CType::Optional(_)) {
+            return self.equal_optional(left, right, left_owned, right_owned, span);
+        }
         let result = match &left.ty {
             CType::Int => {
                 self.int_equal(left.value.into_int_value(), right.value.into_int_value())?
@@ -1136,6 +1164,63 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.done_with(left, left_owned)?;
         self.done_with(right, right_owned)?;
         Ok(result)
+    }
+
+    /// A borrowed list operand of `+` as a list of `list_type`, and whether
+    /// it is a converted copy to release afterwards.
+    fn list_operand(
+        &mut self,
+        value: &Value<'ctx>,
+        list_type: &CType,
+        span: Span,
+    ) -> Result<(BasicValueEnum<'ctx>, bool)> {
+        let holds_nothing =
+            matches!(&value.ty, CType::List(inner) if matches!(**inner, CType::Never));
+        if value.ty == *list_type || holds_nothing {
+            return Ok((value.value, false));
+        }
+        let copy = self.own(value.clone(), false)?;
+        Ok((self.convert(copy, list_type, span)?, true))
+    }
+
+    /// `==` with an optional on either side: two present values compare as
+    /// their type does, absence equals only absence.
+    fn equal_optional(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        let left_present = self.is_present(left.value, &left.ty)?;
+        let right_present = self.is_present(right.value, &right.ty)?;
+        let both = self.builder.build_and(left_present, right_present, "")?;
+        let compare = self.append_block("equal.present");
+        let other = self.append_block("equal.absent");
+        let merge = self.append_block("equal.done");
+        self.builder.build_conditional_branch(both, compare, other)?;
+
+        self.builder.position_at_end(compare);
+        let left_part = self.present_part(left.value, &left.ty)?;
+        let right_part = self.present_part(right.value, &right.ty)?;
+        let equal = self.equal(&left_part, &right_part, left_owned, right_owned, span)?;
+        let compare_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+
+        // One or both are absent: equal only when both are.
+        self.builder.position_at_end(other);
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        let neither = self.builder.build_or(left_present, right_present, "")?;
+        let neither = self.builder.build_not(neither, "")?;
+        let other_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+        phi.add_incoming(&[(&equal, compare_end), (&neither, other_end)]);
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     fn compare(

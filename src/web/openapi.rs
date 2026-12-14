@@ -99,11 +99,19 @@ pub fn document(
             answer["content"] = content;
         }
         responses.insert(status.to_string(), answer);
-        let reads_request = placed
-            .inputs
+        // `server.Invalid` is answered as the 422 list, like the request's
+        // own problems.
+        let fails_invalid = placed
+            .dependency_errors
             .iter()
-            .chain(&placed.dependency_inputs)
-            .any(|input| matches!(input.source, Source::Value { .. } | Source::Body));
+            .chain(&error)
+            .any(|failure| type_text(failure) == INVALID);
+        let reads_request = fails_invalid
+            || placed
+                .inputs
+                .iter()
+                .chain(&placed.dependency_inputs)
+                .any(|input| matches!(input.source, Source::Value { .. } | Source::Body));
         if reads_request {
             responses.insert(
                 "422".to_string(),
@@ -133,6 +141,18 @@ pub fn document(
         {
             failures.push(error.clone());
         }
+        // A failure named by a shape stands for every class of the program
+        // that fits it.
+        let failures: Vec<TypeExpression> = failures
+            .iter()
+            .filter(|failure| type_text(failure) != INVALID)
+            .flat_map(|failure| writer.classes_fitting(failure))
+            .fold(Vec::new(), |mut known, failure| {
+                if !known.iter().any(|seen| type_text(seen) == type_text(&failure)) {
+                    known.push(failure);
+                }
+                known
+            });
         let mut by_status: Vec<(String, Vec<TypeExpression>)> = Vec::new();
         for failure in failures {
             let key = writer
@@ -207,6 +227,8 @@ pub fn document(
     document.to_string()
 }
 
+const INVALID: &str = "server.Invalid";
+
 fn short(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
@@ -249,6 +271,58 @@ impl Writer<'_> {
             },
             _ => None,
         }
+    }
+
+    /// The classes a failure type stands for: itself, or for a shape, the
+    /// program's own classes with every field and method it requires (by
+    /// name), sorted by name. A shape no class fits stays itself.
+    fn classes_fitting(&self, failure: &TypeExpression) -> Vec<TypeExpression> {
+        let members = match &failure.kind {
+            TypeKind::Shape(members) => members.clone(),
+            TypeKind::Named { name, arguments } if arguments.is_empty() => {
+                match self.types.get(&name.name).map(|value| &value.kind) {
+                    Some(TypeKind::Shape(members)) => members.clone(),
+                    _ => return vec![failure.clone()],
+                }
+            }
+            _ => return vec![failure.clone()],
+        };
+        let mut names: Vec<&String> = self
+            .classes
+            .iter()
+            .filter(|(name, class)| {
+                !crate::modules::is_library_name(name)
+                    && class.type_parameters.is_empty()
+                    && members.iter().all(|member| match member {
+                        ShapeMember::Field(field) => class
+                            .fields
+                            .iter()
+                            .any(|own| own.name.name == field.name.name),
+                        ShapeMember::Method(signature) => class
+                            .methods
+                            .iter()
+                            .any(|own| own.name.name == signature.name.name),
+                    })
+            })
+            .map(|(name, _)| name)
+            .collect();
+        if names.is_empty() {
+            return vec![failure.clone()];
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| TypeExpression {
+                kind: TypeKind::Named {
+                    name: Identifier {
+                        name: name.clone(),
+                        span: failure.span,
+                    },
+                    arguments: Vec::new(),
+                },
+                span: failure.span,
+            })
+            .collect()
     }
 
     /// The fields a shape requires, as an object's properties.
