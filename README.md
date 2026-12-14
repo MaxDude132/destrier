@@ -113,6 +113,7 @@ Things to know while writing a first script:
 - Nothing is ever changed in place: `name = value` makes a new binding, and a name cannot be bound twice in the same scope. Build new values instead (`older = max.with(age = 31)`), and loop with `for`, `fold` or recursion.
 - There is no `async` or `await`. Each statement starts as soon as the bindings it reads exist; `print`s, and reads and writes of the same file, still happen in the order they are written, so the output is the same as if everything ran in order.
 - A failure passed up at the top level (`parse_age("x")?`) prints `error: not a number: x` and exits with code 1. A panic (`panic("...")`, an index out of bounds, an `Int` overflow) prints `panic: ...` and exits with code 101.
+- Parameters and class fields can have default values, written after the type: `fun greet(name: String, greeting: String = "Hello")`, `retries: Int = 3`. A call or a constructor may leave them out, or give only some by name (`greet("Max", greeting = "Hi")`). A default can use the parameters or fields before it and is worked out at each call. Defaults come after everything without one.
 - `mur check file.mur` shows the type the compiler inferred for every binding, and `mur graph file.mur` shows what each statement waits for.
 - `MURMUR_THREADS=1 ./program` runs on one thread; by default the pool has one thread per core. `MURMUR_STATS=1` prints how much ran in parallel when the program ends.
 
@@ -254,7 +255,7 @@ print(to_json(user))                                  // {"name":"Ada","tags":["
 print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
 ```
 
-HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases, and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
+HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases and take optional `headers` and `timeout` (`get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`), and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
 
 ```murmur
 from http import get, send, Request

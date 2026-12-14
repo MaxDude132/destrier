@@ -1,0 +1,16 @@
+fun greet(name: String, greeting: String = "Hello") -> String {
+    "{greeting}, {name}"
+}
+
+class Request {
+    url: String
+    retries: Int = 3
+
+    fun describe(label: String = "request") -> String {
+        "{label} {self.url}"
+    }
+}
+
+message = greet("Max")
+request = Request("a.example")
+text = request.describe()

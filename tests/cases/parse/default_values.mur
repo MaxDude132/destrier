@@ -1,0 +1,8 @@
+fun greet(name: String, greeting: String = "Hello") -> String {
+    "{greeting}, {name}"
+}
+
+class Request {
+    url: String
+    retries: Int = 3
+}

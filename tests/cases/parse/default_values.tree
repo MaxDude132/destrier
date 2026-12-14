@@ -1,0 +1,14 @@
+Function greet(name: String, greeting: String = ...) -> String
+  Default greeting
+    String "Hello"
+  String
+    Interpolation
+      Name greeting
+    Text ", "
+    Interpolation
+      Name name
+Class Request
+  Field url: String
+  Field retries: Int
+    Default
+      Integer 3

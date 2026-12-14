@@ -1,0 +1,7 @@
+error: expected `Int`, found `String`
+ --> check/errors/default_wrong_type.mur:1:39
+  |
+1 | fun repeat(text: String, times: Int = "twice") -> String {
+  |                                       ^^^^^^^ the default value of `times`
+
+1 error found in check/errors/default_wrong_type.mur

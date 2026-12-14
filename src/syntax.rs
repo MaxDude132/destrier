@@ -73,13 +73,18 @@ pub struct TypeParameterDeclaration {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+// Parameters are few and short-lived: boxing the default buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Parameter {
     /// `self`, the receiver of a method.
     SelfParameter(Span),
-    /// `name: Type`
+    /// `name: Type`, or `name: Type = default`.
     Named {
         name: Identifier,
         type_expression: TypeExpression,
+        /// The value used when a call leaves the parameter out. It may use
+        /// the parameters before it.
+        default: Option<Expression>,
     },
 }
 
@@ -120,6 +125,10 @@ pub struct Field {
     /// `expose name: Type` in a class: the field's members become members
     /// of the class. Always false in shapes.
     pub exposed: bool,
+    /// `name: Type = default` in a class: the value used when a
+    /// constructor leaves the field out. It may use the fields before it.
+    /// Always none in shapes.
+    pub default: Option<Expression>,
 }
 
 /// `type Name = TypeExpression`

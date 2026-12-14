@@ -638,9 +638,16 @@ impl Renamer {
             Item::Class(class) => {
                 self.rename(&mut class.name);
                 self.with_type_parameters(&mut class.type_parameters, |renamer| {
-                    for field in &mut class.fields {
-                        renamer.type_expression(&mut field.type_expression);
-                    }
+                    // A default value may use the fields before it.
+                    renamer.scoped(|renamer| {
+                        for field in &mut class.fields {
+                            renamer.type_expression(&mut field.type_expression);
+                            if let Some(default) = &mut field.default {
+                                renamer.expression(default);
+                            }
+                            renamer.bind(&field.name.name);
+                        }
+                    });
                     for method in &mut class.methods {
                         renamer.function(method);
                     }
@@ -684,9 +691,13 @@ impl Renamer {
                     if let Parameter::Named {
                         name,
                         type_expression,
+                        default,
                     } = parameter
                     {
                         renamer.type_expression(type_expression);
+                        if let Some(default) = default {
+                            renamer.expression(default);
+                        }
                         renamer.bind(&name.name);
                     }
                 }
@@ -861,7 +872,14 @@ impl Renamer {
             }
             ExpressionKind::Call { callee, arguments } => {
                 if let Some(name) = self.calls.get(&expression.span) {
-                    callee.kind = ExpressionKind::Name(name.clone());
+                    // `.name` renames the member called, keeping the value
+                    // it is called on; a plain name replaces the callee.
+                    match (name.strip_prefix('.'), &mut callee.kind) {
+                        (Some(member), ExpressionKind::Field { field, .. }) => {
+                            field.name = member.to_string();
+                        }
+                        _ => callee.kind = ExpressionKind::Name(name.clone()),
+                    }
                 }
                 self.expression(callee);
                 for argument in arguments {

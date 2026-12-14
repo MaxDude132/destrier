@@ -49,7 +49,7 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. The
 
 7. **Mixing named and positional arguments.** Allowed, positional arguments first: `add(1, b = 2)` is fine, `add(a = 1, 2)` is an error.
 
-8. **Fields with defaults.** Not in V1. `name: String = "x"` in a class is an error saying so.
+8. **Fields with defaults.** No longer an open question: fields and parameters can have default values since item 72.
 
 ### Ambiguities
 
@@ -493,7 +493,7 @@ Build step 5 (the thread pool) needed these.
       - When no answer came (no connection, a bad URL, a timeout), both are `none` and the message comes from libcurl.
       - `to_string()` gives `url: message`.
     - `Request { method, url, headers: Map<String, String>, body, timeout: Duration }`.
-      - Since Murmur has no default parameter values, the plain functions take no headers or timeout. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
+      - Decided by Maxime on 2026-12-14, with default values (item 72): `get`, `post`, `put` and `delete` take optional `headers: Map<String, String>` (none by default) and `timeout: Duration` (30 seconds by default), as in `get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`. Their URL stays known at compile time. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
       - The method is sent in capitals.
     - Bodies are text both ways. Redirects are followed, and compressed answers are decompressed.
     - Effects: GET and HEAD read their URL, and other methods write it, with the same rule as files. Reads of one URL may overlap, and a write waits for every earlier read and write of it.
@@ -517,3 +517,35 @@ Build step 5 (the thread pool) needed these.
     - `mur format` writes `(for x in items { ... }).to_list()` with parentheses and puts each call of the chain on its own line, and turns `(index + 2) -> (line ?? "")` into `index + 2 -> line ?? ""`, which is correct but harder to read.
     - `fold` used as a counting loop needs a parameter for the item it ignores (`turn` in `examples/dice.mur`).
     - `" 12".to_int()` is absent: numbers are not trimmed.
+
+72. **Default values (decided in part).** Decided by Maxime on 2026-12-14: parameters and class fields can have default values, Kotlin style, written after the type (rejected: constants only; defaulted parameters anywhere in the list).
+
+    ```murmur
+    fun connect(host: String, port: Int = 80, secure: Bool = port == 443) -> String {
+        "{host}:{port} secure={secure}"
+    }
+
+    class Request {
+        url: String
+        method: String = "GET"
+        retries: Int = if method == "GET" { 3 } else { 0 }
+    }
+
+    connect("example.com")                  // port 80, secure false
+    connect("example.com", 443)             // secure true
+    connect("example.com", secure = true)   // skip `port` by naming `secure`
+    Request("example.com", retries = 1)
+    ```
+
+    - A default is any expression. It can use the parameters (or fields) before it, and a method's default can use `self`. It is worked out at each call, after the arguments the call gives, so a default with an effect has it at each call that leaves the argument out.
+    - Parameters and fields with defaults come after all the others; a required one after a defaulted one is an error. A call gives positional arguments first, then named ones (item 7), so naming a later parameter skips the ones in between.
+
+    How the compiler reads the rest:
+    - A default's type must fit its parameter. `?` in a default passes a failure up from the function being called, like `?` in its body. Naming a later parameter in a default is an error that says so.
+    - Defaults belong to the declaration, not to its type. A function used as a value (`increment = add`), a function type and anything called through its `call` method take every argument. A class whose method has defaults still fits a shape whose method lists the same parameters.
+    - Shapes cannot give defaults, for fields or methods.
+    - A function declared inside a body cannot have defaults yet: the error says to move it to the top level.
+    - `with` copies are unchanged: fields left out keep the copied value, not the default.
+    - Reading a class from JSON (`parse<T>`) still needs every field in the text; using field defaults for missing keys could come later.
+    - `mur check` shows signatures without the default values.
+    - How it works (`src/defaults.rs`): the checker records each call that leaves arguments out, with the declaration and which arguments it gives. For each pair the compiler writes a helper beside the declaration, named with `#` (`connect#100`), that takes the given arguments, binds the others to their defaults in order, and calls the declaration with all of them; the call is pointed at it and the program is checked again. The effect graph and code generation see ordinary functions, so a default that names a file (`file: String = "log.txt"`) orders calls by that file. Helpers are left out of `mur check` and `mur graph`.

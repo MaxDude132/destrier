@@ -10,6 +10,7 @@
 
 pub mod checker;
 pub mod codegen;
+pub mod defaults;
 pub mod diagnostic;
 pub mod driver;
 pub mod enums;
