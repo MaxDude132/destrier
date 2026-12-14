@@ -110,6 +110,54 @@ impl Printer {
                     path.join(".")
                 ));
             }
+            Item::Database(database) => {
+                self.line(format!("Database {}", database.name.name));
+                self.nested(|printer| {
+                    printer.labelled("Location", &database.location);
+                    for member in &database.members {
+                        match member {
+                            DatabaseMember::Table(table) => {
+                                printer.line(format!("Table {}", table.name.name));
+                                printer.nested(|printer| {
+                                    for column in &table.columns {
+                                        let mut line = format!(
+                                            "Column {}: {}",
+                                            column.field.name.name,
+                                            type_text(&column.field.type_expression)
+                                        );
+                                        if column.unique {
+                                            line.push_str(" unique");
+                                        }
+                                        if let Some((action, _)) = column.on_delete {
+                                            line.push_str(&format!(" on delete {}", action.word()));
+                                        }
+                                        printer.line(line);
+                                        if let Some(default) = &column.field.default {
+                                            printer.nested(|printer| {
+                                                printer.labelled("Default", default)
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                            DatabaseMember::View(view) => {
+                                printer.line(format!("View {}", view.name.name));
+                                printer.nested(|printer| printer.labelled("Query", &view.query));
+                            }
+                            DatabaseMember::Trigger(trigger) => {
+                                printer.line(format!(
+                                    "Trigger {} {} {} on {}",
+                                    trigger.name.name,
+                                    trigger.timing.name,
+                                    trigger.event.name,
+                                    trigger.table.name
+                                ));
+                                printer.nested(|printer| printer.labelled("Body", &trigger.body));
+                            }
+                        }
+                    }
+                });
+            }
         }
     }
 

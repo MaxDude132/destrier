@@ -56,6 +56,10 @@ pub struct Checked {
     /// leave the function (`?`, `return`, `fail`), by span. They run as a
     /// loop in place instead of as a generator.
     pub eager_fors: HashSet<Span>,
+    /// Reads of a reference of a database row (`order.user`), by the span
+    /// of the field's name: the generated method that fetches the row
+    /// (`fetch#user`). See [`crate::sql::fetch`].
+    pub fetches: HashMap<Span, String>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -98,6 +102,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         default_requests: std::mem::take(&mut checker.default_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
+        fetches: std::mem::take(&mut checker.fetches),
     };
     (checked, checker.diagnostics)
 }
@@ -386,6 +391,7 @@ struct Checker {
     /// body may leave the function.
     consumed_fors: HashSet<Span>,
     eager_fors: HashSet<Span>,
+    fetches: HashMap<Span, String>,
 }
 
 impl Checker {
@@ -483,7 +489,7 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) | Item::Import(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Database(_) => continue,
             };
             let reserved = crate::modules::BUILT_IN_NAMES.contains(&name.name.as_str())
                 && !built_in_items.contains(&position);
@@ -3592,6 +3598,19 @@ impl Checker {
             return Type::Error;
         }
         let object_type = self.expression(object, true);
+        // `order.user` on a database row fetches the row it refers to.
+        if let Some(members) = self.types.members(&object_type)
+            && members.field(&field.name).is_none()
+        {
+            let fetch = format!("fetch#{}", field.name);
+            if let Some(method) = members.method(&fetch)
+                && method.parameters.is_empty()
+            {
+                let ty = method.return_type.clone();
+                self.fetches.insert(field.span, fetch);
+                return ty;
+            }
+        }
         match self.member(&object_type, field, object.span) {
             Some(Member::Field(ty)) => ty,
             // A bound method: `max.greeting` is a `() -> String` that
@@ -4224,6 +4243,21 @@ impl Checker {
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
+            "sql_run" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("name"),
+                        text("driver"),
+                        text("address"),
+                        text("schema"),
+                        text("tables"),
+                        text("statement"),
+                        ("parameters".to_string(), Type::List(Box::new(Type::String))),
+                    ],
+                    fallible(Type::List(Box::new(Type::String))),
+                )
+            }
             "http_read" | "http_write" => {
                 let text = |name: &str| (name.to_string(), Type::String);
                 (
@@ -5293,7 +5327,7 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) | Item::Import(_) => {}
+                Item::Statement(_) | Item::Import(_) | Item::Database(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

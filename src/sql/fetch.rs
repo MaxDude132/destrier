@@ -1,0 +1,370 @@
+//! `order.user`: fetching the row a reference refers to.
+//!
+//! The checker types `order.user` as the generated method `fetch#user`
+//! gives (`User ! SqlError`) and records where it was read
+//! ([`Checked::fetches`]). This pass then writes the call out:
+//! `order.fetch#user()`, one query per read.
+//!
+//! In a `for` loop over a list of rows, reading a reference of the loop's
+//! row would run one query per row. Instead, the rows referred to are
+//! fetched together before the loop, with one query
+//! (`fetched#1 = Order.prefetch#user(orders)`), and the loop reads them from
+//! there (`order.fetched#user(fetched#1)`). Rows fetched ahead are only used
+//! while their table was not written since: after a write, each is fetched
+//! again on its own, so the loop sees what it would have seen without the
+//! fetching ahead.
+
+use crate::checker::Checked;
+use crate::source::{SourceFile, SourceMap, Span};
+use crate::syntax::*;
+use crate::types::Type;
+
+/// Where the written code is shown to come from.
+pub const GENERATED_FILE: &str = "<sql fetch>";
+
+/// Writes out the reads of references the checker recorded.
+pub fn rewrite(program: &mut Program, sources: &mut SourceMap, checked: &Checked) {
+    let base = sources.end() + 1;
+    let mut fetcher = Fetcher {
+        checked,
+        loops: Vec::new(),
+        next: base,
+        count: 0,
+    };
+    let items = std::mem::take(&mut program.items);
+    let mut written = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Item::Statement(statement) => {
+                for statement in fetcher.statement(statement) {
+                    written.push(Item::Statement(statement));
+                }
+            }
+            Item::Function(mut function) => {
+                fetcher.block(&mut function.body);
+                written.push(Item::Function(function));
+            }
+            Item::Class(mut class) => {
+                for method in &mut class.methods {
+                    fetcher.block(&mut method.body);
+                }
+                written.push(Item::Class(class));
+            }
+            other => written.push(other),
+        }
+    }
+    program.items = written;
+    sources
+        .files
+        .push(SourceFile::new(GENERATED_FILE, " ".repeat(fetcher.next - base + 1)).at(base));
+}
+
+/// A `for` loop over rows, while its body is rewritten.
+struct Loop {
+    variable: String,
+    /// The class of the rows.
+    class: String,
+    /// The references read on the loop's row, with the name of the binding
+    /// holding what was fetched ahead.
+    fetched: Vec<(String, String)>,
+}
+
+struct Fetcher<'a> {
+    checked: &'a Checked,
+    loops: Vec<Loop>,
+    /// The next unused position, for the spans of written code.
+    next: usize,
+    count: usize,
+}
+
+fn name(name: &str, span: Span) -> Expression {
+    Expression {
+        kind: ExpressionKind::Name(name.to_string()),
+        span,
+    }
+}
+
+impl Fetcher<'_> {
+    fn span(&mut self) -> Span {
+        let span = Span::at(self.next);
+        self.next += 1;
+        span
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        let statements = std::mem::take(&mut block.statements);
+        for statement in statements {
+            let written = self.statement(statement);
+            block.statements.extend(written);
+        }
+    }
+
+    /// The statement rewritten, after what must run before it.
+    fn statement(&mut self, mut statement: Statement) -> Vec<Statement> {
+        let mut before = Vec::new();
+        match &mut statement {
+            Statement::Binding { value, .. } => self.maybe_loop(value, &mut before),
+            Statement::Expression(expression) => self.maybe_loop(expression, &mut before),
+            Statement::Function(function) => self.block(&mut function.body),
+        }
+        before.push(statement);
+        before
+    }
+
+    /// A statement's value: a `for` loop (perhaps made a list at once)
+    /// over rows gets their references fetched ahead.
+    fn maybe_loop(&mut self, expression: &mut Expression, before: &mut Vec<Statement>) {
+        let target = match &mut expression.kind {
+            ExpressionKind::Call { callee, arguments }
+                if arguments.is_empty()
+                    && matches!(&callee.kind, ExpressionKind::Field { object, field }
+                        if field.name == "to_list" && matches!(object.kind, ExpressionKind::For { .. })) =>
+            {
+                let ExpressionKind::Field { object, .. } = &mut callee.kind else {
+                    unreachable!("just matched");
+                };
+                &mut **object
+            }
+            _ => expression,
+        };
+        let ExpressionKind::For {
+            variable,
+            iterable,
+            body,
+        } = &mut target.kind
+        else {
+            self.expression(target);
+            return;
+        };
+        self.expression(iterable);
+        let class = match self.checked.expression_types.get(&iterable.span) {
+            Some(Type::List(item)) => match &**item {
+                Type::Class(class) => Some(self.checked.types.classes[*class].name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(class) = class else {
+            self.block(body);
+            return;
+        };
+        self.loops.push(Loop {
+            variable: variable.name.clone(),
+            class: class.clone(),
+            fetched: Vec::new(),
+        });
+        self.block(body);
+        let done = self.loops.pop().expect("pushed above");
+        if done.fetched.is_empty() {
+            return;
+        }
+        // The rows once, for the loop and for fetching ahead.
+        let rows = if let ExpressionKind::Name(rows) = &iterable.kind {
+            rows.clone()
+        } else {
+            self.count += 1;
+            let rows = format!("rows#{}", self.count);
+            let span = self.span();
+            let value = std::mem::replace(&mut **iterable, name(&rows, span));
+            before.push(Statement::Binding {
+                name: Identifier {
+                    name: rows.clone(),
+                    span: self.span(),
+                },
+                type_expression: None,
+                value,
+                span: self.span(),
+            });
+            rows
+        };
+        for (reference, binding) in done.fetched {
+            let span = self.span();
+            let callee = Expression {
+                kind: ExpressionKind::Field {
+                    object: Box::new(name(&done.class, self.span())),
+                    field: Identifier {
+                        name: format!("prefetch#{reference}"),
+                        span: self.span(),
+                    },
+                },
+                span: self.span(),
+            };
+            let value = Expression {
+                kind: ExpressionKind::Call {
+                    callee: Box::new(callee),
+                    arguments: vec![Argument {
+                        name: None,
+                        value: name(&rows, self.span()),
+                    }],
+                },
+                span,
+            };
+            before.push(Statement::Binding {
+                name: Identifier {
+                    name: binding,
+                    span: self.span(),
+                },
+                type_expression: None,
+                value,
+                span: self.span(),
+            });
+        }
+    }
+
+    fn expression(&mut self, expression: &mut Expression) {
+        match &mut expression.kind {
+            ExpressionKind::Field { object, field } => {
+                self.expression(object);
+                let Some(fetch) = self.checked.fetches.get(&field.span).cloned() else {
+                    return;
+                };
+                let reference = fetch.trim_start_matches("fetch#").to_string();
+                let object = std::mem::replace(&mut **object, name("", field.span));
+                let ahead = match &object.kind {
+                    ExpressionKind::Name(variable) => self.fetched_ahead(variable, &reference),
+                    _ => None,
+                };
+                let (method, arguments) = match ahead {
+                    Some(binding) => (
+                        format!("fetched#{reference}"),
+                        vec![Argument {
+                            name: None,
+                            value: name(&binding, self.span()),
+                        }],
+                    ),
+                    None => (fetch, Vec::new()),
+                };
+                let callee = Expression {
+                    kind: ExpressionKind::Field {
+                        object: Box::new(object),
+                        field: Identifier {
+                            name: method,
+                            span: field.span,
+                        },
+                    },
+                    span: self.span(),
+                };
+                expression.kind = ExpressionKind::Call {
+                    callee: Box::new(callee),
+                    arguments,
+                };
+            }
+            ExpressionKind::String(parts) => {
+                for part in parts {
+                    if let StringPart::Interpolation(inner) = part {
+                        self.expression(inner);
+                    }
+                }
+            }
+            ExpressionKind::List(items) => {
+                for item in items {
+                    self.expression(item);
+                }
+            }
+            ExpressionKind::Unary { operand, .. } => self.expression(operand),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.expression(left);
+                self.expression(right);
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                self.expression(callee);
+                for argument in arguments {
+                    self.expression(&mut argument.value);
+                }
+            }
+            ExpressionKind::Index { object, index } => {
+                self.expression(object);
+                self.expression(index);
+            }
+            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => self.expression(inner),
+            ExpressionKind::Presence {
+                subject,
+                then_block,
+                else_block,
+            } => {
+                self.expression(subject);
+                self.block(then_block);
+                if let Some(block) = else_block {
+                    self.block(block);
+                }
+            }
+            ExpressionKind::Choose {
+                subject,
+                when_present,
+                when_absent,
+            } => {
+                self.expression(subject);
+                self.expression(when_present);
+                self.expression(when_absent);
+            }
+            ExpressionKind::Is { value, .. } => self.expression(value),
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                self.expression(condition);
+                self.block(then_block);
+                if let Some(branch) = else_branch {
+                    self.expression(branch);
+                }
+            }
+            ExpressionKind::Match { subject, arms } => {
+                self.expression(subject);
+                for arm in arms {
+                    if let Some(guard) = &mut arm.guard {
+                        self.expression(guard);
+                    }
+                    self.expression(&mut arm.body);
+                }
+            }
+            // A loop that is not a statement of its own: no fetching ahead.
+            ExpressionKind::For { iterable, body, .. } => {
+                self.expression(iterable);
+                self.block(body);
+            }
+            ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::Partial { captured, .. } => {
+                for value in captured {
+                    self.expression(value);
+                }
+            }
+            ExpressionKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+            }
+            ExpressionKind::Integer(_)
+            | ExpressionKind::BigInteger(_)
+            | ExpressionKind::Float(_)
+            | ExpressionKind::Bool(_)
+            | ExpressionKind::None
+            | ExpressionKind::Unit
+            | ExpressionKind::Name(_)
+            | ExpressionKind::SelfValue
+            | ExpressionKind::TypeApplied { .. } => {}
+        }
+    }
+
+    /// The binding that will hold the rows `reference` refers to, fetched
+    /// ahead for the loop whose row is `variable`.
+    fn fetched_ahead(&mut self, variable: &str, reference: &str) -> Option<String> {
+        let position = self
+            .loops
+            .iter()
+            .rposition(|found| found.variable == variable)?;
+        if let Some((_, binding)) = self.loops[position]
+            .fetched
+            .iter()
+            .find(|(name, _)| name == reference)
+        {
+            return Some(binding.clone());
+        }
+        self.count += 1;
+        let binding = format!("fetched#{}", self.count);
+        self.loops[position]
+            .fetched
+            .push((reference.to_string(), binding.clone()));
+        Some(binding)
+    }
+}

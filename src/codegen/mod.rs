@@ -431,6 +431,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
         let i32_type = self.context.i32_type();
         let pointer = self.pointer_type();
+        // A program's own `main` function steps aside for the C entry point.
+        if let Some(function) = self.module.get_function("main") {
+            function.as_global_value().set_name("main.program");
+        }
         let main = self.module.add_function(
             "main",
             i32_type.fn_type(&[i32_type.into(), pointer.into()], false),
@@ -1090,6 +1094,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "murmur_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)

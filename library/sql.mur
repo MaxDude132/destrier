@@ -1,0 +1,232 @@
+// SQL databases: SQLite and Postgres, both built into the runtime.
+//
+// A database is declared with its schema and where it lives:
+//
+//     database Shop on sqlite("shop.db") {
+//         table User {
+//             name: String
+//             email: String unique
+//         }
+//     }
+//
+// Each table is a class of rows with model functions (`User.filter(...)`,
+// `User.get(...)`, `User.create(...)`), and the database runs raw SQL with
+// `Shop.query("...")` and `Shop.execute("...")`. The compiler writes that
+// code from the declaration; this module holds what it shares.
+
+// Why a statement failed: the database's name and the database's message.
+class SqlError {
+    database: String
+    message: String
+
+    fun to_string() -> String {
+        "{self.database}: {self.message}"
+    }
+}
+
+// Where a database lives: made by `sqlite` or `postgres`.
+class Location {
+    driver: String
+    address: String
+}
+
+// A SQLite database in the file at `path` (created when missing), or
+// `":memory:"` for one that lives only while the program runs.
+fun sqlite(path: String) -> Location {
+    Location("sqlite", path)
+}
+
+// A Postgres database, by its URL:
+// `postgres://user:password@host:5432/name?sslmode=require`.
+fun postgres(url: String) -> Location {
+    Location("postgres", url)
+}
+
+// ----- Used by the code the compiler writes for databases ---------------------
+
+// What a statement gave back: a flat list of cells, row after row, after the
+// number of columns, the number of rows changed and the number of rows.
+class Rows {
+    database: String
+    columns: Int
+    changed: Int
+    count: Int
+    cells: List<String>
+
+    // A cell as the runtime gives it: a tag letter, then the value.
+    fun cell(row: Int, column: Int) -> String {
+        self.cells.get(3 + row * self.columns + column) ?? "n"
+    }
+
+    fun failure(row: Int, column: Int, wanted: String) -> SqlError {
+        found = self.cell(row, column)
+        kind = match found.slice(0, 1) {
+            "n" => "none"
+            "i" => "an integer"
+            "r" => "a number with decimals"
+            "b" => "a boolean"
+            _ => "text"
+        }
+        SqlError(self.database, "column {column + 1} holds {kind}, not {wanted}")
+    }
+
+    fun int(row: Int, column: Int) -> Int ! SqlError {
+        self.optional_int(row, column)? ?? fail self.failure(row, column, "an Int")
+    }
+
+    fun optional_int(row: Int, column: Int) -> Int? ! SqlError {
+        found = self.cell(row, column)
+        value = found.slice(1, found.length())
+        match found.slice(0, 1) {
+            "n" => none
+            "i" => value.to_int() ?? fail self.failure(row, column, "an Int")
+            "b" => if value == "1" { 1 } else { 0 }
+            "r" => {
+                number = value.to_float() ?? fail self.failure(row, column, "an Int")
+                whole = number.to_int() ?? fail self.failure(row, column, "an Int")
+                if whole.to_float() == number { whole } else { fail self.failure(row, column, "an Int") }
+            }
+            _ => fail self.failure(row, column, "an Int")
+        }
+    }
+
+    fun float(row: Int, column: Int) -> Float ! SqlError {
+        self.optional_float(row, column)? ?? fail self.failure(row, column, "a Float")
+    }
+
+    fun optional_float(row: Int, column: Int) -> Float? ! SqlError {
+        found = self.cell(row, column)
+        value = found.slice(1, found.length())
+        match found.slice(0, 1) {
+            "n" => none
+            "i" => value.to_float() ?? fail self.failure(row, column, "a Float")
+            "r" => value.to_float() ?? fail self.failure(row, column, "a Float")
+            _ => fail self.failure(row, column, "a Float")
+        }
+    }
+
+    fun string(row: Int, column: Int) -> String ! SqlError {
+        self.optional_string(row, column)? ?? fail self.failure(row, column, "a String")
+    }
+
+    fun optional_string(row: Int, column: Int) -> String? ! SqlError {
+        found = self.cell(row, column)
+        match found.slice(0, 1) {
+            "n" => none
+            _ => found.slice(1, found.length())
+        }
+    }
+
+    fun bool(row: Int, column: Int) -> Bool ! SqlError {
+        self.optional_bool(row, column)? ?? fail self.failure(row, column, "a Bool")
+    }
+
+    fun optional_bool(row: Int, column: Int) -> Bool? ! SqlError {
+        found = self.cell(row, column)
+        match found {
+            "n" => none
+            "i1" => true
+            "b1" => true
+            "i0" => false
+            "b0" => false
+            _ => fail self.failure(row, column, "a Bool")
+        }
+    }
+}
+
+// Turns what the runtime gives into rows, or the failure into a `SqlError`.
+fun rows(database: String, result: List<String> ! FileError) -> Rows ! SqlError {
+    cells = match result {
+        Failure(error) => fail SqlError(database, error.message)
+        cells => cells
+    }
+    columns = (cells.get(0) ?? "0").to_int() ?? 0
+    changed = (cells.get(1) ?? "0").to_int() ?? 0
+    count = (cells.get(2) ?? "0").to_int() ?? 0
+    Rows(database, columns, changed, count, cells)
+}
+
+// A query's single row, for `get`: a failure when there is none or several.
+fun single(rows: Rows, what: String) -> Int ! SqlError {
+    if rows.count == 0 {
+        fail SqlError(rows.database, "no {what} matches")
+    }
+    if rows.count > 1 {
+        fail SqlError(rows.database, "{rows.count} rows of {what} match, not one")
+    }
+    0
+}
+
+fun encode_int(value: Int) -> String {
+    "i{value}"
+}
+
+fun encode_float(value: Float) -> String {
+    "r{value}"
+}
+
+fun encode_string(value: String) -> String {
+    "t{value}"
+}
+
+fun encode_bool(value: Bool) -> String {
+    if value { "b1" } else { "b0" }
+}
+
+fun encode_optional_int(value: Int?) -> String {
+    value ? encode_int(value) : "n"
+}
+
+fun encode_optional_float(value: Float?) -> String {
+    value ? encode_float(value) : "n"
+}
+
+fun encode_optional_string(value: String?) -> String {
+    value ? encode_string(value) : "n"
+}
+
+fun encode_optional_bool(value: Bool?) -> String {
+    value ? encode_bool(value) : "n"
+}
+
+// A pattern for `LIKE` that matches `text` literally, with `\` escaping.
+fun like_text(text: String) -> String {
+    text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+// `$1, $2, ...` for `count` values.
+fun parameter_list(count: Int) -> String {
+    (1..count + 1).map(number_place).to_list().join(", ")
+}
+
+fun number_place(number: Int) -> String {
+    "${number}"
+}
+
+// `text` with each `?` outside quotes numbered `$start`, `$start + 1`, ...
+fun number_parameters(text: String, start: Int) -> String {
+    pieces = text.split("?")
+    number_from(pieces, 1, pieces.get(0) ?? "", start)
+}
+
+fun number_from(pieces: List<String>, index: Int, done: String, next: Int) -> String {
+    piece = pieces.get(index) ?? return done
+    number_from(pieces, index + 1, done + "$" + "{next}" + piece, next + 1)
+}
+
+// Two conditions that must both hold.
+fun both(first: String, second: String) -> String {
+    if first.is_empty() {
+        return second
+    }
+    "(" + first + ") AND (" + second + ")"
+}
+
+// A select statement with its condition, order, limit and offset.
+fun select(base: String, where_sql: String, order: String, limit: Int?, skip: Int) -> String {
+    condition = if where_sql.is_empty() { "" } else { " WHERE " + where_sql }
+    sorting = if order.is_empty() { "" } else { " ORDER BY " + order }
+    most = limit ? " LIMIT {limit}" : (if skip > 0 { " LIMIT 9223372036854775807" } else { "" })
+    offset = if skip > 0 { " OFFSET {skip}" } else { "" }
+    base + condition + sorting + most + offset
+}

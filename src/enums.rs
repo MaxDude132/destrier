@@ -54,6 +54,18 @@ pub fn resolve(program: &mut Program) {
                 }
             }
             Item::Statement(statement) => resolver.statement(statement),
+            Item::Database(database) => {
+                resolver.expression(&mut database.location);
+                for member in &mut database.members {
+                    if let DatabaseMember::Table(table) = member {
+                        for column in &mut table.columns {
+                            if let Some(default) = &mut column.field.default {
+                                resolver.expression(default);
+                            }
+                        }
+                    }
+                }
+            }
             Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) => {}
         }
     }

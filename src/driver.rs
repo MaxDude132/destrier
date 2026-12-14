@@ -20,6 +20,12 @@ use std::sync::Once;
 /// The runtime's source, compiled and linked into every program.
 const RUNTIME: &str = include_str!("../runtime/runtime.c");
 
+/// The runtime's part for SQL databases, added to programs that use them.
+const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
+
+/// SQLite (and the other bundled C libraries), compiled when `mur` was built.
+const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_sqlite.a"));
+
 /// Why a build failed.
 pub enum BuildError {
     /// A problem in the program, pointing at its source.
@@ -116,8 +122,23 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
             BuildError::Tool(format!("LLVM could not write the object file: {error}"))
         })?;
     let runtime = work.path.join("runtime.c");
-    std::fs::write(&runtime, RUNTIME)
-        .map_err(|error| BuildError::Tool(format!("cannot write the runtime: {error}")))?;
+    let write_error =
+        |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
+    // A program that runs SQL gets the runtime's SQL part and the bundled
+    // libraries.
+    let uses_sql = module.get_function("murmur_sql_run").is_some();
+    let mut extra = Vec::new();
+    if uses_sql {
+        std::fs::write(&runtime, format!("{RUNTIME}\n#include \"sql.c\"\n"))
+            .map_err(write_error)?;
+        std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
+        let library = work.path.join("libmurmur_sqlite.a");
+        std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
+        extra.push("-DMURMUR_SQL".into());
+        extra.push(library.into_os_string());
+    } else {
+        std::fs::write(&runtime, RUNTIME).map_err(write_error)?;
+    }
 
     // The C compiler compiles the runtime and links everything.
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
@@ -128,6 +149,7 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         .arg(output)
         .arg(&object)
         .arg(&runtime)
+        .args(&extra)
         .arg("-lm")
         .arg("-pthread")
         .arg("-ldl")

@@ -23,6 +23,7 @@ pub mod modules;
 pub mod parser;
 pub mod server;
 pub mod source;
+pub mod sql;
 pub mod syntax;
 pub mod tree;
 pub mod types;

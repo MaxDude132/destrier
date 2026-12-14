@@ -993,9 +993,25 @@ typedef struct Group {
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
+    // Database transactions and savepoints the group opened (sql.c).
+    void *transactions;
 } Group;
 
 static _Thread_local Group *current_group = NULL;
+
+// Programs that use the `sql` module are built with sql.c, which ends the
+// group's database transactions; other programs have none.
+#ifdef MURMUR_SQL
+static void sql_group_commit(Group *group);
+static void sql_group_abort(Group *group);
+#else
+static void sql_group_commit(Group *group) {
+    (void)group;
+}
+static void sql_group_abort(Group *group) {
+    (void)group;
+}
+#endif
 static char *normalized_path(const char *path);
 
 // Temporary files not yet renamed or removed, removed at exit (a panic or a
@@ -1099,6 +1115,8 @@ static void add_folder(Group *group, char *folder) {
 
 void murmur_atomic_commit(void) {
     Group *group = current_group;
+    // The database commits first: a file put in place cannot be taken back.
+    sql_group_commit(group);
     current_group = group->parent;
     Group *parent = group->parent;
     Staged *staged = group->files;
@@ -1168,6 +1186,7 @@ void murmur_atomic_commit(void) {
 
 void murmur_atomic_abort(void) {
     Group *group = current_group;
+    sql_group_abort(group);
     current_group = group->parent;
     Staged *staged = group->files;
     while (staged != NULL) {

@@ -37,19 +37,21 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 5] = [
+const LIBRARY: [(&str, &str); 6] = [
     ("http", include_str!("../library/http.mur")),
     ("json", include_str!("../library/json.mur")),
     ("path", include_str!("../library/path.mur")),
     ("random", include_str!("../library/random.mur")),
+    ("sql", include_str!("../library/sql.mur")),
     ("time", include_str!("../library/time.mur")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 8] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 9] = [
     ("http", &["http_read", "http_write"], true),
+    ("sql", &["sql_run"], true),
     ("json", &["to_json"], false),
     ("json", &["code_of", "character_of"], true),
     ("files", &FILE_FUNCTIONS, false),
@@ -437,6 +439,17 @@ impl Module {
                 Item::Class(class) => &class.name,
                 Item::Enum(enumeration) => &enumeration.name,
                 Item::TypeDeclaration(declaration) => &declaration.name,
+                Item::Database(database) => {
+                    // The tables are declared names too.
+                    for member in &database.members {
+                        if let DatabaseMember::Table(table) = member {
+                            declared
+                                .entry(table.name.name.clone())
+                                .or_insert(table.name.span);
+                        }
+                    }
+                    &database.name
+                }
                 Item::Statement(_) | Item::Import(_) => continue,
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
@@ -678,6 +691,27 @@ impl Renamer {
                     self.locals.push(HashSet::new());
                 }
                 self.statement(statement);
+            }
+            Item::Database(database) => {
+                self.rename(&mut database.name);
+                let saved = std::mem::take(&mut self.locals);
+                self.expression(&mut database.location);
+                for member in &mut database.members {
+                    match member {
+                        DatabaseMember::Table(table) => {
+                            self.rename(&mut table.name);
+                            for column in &mut table.columns {
+                                self.type_expression(&mut column.field.type_expression);
+                                if let Some(default) = &mut column.field.default {
+                                    self.expression(default);
+                                }
+                            }
+                        }
+                        DatabaseMember::Trigger(trigger) => self.rename(&mut trigger.table),
+                        DatabaseMember::View(_) => {}
+                    }
+                }
+                self.locals = saved;
             }
             Item::Import(_) => {}
         }

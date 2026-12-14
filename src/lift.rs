@@ -60,7 +60,7 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
                     lifter.statement(statement);
                 }
             }
-            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) => {}
+            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Database(_) => {}
         }
     }
     for function in lifter.lifted {

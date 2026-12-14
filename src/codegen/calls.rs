@@ -930,6 +930,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "pause" => vec!["nanoseconds".into()],
+            "sql_run" => vec![
+                "name".into(),
+                "driver".into(),
+                "address".into(),
+                "schema".into(),
+                "tables".into(),
+                "statement".into(),
+                "parameters".into(),
+            ],
             "http_read" | "http_write" => vec![
                 "method".into(),
                 "url".into(),
@@ -1051,6 +1060,41 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(changes, "")?;
                 let ty = CType::List(Rc::new(CType::Int));
                 self.file_result(path, ty, changes.into(), failed, slot, span)?
+            }
+            "sql_run" => {
+                let [name, driver, address, schema, tables, statement, parameters] =
+                    <[Value<'ctx>; 7]>::try_from(values).expect("seven arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let info = self.type_info(&CType::String)?;
+                let cells = self
+                    .call_runtime_value(
+                        "murmur_sql_run",
+                        &[
+                            name.value,
+                            driver.value,
+                            address.value,
+                            schema.value,
+                            tables.value,
+                            statement.value,
+                            parameters.value,
+                            info.into(),
+                            slot.into(),
+                        ],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (driver, CType::String),
+                    (address, CType::String),
+                    (schema, CType::String),
+                    (tables, CType::String),
+                    (statement, CType::String),
+                    (parameters, CType::List(Rc::new(CType::String))),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let failed = self.builder.build_is_null(cells, "")?;
+                let ty = CType::List(Rc::new(CType::String));
+                self.file_result(name, ty, cells.into(), failed, slot, span)?
             }
             "http_read" | "http_write" => {
                 let [method, url, headers, body, milliseconds] =

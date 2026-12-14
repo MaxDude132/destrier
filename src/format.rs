@@ -607,7 +607,78 @@ impl Formatter<'_> {
                 ]))
             }
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
+            Item::Database(database) => self.database(database),
         }
+    }
+
+    /// `database Name on location { tables, views and triggers }`.
+    fn database(&self, database: &Database) -> Doc {
+        let span_of = |member: &DatabaseMember| match member {
+            DatabaseMember::Table(table) => table.span,
+            DatabaseMember::View(view) => view.span,
+            DatabaseMember::Trigger(trigger) => trigger.span,
+        };
+        let lines = self.lines(
+            &database.members,
+            span_of,
+            |member| match member {
+                DatabaseMember::Table(table) => self.table(table),
+                DatabaseMember::View(view) => concat(vec![
+                    text(format!("view {} {{ ", view.name.name)),
+                    self.expression(&view.query),
+                    text(" }"),
+                ]),
+                DatabaseMember::Trigger(trigger) => concat(vec![
+                    text(format!(
+                        "trigger {} {} {} on {} {{ ",
+                        trigger.name.name,
+                        trigger.timing.name,
+                        trigger.event.name,
+                        trigger.table.name
+                    )),
+                    self.expression(&trigger.body),
+                    text(" }"),
+                ]),
+            },
+            database.span.end,
+        );
+        let opening = self.opening_comment(database.location.span.end);
+        concat(vec![
+            self.private(&database.name),
+            text(format!("database {} on ", database.name.name)),
+            self.expression(&database.location),
+            text(" "),
+            self.body(database.span, 2, opening, lines),
+        ])
+    }
+
+    /// `table Name { columns }`, one column per line.
+    fn table(&self, table: &Table) -> Doc {
+        let lines = self.lines(
+            &table.columns,
+            |column| column.field.name.span.to(column.field.type_expression.span),
+            |column| {
+                let mut parts = vec![self.field(&column.field)];
+                if column.unique {
+                    parts.push(text(" unique"));
+                }
+                if let Some((action, _)) = column.on_delete {
+                    parts.push(text(format!(" on delete {}", action.word())));
+                }
+                concat(parts)
+            },
+            table.span.end,
+        );
+        let opening = self.opening_comment(table.name.span.end);
+        let count = if table.columns.len() <= 1 {
+            table.columns.len()
+        } else {
+            2
+        };
+        concat(vec![
+            text(format!("table {} ", table.name.name)),
+            self.body(table.span, count, opening, lines),
+        ])
     }
 
     /// `fun name<T>(parameters) -> Type { body }`. `skip_type_parameters`
@@ -1485,6 +1556,7 @@ fn item_span(item: &Item) -> Span {
         Item::TypeDeclaration(declaration) => declaration.span,
         Item::Statement(statement) => statement_span(statement),
         Item::Import(import) => import.span,
+        Item::Database(database) => database.span,
     }
 }
 

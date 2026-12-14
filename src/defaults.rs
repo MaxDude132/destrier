@@ -40,6 +40,25 @@ pub fn is_helper(name: &str) -> bool {
 
 /// Checks the program, first writing the helpers its calls need.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+    let problems = crate::sql::expand(program, sources);
+    if !problems.is_empty() {
+        let mut empty = Program {
+            items: Vec::new(),
+            private: Vec::new(),
+        };
+        return (checker::check_program(&mut empty).0, problems);
+    }
+    let (checked, diagnostics) = check_defaults(program, sources);
+    if !diagnostics.is_empty() || checked.fetches.is_empty() {
+        return (checked, diagnostics);
+    }
+    crate::sql::fetch::rewrite(program, sources, &checked);
+    checker::check_program(program)
+}
+
+/// Checks the program, writing the helpers for calls that leave arguments
+/// out.
+fn check_defaults(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let (checked, diagnostics) = checker::check_program(program);
     if !diagnostics.is_empty() || checked.default_requests.is_empty() {
         return (checked, diagnostics);
