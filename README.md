@@ -31,19 +31,19 @@ The compiler reads a `.mur` file and the files it imports, checks them, and comp
 
 ## Installing
 
-Prebuilt `mur` binaries are published for Linux (x86_64 and arm64) and macOS (Apple Silicon and Intel) on the [releases page](https://github.com/MaxDude132/maxlang/releases). The install script picks the right one, checks its SHA-256 sum and puts `mur` in `~/.local/bin`:
+Prebuilt `mur` binaries are published for Linux (x86_64 and arm64) and macOS (Apple Silicon and Intel) on the [releases page](https://github.com/MaxDude132/murmurlang/releases). The install script picks the right one, checks its SHA-256 sum and puts `mur` in `~/.local/bin`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh
 mur --version
 ```
 
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --version 0.1.0
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --nightly
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh -s -- --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh -s -- --nightly
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
 
 `--nightly` installs the build of the latest commit on `main`, which is rebuilt on every push; `mur --version` then names its commit and date. To install by hand, download `mur-<version>-<platform>.tar.gz` and `SHA256SUMS` from a release, check the sum (`sha256sum -c SHA256SUMS --ignore-missing`, or `shasum -a 256 -c` on macOS), unpack it with `tar -xzf`, and move `mur` to a folder on your `PATH`. On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.apple.quarantine mur` once (the install script and `curl` do not need this).

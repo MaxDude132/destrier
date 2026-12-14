@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs `mur`, the Murmur compiler, from the GitHub releases.
 #
-#     curl -fsSL https://raw.githubusercontent.com/MaxDude132/maxlang/main/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh
 #     curl -fsSL .../install.sh | sh -s -- --nightly
 #     sh install.sh --version 0.1.0 --dir /usr/local/bin
 #
@@ -11,7 +11,7 @@
 # signed in with `gh auth login`).
 set -eu
 
-repository=MaxDude132/maxlang
+repository=MaxDude132/murmurlang
 # Where release files are; the tests point it at a local folder.
 base=${MURMUR_RELEASES_URL:-https://github.com/$repository/releases/download}
 version=latest
