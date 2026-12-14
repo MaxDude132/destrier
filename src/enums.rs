@@ -66,6 +66,30 @@ pub fn resolve(program: &mut Program) {
                     }
                 }
             }
+            Item::Annotated(annotated) => {
+                for annotation in &mut annotated.annotations {
+                    resolver.expression(annotation);
+                }
+                match annotated.item.as_mut() {
+                    Item::Function(function) => resolver.function(function),
+                    Item::Class(class) => {
+                        for field in &mut class.fields {
+                            if let Some(default) = &mut field.default {
+                                resolver.expression(default);
+                            }
+                        }
+                        for method in &mut class.methods {
+                            resolver.function(method);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Item::App(app) => {
+                for argument in &mut app.arguments {
+                    resolver.expression(&mut argument.value);
+                }
+            }
             Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Migration(_) => {}
         }
     }
@@ -181,7 +205,9 @@ impl Resolver {
                 self.expression(object);
                 self.expression(index);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => self.expression(inner),
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner),
             ExpressionKind::Presence {
                 subject,
                 then_block,

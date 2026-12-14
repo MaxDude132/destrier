@@ -115,6 +115,61 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
         .find(|function| *function == name)
 }
 
+/// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
+/// file that imports `Server` or `Router` from the `server` module into an
+/// [`Item::App`]: a declaration, which any file may have and import.
+fn make_apps(program: &mut Program) {
+    let mut imported = Vec::new();
+    for item in &program.items {
+        if let Item::Import(import) = item
+            && import.level == 0
+            && import.path.len() == 1
+            && import.path[0].name == "server"
+        {
+            for name in &import.names {
+                if name.name == "Server" || name.name == "Router" {
+                    imported.push(name.name.clone());
+                }
+            }
+        }
+    }
+    if imported.is_empty() {
+        return;
+    }
+    for item in &mut program.items {
+        let Item::Statement(Statement::Binding {
+            name,
+            type_expression: None,
+            value,
+            span,
+        }) = item
+        else {
+            continue;
+        };
+        let ExpressionKind::Call { callee, arguments } = &value.kind else {
+            continue;
+        };
+        let ExpressionKind::Name(called) = &callee.kind else {
+            continue;
+        };
+        if !imported.contains(called) {
+            continue;
+        }
+        let kind = if called == "Server" {
+            AppKind::Server
+        } else {
+            AppKind::Router
+        };
+        *item = Item::App(App {
+            name: name.clone(),
+            kind,
+            callee: (**callee).clone(),
+            arguments: arguments.clone(),
+            span: *span,
+        });
+    }
+}
+
 /// The extension of Murmur files.
 pub const EXTENSION: &str = "mur";
 
@@ -525,10 +580,17 @@ pub fn load_with(
 }
 
 impl Module {
-    fn new(name: String, program: Program) -> Self {
+    fn new(name: String, mut program: Program) -> Self {
+        make_apps(&mut program);
         let mut declared = HashMap::new();
         for item in &program.items {
             let name = match item {
+                Item::App(app) => &app.name,
+                Item::Annotated(annotated) => match annotated.item.as_ref() {
+                    Item::Function(function) => &function.name,
+                    Item::Class(class) => &class.name,
+                    _ => continue,
+                },
                 Item::Function(function) => &function.name,
                 Item::Class(class) => &class.name,
                 Item::Enum(enumeration) => &enumeration.name,
@@ -1006,6 +1068,26 @@ impl Renamer {
                 }
                 self.locals = saved;
             }
+            Item::Annotated(annotated) => {
+                for annotation in &mut annotated.annotations {
+                    if self.locals.is_empty() {
+                        self.locals.push(HashSet::new());
+                    }
+                    let saved = std::mem::take(&mut self.locals);
+                    self.expression(annotation);
+                    self.locals = saved;
+                }
+                self.item(&mut annotated.item);
+            }
+            Item::App(app) => {
+                self.rename(&mut app.name);
+                let saved = std::mem::take(&mut self.locals);
+                self.expression(&mut app.callee);
+                for argument in &mut app.arguments {
+                    self.expression(&mut argument.value);
+                }
+                self.locals = saved;
+            }
             Item::Import(_) | Item::Migration(_) => {}
         }
     }
@@ -1055,7 +1137,7 @@ impl Renamer {
                     self.type_expression(argument);
                 }
             }
-            TypeKind::Unit => {}
+            TypeKind::Unit | TypeKind::Pack(_) => {}
             TypeKind::Shape(members) => {
                 for member in members {
                     match member {
@@ -1232,7 +1314,9 @@ impl Renamer {
                 self.expression(object);
                 self.expression(index);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => self.expression(inner),
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner),
             ExpressionKind::Presence {
                 subject,
                 then_block,

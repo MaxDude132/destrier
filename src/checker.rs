@@ -534,7 +534,12 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {
+                Item::Statement(_)
+                | Item::Import(_)
+                | Item::Database(_)
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {
                     continue;
                 }
             };
@@ -1372,6 +1377,16 @@ impl Checker {
     fn resolve_type(&mut self, ty: &TypeExpression, declarations: &[&TypeDeclaration]) -> Type {
         match &ty.kind {
             TypeKind::Unit => Type::Unit,
+            TypeKind::Pack(name) => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`...{}` is an argument pack, allowed only in an annotation's function", name.name),
+                        ty.span,
+                    )
+                    .with_label("not expanded"),
+                );
+                Type::Error
+            }
             TypeKind::Named { name, arguments } => {
                 self.resolve_named_type(name, arguments, ty.span, declarations)
             }
@@ -2828,6 +2843,14 @@ impl Checker {
                     }
                 }
                 Type::Never
+            }
+            ExpressionKind::Spread(inner) => {
+                self.error(
+                    Diagnostic::error("`...` passes an argument pack, in a function with one", span)
+                        .with_label("no argument pack here"),
+                );
+                self.expression(inner, true);
+                Type::Error
             }
             ExpressionKind::Fail(value) => {
                 self.note_lazy_exit(span, "`fail`");
@@ -5460,7 +5483,12 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {}
+                Item::Statement(_)
+                | Item::Import(_)
+                | Item::Database(_)
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

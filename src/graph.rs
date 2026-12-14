@@ -778,7 +778,9 @@ impl<'a> Analyzer<'a> {
                 | Item::Enum(_)
                 | Item::Import(_)
                 | Item::Database(_)
-                | Item::Migration(_) => {}
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {}
             }
         }
         analyzer
@@ -1417,6 +1419,9 @@ impl<'a> Analyzer<'a> {
                     });
                 }
                 self.mark_exit();
+            }
+            ExpressionKind::Spread(inner) => {
+                value.effects = self.expression(inner, true).effects;
             }
             ExpressionKind::Fail(error) => {
                 value.effects = self.expression(error, true).effects;
@@ -2755,7 +2760,9 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(object, names);
             expression_names(index, names);
         }
-        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => {
+        ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => {
             expression_names(inner, names)
         }
         ExpressionKind::Presence {

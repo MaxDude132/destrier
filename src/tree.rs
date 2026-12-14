@@ -110,6 +110,23 @@ impl Printer {
                     path.join(".")
                 ));
             }
+            Item::Annotated(annotated) => {
+                self.line("Annotated".to_string());
+                self.nested(|printer| {
+                    for annotation in &annotated.annotations {
+                        printer.labelled("Annotation", annotation);
+                    }
+                    printer.item(&annotated.item);
+                });
+            }
+            Item::App(app) => {
+                self.line(format!("App {} ({:?})", app.name.name, app.kind));
+                self.nested(|printer| {
+                    for argument in &app.arguments {
+                        printer.labelled("Argument", &argument.value);
+                    }
+                });
+            }
             Item::Database(database) => {
                 self.line(format!("Database {}", database.name.name));
                 self.nested(|printer| {
@@ -475,6 +492,7 @@ impl Printer {
                 None => self.line("Return"),
             },
             ExpressionKind::Fail(value) => self.labelled("Fail", value),
+            ExpressionKind::Spread(value) => self.labelled("Spread", value),
         }
     }
 }
@@ -526,6 +544,7 @@ pub fn type_text(type_expression: &TypeExpression) -> String {
             }
         }
         TypeKind::Unit => "()".to_string(),
+        TypeKind::Pack(name) => format!("...{}", name.name),
         TypeKind::Shape(members) => {
             let members: Vec<_> = members
                 .iter()

@@ -403,6 +403,7 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::Atomic(_)
         | ExpressionKind::Return(_)
         | ExpressionKind::Fail(_) => level::STATEMENT,
+        ExpressionKind::Spread(_) => level::UNARY,
     }
 }
 
@@ -637,6 +638,26 @@ impl Formatter<'_> {
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
             Item::Database(database) => self.database(database),
             Item::Migration(migration) => self.migration(migration),
+            Item::Annotated(annotated) => {
+                let mut parts = Vec::new();
+                for annotation in &annotated.annotations {
+                    parts.push(text("@"));
+                    parts.push(self.expression(annotation));
+                    parts.push(Doc::HardLine);
+                }
+                parts.push(self.item(&annotated.item));
+                concat(parts)
+            }
+            Item::App(app) => concat(vec![
+                text(format!("{} = ", app.name.name)),
+                self.expression(&Expression {
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(app.callee.clone()),
+                        arguments: app.arguments.clone(),
+                    },
+                    span: app.span,
+                }),
+            ]),
         }
     }
 
@@ -1043,7 +1064,7 @@ impl Formatter<'_> {
             TypeKind::Intersection(..) => 1,
             TypeKind::Optional(_) => 2,
             TypeKind::Function { .. } => 0,
-            TypeKind::Named { .. } | TypeKind::Unit | TypeKind::Shape(_) => 3,
+            TypeKind::Named { .. } | TypeKind::Unit | TypeKind::Shape(_) | TypeKind::Pack(_) => 3,
         };
         let doc = match &type_expression.kind {
             TypeKind::Named { name, arguments } => {
@@ -1065,6 +1086,7 @@ impl Formatter<'_> {
                 }
             }
             TypeKind::Unit => text("()"),
+            TypeKind::Pack(name) => text(format!("...{}", name.name)),
             TypeKind::Shape(members) => self.shape(type_expression.span, members),
             TypeKind::Intersection(left, right) => concat(vec![
                 self.type_at(left, 1),
@@ -1345,6 +1367,7 @@ impl Formatter<'_> {
                 None => text("return"),
             },
             ExpressionKind::Fail(value) => concat(vec![text("fail "), self.expression(value)]),
+            ExpressionKind::Spread(value) => concat(vec![text("..."), self.expression(value)]),
             ExpressionKind::Partial { function, .. } => text(function),
         }
     }
@@ -1708,6 +1731,8 @@ fn item_span(item: &Item) -> Span {
         Item::Import(import) => import.span,
         Item::Database(database) => database.span,
         Item::Migration(migration) => migration.span,
+        Item::Annotated(annotated) => annotated.span,
+        Item::App(app) => app.span,
     }
 }
 

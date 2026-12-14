@@ -602,6 +602,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
+            ExpressionKind::Spread(_) => unreachable!("the annotation pass expands spreads"),
         }
     }
 
@@ -2342,7 +2343,9 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             collect_names(object, names);
             collect_names(index, names);
         }
-        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => collect_names(inner, names),
+        ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => collect_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,

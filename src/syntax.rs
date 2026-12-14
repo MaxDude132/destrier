@@ -38,6 +38,44 @@ pub enum Item {
     /// the only item of a file in `migrations/Shop/`. The module loader
     /// replays these and removes them before checking.
     Migration(Migration),
+    /// `@logged @app.get("/users/{id}") fun show(id: Int) { ... }`: a
+    /// function or class with annotations. The annotation pass turns them
+    /// into plain functions before checking.
+    Annotated(Annotated),
+    /// `app = Server(title = "Shop")` or `users = Router(prefix = "/users")`
+    /// at the top level of any file: a web application that annotations
+    /// attach routes to. The loader makes these out of top-level bindings;
+    /// the `web` pass turns them into functions before checking.
+    App(App),
+}
+
+/// Annotations before a declaration, outermost first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Annotated {
+    /// Each `@expression`, in the order written: the first is applied last.
+    pub annotations: Vec<Expression>,
+    /// A function or a class.
+    pub item: Box<Item>,
+    pub span: Span,
+}
+
+/// Whether an [`App`] is a whole server or a router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppKind {
+    Server,
+    Router,
+}
+
+/// `name = Server(arguments)` or `name = Router(arguments)` at the top
+/// level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub name: Identifier,
+    pub kind: AppKind,
+    /// The callee as written, `Server` or `Router` (renamed like any name).
+    pub callee: Expression,
+    pub arguments: Vec<Argument>,
+    pub span: Span,
 }
 
 /// `database Name on location { tables, views and triggers }`: a database's
@@ -340,6 +378,10 @@ pub enum TypeKind {
         parameters: Vec<FunctionTypeParameter>,
         return_type: Box<TypeExpression>,
     },
+    /// `...Arguments`: an argument pack, in a function type's parameters or
+    /// as the type of a rest parameter (`...arguments: Arguments`). The
+    /// annotation pass replaces it with the parameter types it stands for.
+    Pack(Identifier),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -485,6 +527,9 @@ pub enum ExpressionKind {
     },
     Return(Option<Box<Expression>>),
     Fail(Box<Expression>),
+    /// `...arguments` as a call argument: passes every value of an argument
+    /// pack. The annotation pass replaces it with the values.
+    Spread(Box<Expression>),
 }
 
 impl Block {
@@ -578,7 +623,7 @@ impl Expression {
             ExpressionKind::Return(value) => {
                 value.as_ref().is_some_and(|value| value.mentions_self())
             }
-            ExpressionKind::Fail(value) => value.mentions_self(),
+            ExpressionKind::Fail(value) | ExpressionKind::Spread(value) => value.mentions_self(),
         }
     }
 

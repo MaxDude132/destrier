@@ -276,7 +276,9 @@ impl Fetcher<'_> {
                 self.expression(object);
                 self.expression(index);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => self.expression(inner),
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner),
             ExpressionKind::Presence {
                 subject,
                 then_block,
