@@ -3,7 +3,7 @@
 //!
 //! The server answers by path: `/missing` is 404, `/broken` is 500, `/moved`
 //! redirects to `/hello`, `/log` records the order of the bodies it gets,
-//! and any other path echoes the method, the path and the body (or the
+//! `/slow/...` answers after 400 ms, and any other path echoes the method, the path and the body (or the
 //! `Accept` header for GET).
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -54,6 +54,9 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
                 _ => {}
             }
         }
+    }
+    if path.starts_with("/slow/") {
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
     let mut body = vec![0; length];
     let _ = reader.read_exact(&mut body);
@@ -131,5 +134,44 @@ fn requests() {
             assert_eq!(*server.log.lock().expect("the log"), ["1", "2", "3"]);
         }
     }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Items of `map` and of a `for` statement that request different URLs run
+/// at the same time (spec item 79): four 400 ms requests take well under
+/// the 1.6 s they take one after the other.
+#[test]
+fn items_overlap() {
+    let server = serve();
+    let work = std::env::temp_dir().join(format!("murmur-http-items-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .arg("build")
+        .arg(cases().join("items.mur"))
+        .current_dir(&work)
+        .output()
+        .expect("the mur binary runs");
+    assert!(
+        built.status.success(),
+        "items.mur does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("items"))
+        .env("MURMUR_THREADS", "4")
+        .env("MURMUR_CHECK_LEAKS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the program runs");
+    writeln!(child.stdin.take().expect("stdin"), "{}", server.base).expect("stdin");
+    let output = child.wait_with_output().expect("the program ends");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "map: 88 characters, together: true\nfor: together: true\n",
+        "errors:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
     let _ = std::fs::remove_dir_all(&work);
 }
