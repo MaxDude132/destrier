@@ -127,10 +127,11 @@ struct Module {
 /// Loads the program whose entry script is `path`, holding `text`. On
 /// failure, returns the errors with the files read so far, to render them.
 pub fn load(path: &str, text: String) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    // `hello.mur` has an empty parent, which stands for the current folder.
     let root = Path::new(path)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     load_with(path, text, &root, &|file| std::fs::read_to_string(file))
 }
 

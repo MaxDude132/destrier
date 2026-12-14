@@ -1,0 +1,168 @@
+# JSON
+
+```murmur
+from json import parse, to_json, Json, JsonError
+```
+
+The `json` module reads and writes JSON in two ways:
+
+- **Into your own classes.** `parse<User>(text)` reads JSON into a `User`, field by field, and `to_json(user)` writes one. The compiler generates the code from the class's fields.
+- **Into a `Json` value.** `parse(text)` reads any JSON into the `Json` enum, for data whose shape is not known in advance.
+
+| Function | Gives |
+| --- | --- |
+| `parse<T>(text)` | `T ! JsonError` |
+| `parse(text)` | `Json ! JsonError` |
+| `to_json(value)` | `String`, compact, with no spaces |
+
+## Typed reading and writing
+
+```murmur
+from json import parse, to_json
+
+class Address {
+    city: String
+    country: String
+}
+
+class User {
+    name: String
+    age: Int
+    tags: List<String>
+    address: Address
+    email: String?
+}
+
+text = "\{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"admin\"], \"address\": \{\"city\": \"London\", \"country\": \"UK\"}, \"extra\": true}"
+user = parse<User>(text)?
+print(user.address.city)
+print(user.email ?? "no email")
+print(to_json(user.with(age = 37)))
+```
+
+```text output
+London
+no email
+{"name":"Ada","age":37,"tags":["admin"],"address":{"city":"London","country":"UK"},"email":null}
+```
+
+`{` opens an interpolation in a Murmur string, so a literal brace is written `\{`. JSON usually comes from a file or a web response rather than a literal.
+
+What can be read and written:
+
+| Murmur type | JSON |
+| --- | --- |
+| `Int`, `Float` | Number. An `Int` needs a whole number (`2.0` is fine, `2.5` is not) |
+| `Bool` | `true`, `false` |
+| `String` | String |
+| `T?` | The value, or `null`; a missing key reads as `none`, and `none` writes `null` |
+| `List<T>`, `Set<T>` | Array |
+| `Map<String, T>` | Object |
+| A class made of these, generic and recursive ones included | Object, field by field in declaration order |
+| `Json` | Anything |
+
+Anything else (enums, functions, generators, maps with other keys) is a compile error at the call, naming the field at fault.
+
+Field names match JSON keys only when they are spelled exactly the same: a field `user_name` reads the key `user_name`, not `userName`. For other spellings, read a `Json` value and pick the keys by hand.
+
+Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional, and so is a value of the wrong kind. The error is a `JsonError { path, message }`, where the path starts at `$` and adds `.key` and `[index]` steps:
+
+```murmur
+from json import parse
+
+class Item {
+    name: String
+    count: Int
+}
+
+class Order {
+    items: List<Item>
+}
+
+print(match parse<Order>("\{\"items\": [\{\"name\": \"pen\", \"count\": 2}, \{\"name\": 3, \"count\": 1}]}") {
+    Failure(error) => error.to_string()
+    order => "{order.items.length()} items"
+})
+print(match parse<Item>("\{\"name\": \"pen\"}") {
+    Failure(error) => error.to_string()
+    item => item.name
+})
+print(match parse<Item>("\{\"name\": \"pen\", \"count\": 2.5}") {
+    Failure(error) => error.to_string()
+    item => item.name
+})
+```
+
+```text output
+$.items[1].name: expected text, found the number 3
+$.count: expected a whole number, found null or nothing
+$.count: expected a whole number, found the number 2.5
+```
+
+When writing, whole numbers print without a fraction, NaN and infinity print as `null` (JSON has no form for them), and text escapes `"`, `\` and control characters. `Int`s beyond 2^53 lose precision when read back, since JSON numbers are read as `Float`s.
+
+## The `Json` enum
+
+```
+enum Json {
+    Null
+    Boolean { value: Bool }
+    Number { value: Float }
+    Text { value: String }
+    Array { items: List<Json> }
+    Object { fields: List<Pair<String, Json>> }
+}
+```
+
+Objects keep their keys in the order of the text.
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `get(key)` | `Json` | `Json.Null` for a missing key or a value that is not an object, so lookups chain |
+| `at(index)` | `Json` | `Json.Null` past the end or for a value that is not an array |
+| `as_text()` | `String?` | |
+| `as_number()` | `Float?` | |
+| `as_int()` | `Int?` | Only for a number without a fraction |
+| `as_bool()` | `Bool?` | |
+| `as_array()` | `List<Json>?` | |
+| `as_object()` | `List<Pair<String, Json>>?` | |
+| `is_null()` | `Bool` | |
+| `to_string()` | `String` | Compact JSON |
+| `pretty(indent)` | `String` | JSON over several lines, indented by `indent` spaces a level |
+
+```murmur
+from json import parse, Json
+
+fun key_of(field: Pair<String, Json>) -> String { field.first }
+
+data = parse("\{\"name\": \"Ada\", \"langs\": [\"en\", \"fr\"], \"address\": \{\"city\": \"London\"}}")?
+print(data.get("address").get("city").as_text() ?? "unknown")
+print(data.get("address").get("zip").as_text() ?? "unknown")
+print(data.get("langs").at(1).as_text() ?? "")
+print((data.as_object() ?? []).map(key_of).join(", "))
+print(match data.get("langs") {
+    Json.Array { items } => "{items.length()} languages"
+    _ => "not a list"
+})
+
+yes: Json = Json.Boolean(true)
+three: Json = Json.Number(3.0)
+built = Json.Object(fields = ["ok" -> yes, "count" -> three])
+print(built)
+print(built.pretty(2))
+```
+
+```text output
+London
+unknown
+fr
+name, langs, address
+2 languages
+{"ok":true,"count":3}
+{
+  "ok": true,
+  "count": 3
+}
+```
+
+`Json` values are ordinary enum values: build them with the variant constructors and take them apart with `match`. A list mixing variants needs its values typed as `Json` (as `yes` and `three` are above), or the compiler only sees what the variants have in common.

@@ -1,0 +1,122 @@
+# Files and paths
+
+Two modules: `files` reads and changes files and folders, and `path` works on path text without touching the disk.
+
+```murmur
+from files import read_file, write_file
+from path import join
+```
+
+## `files`
+
+| Function | Gives | Notes |
+| --- | --- | --- |
+| `read_file(path)` | `String ! FileError` | The whole file, as UTF-8 text |
+| `write_file(path, contents)` | `Unit ! FileError` | Creates the file or replaces its contents |
+| `append_file(path, contents)` | `Unit ! FileError` | Adds to the end; creates a missing file |
+| `delete_file(path)` | `Unit ! FileError` | Files only, not folders |
+| `file_exists(path)` | `Bool` | `true` for folders too |
+| `list_folder(path)` | `List<String> ! FileError` | The names inside the folder, sorted |
+| `create_folder(path)` | `Unit ! FileError` | Makes missing parent folders too; an existing folder is fine |
+
+A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message.
+
+```murmur
+from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder
+
+create_folder("notes")?
+write_file("notes/todo.txt", "buy milk\n")?
+append_file("notes/todo.txt", "call Ada\n")?
+print(read_file("notes/todo.txt")?.lines().join(", "))
+print(list_folder("notes")?.join(" "))
+delete_file("notes/todo.txt")?
+print(file_exists("notes/todo.txt"))
+
+match read_file("missing.txt") {
+    Failure(error) => print(error)
+    text => print(text)
+}
+```
+
+```text output
+buy milk, call Ada
+todo.txt
+false
+missing.txt: No such file or directory
+```
+
+### Effects
+
+Each file is a target, named by its path. Reads (`read_file`, `file_exists`, `list_folder`) of a file may overlap one another; a write (every other function) waits for every earlier read and write of its file, and a read waits for the last write before it. Effects on different files run at the same time.
+
+A folder is the same target as everything inside it, so `list_folder("logs")` waits for an earlier `append_file("logs/today.txt", ...)`, and `write_file("notes/todo.txt", ...)` waits for an earlier `create_folder("notes")`. Two siblings are different targets, though: `create_folder("notes/2026")` makes `notes` as well, but a later `write_file("notes/todo.txt", ...)` does not wait for it, since `notes/todo.txt` is not inside `notes/2026`. Create the folder you are about to write into, as the example above does with `create_folder("notes")`. Two paths that are the same file after removing `.` and `..` are one target. When a path is only known while the program runs, the compiler compares the paths then.
+
+### Inside `atomic`
+
+Inside an [`atomic` block](../tutorial.md#atomic-blocks), writes, appends and deletions are staged in temporary files and happen together when the block succeeds; a failed block leaves every file as it was. The block's own reads see its staged changes. Folders a failed block created are removed again if they are empty.
+
+```murmur
+from files import write_file, read_file, file_exists
+
+fun replace_both(text: String) -> Unit ! FileError {
+    atomic {
+        write_file("a.txt", text)?
+        write_file("missing-folder/b.txt", text)?     // fails: no such folder
+    }
+}
+
+write_file("a.txt", "old")?
+replace_both("new") ?? print("not replaced")
+print(read_file("a.txt")?)
+```
+
+```text output
+not replaced
+old
+```
+
+## `path`
+
+The `path` module is written in Murmur ([library/path.mur](../../library/path.mur)). It works on text with `/` separators and never looks at the disk, so its functions are pure.
+
+| Function | Gives | Example |
+| --- | --- | --- |
+| `join(first, second)` | `String` | `join("notes", "todo.txt")` is `notes/todo.txt`; an absolute `second` replaces `first` |
+| `parts(path)` | `List<String>` | `parts("/a//b/")` is `a`, `b` |
+| `name(path)` | `String?` | `name("notes/todo.txt")` is `todo.txt`; `none` for `""` and `/` |
+| `parent(path)` | `String?` | `parent("notes/todo.txt")` is `notes`; `none` for `todo.txt` |
+| `extension(path)` | `String?` | `extension("photo.jpeg")` is `jpeg`; `none` for `notes` and `.profile` |
+| `stem(path)` | `String?` | `stem("photo.jpeg")` is `photo` |
+| `is_absolute(path)` | `Bool` | Starts with `/` |
+| `normalize(path)` | `String` | `normalize("a/./b/../c")` is `a/c` |
+
+```murmur
+from path import join, parts, name, parent, extension, stem, is_absolute, normalize
+
+file = join("photos/2026", "beach.jpeg")
+print(file)
+print(parts(file).join(" | "))
+print(name(file) ?? "")
+print(parent(file) ?? "")
+print(extension(file) ?? "none")
+print(stem(file) ?? "")
+print(extension("notes") ?? "none")
+print(is_absolute(file))
+print(join("photos", "/tmp/a.txt"))
+print(normalize("photos/./2026/../2025/x.jpeg"))
+```
+
+```text output
+photos/2026/beach.jpeg
+photos | 2026 | beach.jpeg
+beach.jpeg
+photos/2026
+jpeg
+beach
+none
+false
+/tmp/a.txt
+photos/2025/x.jpeg
+```
+
+A project file named `files.mur` or `path.mur` makes `from files import ...` or `from path import ...` an error until one of them is renamed.
