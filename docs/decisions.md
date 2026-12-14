@@ -104,6 +104,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `map_failure` plus `?` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
 | Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `mur dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
 | SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
-| `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 91](spec-questions.md#item-91) |
+| A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
+| `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 92](spec-questions.md#item-92) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
