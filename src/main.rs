@@ -12,6 +12,7 @@ Usage: mur <command> <file.mur>
        mur migrations make [--name label] <file.mur>
        mur format [--check] <file.mur or folder>...
        mur lsp
+       mur --version
 
 Commands:
   check    Check the file's types and print what was inferred
@@ -30,6 +31,8 @@ Commands:
            every .mur file in it.
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
+  --version
+           Print the version of mur
 ";
 
 fn main() -> ExitCode {
@@ -55,6 +58,16 @@ fn main() -> ExitCode {
     let (command, path) = match arguments.as_slice() {
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        [flag] if flag == "--version" || flag == "-V" || flag == "version" => {
+            // Nightly builds say which commit they were built from.
+            match option_env!("MURMUR_BUILD") {
+                Some(build) if !build.is_empty() => {
+                    println!("mur {} ({build})", env!("CARGO_PKG_VERSION"))
+                }
+                _ => println!("mur {}", env!("CARGO_PKG_VERSION")),
+            }
             return ExitCode::SUCCESS;
         }
         [command, path] => (command.as_str(), path.as_str()),

@@ -1,0 +1,177 @@
+name: Release
+
+# Pushing a tag `vX.Y.Z` (matching the version in Cargo.toml) publishes the
+# release `vX.Y.Z`. Every push to main replaces the `nightly` prerelease.
+# Both build `mur` for four platforms, check each build with
+# scripts/check-release.sh, and attach `mur-<version>-<platform>.tar.gz`
+# archives and a SHA256SUMS file. A pull request that changes how releases
+# are built, or a manual run, builds and checks everything but publishes
+# nothing.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/build-llvm.sh
+      - scripts/check-release.sh
+      - install.sh
+      - build.rs
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A newer push to main makes an older nightly pointless; tags always finish.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+env:
+  LLVM_VERSION: 18.1.8
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds run in an Ubuntu 22.04 container so that `mur` needs
+          # only glibc 2.35 or newer, whatever the runner's own system is.
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            container: ubuntu:22.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: ubuntu:22.04
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    env:
+      # Programs and `mur` run on macOS 11 and newer.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 curl xz-utils git ca-certificates binutils
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - uses: actions/checkout@v4
+
+      - name: Work out the version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=${GITHUB_REF#refs/tags/v}
+            if [ "$tag" != "$version" ]; then
+              echo "::error::tag v$tag does not match the version $version in Cargo.toml"
+              exit 1
+            fi
+            {
+              echo "NAME=$version"
+              echo "EXPECTED=mur $version"
+            } >> "$GITHUB_ENV"
+          else
+            build="nightly $(echo "$GITHUB_SHA" | cut -c1-7) $(date -u +%Y-%m-%d)"
+            {
+              echo "NAME=nightly"
+              echo "MURMUR_BUILD=$build"
+              echo "EXPECTED=mur $version ($build)"
+            } >> "$GITHUB_ENV"
+          fi
+
+      # LLVM is built once per platform and kept in the cache: it takes 30 to
+      # 90 minutes. Changing scripts/build-llvm.sh builds it again.
+      - name: Cache LLVM
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.platform }}-${{ hashFiles('scripts/build-llvm.sh') }}
+      - name: Build LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: scripts/build-llvm.sh ~/llvm
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Build mur
+        shell: bash
+        run: |
+          export LLVM_SYS_181_PREFIX=$HOME/llvm
+          if [ "$RUNNER_OS" = Linux ]; then
+            # LLVM needs the C++ library. A folder holding only its static
+            # archive makes `-lstdc++` link it into mur, as macOS's libc++ is
+            # part of the system there.
+            mkdir -p "$HOME/static"
+            ln -sf "$(g++ -print-file-name=libstdc++.a)" "$HOME/static/"
+            export RUSTFLAGS="-L native=$HOME/static"
+          fi
+          cargo build --release --locked
+
+      - name: Check the build
+        shell: bash
+        run: |
+          # Without its symbol table, mur is about 15% smaller.
+          strip target/release/mur
+          scripts/check-release.sh target/release/mur "$EXPECTED"
+
+      - name: Package
+        shell: bash
+        run: |
+          folder=mur-$NAME-${{ matrix.platform }}
+          mkdir -p "dist/$folder"
+          cp target/release/mur README.md "dist/$folder/"
+          tar -czf "dist/$folder.tar.gz" -C dist "$folder"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mur-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish the tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Murmur ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+      - name: Replace the nightly release
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly dist/* --target "$GITHUB_SHA" --prerelease \
+            --title "Murmur nightly" \
+            --notes "Built from $GITHUB_SHA on $(date -u +%Y-%m-%d). Rebuilt on every push to main."

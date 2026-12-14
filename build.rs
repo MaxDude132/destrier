@@ -9,6 +9,8 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
     println!("cargo:rerun-if-changed=runtime/tls.c");
+    // `mur --version` shows it (the release workflow sets it for nightlies).
+    println!("cargo:rerun-if-env-changed=MURMUR_BUILD");
     let mut build = cc::Build::new();
     build
         .file("runtime/sqlite/sqlite3.c")

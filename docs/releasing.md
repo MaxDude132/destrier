@@ -1,0 +1,55 @@
+# Releasing Murmur
+
+Releases are built by [.github/workflows/release.yml](../.github/workflows/release.yml). It builds `mur` for four platforms, checks each build, and publishes `mur-<version>-<platform>.tar.gz` archives with a `SHA256SUMS` file:
+
+| Platform | Runner | Runs on |
+| --- | --- | --- |
+| `linux-x86_64` | `ubuntu-24.04`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
+| `linux-arm64` | `ubuntu-24.04-arm`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
+| `macos-arm64` | `macos-15` | macOS 11 or newer |
+| `macos-x86_64` | `macos-15-intel` | macOS 11 or newer |
+
+Each archive holds a folder `mur-<version>-<platform>/` with `mur` and `README.md`. [install.sh](../install.sh) downloads them.
+
+## A tagged release
+
+1. Set `version` in `Cargo.toml` to the new version (say `0.2.0`), run `cargo build` so `Cargo.lock` follows, and merge that to `main`.
+2. Tag the merge commit and push the tag:
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v0.2.0`, titled "Murmur 0.2.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `mur --version` prints `mur 0.2.0`.
+
+## Nightly builds
+
+Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `mur-nightly-<platform>.tar.gz`, so their download addresses never change, and `mur --version` prints `mur 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A newer push cancels a nightly build still running.
+
+## Trying the workflow without publishing
+
+A pull request that changes the workflow, the scripts below, `install.sh`, `build.rs`, `Cargo.toml` or `Cargo.lock` runs every build and check but publishes nothing; so does starting the workflow by hand from the Actions tab on any branch.
+
+## How a build stays free of dependencies
+
+- **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `mur` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
+- **SQLite and Mbed TLS** are compiled by `build.rs` into a static archive that `mur` carries and links into programs that use `sql`.
+- **glibc**: Linux builds run in an Ubuntu 22.04 container, so they use no glibc symbol newer than 2.35.
+- **macOS**: `MACOSX_DEPLOYMENT_TARGET=11.0` is set for LLVM, `mur` and the bundled C libraries.
+
+[scripts/check-release.sh](../scripts/check-release.sh) runs on every build before it is packaged. It checks that `mur --version` prints the expected line, that `mur` links only to system libraries (`libc`, `libm`, `libgcc_s` and the loader on Linux; `/usr/lib` and `/System` on macOS), and that a hello-world program and a program using `sql` build, run, and link only to system libraries too. It works on any build:
+
+```sh
+scripts/check-release.sh target/release/mur
+```
+
+## Building a release binary by hand
+
+```sh
+scripts/build-llvm.sh ~/llvm-murmur          # once; needs cmake, ninja, Python 3, a C++ compiler
+LLVM_SYS_181_PREFIX=~/llvm-murmur cargo build --release
+scripts/check-release.sh target/release/mur
+```
+
+If Cargo already built `llvm-sys` against another LLVM, run `cargo clean -p llvm-sys` first.
