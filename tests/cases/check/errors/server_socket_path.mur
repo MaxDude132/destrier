@@ -1,0 +1,10 @@
+from server import Server, Reply
+app = Server()
+@app.websocket("/boards/{board}")
+class Live {
+    board: String = ""
+    fun on_message(text: String) -> Reply<Live> {
+        Reply(self, send = [text])
+    }
+}
+print("ok")

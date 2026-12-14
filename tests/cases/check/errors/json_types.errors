@@ -1,16 +1,9 @@
-error: `Shape` cannot be read from or written as JSON
-  --> check/errors/json_types.mur:21:15
-   |
-21 | shape = parse<Shape>("\{}")?
-   |               ^^^^^ not JSON
-   = help: enums are not read from JSON yet: use a class, or read a `Json` value
-
 error: `(Int) -> Int` cannot be read from or written as JSON
   --> check/errors/json_types.mur:22:15
    |
 22 | print(to_json(twice))
    |               ^^^^^ not JSON
-   = help: JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values and classes made of those, not `(Int) -> Int`
+   = help: JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values, and classes and enums made of those, not `(Int) -> Int`
 
 error: `Scores` cannot be read from or written as JSON
   --> check/errors/json_types.mur:23:16
@@ -33,4 +26,4 @@ error: `first` takes no type arguments
    |         ^^^^^ type arguments given here
    = help: only `parse` of the `json` module takes one: `parse<User>(text)`
 
-5 errors found in check/errors/json_types.mur
+4 errors found in check/errors/json_types.mur

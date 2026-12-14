@@ -7,7 +7,7 @@
 //! names the program's classes and the `json` module's helpers through
 //! placeholders (`Name3`), renamed to their full names after parsing.
 
-use crate::checker::{self, Checked};
+use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
@@ -56,7 +56,9 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     crate::modules::rename_items(&mut program.items, HashMap::new(), calls);
     program.items.extend(generated.items);
     crate::enums::resolve(program);
-    checker::check_program(program)
+    // A class read with fields left out calls its constructor without
+    // them, which needs the defaults' helpers.
+    crate::defaults::check_defaults(program, sources)
 }
 
 struct Generator<'a> {
@@ -128,8 +130,28 @@ impl Generator<'_> {
                 let name = self.types.enums[*id].name.clone();
                 self.name(&name)
             }
+            // Only written: the fields it requires are all the writer reads.
+            Type::Shape(shape) => {
+                let fields: Vec<String> = shape
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| format!("{name}: {}", self.type_text(ty)))
+                    .collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
             other => unreachable!("the checker refuses JSON for {other:?}"),
         }
+    }
+
+    /// Whether an enum is the `json` module's own `Json`.
+    fn is_json(&self, id: crate::types::EnumId) -> bool {
+        self.types.enums[id].name == "json.Json"
+    }
+
+    /// A variant's own name: `Open` for the class `Status.Open`.
+    fn variant_name(&self, variant: crate::types::ClassId) -> String {
+        let name = &self.types.classes[variant].name;
+        name.rsplit('.').next().unwrap_or(name).to_string()
     }
 
     /// The name that builds a class: a generic class's own name, whose type
@@ -179,7 +201,7 @@ impl Generator<'_> {
             Type::Float => Some("read_float"),
             Type::Bool => Some("read_bool"),
             Type::String => Some("read_text"),
-            Type::Enum(_) => Some("read_json"),
+            Type::Enum(id) if self.is_json(*id) => Some("read_json"),
             _ => None,
         };
         if let Some(helper) = primitive {
@@ -233,18 +255,94 @@ impl Generator<'_> {
                     "    fields = {fields}(value, path)?\n    empty: Map<String, {item_text}> = Map()\n    {each}(fields, 0, empty, path)"
                 )
             }
+            // A variant without fields is its name; one with fields, an
+            // object with its name under "type" and its fields.
+            Type::Enum(id) => {
+                let variant_of = self.helper("variant_of");
+                let unknown = self.helper("unknown_variant");
+                let enum_name = self.types.enums[*id].name.clone();
+                let enum_text = self.name(&enum_name);
+                let variants = self.types.enums[*id].variants.clone();
+                let mut body = format!("    variant = {variant_of}(value, path)?\n");
+                let mut names = Vec::new();
+                for variant in variants {
+                    let short = self.variant_name(variant);
+                    names.push(short.clone());
+                    let read = if self.types.classes[variant].fields.is_empty() {
+                        format!("{enum_text}.{short}")
+                    } else {
+                        let read = self.reader(&Type::Class(variant));
+                        format!("{read}(value, path)?")
+                    };
+                    let _ = writeln!(
+                        body,
+                        "    if variant == \"{short}\" {{\n        return {read}\n    }}"
+                    );
+                }
+                let listed = match names.as_slice() {
+                    [] => String::new(),
+                    [only] => only.clone(),
+                    [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+                };
+                let _ = write!(body, "    fail {unknown}(path, variant, \"{listed}\")");
+                body
+            }
             Type::Class(id) => {
                 let fields = self.helper("read_fields");
                 let field_of = self.helper("field_of");
                 let class_fields = self.types.classes[*id].fields.clone();
+                // Fields with a default may be left out of the JSON: they
+                // then take the default, from a value built with the
+                // required fields alone.
+                let required = self.types.classes[*id]
+                    .defaults
+                    .as_ref()
+                    .map_or(class_fields.len(), |defaults| defaults.required);
+                // Every field is read before any problem is passed up, so
+                // that all of them are reported together.
                 let mut body = format!("    fields = {fields}(value, path)?\n");
+                let errors = self.helper("errors_of");
+                let failed = self.helper("failed_fields");
+                let has_field = self.helper("has_field");
+                let mut checks = Vec::new();
+                for (index, (field, field_type)) in class_fields.iter().enumerate() {
+                    let read = self.reader(field_type);
+                    let read =
+                        format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
+                    if index < required {
+                        let _ = writeln!(body, "    read{index} = {read}");
+                        checks.push(format!("{errors}(read{index})"));
+                    } else {
+                        let error_type = self.helper("JsonError");
+                        let _ = writeln!(
+                            body,
+                            "    empty{index}: List<{error_type}> = []\n    check{index} = if {has_field}(fields, \"{field}\") {{ {errors}({read}) }} else {{ empty{index} }}"
+                        );
+                        checks.push(format!("check{index}"));
+                    }
+                }
+                if !checks.is_empty() {
+                    let _ = writeln!(body, "    {failed}([{}])?", checks.join(", "));
+                }
                 let mut arguments = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     let read = self.reader(field_type);
-                    let _ = writeln!(
-                        body,
-                        "    field{index} = {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")?"
-                    );
+                    if index == required {
+                        let constructor = self.constructor(*id);
+                        let _ = writeln!(
+                            body,
+                            "    defaulted = {constructor}({})",
+                            arguments.join(", ")
+                        );
+                    }
+                    if index >= required {
+                        let _ = writeln!(
+                            body,
+                            "    field{index} = if {has_field}(fields, \"{field}\") {{ {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")? }} else {{ defaulted.{field} }}"
+                        );
+                    } else {
+                        let _ = writeln!(body, "    field{index} = read{index}?");
+                    }
                     arguments.push(format!("{field} = field{index}"));
                 }
                 let constructor = self.constructor(*id);
@@ -264,7 +362,7 @@ impl Generator<'_> {
             Type::Float => Some("write_float"),
             Type::Bool => Some("write_bool"),
             Type::String => Some("write_text"),
-            Type::Enum(_) => Some("write_json"),
+            Type::Enum(id) if self.is_json(*id) => Some("write_json"),
             _ => None,
         };
         if let Some(helper) = primitive {
@@ -308,11 +406,70 @@ impl Generator<'_> {
                 );
                 format!("    {object}(value.entries().map({each}))")
             }
+            Type::Enum(id) => {
+                let enum_name = self.types.enums[*id].name.clone();
+                let enum_text = self.name(&enum_name);
+                let text = self.helper("write_text");
+                let object = self.helper("write_object");
+                let variants = self.types.enums[*id].variants.clone();
+                // An enum whose variants all lack fields is written as names;
+                // otherwise every variant is an object, so that readers find
+                // "type" on each.
+                let names_only = variants
+                    .iter()
+                    .all(|variant| self.types.classes[*variant].fields.is_empty());
+                let mut arms = Vec::new();
+                for variant in variants {
+                    let short = self.variant_name(variant);
+                    let fields = self.types.classes[variant].fields.clone();
+                    if fields.is_empty() && names_only {
+                        arms.push(format!(
+                            "        {enum_text}.{short} => {text}(\"{short}\")"
+                        ));
+                        continue;
+                    }
+                    let mut entries = vec![format!("\"type\" -> {text}(\"{short}\")")];
+                    let mut bound = Vec::new();
+                    for (index, (field, field_type)) in fields.iter().enumerate() {
+                        let write = self.writer(field_type);
+                        bound.push(format!("{field}: field{index}"));
+                        entries.push(format!("\"{field}\" -> {write}(field{index})"));
+                    }
+                    let pattern = if fields.is_empty() {
+                        format!("{enum_text}.{short}")
+                    } else {
+                        format!("{enum_text}.{short} {{ {} }}", bound.join(", "))
+                    };
+                    arms.push(format!(
+                        "        {pattern} => {{\n            fields: List<Pair<String, {json}>> = [{}]\n            {object}(fields)\n        }}",
+                        entries.join(", ")
+                    ));
+                }
+                format!("    match value {{\n{}\n    }}", arms.join("\n"))
+            }
+            // A single variant is written as its enum is.
+            Type::Class(id) if self.types.classes[*id].enumeration.is_some() => {
+                let enumeration = self.types.classes[*id].enumeration.expect("checked");
+                let write = self.writer(&Type::Enum(enumeration));
+                format!("    {write}(value)")
+            }
             Type::Class(id) => {
                 let object = self.helper("write_object");
                 let class_fields = self.types.classes[*id].fields.clone();
                 let mut entries = Vec::new();
                 for (field, field_type) in &class_fields {
+                    let write = self.writer(field_type);
+                    entries.push(format!("\"{field}\" -> {write}(value.{field})"));
+                }
+                format!(
+                    "    fields: List<Pair<String, {json}>> = [{}]\n    {object}(fields)",
+                    entries.join(", ")
+                )
+            }
+            Type::Shape(shape) => {
+                let object = self.helper("write_object");
+                let mut entries = Vec::new();
+                for (field, field_type) in &shape.fields {
                     let write = self.writer(field_type);
                     entries.push(format!("\"{field}\" -> {write}(value.{field})"));
                 }

@@ -1,0 +1,16 @@
+// Written by `mur migrations make`.
+
+migration Board {
+    create table Member {
+        name: String
+        token: String unique
+    }
+    create table Task {
+        title: String
+        notes: String = ""
+        points: Int = 1
+        status: Status
+        author: Member on delete cascade
+        owner: Member?
+    }
+}

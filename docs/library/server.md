@@ -121,7 +121,30 @@ lamp on page 2
 {"detail":[{"location":"query","field":"words","message":"missing"},{"location":"query","field":"page","message":"\"two\" is not a whole number"}]}
 ```
 
+Every problem of a JSON body is listed too, not only the first: `{"points": "many"}` for a class with `title: String` and `points: Int` gives one item for `title` and one for `points`.
+
 A body class may also check itself with `fun validate() -> Self ! Invalid`, run once the body is decoded (`Invalid(message, field = "...")`). Its failure is a 422 too.
+
+A handler or a dependency may fail with `Invalid` as well, to refuse a value the types let through. It answers the same 422 list, placed where the parameter named by `field` is read from (or `location = "..."` says where; with no field, the location is `"request"`). A handler failing with a shape that `Invalid` fits, such as `type ApiError = { message: String  fun status() -> Int }`, answers an `Invalid` the same way:
+
+```murmur
+from server import Server, Invalid
+from http import Request
+
+app = Server()
+
+@app.get("/items")
+fun items(page: Int = 1) -> String ! Invalid {
+    if page < 1 { fail Invalid("pages start at 1", field = "page") }
+    "page {page}"
+}
+
+print(app.test(Request.get("/items?page=0")).body)
+```
+
+```text output
+{"detail":[{"location":"query","field":"page","message":"pages start at 1"}]}
+```
 
 ## What a handler answers
 
@@ -138,7 +161,7 @@ What the handler gives becomes the answer:
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
-A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
+A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `?` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
 
 ## Dependencies
 
@@ -563,7 +586,7 @@ A websocket is a class annotated with `@app.websocket(path)`. Each connection ha
 
 | Method | When | If not written |
 | --- | --- | --- |
-| `on_open() -> Reply<C>` | the client connected | nothing happens |
+| `on_open(...) -> Reply<C>` | the client asked to connect | the connection opens |
 | `on_message(text: String) -> Reply<C>` | the client sent a message (required) | |
 | `on_topic(topic: String, text: String) -> Reply<C>` | a message was published to a topic the connection joined | the text is sent to the client as it is |
 | `on_close() -> Reply<C>` | the connection ended | nothing happens |
@@ -585,6 +608,41 @@ class Chat {
 
     fun on_message(text: String) -> Reply<Chat> {
         Reply(self.with(sent = self.sent + 1), publish = [Pair("room", text)])
+    }
+}
+
+app.serve(port = 8000)?
+```
+
+`on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic` and `depends(function)` (it has no body or form, and does not read `SignedIn<T>` yet: sessions are read by the session middleware, which does not run for websockets). When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
+
+```murmur check
+from server import Server, Reply, Header, depends
+
+app = Server()
+
+class Unauthorized {
+    message: String
+
+    fun status() -> Int {
+        401
+    }
+}
+
+fun member(token: Header<String>) -> String ! Unauthorized {
+    if token == "ada-token" { "ada" } else { fail Unauthorized("unknown token") }
+}
+
+@app.websocket("/rooms/{room}")
+class Room {
+    name: String = ""
+
+    fun on_open(room: String, who: String = depends(member)) -> Reply<Room> {
+        Reply(self.with(name = who), send = ["{who} joined {room}"], join = [room])
+    }
+
+    fun on_message(text: String) -> Reply<Room> {
+        Reply(self, send = ["{self.name}: {text}"])
     }
 }
 

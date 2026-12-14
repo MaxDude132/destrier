@@ -58,12 +58,14 @@ database Name on location {
 | `Float` | `REAL` | `DOUBLE PRECISION` |
 | `String` | `TEXT` | `TEXT` |
 | `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
+| an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
 
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
 - `unique` after a field's type makes the column unique.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
+- An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `mur migrations make`.
 - A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...).
 
 **References.** A field whose type is another table of the same database refers to one of its rows: `user: User` makes the column `user_id`, and the row's field `user_id: Int`. What happens to the referring rows when the row referred to is deleted is written after the type:

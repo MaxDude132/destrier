@@ -46,6 +46,10 @@ pub struct TableColumn {
     pub unique: bool,
     pub default: Option<Expression>,
     pub reference: Option<Reference>,
+    /// For a column holding an enum: the enum's name. Its kind is `String`:
+    /// the variant's name, or the JSON object of a variant with fields
+    /// (spec-questions item 86).
+    pub enumeration: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +223,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             unique: false,
             default: None,
             reference: None,
+            enumeration: None,
         }];
         for column in &table.columns {
             let field = &column.field;
@@ -269,6 +274,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         unique: column.unique,
                         default: field.default.clone(),
                         reference: None,
+                        enumeration: None,
                     });
                 }
                 (None, Some(target)) => {
@@ -305,11 +311,25 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                             table: target,
                             on_delete,
                         }),
+                        enumeration: None,
+                    });
+                }
+                // Any other name is taken to be an enum, which the
+                // expansion checks against the program's declarations.
+                (None, None) if type_name.is_some() && column.on_delete.is_none() => {
+                    columns.push(TableColumn {
+                        name: name.clone(),
+                        kind: Kind::String,
+                        optional,
+                        unique: column.unique,
+                        default: field.default.clone(),
+                        reference: None,
+                        enumeration: type_name.clone(),
                     });
                 }
                 (None, None) => errors.push(
                     Diagnostic::error(
-                        "a column holds an Int, Float, String or Bool, or refers to a table",
+                        "a column holds an Int, Float, String, Bool or enum, or refers to a table",
                         base.span,
                     )
                     .with_label("not a column type")

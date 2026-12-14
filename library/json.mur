@@ -95,6 +95,9 @@ class JsonError {
     // Where: "$" for the whole value, then ".key" and "[index]" steps.
     path: String
     message: String
+    // Further problems found in the same value, when an object had several
+    // fields that could not be read.
+    also: List<JsonError> = []
 
     fun to_string() -> String {
         "{self.path}: {self.message}"
@@ -484,6 +487,21 @@ private fun read_text(value: Json, path: String) -> String ! JsonError {
     value.as_text() ?? fail mismatch(value, path, "text")
 }
 
+// The variant an enum's value names: its text, or the "type" of an object.
+private fun variant_of(json: Json, path: String) -> String ! JsonError {
+    text = json.as_text()
+    text? {
+        return text
+    }
+    fields = json.as_object() ?? fail mismatch(json, path, "text or an object with a \"type\"")
+    tag = value_of(fields, "type", 0) ?? fail JsonError("{path}.type", "missing")
+    tag.as_text() ?? fail mismatch(tag, "{path}.type", "text")
+}
+
+private fun unknown_variant(path: String, name: String, names: String) -> JsonError {
+    JsonError(path, "\"{name}\" is not one of {names}")
+}
+
 private fun read_json(value: Json, path: String) -> Json ! JsonError {
     value
 }
@@ -499,6 +517,32 @@ private fun read_fields(value: Json, path: String) -> List<Pair<String, Json>> !
 // The value of a key; `Json.Null` when the object does not have it.
 private fun field_of(fields: List<Pair<String, Json>>, key: String) -> Json {
     value_of(fields, key, 0) ?? Json.Null
+}
+
+// Whether the object has the key: a field left out takes its default.
+private fun has_field(fields: List<Pair<String, Json>>, key: String) -> Bool {
+    value_of(fields, key, 0) ? true : false
+}
+
+// The problems of a field read, each on its own: none when it was read.
+private fun errors_of<T>(value: T ! JsonError) -> List<JsonError> {
+    none_found: List<JsonError> = []
+    match value {
+        Failure(error) => [JsonError(error.path, error.message)] + error.also
+        _ => none_found
+    }
+}
+
+// Every problem of an object's fields as one failure, the first carrying
+// the others; none when every field was read.
+private fun failed_fields(lists: List<List<JsonError>>) -> Bool ! JsonError {
+    fun add(total: List<JsonError>, more: List<JsonError>) -> List<JsonError> {
+        total + more
+    }
+    empty: List<JsonError> = []
+    errors = lists.fold(empty, add)
+    first = errors.first() ?? return false
+    fail JsonError(first.path, first.message, also = errors.skip(1))
 }
 
 private fun write_int(value: Int) -> Json {

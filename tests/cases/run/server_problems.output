@@ -1,0 +1,9 @@
+422 {"detail":[{"location":"body","field":"name","message":"expected text, found null or nothing"},{"location":"body","field":"points","message":"expected a whole number, found text"},{"location":"body","field":"corner.y","message":"expected a whole number, found null or nothing"},{"location":"body","field":"notes","message":"expected text, found the number 3"}]}
+422 {"detail":[{"location":"body","field":"points","message":"cannot be negative"}]}
+201 t
+200 page 2 of 20, v1
+422 {"detail":[{"location":"query","field":"page","message":"must be 1 or more"}]}
+422 {"detail":[{"location":"query","field":"size","message":"must be at most 100"}]}
+422 {"detail":[{"location":"cookie","field":"page","message":"too far"}]}
+422 {"detail":[{"location":"request","field":"","message":"unlucky"}]}
+422 {"detail":[{"location":"header","field":"accept_version","message":"no such version"}]}

@@ -112,6 +112,49 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             Err(mut problems) => errors.append(&mut problems),
         }
     }
+    // A column of a type that is neither basic nor a table must be an enum
+    // of the program, without type parameters.
+    let enums: Vec<&str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Enum(enumeration) if enumeration.type_parameters.is_empty() => {
+                Some(enumeration.name.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for database in &databases {
+        for member in &database.members {
+            let DatabaseMember::Table(table) = member else {
+                continue;
+            };
+            for column in &table.columns {
+                let base = match &column.field.type_expression.kind {
+                    TypeKind::Optional(inner) => inner.as_ref(),
+                    _ => &column.field.type_expression,
+                };
+                let TypeKind::Named { name, arguments } = &base.kind else {
+                    continue;
+                };
+                let known = matches!(name.name.as_str(), "Int" | "Float" | "String" | "Bool")
+                    || database.members.iter().any(|other| {
+                        matches!(other, DatabaseMember::Table(other) if other.name.name == name.name)
+                    })
+                    || (arguments.is_empty() && enums.contains(&name.name.as_str()));
+                if !known {
+                    errors.push(
+                        Diagnostic::error(
+                            "a column holds an Int, Float, String, Bool or enum, or refers to a table",
+                            base.span,
+                        )
+                        .with_label("not a column type")
+                        .with_help("write `T?` for a column that may be none"),
+                    );
+                }
+            }
+        }
+    }
     let has_library = program
         .items
         .iter()
@@ -366,6 +409,15 @@ fn reader(kind: Kind, optional: bool) -> String {
     }
 }
 
+/// A value of a column, as the text stored for an enum.
+fn column_text(class: &str, column: &schema::TableColumn, value: &str) -> String {
+    match (&column.enumeration, column.optional) {
+        (Some(_), false) => format!("{class}.{}_text#({value})", column.name),
+        (Some(_), true) => format!("{class}.{}_optional_text#({value})", column.name),
+        (None, _) => value.to_string(),
+    }
+}
+
 fn type_text(kind: Kind, optional: bool) -> String {
     if optional {
         format!("{}?", kind.murmur())
@@ -375,6 +427,21 @@ fn type_text(kind: Kind, optional: bool) -> String {
 }
 
 impl Generator<'_> {
+    /// The type of a table column's field.
+    fn column_type(&mut self, column: &schema::TableColumn) -> String {
+        match &column.enumeration {
+            Some(enumeration) => {
+                let name = self.name(enumeration);
+                if column.optional {
+                    format!("{name}?")
+                } else {
+                    name
+                }
+            }
+            None => type_text(column.kind, column.optional),
+        }
+    }
+
     /// A placeholder standing for a full name in generated code.
     fn name(&mut self, full: &str) -> String {
         if let Some((placeholder, _)) = self.names.iter().find(|(_, name)| *name == full) {
@@ -641,23 +708,51 @@ impl Generator<'_> {
         let mut out = String::new();
         let _ = writeln!(out, "class {class} {{");
         for column in &table.columns {
-            let _ = writeln!(
-                out,
-                "    {}: {}",
-                column.name,
-                type_text(column.kind, column.optional)
-            );
+            let ty = self.column_type(column);
+            let _ = writeln!(out, "    {}: {ty}", column.name);
         }
         out.push('\n');
+        // An enum column is stored as text: the variant's name, or the JSON
+        // object of a variant with fields.
+        for column in &table.columns {
+            let Some(enumeration) = &column.enumeration else {
+                continue;
+            };
+            let ty = self.name(enumeration);
+            let to_json = self.name("json.to_json");
+            let parse = self.name("json.parse");
+            let name = &column.name;
+            let _ = writeln!(
+                out,
+                "    fun {name}_text#(value: {ty}) -> String {{\n        text = {to_json}(value)\n        if text.starts_with(\"\\\"\") {{ text.slice(1, text.length() - 1) }} else {{ text }}\n    }}\n"
+            );
+            let _ = writeln!(
+                out,
+                "    fun {name}_value#(text: String) -> {ty} {{\n        json_text = if text.starts_with(\"\\{{\") {{ text }} else {{ \"\\\"{{text}}\\\"\" }}\n        match {parse}<{ty}>(json_text) {{\n            Failure(error) => panic(\"column {name}: {{error.message}}\")\n            value => value\n        }}\n    }}\n"
+            );
+            let _ = writeln!(
+                out,
+                "    fun {name}_optional_text#(value: {ty}?) -> String? {{\n        match value {{\n            none => none\n            present => {class}.{name}_text#(present)\n        }}\n    }}\n"
+            );
+            let _ = writeln!(
+                out,
+                "    fun {name}_optional_value#(text: String?) -> {ty}? {{\n        match text {{\n            none => none\n            present => {class}.{name}_value#(present)\n        }}\n    }}\n"
+            );
+        }
         let reads_of: Vec<String> = table
             .columns
             .iter()
             .enumerate()
             .map(|(index, column)| {
-                format!(
+                let read = format!(
                     "rows.{}(row, {index})?",
                     reader(column.kind, column.optional)
-                )
+                );
+                match (&column.enumeration, column.optional) {
+                    (Some(_), false) => format!("{class}.{}_value#({read})", column.name),
+                    (Some(_), true) => format!("{class}.{}_optional_value#({read})", column.name),
+                    (None, _) => read,
+                }
             })
             .collect();
         out.push_str(&self.readers(&class, &sql, &reads_of));
@@ -704,7 +799,7 @@ impl Generator<'_> {
         let mut required = Vec::new();
         let mut defaulted = Vec::new();
         for column in table.columns.iter().skip(1) {
-            let ty = type_text(column.kind, column.optional);
+            let ty = self.column_type(column);
             match &column.default {
                 Some(default) => {
                     let marker = self.patch(default);
@@ -726,7 +821,7 @@ impl Generator<'_> {
                 format!(
                     "{sql}.{}({})",
                     encoder(column.kind, column.optional),
-                    column.name
+                    column_text(&class, column, &column.name)
                 )
             })
             .collect();
@@ -801,9 +896,9 @@ impl Generator<'_> {
             .iter()
             .map(|column| {
                 format!(
-                    "{sql}.{}(self.{})",
+                    "{sql}.{}({})",
                     encoder(column.kind, column.optional),
-                    column.name
+                    column_text(&class, column, &format!("self.{}", column.name))
                 )
             })
             .collect();
@@ -1049,6 +1144,28 @@ fn string_expression(text: &str, span: Span) -> Expression {
 }
 
 /// `sql.encode_int(value)` and the like.
+/// `encode`, for a value given to a table's column: an enum is turned into
+/// its text first, by the function its table class has for the column.
+fn encode_column(
+    value: Expression,
+    class: &str,
+    column: &schema::TableColumn,
+    kind: Kind,
+    optional: bool,
+) -> Expression {
+    if column.enumeration.is_none() || kind != Kind::String {
+        return encode(value, kind, optional);
+    }
+    let span = value.span;
+    let function = if optional {
+        format!("{}_optional_text#", column.name)
+    } else {
+        format!("{}_text#", column.name)
+    };
+    let callee = field(name_expression(class, span), &function, span);
+    encode(call(callee, vec![value], span), kind, optional)
+}
+
 fn encode(value: Expression, kind: Kind, optional: bool) -> Expression {
     let span = value.span;
     call(
@@ -2019,7 +2136,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 }
             };
         }
-        parameters.push(encode(value, kind, false));
+        parameters.push(encode_column(value, &info.class, column, kind, false));
         Some(format!("{name} {} ?", sql_operator(operator)))
     }
 
@@ -2346,7 +2463,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 continue;
             }
             assignments.push(format!("{} = ?", quote(&column.name)));
-            values.push(encode(value, kind, column.optional));
+            values.push(encode_column(
+                value,
+                &info.class,
+                column,
+                kind,
+                column.optional,
+            ));
         }
         let span = expression.span;
         let receiver = match &receiver.kind {

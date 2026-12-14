@@ -1,0 +1,28 @@
+// Two enums of the same shape with a method of the same name: each value
+// calls its own enum's.
+enum Alpha {
+    One
+    Two
+    fun to_string() -> String {
+        match self {
+            Alpha.One => "a1"
+            Alpha.Two => "a2"
+        }
+    }
+}
+enum Beta {
+    X { n: Int }
+    Y
+    fun to_string() -> String {
+        match self {
+            Beta.X { n } => "bx{n}"
+            Beta.Y => "by"
+        }
+    }
+}
+fun make(n: Int) -> Beta {
+    if n > 0 { Beta.X(n = n) } else { Beta.Y }
+}
+print(Alpha.One.to_string())
+print(make(3).to_string())
+print(make(0).to_string())

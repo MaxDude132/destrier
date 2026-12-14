@@ -150,10 +150,21 @@ fun depends<F>(dependency: F) -> F {
 
 // What a class's `fun validate(self) -> Self ! Invalid` fails with, when a
 // request body is well formed but not acceptable.
+//
+// A handler or dependency may fail with it too, for any of its parameters:
+// the answer is the same 422 list a body's problems get.
 class Invalid {
     message: String
-    // The field at fault, if one is.
+    // The field or parameter at fault, if one is.
     field: String = ""
+    // "path", "query", "header", "cookie" or "body"; left empty, it is
+    // where the parameter named by `field` is read from: "body" for any
+    // other field, "request" when no field is named.
+    location: String = ""
+
+    fun status() -> Int {
+        422
+    }
 }
 
 // One problem with a request, in the 422 answer's list.
@@ -163,6 +174,8 @@ class Problem {
     // The parameter, or the body's field ("" for the whole body).
     field: String
     message: String
+    // Further problems found with the same body.
+    also: List<Problem> = []
 }
 
 // What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
@@ -231,6 +244,8 @@ class SocketEvent {
     state: String
     text: String
     topic: String
+    // For "open": the upgrade request, with the path's `{name}` values.
+    context: Context
 }
 
 // What a socket's handler gives the runtime.
@@ -241,6 +256,9 @@ class SocketStep {
     leave: List<String>
     publish: List<Pair<String, String>>
     close: Bool
+    // For "open": the answer refusing the connection, as the runtime reads
+    // answers ("" to accept it).
+    refusal: String = ""
 }
 
 // An app, as the compiler builds it: every route, with the middleware
@@ -396,43 +414,24 @@ class App {
         if kind == "socket" {
             return self.socket_raw(given)
         }
-        connection = (given.get(1) ?? "0").to_int() ?? 0
-        method = given.get(2) ?? "GET"
-        path = given.get(3) ?? "/"
-        query = pairs_of(fields(given.get(4) ?? ""))
-        headers = header_map(fields(given.get(5) ?? ""))
-        body = given.get(6) ?? ""
-        client = given.get(7) ?? ""
-        scheme = given.get(8) ?? "http"
-        attributes = Map("scheme" -> scheme)
-        request = Request(
-            method,
-            path,
-            headers,
-            body,
-            Duration.of_seconds(30),
-            client = client,
-            attributes = if given.get(9) ?? "" == "1" {
-                attributes.with("form", given.get(10) ?? "")
-            } else {
-                attributes
-            },
-        )
-        response = self.handle(Context(connection, request, path, Map(), query))
+        response = self.handle(context_of(given))
         encode_response(response)
     }
 
     fun socket_raw(given: List<String>) -> String {
         index = (given.get(2) ?? "0").to_int() ?? 0
-        event = SocketEvent(
-            given.get(3) ?? "",
-            given.get(4) ?? "",
-            given.get(5) ?? "",
-            given.get(6) ?? "",
-        )
         match self.sockets.get(index) {
-            none => field("") + field("1") + field("") + field("") + field("") + field("")
+            none => field("") + field("1") + field("") + field("") + field("") + field("") + field("")
             socket => {
+                opening = context_of(fields(given.get(7) ?? ""))
+                values = path_values(socket.path.split("/"), opening.path.split("/")) ?? Map()
+                event = SocketEvent(
+                    given.get(3) ?? "",
+                    given.get(4) ?? "",
+                    given.get(5) ?? "",
+                    given.get(6) ?? "",
+                    opening.with(parameters = values),
+                )
                 step = socket.handle(event)
                 fun publication(pair: Pair<String, String>) -> String {
                     field(pair.first) + field(pair.second)
@@ -444,6 +443,7 @@ class App {
                     field(step.join.map(field).join("")),
                     field(step.leave.map(field).join("")),
                     field(step.publish.map(publication).join("")),
+                    field(step.refusal),
                 ].join("")
             }
         }
@@ -470,7 +470,7 @@ fun sure<T>(ready: Bool, value: T ! Problem) -> T {
 fun problems_of<T>(value: T ! Problem) -> List<Problem> {
     none_found: List<Problem> = []
     match value {
-        Failure(problem) => [problem]
+        Failure(problem) => [Problem(problem.location, problem.field, problem.message)] + problem.also
         _ => none_found
     }
 }
@@ -495,10 +495,28 @@ fun ready(problems: List<Problem>) -> Bool ! Failed {
 // The 422 answer for a request's problems.
 fun invalid(problems: List<Problem>) -> Failed {
     fun item(problem: Problem) -> String {
-        to_json(problem)
+        shown: { location: String, field: String, message: String } = problem
+        to_json(shown)
     }
     body = "\{\"detail\":[{problems.map(item).join(",")}]}"
     Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+}
+
+// A handler's `Invalid` as the 422 answer; `places` says where each of its
+// parameters is read from.
+fun invalid_failure(error: Invalid, places: List<Pair<String, String>>) -> Failed {
+    fun named(place: Pair<String, String>) -> Bool {
+        place.first == error.field
+    }
+    location = if !error.location.is_empty() {
+        error.location
+    } else {
+        match places.find(named) {
+            none => if error.field.is_empty() { "request" } else { "body" }
+            place => place.second
+        }
+    }
+    invalid([Problem(location, error.field, error.message)])
 }
 
 fun failure(status: Int, body: String) -> Failed {
@@ -651,12 +669,16 @@ fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
 fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
     match value {
         Failure(error) => {
-            where = if error.path.starts_with("$.") {
-                error.path.slice(2, error.path.length())
-            } else {
-                ""
+            fun problem(found: JsonError) -> Problem {
+                where = if found.path.starts_with("$.") {
+                    found.path.slice(2, found.path.length())
+                } else {
+                    ""
+                }
+                Problem("body", where, found.message)
             }
-            fail Problem("body", where, error.message)
+            first = problem(error)
+            fail Problem(first.location, first.field, first.message, also = error.also.map(problem))
         }
         body => body
     }
@@ -666,7 +688,10 @@ fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
 fun validated<T>(value: T ! Problem, check: (T) -> T ! Invalid) -> T ! Problem {
     body = value?
     match check(body) {
-        Failure(invalid) => fail Problem("body", invalid.field, invalid.message)
+        Failure(invalid) => {
+            location = if invalid.location.is_empty() { "body" } else { invalid.location }
+            fail Problem(location, invalid.field, invalid.message)
+        }
         checked => checked
     }
 }
@@ -1219,6 +1244,41 @@ private fun field(text: String) -> String {
 // The fields of a text made of fields (read by the runtime, in one pass).
 private fun fields(text: String) -> List<String> {
     server_fields(text)
+}
+
+// A request as the runtime writes it: "request", the connection, the
+// method, the path, the query's names and values, the headers, the body,
+// the client's address, the scheme, and whether the body is a parsed form
+// (then the form's parts).
+private fun context_of(given: List<String>) -> Context {
+    connection = (given.get(1) ?? "0").to_int() ?? 0
+    method = given.get(2) ?? "GET"
+    path = given.get(3) ?? "/"
+    query = pairs_of(fields(given.get(4) ?? ""))
+    headers = header_map(fields(given.get(5) ?? ""))
+    body = given.get(6) ?? ""
+    client = given.get(7) ?? ""
+    scheme = given.get(8) ?? "http"
+    attributes = Map("scheme" -> scheme)
+    request = Request(
+        method,
+        path,
+        headers,
+        body,
+        Duration.of_seconds(30),
+        client = client,
+        attributes = if given.get(9) ?? "" == "1" {
+            attributes.with("form", given.get(10) ?? "")
+        } else {
+            attributes
+        },
+    )
+    Context(connection, request, path, Map(), query)
+}
+
+// A refused websocket's answer, for the runtime.
+fun refusal_of(failed: Failed) -> String {
+    encode_response(failed.response)
 }
 
 private fun encode_response(response: Response) -> String {

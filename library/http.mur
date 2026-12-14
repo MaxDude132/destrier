@@ -71,7 +71,7 @@ class Request {
     url: String
     headers: Map<String, String>
     body: String
-    timeout: Duration
+    timeout: Duration = Duration.of_seconds(30)
     // On a server: the address of the client that sent it.
     client: String = ""
     // On a server: what the server and its middleware attach to a request
@@ -94,8 +94,16 @@ class Request {
         Request("PUT", url, Map(), body, Duration.of_seconds(30))
     }
 
+    fun patch(url: String, body: String) -> Request {
+        Request("PATCH", url, Map(), body, Duration.of_seconds(30))
+    }
+
     fun delete(url: String) -> Request {
         Request("DELETE", url, Map(), "", Duration.of_seconds(30))
+    }
+
+    fun options(url: String) -> Request {
+        Request("OPTIONS", url, Map(), "", Duration.of_seconds(30))
     }
 
     // The same request with one more header (or a new value for it).

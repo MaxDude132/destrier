@@ -1,0 +1,95 @@
+//! `value.map_failure(change)` and `?` converting a failure through the
+//! target class's `from` (spec-questions item 86).
+//!
+//! The type checker records each such use. This module writes one generic
+//! helper,
+//!
+//! ```text
+//! fun built_in.failure.map<S, E, F>(value: S ! E, change: (E) -> F) -> S ! F
+//! ```
+//!
+//! rewrites `value.map_failure(change)` to `built_in.failure.map(value,
+//! change)` and a converting `value?` to `built_in.failure.map(value,
+//! Class.from)?`, then checks the program again. The effect analysis and
+//! code generation see an ordinary call.
+
+use crate::checker::{self, Checked, FailureRequest};
+use crate::diagnostic::Diagnostic;
+use crate::parser;
+use crate::source::{SourceFile, SourceMap, Span};
+use crate::syntax::*;
+use crate::values::Replacement;
+use std::collections::HashMap;
+
+/// Where the helper is shown to come from.
+pub const GENERATED_FILE: &str = "<failures>";
+
+/// The helper's full name, which no program can write.
+pub const HELPER: &str = "built_in.failure.map";
+
+const SOURCE: &str = "fun Helper<S, E, F>(value: S ! E, change: (E) -> F) -> S ! F {
+    match value {
+        Failure(error) => fail change(error)
+        success => success
+    }
+}
+";
+
+/// Checks the program, rewriting its failure conversions first: `sources`
+/// gains the helper's file and the positions of the code written.
+pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = checker::check_program(program);
+    if !diagnostics.is_empty() || checked.failure_requests.is_empty() {
+        return (checked, diagnostics);
+    }
+    let written = program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Function(function) if function.name.name == HELPER));
+    let mut next = sources.end() + 1;
+    if !written {
+        let (mut generated, errors) = parser::parse_program_at(SOURCE, next);
+        sources
+            .files
+            .push(SourceFile::new(GENERATED_FILE, SOURCE).at(next));
+        if !errors.is_empty() {
+            return (checked, errors);
+        }
+        let names = HashMap::from([("Helper".to_string(), HELPER.to_string())]);
+        crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+        program.items.extend(generated.items);
+        next = sources.end() + 1;
+    }
+    let base = next;
+    let mut span = || {
+        next += 1;
+        Span::new(next - 1, next)
+    };
+    let mut replacements = HashMap::new();
+    for request in &checked.failure_requests {
+        match request {
+            FailureRequest::Map(at) => {
+                replacements.insert(*at, Replacement::Lifted(HELPER.to_string(), span()));
+            }
+            FailureRequest::Convert(at, class) => {
+                replacements.insert(
+                    *at,
+                    Replacement::Converted {
+                        helper: HELPER.to_string(),
+                        class: class.clone(),
+                        spans: [span(), span(), span(), span()],
+                    },
+                );
+            }
+        }
+    }
+    sources.files.push(
+        SourceFile::new(
+            format!("{GENERATED_FILE} calls"),
+            " ".repeat(next - base + 1),
+        )
+        .at(base),
+    );
+    crate::modules::replace_expressions(&mut program.items, &replacements);
+    checker::check_program(program)
+}

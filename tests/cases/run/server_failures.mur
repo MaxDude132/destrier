@@ -1,0 +1,71 @@
+// Failures named by a shape, bodies whose fields have defaults, and the API
+// document's headers and statuses from dependencies.
+from server import Server, Header, depends
+from http import Request, Response
+from json import to_json
+
+app = Server()
+
+class NotFound {
+    message: String
+
+    fun status() -> Int {
+        404
+    }
+}
+
+class Unauthorized {
+    message: String
+
+    fun status() -> Int {
+        401
+    }
+}
+
+type ApiError = {
+    message: String
+    fun status() -> Int
+}
+
+class Note {
+    text: String
+    pinned: Bool = false
+    tags: List<String> = ["inbox"]
+    color: String? = "yellow"
+}
+
+fun signed_in(token: Header<String>) -> String ! Unauthorized {
+    if token == "secret" { "ada" } else { fail Unauthorized("bad token") }
+}
+
+fun find(id: Int) -> String ! ApiError {
+    if id == 1 { "first" } else { fail NotFound("no note {id}") }
+}
+
+@app.get("/notes/{id}")
+fun show(id: Int, who: String = depends(signed_in)) -> String ! ApiError {
+    "{find(id)?} for {who}"
+}
+
+@app.post("/notes")
+fun add(note: Note) -> Note {
+    note
+}
+
+fun see(response: Response) {
+    print("{response.status} {response.body}")
+}
+
+see(app.test(Request.get("/notes/1").with_header("token", "secret")))
+see(app.test(Request.get("/notes/2").with_header("token", "secret")))
+see(app.test(Request.get("/notes/1")))
+see(app.test(Request.post("/notes", "\{\"text\": \"milk\"}")))
+see(app.test(Request.post("/notes", "\{\"text\": \"eggs\", \"pinned\": true, \"color\": null}")))
+see(app.test(Request.patch("/notes", "\{}")))
+error: ApiError = NotFound("gone")
+print(to_json(error))
+document = app.test(Request.get("/openapi.json")).body
+print(document.contains("\"name\":\"token\""))
+print(document.contains("\"401\":\{\"content\""))
+// The shape `ApiError` is listed as the classes that fit it.
+print(document.contains("\"404\":\{\"content\""))

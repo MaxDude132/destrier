@@ -12,8 +12,8 @@
 use crate::checker::{self, Checked, ValueRequest};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
-use crate::source::{SourceFile, SourceMap};
-use crate::syntax::{ExpressionKind, Program};
+use crate::source::{SourceFile, SourceMap, Span};
+use crate::syntax::{Argument, Expression, ExpressionKind, Identifier, Program};
 use crate::types::{Shape, Type, Types};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -31,12 +31,22 @@ pub enum Replacement {
     Name(String),
     /// `value.method`: the wrapper with `value` filled in.
     Bound(String),
+    /// `value.method(arguments)`: a call of a function given `value` first,
+    /// and the span for the function's name (see [`crate::failures`]).
+    Lifted(String, Span),
+    /// `value?`: `helper(value, class.from)?`, with spans for the call, the
+    /// helper's name, `class.from` and the class's name.
+    Converted {
+        helper: String,
+        class: String,
+        spans: [Span; 4],
+    },
 }
 
 /// Checks the program, generating wrappers for the built-ins it uses as
 /// values first.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = crate::failures::check_with(program, sources);
     if !diagnostics.is_empty() || checked.value_requests.is_empty() {
         return (checked, diagnostics);
     }
@@ -256,6 +266,64 @@ pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<Expr
                 function: function.clone(),
                 captured: vec![(**object).clone()],
             })
+        }
+        (Replacement::Lifted(function, span), ExpressionKind::Call { callee, arguments }) => {
+            let ExpressionKind::Field { object, .. } = &callee.kind else {
+                return None;
+            };
+            let mut all = vec![Argument {
+                name: None,
+                value: (**object).clone(),
+            }];
+            all.extend(arguments.iter().cloned());
+            Some(ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    kind: ExpressionKind::Name(function.clone()),
+                    span: *span,
+                }),
+                arguments: all,
+            })
+        }
+        (
+            Replacement::Converted {
+                helper,
+                class,
+                spans: [call, name, from, class_name],
+            },
+            ExpressionKind::PassUp(inner),
+        ) => {
+            let change = Expression {
+                kind: ExpressionKind::Field {
+                    object: Box::new(Expression {
+                        kind: ExpressionKind::Name(class.clone()),
+                        span: *class_name,
+                    }),
+                    field: Identifier {
+                        name: "from".to_string(),
+                        span: *from,
+                    },
+                },
+                span: *from,
+            };
+            Some(ExpressionKind::PassUp(Box::new(Expression {
+                kind: ExpressionKind::Call {
+                    callee: Box::new(Expression {
+                        kind: ExpressionKind::Name(helper.clone()),
+                        span: *name,
+                    }),
+                    arguments: vec![
+                        Argument {
+                            name: None,
+                            value: (**inner).clone(),
+                        },
+                        Argument {
+                            name: None,
+                            value: change,
+                        },
+                    ],
+                },
+                span: *call,
+            })))
         }
         _ => None,
     }

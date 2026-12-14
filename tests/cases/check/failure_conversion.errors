@@ -1,0 +1,29 @@
+error: `?` would pass up a `Low`, but the function fails with `High`
+  --> check/failure_conversion.mur:14:5
+   |
+14 |     risky()?
+   |     ^^^^^^^^ incompatible error type
+   = help: `Low` has no field `text`
+   = help: to convert it, give `High` a `fun from(error: Low) -> High`, or use `.map_failure(change)`
+
+error: `map_failure` takes a function
+  --> check/failure_conversion.mur:18:25
+   |
+18 |     risky().map_failure(5)?
+   |                         ^ this is `Int`
+   = help: pass a function taking the failure and giving the new one
+
+error: `map_failure` needs a function taking a `Low`
+  --> check/failure_conversion.mur:26:25
+   |
+26 |     risky().map_failure(text)?
+   |                         ^^^^ this is `(High) -> String`
+
+error: `==` cannot compare `Int?` with `String`
+  --> check/failure_conversion.mur:30:5
+   |
+30 |     a == "x"
+   |     ^^^^^^^^ incompatible operands
+   = help: `==` compares two values of the same basic type, or values whose type has an `equals` method
+
+4 errors found in check/failure_conversion.mur

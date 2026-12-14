@@ -71,6 +71,11 @@ pub struct Placed {
     pub media_type: Option<String>,
     pub summary: Option<String>,
     pub tags: Vec<String>,
+    /// What the route's dependencies read from the request, and what they
+    /// may fail with, for the API docs: a dependency's header is the
+    /// route's too.
+    pub dependency_inputs: Vec<Input>,
+    pub dependency_errors: Vec<TypeExpression>,
 }
 
 /// The routes, middleware and sockets of one server.
@@ -107,6 +112,7 @@ pub fn generate(
     let mut generator = Generator {
         program_functions: HashMap::new(),
         classes: HashMap::new(),
+        types: HashMap::new(),
         enum_methods: HashSet::new(),
         source: String::new(),
         names: HashMap::new(),
@@ -135,6 +141,11 @@ pub fn generate(
                 generator
                     .classes
                     .insert(class.name.name.clone(), class.clone());
+            }
+            Item::TypeDeclaration(declaration) => {
+                generator
+                    .types
+                    .insert(declaration.name.name.clone(), declaration.value.clone());
             }
             _ => {}
         }
@@ -372,6 +383,8 @@ impl super::visit::Visitor for Rewriter {
 struct Generator {
     program_functions: HashMap<String, Function>,
     classes: HashMap<String, Class>,
+    /// Named types (`type ApiError = { ... }`), by name.
+    types: HashMap<String, TypeExpression>,
     /// (enum, method) for the methods of enums, which are items of their own.
     enum_methods: HashSet<(String, String)>,
     source: String,
@@ -430,6 +443,25 @@ impl Generator {
         }) || self
             .enum_methods
             .contains(&(class.to_string(), method.to_string()))
+    }
+
+    /// Whether every value of a type has `method`: a class that declares
+    /// it, or a shape (written in place or named by `type`) that requires it.
+    fn type_has_method(&self, ty: &TypeExpression, method: &str, depth: usize) -> bool {
+        match &ty.kind {
+            TypeKind::Shape(members) => members.iter().any(|member| {
+                matches!(member, ShapeMember::Method(signature) if signature.name.name == method)
+            }),
+            TypeKind::Intersection(left, right) => {
+                self.type_has_method(left, method, depth)
+                    || self.type_has_method(right, method, depth)
+            }
+            TypeKind::Named { name, .. } => match self.types.get(&name.name) {
+                Some(value) if depth < 16 => self.type_has_method(value, method, depth + 1),
+                _ => self.has_method(&name.name, method),
+            },
+            _ => self.has_method(&type_text(ty), method),
+        }
     }
 
     fn routers_of(&mut self, app: &App) -> Vec<String> {
@@ -555,7 +587,7 @@ impl Generator {
             let path = match socket
                 .arguments
                 .first()
-                .and_then(|argument| string_literal(&argument.value))
+                .and_then(|argument| path_literal(&argument.value))
             {
                 Some(path) => path,
                 None => {
@@ -667,6 +699,7 @@ impl Generator {
                 );
             }
         }
+        let (dependency_inputs, dependency_errors) = self.dependency_reads(&inputs, &path_names);
         Some(Placed {
             route: route.clone(),
             path,
@@ -676,7 +709,72 @@ impl Generator {
             media_type,
             summary,
             tags,
+            dependency_inputs,
+            dependency_errors,
         })
+    }
+
+    /// What the dependencies among `inputs` read and fail with, theirs
+    /// included, each once. Problems with them are reported where their
+    /// readers are written, not here.
+    fn dependency_reads(
+        &mut self,
+        inputs: &[Input],
+        path_names: &[String],
+    ) -> (Vec<Input>, Vec<TypeExpression>) {
+        let reported = self.diagnostics.len();
+        let mut reads: Vec<Input> = Vec::new();
+        let mut errors: Vec<TypeExpression> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut waiting: Vec<String> = inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                Source::Dependency(function) => Some(function.clone()),
+                _ => None,
+            })
+            .collect();
+        while let Some(function) = waiting.pop() {
+            if seen.contains(&function) {
+                continue;
+            }
+            seen.push(function.clone());
+            let Some(declaration) = self.program_functions.get(&function).cloned() else {
+                continue;
+            };
+            if let (_, Some(error)) = split_fallible(declaration.return_type.as_ref())
+                && !errors
+                    .iter()
+                    .any(|known| type_text(known) == type_text(&error))
+            {
+                errors.push(error);
+            }
+            let own = self
+                .inputs(&declaration.parameters, path_names, declaration.span)
+                .unwrap_or_default();
+            for input in own {
+                match &input.source {
+                    Source::Dependency(inner) => waiting.push(inner.clone()),
+                    Source::Value { .. }
+                    | Source::Body
+                    | Source::Form(_)
+                    | Source::SignedIn { .. }
+                    | Source::Bearer { .. }
+                    | Source::Basic { .. } => {
+                        let same = |known: &Input| {
+                            known.name == input.name
+                                && std::mem::discriminant(&known.source)
+                                    == std::mem::discriminant(&input.source)
+                        };
+                        if !inputs.iter().any(same) && !reads.iter().any(same) {
+                            reads.push(input);
+                        }
+                    }
+                    Source::Request => {}
+                }
+            }
+        }
+        self.diagnostics.truncate(reported);
+        (reads, errors)
     }
 
     /// What each parameter reads.
@@ -1119,14 +1217,9 @@ impl Generator {
         match error {
             Some(error) => {
                 self.require_status(&error, declaration.name.span);
-                let to_json = self.name("json.to_json");
-                let failure = self.server("failure");
+                let arm = self.failure_arm(&error, &inputs);
                 writeln!(out, "    match {call} {{").unwrap();
-                writeln!(
-                    out,
-                    "        Failure(error) => fail {failure}(error.status(), {to_json}(error))"
-                )
-                .unwrap();
+                writeln!(out, "        {arm}").unwrap();
                 writeln!(out, "        value => value").unwrap();
                 writeln!(out, "    }}").unwrap();
             }
@@ -1137,10 +1230,72 @@ impl Generator {
         name
     }
 
+    /// The match arm answering a handler's or dependency's failure: its
+    /// status and its JSON, or for `server.Invalid` the 422 list, placed
+    /// where the parameter it names is read from.
+    fn failure_arm(&mut self, error: &TypeExpression, inputs: &[Input]) -> String {
+        let places: Vec<String> = inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                Source::Value { location, .. } => {
+                    Some(format!("\"{}\" -> \"{location}\"", input.name))
+                }
+                _ => None,
+            })
+            .collect();
+        let answer = self.server("invalid_failure");
+        if type_text(error) == "server.Invalid" {
+            return format!(
+                "Failure(error) => fail {answer}(error, [{}])",
+                places.join(", ")
+            );
+        }
+        let to_json = self.name("json.to_json");
+        let failure = self.server("failure");
+        let other = format!("{failure}(error.status(), {to_json}(error))");
+        // A shape `Invalid` fits may hold one: it is answered the same way.
+        if self.invalid_fits(error) {
+            let invalid = self.server("Invalid");
+            return format!(
+                "Failure(error) => fail match error {{\n            {invalid} {{ message, field, location }} => {answer}({invalid}(message, field = field, location = location), [{}])\n            _ => {other}\n        }}",
+                places.join(", ")
+            );
+        }
+        format!("Failure(error) => fail {other}")
+    }
+
+    /// Whether `server.Invalid` fits a failure type that is a shape: the
+    /// shape asks only for its fields and `status`.
+    fn invalid_fits(&self, error: &TypeExpression) -> bool {
+        let members = match &error.kind {
+            TypeKind::Shape(members) => members.clone(),
+            TypeKind::Named { name, arguments } if arguments.is_empty() => {
+                match self.types.get(&name.name).map(|value| &value.kind) {
+                    Some(TypeKind::Shape(members)) => members.clone(),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        members.iter().all(|member| match member {
+            ShapeMember::Field(field) => {
+                matches!(field.name.name.as_str(), "message" | "field" | "location")
+                    && type_text(&field.type_expression) == "String"
+            }
+            ShapeMember::Method(signature) => {
+                signature.name.name == "status"
+                    && signature
+                        .parameters
+                        .iter()
+                        .all(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+            }
+        })
+    }
+
     /// Reports a failure type without `fun status(self) -> Int`.
     fn require_status(&mut self, error: &TypeExpression, span: Span) {
         let name = type_text(error);
-        if !self.has_method(&name, "status") {
+        if !self.type_has_method(error, "status", 0) {
             self.error(
                 Diagnostic::error(format!("`{name}` needs `fun status() -> Int` to be sent as an answer"), error.span)
                     .with_label("no status")
@@ -1207,15 +1362,10 @@ impl Generator {
         match &error {
             Some(error_type) => {
                 self.require_status(error_type, placed.route.span);
-                let to_json = self.name("json.to_json");
-                let failure = self.server("failure");
+                let arm = self.failure_arm(error_type, &placed.inputs);
                 let success_answer = answer(self, "value");
                 writeln!(out, "    match {call} {{").unwrap();
-                writeln!(
-                    out,
-                    "        Failure(error) => fail {failure}(error.status(), {to_json}(error))"
-                )
-                .unwrap();
+                writeln!(out, "        {arm}").unwrap();
                 writeln!(out, "        value => {success_answer}").unwrap();
                 writeln!(out, "    }}").unwrap();
             }
@@ -1281,7 +1431,7 @@ impl Generator {
     }
 
     /// The function handling one websocket class's events.
-    fn socket(&mut self, socket: &Socket) -> String {
+    fn socket(&mut self, socket: &Socket, path: &str) -> String {
         let name = self.fresh("socket");
         let class = socket.class.clone();
         if !self.has_method(&class, "on_message") {
@@ -1297,6 +1447,7 @@ impl Generator {
         let parse = self.name("json.parse");
         let to_json = self.name("json.to_json");
         let class_name = self.name(&class);
+        let refusal = self.server("refusal_of");
         let on = |generator: &Generator, method: &str, call: &str, otherwise: &str| {
             if generator.has_method(&class, method) {
                 call.to_string()
@@ -1304,12 +1455,7 @@ impl Generator {
                 otherwise.to_string()
             }
         };
-        let open = on(
-            self,
-            "on_open",
-            "state.on_open()",
-            &format!("{reply}(state = state)"),
-        );
+        let opener = self.socket_opener(socket, path);
         let topic = on(
             self,
             "on_topic",
@@ -1325,17 +1471,17 @@ impl Generator {
         writeln!(
             self.source,
             "fun {name}(event: {event}) -> {step} {{
-    state = if event.kind == \"open\" {{
-        {class_name}()
-    }} else {{
-        match {parse}<{class_name}>(event.state) {{
-            Failure(_) => {class_name}()
-            found => found
+    if event.kind == \"open\" {{
+        return match {opener}(event.context) {{
+            Failure(failed) => {step}(\"\", [], [], [], [], true, refusal = {refusal}(failed))
+            opened => {step}({to_json}(opened.state), opened.send, opened.join, opened.leave, opened.publish, opened.close)
         }}
     }}
-    reply = if event.kind == \"open\" {{
-        {open}
-    }} else if event.kind == \"message\" {{
+    state = match {parse}<{class_name}>(event.state) {{
+        Failure(_) => {class_name}()
+        found => found
+    }}
+    reply = if event.kind == \"message\" {{
         state.on_message(event.text)
     }} else if event.kind == \"topic\" {{
         {topic}
@@ -1347,6 +1493,120 @@ impl Generator {
 "
         )
         .unwrap();
+        name
+    }
+
+    /// The function opening one of a websocket class's connections: reads
+    /// what `on_open` takes from the upgrade request, like a route's
+    /// parameters, and calls it. Its failure refuses the connection.
+    fn socket_opener(&mut self, socket: &Socket, path: &str) -> String {
+        let name = self.fresh("open");
+        let class = socket.class.clone();
+        let class_name = self.name(&class);
+        let context = self.server("Context");
+        let failed = self.server("Failed");
+        let reply = self.server("Reply");
+        let declaration = self.classes.get(&class).and_then(|found| {
+            found
+                .methods
+                .iter()
+                .find(|method| method.name.name == "on_open")
+                .cloned()
+        });
+        let mut out = String::new();
+        writeln!(
+            out,
+            "fun {name}(context: {context}) -> ({reply}<{class_name}> ! {failed}) {{"
+        )
+        .unwrap();
+        let path_names: Vec<String> = path
+            .split('/')
+            .filter_map(|part| {
+                part.strip_prefix('{')
+                    .and_then(|part| part.strip_suffix('}'))
+            })
+            .map(str::to_string)
+            .collect();
+        match declaration {
+            None => {
+                if let Some(first) = path_names.first() {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the path names `{first}`, which `on_open` does not take"),
+                            socket.span,
+                        )
+                        .with_label("unused")
+                        .with_help(format!(
+                            "give `{}` a `fun on_open({first}: String) -> Reply<{}>`",
+                            short_name(&class),
+                            short_name(&class)
+                        )),
+                    );
+                }
+                writeln!(out, "    {reply}(state = {class_name}())").unwrap();
+            }
+            Some(declaration) => {
+                let owner = format!("{class}#on_open");
+                let inputs = self
+                    .inputs(&declaration.parameters, &path_names, declaration.span)
+                    .unwrap_or_default();
+                for input in &inputs {
+                    if matches!(input.source, Source::SignedIn { .. }) {
+                        self.error(
+                            Diagnostic::error(
+                                "`on_open` does not read `SignedIn` yet",
+                                declaration.name.span,
+                            )
+                            .with_label(format!("`{}` is read from the session", input.name))
+                            .with_help("read a `Bearer` token or a dependency instead"),
+                        );
+                    }
+                    if matches!(
+                        input.source,
+                        Source::Body | Source::Request | Source::Form(_)
+                    ) {
+                        self.error(
+                            Diagnostic::error(
+                                "`on_open` reads the path, the query, headers, cookies and dependencies",
+                                declaration.name.span,
+                            )
+                            .with_label(format!("`{}` is not one of those", input.name))
+                            .with_help("a websocket's request has no body"),
+                        );
+                    }
+                }
+                for name in &path_names {
+                    if !inputs.iter().any(|input| &input.name == name) {
+                        self.error(
+                            Diagnostic::error(
+                                format!("the path names `{name}`, which `on_open` does not take"),
+                                socket.span,
+                            )
+                            .with_label("unused")
+                            .with_help(format!("add a parameter `{name}` to `on_open`")),
+                        );
+                    }
+                }
+                let passed = self.read_inputs(&owner, &inputs, &mut out);
+                writeln!(out, "    state = {class_name}()").unwrap();
+                let call = format!("state.on_open({})", passed.join(", "));
+                let (_, error) = split_fallible(declaration.return_type.as_ref());
+                match error {
+                    Some(error) => {
+                        self.require_status(&error, declaration.name.span);
+                        let arm = self.failure_arm(&error, &inputs);
+                        writeln!(
+                            out,
+                            "    match {call} {{\n        {arm}\n        opened => opened\n    }}"
+                        )
+                        .unwrap();
+                    }
+                    None => writeln!(out, "    {call}").unwrap(),
+                }
+            }
+        }
+        writeln!(out, "}}\n").unwrap();
+        self.source.push_str(&out);
         name
     }
 
@@ -1416,10 +1676,10 @@ impl Generator {
         let socket_class = self.server("Socket");
         let mut sockets = Vec::new();
         for (path, socket) in &gathered.sockets {
-            let handler = self.socket(socket);
+            let handler = self.socket(socket, path);
             sockets.push(format!("{socket_class}(\"{}\", {handler})", escape(path)));
         }
-        let document = openapi::document(app, &gathered, &self.classes);
+        let document = openapi::document(app, &gathered, &self.classes, &self.types);
         self.documents
             .push((app.name.name.clone(), document.clone()));
         let app_class = self.server("App");

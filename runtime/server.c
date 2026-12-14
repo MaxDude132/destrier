@@ -2105,9 +2105,11 @@ static int web_read_frame(WebConnection *connection, char **payload, size_t *len
 
 // Gives an event to the socket's handler and does what its reply says.
 // False when the connection should close.
-static bool web_socket_event(WebConnection *connection, size_t index, const char *kind,
-                             char **state, const char *text, size_t text_length,
-                             const char *topic) {
+// Calls the socket's handler with an event; for "open", `request` is the
+// upgrade request as `web_request_text` writes it. NULL when it panicked.
+static String *web_socket_call(WebConnection *connection, size_t index, const char *kind,
+                               const char *state, const char *text, size_t text_length,
+                               const char *topic, const WebText *request) {
     WebText event = {0};
     web_field_c(&event, "socket");
     char number[32];
@@ -2116,15 +2118,40 @@ static bool web_socket_event(WebConnection *connection, size_t index, const char
     snprintf(number, sizeof number, "%zu", index);
     web_field_c(&event, number);
     web_field_c(&event, kind);
-    web_field_c(&event, *state);
+    web_field_c(&event, state);
     web_field(&event, text, text_length);
     web_field_c(&event, topic);
+    if (request != NULL) {
+        web_field(&event, request->bytes, request->length);
+    } else {
+        web_field(&event, "", 0);
+    }
     String *reply = web_call(&event);
     free(event.bytes);
+    return reply;
+}
+
+// Does what a handler's reply to an event says. False when the connection
+// should close.
+static bool web_socket_apply(WebConnection *connection, const char *kind, char **state,
+                             String *reply);
+
+// Gives an event to the socket's handler and does what its reply says.
+// False when the connection should close.
+static bool web_socket_event(WebConnection *connection, size_t index, const char *kind,
+                             char **state, const char *text, size_t text_length,
+                             const char *topic) {
+    String *reply =
+        web_socket_call(connection, index, kind, *state, text, text_length, topic, NULL);
     if (reply == NULL) {
         web_send_close(connection, 1011);
         return false;
     }
+    return web_socket_apply(connection, kind, state, reply);
+}
+
+static bool web_socket_apply(WebConnection *connection, const char *kind, char **state,
+                             String *reply) {
     WebFields step = web_fields(reply->bytes, (size_t)reply->length);
     murmur_release(reply);
     free(*state);
@@ -2162,6 +2189,30 @@ static bool web_socket_event(WebConnection *connection, size_t index, const char
     return open && !close_now;
 }
 
+// Whether a path fits a websocket's: the same parts, where a `{name}` part
+// takes any part that is not empty.
+static bool web_path_fits(const char *pattern, const char *path) {
+    while (*pattern != '\0' && *path != '\0') {
+        if (*pattern == '{') {
+            const char *close = strchr(pattern, '}');
+            if (close == NULL || *path == '/') {
+                return false;
+            }
+            pattern = close + 1;
+            while (*path != '\0' && *path != '/') {
+                path++;
+            }
+            continue;
+        }
+        if (*pattern != *path) {
+            return false;
+        }
+        pattern++;
+        path++;
+    }
+    return *pattern == '\0' && *path == '\0';
+}
+
 static bool web_wants_socket(WebRequest *request) {
     return strcmp(request->method, "GET") == 0 &&
            web_has_token(web_header(request, "upgrade"), "websocket") &&
@@ -2186,6 +2237,30 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
     free(key.bytes);
     char accept[64];
     murmur_base64(digest, sizeof digest, accept, sizeof accept);
+    // `on_open` reads the request first, and may refuse it with an answer.
+    WebText upgrade = {0};
+    web_request_text(connection, request, &upgrade);
+    web_turn_begin();
+    String *opened = web_socket_call(connection, index, "open", "", "", 0, "", &upgrade);
+    web_turn_end();
+    free(upgrade.bytes);
+    if (opened == NULL) {
+        web_refuse(connection, 500, "Internal Server Error");
+        return;
+    }
+    {
+        WebFields step = web_fields(opened->bytes, (size_t)opened->length);
+        const char *refusal = web_field_at(&step, 6);
+        if (refusal[0] != '\0') {
+            String *answer = murmur_string_new(refusal, (int64_t)strlen(refusal));
+            web_send_response(connection, answer, false);
+            murmur_release(answer);
+            web_fields_free(&step);
+            murmur_release(opened);
+            return;
+        }
+        web_fields_free(&step);
+    }
     WebText head = {0};
     web_add_format(&head,
                    "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: "
@@ -2194,10 +2269,12 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
     bool open = web_send_text(connection, &head);
     free(head.bytes);
     if (!open) {
+        murmur_release(opened);
         return;
     }
     if (pipe(connection->wake) != 0) {
         connection->wake[0] = connection->wake[1] = -1;
+        murmur_release(opened);
         web_send_close(connection, 1011);
         return;
     }
@@ -2205,7 +2282,7 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
     web_close_on_exec(connection->wake[1]);
     fcntl(connection->wake[1], F_SETFL, O_NONBLOCK);
     char *state = copy_text("");
-    open = web_socket_event(connection, index, "open", &state, "", 0, "");
+    open = web_socket_apply(connection, "open", &state, opened);
     WebText message = {0};
     bool in_message = false;
     while (open && !connection->failed) {
@@ -2396,7 +2473,8 @@ static void *web_connection_main(void *argument) {
         int status = 0;
         if (web_wants_socket(&request)) {
             size_t index = 0;
-            while (index < web_sockets.count && strcmp(web_sockets.items[index], request.path) != 0) {
+            while (index < web_sockets.count &&
+                   !web_path_fits(web_sockets.items[index], request.path)) {
                 index++;
             }
             if (index < web_sockets.count) {

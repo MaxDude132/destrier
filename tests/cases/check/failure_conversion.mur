@@ -1,0 +1,31 @@
+class Low {
+    message: String
+}
+
+class High {
+    text: String
+}
+
+fun risky() -> Int ! Low {
+    fail Low("no")
+}
+
+fun pass() -> Int ! High {
+    risky()?
+}
+
+fun wrong() -> Int ! High {
+    risky().map_failure(5)?
+}
+
+fun text(error: High) -> String {
+    error.text
+}
+
+fun other() -> Int ! String {
+    risky().map_failure(text)?
+}
+
+fun absent(a: Int?) -> Bool {
+    a == "x"
+}

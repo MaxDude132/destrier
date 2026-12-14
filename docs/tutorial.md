@@ -198,6 +198,7 @@ print(more.filter(is_even).map(double))
 print(more.fold(0, add))
 print(more.length())
 print(["pear", "fig"].join(" and "))
+print(["header"] + ["row 1", "row 2"])  // `+` joins two lists into a new one
 ```
 
 ```text output
@@ -207,6 +208,7 @@ print(["pear", "fig"].join(" and "))
 21
 5
 pear and fig
+["header", "row 1", "row 2"]
 ```
 
 There is no `while` loop, since without mutation its condition could never change. Loop with `for` over a list or a range, with list methods, or with recursion. A `for` statement runs at once; a `for` used as a value is a lazy `Generator` that runs when something consumes it, here `.to_list()`:
@@ -385,6 +387,8 @@ for shape in shapes {
 
 A `match` on a `Shape` must cover every variant; leaving one out is a compile error that names it.
 
+Enums are JSON (see the [json module](library/json.md)) and database columns (see [sql](library/sql.md)): a variant is written as its name, `"Open"`, when no variant of the enum has fields, and otherwise as an object naming it under `"type"`, `{"type": "Circle", "radius": 1.0}`.
+
 ## Match
 
 `match` compares a value with patterns, top to bottom, and runs the first arm that fits. It is an expression, and the compiler rejects it unless every possible value is covered.
@@ -484,6 +488,22 @@ The tools for an optional value:
 | `value is none` | `true` when it is missing |
 
 `?` always asks "is it there?", never "is it true?". A `Bool` is chosen on with `if`.
+
+`==` and `!=` compare an optional with a value of its type, or with another optional: a missing value equals only another missing one.
+
+```murmur
+owner: Int? = 3
+nobody: Int? = none
+print(owner == 3)
+print(nobody == 3)
+print(["serve"].first() == "serve")
+```
+
+```text output
+true
+false
+true
+```
 
 The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. Paths of fields narrow the same way, since nothing can change between two reads:
 
@@ -629,6 +649,52 @@ print(match average(empty) {
 -1
 3
 division by zero
+```
+
+A function fails with one error type, so a failure of another type has to be changed before `?` passes it up. `.map_failure(change)` changes it with a function, and `?` changes it by itself when the function's error class has a static `from` taking the failure:
+
+```murmur
+class DiskError {
+    message: String
+}
+
+class Unavailable {
+    message: String
+
+    fun from(error: DiskError) -> Unavailable {
+        Unavailable("the disk failed: {error.message}")
+    }
+}
+
+fun read_size(name: String) -> Int ! DiskError {
+    if name == "" { fail DiskError("no name") }
+    name.length()
+}
+
+fun size(name: String) -> Int ! Unavailable {
+    read_size(name)?                      // through Unavailable.from
+}
+
+fun size_or_text(name: String) -> Int ! String {
+    fun text(error: DiskError) -> String {
+        "could not read {name}: {error.message}"
+    }
+    read_size(name).map_failure(text)?
+}
+
+print(match size("") {
+    Failure(error) => error.message
+    value => "{value}"
+})
+print(match size_or_text("") {
+    Failure(message) => message
+    value => "{value}"
+})
+```
+
+```text output
+the disk failed: no name
+could not read : no name
 ```
 
 Real bugs stop the program with a panic instead: `panic("message")`, recursion deeper than the stack, running out of memory. A panic prints `panic:` and the message and exits with code 101. It cannot be caught.

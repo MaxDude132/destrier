@@ -101,5 +101,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Annotations and the FastAPI-style `server` module | 2026-12-14 | [item 84](spec-questions.md#item-84) |
 | Deployment: Dockerfile on `debian:bookworm-slim` | 2026-12-14 | [item 85](spec-questions.md#item-85) |
 | Sessions, sign-in, Argon2id, forms, CORS, rate limits | 2026-12-14 | [item 87](spec-questions.md#item-87) |
+| `map_failure` plus `?` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
