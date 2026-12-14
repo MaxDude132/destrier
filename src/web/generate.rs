@@ -1052,17 +1052,17 @@ impl Generator {
     /// status and its JSON, or for `server.Invalid` the 422 list, placed
     /// where the parameter it names is read from.
     fn failure_arm(&mut self, error: &TypeExpression, inputs: &[Input]) -> String {
+        let places: Vec<String> = inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                Source::Value { location, .. } => {
+                    Some(format!("\"{}\" -> \"{location}\"", input.name))
+                }
+                _ => None,
+            })
+            .collect();
+        let answer = self.server("invalid_failure");
         if type_text(error) == "server.Invalid" {
-            let places: Vec<String> = inputs
-                .iter()
-                .filter_map(|input| match &input.source {
-                    Source::Value { location, .. } => {
-                        Some(format!("\"{}\" -> \"{location}\"", input.name))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let answer = self.server("invalid_failure");
             return format!(
                 "Failure(error) => fail {answer}(error, [{}])",
                 places.join(", ")
@@ -1070,7 +1070,44 @@ impl Generator {
         }
         let to_json = self.name("json.to_json");
         let failure = self.server("failure");
-        format!("Failure(error) => fail {failure}(error.status(), {to_json}(error))")
+        let other = format!("{failure}(error.status(), {to_json}(error))");
+        // A shape `Invalid` fits may hold one: it is answered the same way.
+        if self.invalid_fits(error) {
+            let invalid = self.server("Invalid");
+            return format!(
+                "Failure(error) => fail match error {{\n            {invalid} {{ message, field, location }} => {answer}({invalid}(message, field = field, location = location), [{}])\n            _ => {other}\n        }}",
+                places.join(", ")
+            );
+        }
+        format!("Failure(error) => fail {other}")
+    }
+
+    /// Whether `server.Invalid` fits a failure type that is a shape: the
+    /// shape asks only for its fields and `status`.
+    fn invalid_fits(&self, error: &TypeExpression) -> bool {
+        let members = match &error.kind {
+            TypeKind::Shape(members) => members.clone(),
+            TypeKind::Named { name, arguments } if arguments.is_empty() => {
+                match self.types.get(&name.name).map(|value| &value.kind) {
+                    Some(TypeKind::Shape(members)) => members.clone(),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        members.iter().all(|member| match member {
+            ShapeMember::Field(field) => {
+                matches!(field.name.name.as_str(), "message" | "field" | "location")
+                    && type_text(&field.type_expression) == "String"
+            }
+            ShapeMember::Method(signature) => {
+                signature.name.name == "status"
+                    && signature
+                        .parameters
+                        .iter()
+                        .all(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+            }
+        })
     }
 
     /// Reports a failure type without `fun status(self) -> Int`.

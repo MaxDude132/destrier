@@ -30,10 +30,25 @@ database Board on connect(environment("BOARD_DATABASE") ?? "sqlite::memory:") {
         title: String
         notes: String = ""
         points: Int = 1
-        // "open", then "taken" by someone, then "done".
-        status: String = "open"
+        status: Status = Status.Open
         author: Member on delete cascade
         owner: Member?
+    }
+}
+
+// A task is open, then taken by someone, then done. In JSON and in the
+// database it is the variant's name: "Open", "Taken" or "Done".
+enum Status {
+    Open
+    Taken
+    Done
+
+    fun to_string() -> String {
+        match self {
+            Status.Open => "open"
+            Status.Taken => "taken"
+            Status.Done => "done"
+        }
     }
 }
 
@@ -50,7 +65,7 @@ class TaskView {
     title: String
     notes: String
     points: Int
-    status: String
+    status: Status
     author: String
     owner: String?
 }
@@ -96,20 +111,18 @@ class Conflict {
     }
 }
 
-class BadRequest {
-    message: String
-
-    fun status() -> Int {
-        400
-    }
-}
-
-// The database failing is the server's problem, not the client's.
+// The database failing is the server's problem, not the client's. `?`
+// turns a `SqlError` into it through `from`, in a function failing with
+// `Unavailable`; elsewhere `.map_failure(Unavailable.from)` does.
 class Unavailable {
     message: String
 
     fun status() -> Int {
         503
+    }
+
+    fun from(problem: SqlError) -> Unavailable {
+        Unavailable("the database failed: {problem.message}")
     }
 }
 
@@ -117,14 +130,6 @@ class Unavailable {
 type ApiError = {
     message: String
     fun status() -> Int
-}
-
-// A database call's failure as a 503 answer: `stored(Task.count())?`.
-fun stored<T>(value: T ! SqlError) -> T ! Unavailable {
-    match value {
-        Failure(problem) => fail Unavailable("the database failed: {problem.message}")
-        done => done
-    }
 }
 
 // ----- What it reads --------------------------------------------------------
@@ -169,8 +174,14 @@ fun most_points() -> Int {
     8
 }
 
-fun statuses() -> List<String> {
-    ["open", "taken", "done"]
+// The status a query value names: "open", "taken" or "done".
+fun status_named(name: String) -> Status? {
+    match name {
+        "open" => Status.Open
+        "taken" => Status.Taken
+        "done" => Status.Done
+        _ => none
+    }
 }
 
 // ----- Dependencies ---------------------------------------------------------
@@ -182,18 +193,18 @@ fun signed_in(authorization: Header<String>? = none) -> Member ! ApiError {
         fail Unauthorized("sign in with 'authorization: Bearer <token>'")
     }
     token = given.slice(7, given.length())
-    found = stored(Member.filter(Member.token == token).first())?
+    found = Member.filter(Member.token == token).first().map_failure(Unavailable.from)?
     found ?? fail Unauthorized("no member has this token")
 }
 
 fun task_or_404(id: Int) -> Task ! ApiError {
-    found = stored(Task.filter(Task.id == id).first())?
+    found = Task.filter(Task.id == id).first().map_failure(Unavailable.from)?
     found ?? fail NotFound("no task {id}")
 }
 
 fun view(task: Task) -> TaskView ! ApiError {
-    author = stored(task.author)?
-    owner = stored(task.owner)?
+    author = task.author.map_failure(Unavailable.from)?
+    owner = task.owner.map_failure(Unavailable.from)?
     owner_name = owner ? owner.name : none
     TaskView(task.id, task.title, task.notes, task.points, task.status, author.name, owner_name)
 }
@@ -237,14 +248,17 @@ fun versioned(request: Request, next: (Request) -> Response) -> Response {
 // ----- Routes ---------------------------------------------------------------
 
 @app.get("/health", summary = "Whether the server and its database answer")
-fun health() -> String ! ApiError {
-    tasks = stored(Task.count())?
+fun health() -> String ! Unavailable {
+    tasks = Task.count()?
     "ok, {tasks} tasks"
 }
 
 @app.get("/me", tags = ["members"])
 fun me(member: Member = depends(signed_in)) -> MemberView ! ApiError {
-    taken = stored(Task.filter(Task.owner == member && Task.status == "taken").all())?
+    taken = Task
+        .filter(Task.owner == member && Task.status == Status.Taken)
+        .all()
+        .map_failure(Unavailable.from)?
     MemberView(member.id, member.name, taken.map(points_of).sum())
 }
 
@@ -260,17 +274,22 @@ fun list_tasks(
     size: Int = 20,
     member: Member = depends(signed_in),
 ) -> List<TaskView> ! ApiError {
-    if page < 1 || size < 1 || size > 100 {
-        fail BadRequest("page starts at 1, and size goes from 1 to 100")
+    if page < 1 {
+        fail Invalid("pages start at 1", field = "page")
     }
-    chosen = status ?? "any"
-    if chosen != "any" && !statuses().contains(chosen) {
-        fail NotFound("no status {chosen}: use one of {statuses().join(", ")}")
+    if size < 1 || size > 100 {
+        fail Invalid("size goes from 1 to 100", field = "size")
     }
     everything = Task.order_by(Task.id)
-    by_status = if chosen == "any" { everything } else { everything.filter(Task.status == chosen) }
+    by_status = match status {
+        none => everything
+        name => {
+            chosen = status_named(name) ?? fail Invalid("use open, taken or done", field = "status")
+            everything.filter(Task.status == chosen)
+        }
+    }
     query = if mine { by_status.filter(Task.owner == member) } else { by_status }
-    tasks = stored(query.skip((page - 1) * size).limit(size).all())?
+    tasks = query.skip((page - 1) * size).limit(size).all().map_failure(Unavailable.from)?
     views(tasks)?
 }
 
@@ -281,7 +300,9 @@ fun show_task(id: Int, member: Member = depends(signed_in)) -> TaskView ! ApiErr
 
 @app.post("/tasks", tags = ["tasks"])
 fun add_task(new: NewTask, member: Member = depends(signed_in)) -> TaskView ! ApiError {
-    task = stored(Task.create(new.title, member.id, notes = new.notes, points = new.points))?
+    task = Task
+        .create(new.title, member.id, notes = new.notes, points = new.points)
+        .map_failure(Unavailable.from)?
     shown = view(task)?
     announce("added", shown)
     shown
@@ -294,7 +315,7 @@ fun change_task(
     member: Member = depends(signed_in),
 ) -> TaskView ! ApiError {
     task = task_or_404(id)?
-    if task.status == "done" {
+    if task.status is Status.Done {
         fail Conflict("task {id} is done")
     }
     changed = task.with(
@@ -302,7 +323,7 @@ fun change_task(
         notes = change.notes ?? task.notes,
         points = change.points ?? task.points,
     )
-    saved = stored(changed.save())?
+    saved = changed.save().map_failure(Unavailable.from)?
     view(saved)?
 }
 
@@ -312,15 +333,21 @@ fun change_task(
 @app.post("/tasks/{id}/take", status = 200, tags = ["tasks"])
 fun take_task(id: Int, member: Member = depends(signed_in)) -> TaskView ! ApiError {
     task = task_or_404(id)?
-    if task.status != "open" {
+    if !(task.status is Status.Open) {
         fail Conflict("task {id} is {task.status}")
     }
-    held = stored(Task.filter(Task.owner == member && Task.status == "taken").all())?
+    held = Task
+        .filter(Task.owner == member && Task.status == Status.Taken)
+        .all()
+        .map_failure(Unavailable.from)?
     load = held.map(points_of).sum()
     if load + task.points > most_points() {
         fail Conflict("{member.name} already holds {load} points; {task.points} more is too many")
     }
-    taken = stored(task.with(status = "taken", owner_id = member.id).save())?
+    taken = task
+        .with(status = Status.Taken, owner_id = member.id)
+        .save()
+        .map_failure(Unavailable.from)?
     shown = view(taken)?
     announce("taken", shown)
     shown
@@ -329,10 +356,10 @@ fun take_task(id: Int, member: Member = depends(signed_in)) -> TaskView ! ApiErr
 @app.post("/tasks/{id}/done", status = 200, tags = ["tasks"])
 fun finish_task(id: Int, member: Member = depends(signed_in)) -> TaskView ! ApiError {
     task = task_or_404(id)?
-    if task.owner_id ?? 0 != member.id {
+    if task.owner_id != member.id {
         fail Forbidden("only the member who took task {id} can finish it")
     }
-    done = stored(task.with(status = "done").save())?
+    done = task.with(status = Status.Done).save().map_failure(Unavailable.from)?
     shown = view(done)?
     announce("done", shown)
     shown
@@ -344,15 +371,15 @@ fun remove_task(id: Int, member: Member = depends(signed_in)) -> () ! ApiError {
     if task.author_id != member.id {
         fail Forbidden("only the author of task {id} can remove it")
     }
-    stored(task.delete())?
+    task.delete().map_failure(Unavailable.from)?
     app.publish("board", "removed {id}")
 }
 
 // Every task as CSV, sent row by row as it is read.
 @app.get("/tasks.csv", media_type = "text/csv", tags = ["tasks"])
 fun export(member: Member = depends(signed_in)) -> Generator<String> ! ApiError {
-    tasks = stored(Task.order_by(Task.id).all())?
-    lines = ["id,title,points,status\n"].append_all(tasks.map(csv_row))
+    tasks = Task.order_by(Task.id).all().map_failure(Unavailable.from)?
+    lines = ["id,title,points,status\n"] + tasks.map(csv_row)
     for line in lines { line }
 }
 
@@ -363,15 +390,21 @@ fun csv_row(task: Task) -> String {
 
 // ----- Following the board live ---------------------------------------------
 
-// Each connection joins the board's topic and gets a line for every change.
-// It may also say "ping", and "quiet" to stop getting changes.
+// A member signs in as for the API (`on_open` reads the header through the
+// same dependency), joins the board's topic, and gets a line for every
+// change. It may also say "ping", and "quiet" to stop getting changes.
 @app.websocket("/live")
 class Live {
+    member: String = ""
     seen: Int = 0
     quiet: Bool = false
 
-    fun on_open() -> Reply<Live> {
-        Reply(self, send = ["following the board"], join = ["board"])
+    fun on_open(member: Member = depends(signed_in)) -> Reply<Live> ! ApiError {
+        Reply(
+            self.with(member = member.name),
+            send = ["{member.name} follows the board"],
+            join = ["board"],
+        )
     }
 
     fun on_message(text: String) -> Reply<Live> {
@@ -454,6 +487,7 @@ fun session() -> () {
     print("-- listing")
     call(Request.get("/tasks?status=taken"), token = "ana-token")
     call(Request.get("/tasks?status=lost"), token = "ana-token")
+    call(Request.get("/tasks?page=0"), token = "ana-token")
     call(Request.get("/tasks?mine=yes"), token = "chloe-token")
     call(Request.get("/tasks?page=2&size=1"), token = "ana-token")
     call(Request.get("/tasks.csv"), token = "ana-token")
@@ -468,7 +502,8 @@ fun session() -> () {
     take_documented = documented.contains("/tasks/\{id}/take")
     print("openapi.json: {documented.length() > 1000}, lists /tasks/\{id}/take: {take_documented}")
     print("-- a websocket, method by method")
-    opened = Live().on_open()
+    ana = Member.get(Member.token == "ana-token") ?? return
+    opened = Live().on_open(ana) ?? return
     print("open: {opened.send.join(" | ")}, joins {opened.join.join(", ")}")
     told = opened.state.on_topic("board", "added 4 Water the plants")
     print("topic: {told.send.join(" | ")}")
@@ -481,7 +516,7 @@ fun session() -> () {
 }
 
 add_members()?
-if arguments().first() ?? "" == "serve" {
+if arguments().first() == "serve" {
     port = (environment("PORT") ?? "8000").to_int() ?? 8000
     app.serve(port = port)?
 } else {

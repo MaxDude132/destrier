@@ -20,7 +20,10 @@ print(to_json(Task("a", Status.Taken, Shape.Circle(radius = 1.5))))
 print(to_json(Task("b", Status.Open, none)))
 print(to_json([Shape.Empty, Shape.Square(side = 2.0)]))
 print(to_json(Shape.Circle(radius = 3.0)))
-t = parse<Task>("\{\"title\": \"x\", \"status\": \"Done\", \"shape\": \{\"type\": \"Square\", \"side\": 2}}") ?? Task("bad", Status.Open, none)
+t = parse<Task>(
+    "\{\"title\": \"x\", \"status\": \"Done\", \"shape\": \{\"type\": \"Square\", \"side\": 2}}",
+) ??
+    Task("bad", Status.Open, none)
 print(to_json(t))
 match parse<Task>("\{\"title\": \"x\", \"status\": \"Later\", \"shape\": \{\"type\": \"Blob\"}}") {
     Failure(error) => {

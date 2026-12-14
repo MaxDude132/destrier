@@ -1583,8 +1583,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             },
             Type::Enum(id) => {
                 let shape = self.checked.types.enum_shape(ty);
+                // Each enum has a concrete type of its own, even when its
+                // shape is another's, so that its methods are found.
                 let Some((template, arguments)) = self.checked.types.enum_arguments(*id) else {
-                    return self.dynamic_for(&shape).map(CType::Dynamic);
+                    return self
+                        .dynamic_for_enum(&shape, *id, Vec::new())
+                        .map(CType::Dynamic);
                 };
                 let mut bindings = Vec::new();
                 let parameters = self.checked.types.enums[template].type_parameters.clone();

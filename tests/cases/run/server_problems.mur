@@ -45,9 +45,27 @@ fun see(response: Response) {
     print("{response.status} {response.body}")
 }
 
-see(app.test(Request.post("/shapes", "\{\"points\": \"many\", \"corner\": \{\"x\": 1}, \"notes\": 3}")))
-see(app.test(Request.post("/shapes", "\{\"name\": \"t\", \"points\": -1, \"corner\": \{\"x\": 1, \"y\": 2}}")))
-see(app.test(Request.post("/shapes", "\{\"name\": \"t\", \"points\": 3, \"corner\": \{\"x\": 1, \"y\": 2}}")))
+see(
+    app.test(
+        Request.post("/shapes", "\{\"points\": \"many\", \"corner\": \{\"x\": 1}, \"notes\": 3}"),
+    ),
+)
+see(
+    app.test(
+        Request.post(
+            "/shapes",
+            "\{\"name\": \"t\", \"points\": -1, \"corner\": \{\"x\": 1, \"y\": 2}}",
+        ),
+    ),
+)
+see(
+    app.test(
+        Request.post(
+            "/shapes",
+            "\{\"name\": \"t\", \"points\": 3, \"corner\": \{\"x\": 1, \"y\": 2}}",
+        ),
+    ),
+)
 see(app.test(Request.get("/shapes?page=2").with_header("accept-version", "1")))
 see(app.test(Request.get("/shapes?page=0").with_header("accept-version", "1")))
 see(app.test(Request.get("/shapes?size=500").with_header("accept-version", "1")))
