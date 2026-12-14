@@ -1,0 +1,91 @@
+// The web server benchmark's app: one route per kind of load that
+// benchmarks/server/run.py puts on it.
+
+from server import Server, Reply
+from sql import sqlite, SqlError
+from system import environment
+from http import Request
+
+app = Server(title = "Bench")
+
+database Bench on sqlite("bench.db") {
+    table Item {
+        name: String
+        price: Float
+        stock: Int
+    }
+}
+
+class Greeting {
+    message: String
+    count: Int
+    tags: List<String>
+}
+
+class Upload {
+    name: String
+    lines: List<String>
+}
+
+class Received {
+    name: String
+    lines: Int
+    characters: Int
+}
+
+class Missing {
+    message: String
+
+    fun status() -> Int {
+        404
+    }
+}
+
+// Plain JSON: a small object, no request body.
+@app.get("/json")
+fun json() -> Greeting {
+    Greeting("Hello, world!", 3, ["fast", "small", "json"])
+}
+
+// Database-backed: one row by its key.
+@app.get("/items/{id}")
+fun item(id: Int) -> Item ! Missing {
+    Item.get(Item.id == id) ?? fail Missing("no item {id}")
+}
+
+// A large JSON body read into a class.
+@app.post("/upload", status = 200)
+fun upload(body: Upload) -> Received {
+    fun size(total: Int, line: String) -> Int {
+        total + line.length()
+    }
+    Received(body.name, body.lines.length(), body.lines.fold(0, size))
+}
+
+// A large plain body, answered with a large plain body.
+@app.post("/echo", media_type = "text/plain", status = 200)
+fun echo(request: Request) -> String {
+    request.body
+}
+
+@app.websocket("/echo")
+class Echo {
+    count: Int = 0
+
+    fun on_message(text: String) -> Reply<Echo> {
+        Reply(self.with(count = self.count + 1), send = [text])
+    }
+}
+
+fun fill() -> () ! SqlError {
+    if Item.count()? == 0 {
+        for n in 1..=1000 {
+            Item.create("item {n}", n.to_float() / 4.0, n % 17)?
+        }
+    }
+    ()
+}
+
+fill()?
+port = (environment("PORT") ?? "8000").to_int() ?? 8000
+app.serve(port = port)?

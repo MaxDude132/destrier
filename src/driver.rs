@@ -134,6 +134,7 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         "murmur_server_run",
         "murmur_server_publish",
         "murmur_server_stream",
+        "murmur_server_fields",
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());

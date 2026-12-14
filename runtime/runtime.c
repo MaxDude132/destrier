@@ -31,6 +31,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,19 +82,30 @@ typedef struct LiveCount {
     _Alignas(64) _Atomic int64_t count;
 } LiveCount;
 static LiveCount live_objects[MAXIMUM_THREADS];
+// A thread outside the pool counts in a thread-local of its own (one shared
+// slot made every connection of a web server write the same cache line),
+// added to `serial_live_total` when the thread ends (`serial_thread_end`).
+static _Thread_local int64_t serial_live;
+static _Atomic int64_t serial_live_total;
 
 static inline void count_live(int64_t change) {
-    _Atomic int64_t *count = &live_objects[thread_index].count;
     if (serial_thread) {
-        atomic_fetch_add_explicit(count, change, memory_order_relaxed);
+        serial_live += change;
         return;
     }
+    _Atomic int64_t *count = &live_objects[thread_index].count;
     atomic_store_explicit(count, atomic_load_explicit(count, memory_order_relaxed) + change,
                           memory_order_relaxed);
 }
 
+// Called by a thread outside the pool before it ends.
+static inline void serial_thread_end(void) {
+    atomic_fetch_add_explicit(&serial_live_total, serial_live, memory_order_relaxed);
+    serial_live = 0;
+}
+
 static int64_t live_total(void) {
-    int64_t total = 0;
+    int64_t total = atomic_load(&serial_live_total);
     for (int index = 0; index < MAXIMUM_THREADS; index++) {
         total += atomic_load(&live_objects[index].count);
     }
@@ -284,14 +296,34 @@ int64_t murmur_string_compare(String *left, String *right) {
 }
 
 // The number of characters (Unicode code points), not bytes.
-int64_t murmur_string_length(String *string) {
+// How many of the 8 bytes of `word` start a UTF-8 character: those that are
+// not continuation bytes (10xxxxxx).
+static inline int64_t starts_in_word(uint64_t word) {
+    uint64_t continuations = (word & ~(word << 1) & 0x8080808080808080ULL) >> 7;
+    // One 0 or 1 per byte, summed into the top byte (no popcount
+    // instruction is needed).
+    return 8 - (int64_t)((continuations * 0x0101010101010101ULL) >> 56);
+}
+
+// The characters in UTF-8 text, 8 bytes at a time.
+static int64_t utf8_characters(const char *bytes, int64_t length) {
     int64_t count = 0;
-    for (int64_t index = 0; index < string->length; index++) {
-        if (((unsigned char)string->bytes[index] & 0xC0) != 0x80) {
+    int64_t index = 0;
+    for (; index + 8 <= length; index += 8) {
+        uint64_t word;
+        memcpy(&word, bytes + index, 8);
+        count += starts_in_word(word);
+    }
+    for (; index < length; index++) {
+        if (((unsigned char)bytes[index] & 0xC0) != 0x80) {
             count++;
         }
     }
     return count;
+}
+
+int64_t murmur_string_length(String *string) {
+    return utf8_characters(string->bytes, string->length);
 }
 
 // The shortest text that reads back as the same number, always with a
@@ -1010,6 +1042,9 @@ typedef struct Group {
     size_t printed_capacity;
     // Database transactions and savepoints the group opened (sql.c).
     void *transactions;
+    // The databases the group's block may write, by name, each followed by
+    // a line break, or "*" when the compiler cannot tell (a literal string).
+    const String *writes;
 } Group;
 
 static _Thread_local Group *current_group = NULL;
@@ -1150,12 +1185,13 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
-void murmur_atomic_begin(void) {
+void murmur_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
     }
     Group *group = allocate_bytes(sizeof(Group));
     memset(group, 0, sizeof(Group));
+    group->writes = writes;
     group->parent = current_group;
     current_group = group;
 }
@@ -1803,7 +1839,18 @@ static inline bool is_continuation(char byte) {
 // the string has fewer characters.
 static int64_t byte_offset(const String *string, int64_t position) {
     int64_t seen = 0;
-    for (int64_t index = 0; index < string->length; index++) {
+    int64_t index = 0;
+    // Whole words of 8 bytes, while character `position` starts after them.
+    for (; index + 8 <= string->length; index += 8) {
+        uint64_t word;
+        memcpy(&word, string->bytes + index, 8);
+        int64_t starts = starts_in_word(word);
+        if (seen + starts > position) {
+            break;
+        }
+        seen += starts;
+    }
+    for (; index < string->length; index++) {
         if (!is_continuation(string->bytes[index])) {
             if (seen == position) {
                 return index;
@@ -1815,13 +1862,7 @@ static int64_t byte_offset(const String *string, int64_t position) {
 }
 
 static int64_t character_count(const char *bytes, int64_t length) {
-    int64_t count = 0;
-    for (int64_t index = 0; index < length; index++) {
-        if (!is_continuation(bytes[index])) {
-            count++;
-        }
-    }
-    return count;
+    return utf8_characters(bytes, length);
 }
 
 // The byte offset of the first occurrence of `part` at or after `from`, or -1.
@@ -1869,6 +1910,28 @@ typedef struct Pieces {
     int64_t capacity;
 } Pieces;
 
+// One string for each ASCII character, never freed (a count below zero, like
+// a literal's): text split into characters, the common case of parsers
+// written in Murmur, then allocates nothing per character.
+typedef struct AsciiString {
+    Object header;
+    int64_t length;
+    char bytes[2];
+} AsciiString;
+static AsciiString ascii_strings[128];
+_Static_assert(offsetof(AsciiString, bytes) == offsetof(String, bytes),
+               "an ASCII string is laid out like any string");
+
+__attribute__((constructor)) static void make_ascii_strings(void) {
+    for (int code = 0; code < 128; code++) {
+        atomic_init(&ascii_strings[code].header.count, -1);
+        ascii_strings[code].header.drop = NULL;
+        ascii_strings[code].length = 1;
+        ascii_strings[code].bytes[0] = (char)code;
+        ascii_strings[code].bytes[1] = '\0';
+    }
+}
+
 static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, int64_t length) {
     if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
         int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
@@ -1885,7 +1948,9 @@ static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, 
         pieces->list = grown;
         pieces->capacity = capacity;
     }
-    String *piece = murmur_string_new(bytes, length);
+    String *piece = length == 1 && (unsigned char)bytes[0] < 0x80
+                        ? (String *)&ascii_strings[(unsigned char)bytes[0]]
+                        : murmur_string_new(bytes, length);
     memcpy(pieces->list->data + pieces->list->length * (int64_t)sizeof(String *), &piece,
            sizeof(String *));
     pieces->list->length++;

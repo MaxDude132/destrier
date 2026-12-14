@@ -4427,6 +4427,10 @@ impl Checker {
                     Type::String,
                 )
             }
+            "server_fields" => (
+                vec![("text".to_string(), Type::String)],
+                Type::List(Box::new(Type::String)),
+            ),
             "server_publish" => (
                 vec![
                     ("topic".to_string(), Type::String),

@@ -231,12 +231,30 @@ private fun all_digits(text: String) -> Bool {
     !text.is_empty() && text.characters().all(is_digit)
 }
 
-// The text of a string whose opening quote is just before `position`.
+// Where the characters that stand for themselves in a string end, from
+// `position`: at a quote, a backslash, a control character or the end.
+private fun plain_end(characters: List<String>, position: Int) -> Int {
+    character = characters.get(position) ?? return position
+    if character == "\"" || character == "\\" || code_of(character) < 32 {
+        position
+    } else {
+        plain_end(characters, position + 1)
+    }
+}
+
+// The text of a string whose opening quote is just before `start`. Each run
+// of plain characters is added as one piece.
 private fun text_at(
     characters: List<String>,
-    position: Int,
-    pieces: List<String>,
+    start: Int,
+    so_far: List<String>,
 ) -> Parsed<String> ! JsonError {
+    position = plain_end(characters, start)
+    pieces = if position > start {
+        so_far.append(characters.slice(start, position).join(""))
+    } else {
+        so_far
+    }
     character = characters.get(position) ?? fail failure(characters, position, "a closing `\"`")
     if character == "\"" {
         return Parsed(value = pieces.join(""), next = position + 1)
@@ -246,9 +264,6 @@ private fun text_at(
             path = "$",
             message = "a line break or control character inside a string, at character {position + 1}",
         )
-    }
-    if character != "\\" {
-        return text_at(characters, position + 1, pieces.append(character))
     }
     escaped = characters.get(position + 1) ?? fail failure(characters, position + 1, "an escape")
     simple = match escaped {

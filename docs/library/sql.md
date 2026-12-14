@@ -279,7 +279,7 @@ run()?
 40.0 for Ana
 ```
 
-This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, to see what a program sends.
+This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
 
 ## Raw SQL
 
@@ -375,7 +375,7 @@ refused: Bank: no account matches
 70
 ```
 
-Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time. Postgres runs the block's transaction `SERIALIZABLE`: when it conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try.
+Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time; a block that only reads a database (as far as the compiler can follow its calls) reads one snapshot of it instead, alongside the others, which gives the same as running it alone. Postgres runs the block's transaction `SERIALIZABLE`: when it conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try.
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 
