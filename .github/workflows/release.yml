@@ -27,8 +27,9 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  # A newer push to main makes an older nightly pointless; tags always finish.
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  # A run is never cancelled, so the LLVM it builds always reaches the cache;
+  # pushes to main that arrive meanwhile wait, and only the newest of them runs.
+  cancel-in-progress: false
 
 env:
   LLVM_VERSION: 18.1.8
@@ -49,8 +50,10 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             container: ubuntu:22.04
+          # GitHub twice failed to find a free macos-15 Apple Silicon runner
+          # within its 15-minute queue limit; the newer image has more.
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - platform: macos-x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
@@ -64,7 +67,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build python3 curl xz-utils git ca-certificates binutils
+            build-essential cmake ninja-build python3 libffi-dev curl xz-utils git ca-certificates binutils
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         run: brew install ninja
@@ -96,9 +99,11 @@ jobs:
 
       # LLVM is built once per platform and kept in the cache: it takes 30 to
       # 90 minutes. Changing scripts/build-llvm.sh builds it again.
-      - name: Cache LLVM
+      # It is saved as soon as it is built, so a later step failing does not
+      # throw it away.
+      - name: Restore LLVM
         id: llvm-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/llvm
           key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.platform }}-${{ hashFiles('scripts/build-llvm.sh') }}
@@ -106,6 +111,12 @@ jobs:
         if: steps.llvm-cache.outputs.cache-hit != 'true'
         shell: bash
         run: scripts/build-llvm.sh ~/llvm
+      - name: Save LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -117,11 +128,12 @@ jobs:
         run: |
           export LLVM_SYS_181_PREFIX=$HOME/llvm
           if [ "$RUNNER_OS" = Linux ]; then
-            # LLVM needs the C++ library. A folder holding only its static
-            # archive makes `-lstdc++` link it into mur, as macOS's libc++ is
-            # part of the system there.
+            # LLVM needs the C++ library, and inkwell always asks for libffi.
+            # A folder holding only their static archives makes `-lstdc++`
+            # and `-lffi` link those into mur (macOS has both in the system).
             mkdir -p "$HOME/static"
             ln -sf "$(g++ -print-file-name=libstdc++.a)" "$HOME/static/"
+            ln -sf "$(gcc -print-file-name=libffi.a)" "$HOME/static/"
             export RUSTFLAGS="-L native=$HOME/static"
           fi
           cargo build --release --locked

@@ -6,7 +6,7 @@ Releases are built by [.github/workflows/release.yml](../.github/workflows/relea
 | --- | --- | --- |
 | `linux-x86_64` | `ubuntu-24.04`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
 | `linux-arm64` | `ubuntu-24.04-arm`, in an `ubuntu:22.04` container | glibc 2.35 or newer |
-| `macos-arm64` | `macos-15` | macOS 11 or newer |
+| `macos-arm64` | `macos-26` | macOS 11 or newer |
 | `macos-x86_64` | `macos-15-intel` | macOS 11 or newer |
 
 Each archive holds a folder `mur-<version>-<platform>/` with `mur` and `README.md`. [install.sh](../install.sh) downloads them.
@@ -25,7 +25,7 @@ The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it 
 
 ## Nightly builds
 
-Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `mur-nightly-<platform>.tar.gz`, so their download addresses never change, and `mur --version` prints `mur 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A newer push cancels a nightly build still running.
+Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `mur-nightly-<platform>.tar.gz`, so their download addresses never change, and `mur --version` prints `mur 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.
 
 ## Trying the workflow without publishing
 
@@ -33,7 +33,7 @@ A pull request that changes the workflow, the scripts below, `install.sh`, `buil
 
 ## How a build stays free of dependencies
 
-- **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `mur` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
+- **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `mur` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform as soon as it is built; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
 - **SQLite and Mbed TLS** are compiled by `build.rs` into a static archive that `mur` carries and links into programs that use `sql`.
 - **glibc**: Linux builds run in an Ubuntu 22.04 container, so they use no glibc symbol newer than 2.35.
 - **macOS**: `MACOSX_DEPLOYMENT_TARGET=11.0` is set for LLVM, `mur` and the bundled C libraries.
