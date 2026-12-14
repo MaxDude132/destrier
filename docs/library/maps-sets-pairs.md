@@ -1,0 +1,133 @@
+# Maps, sets and pairs
+
+`Map`, `Set` and `Pair` are built in and need no import. Like every Murmur value they never change: `with`, `without` and the other methods return a new map or set.
+
+## `Pair<A, B>`
+
+`a -> b` makes a `Pair` with the fields `first` and `second`. It works anywhere, not only in maps. `Pair(a, b)` builds one too.
+
+`->` binds looser than arithmetic and `??` and tighter than comparisons, so `"a" -> 1 + 2` is `"a" -> 3`. It does not chain: write `(a -> b) -> c`.
+
+```murmur
+pair = "Ada" -> 36
+print(pair.first)
+print(pair.second + 1)
+swapped = pair.second -> pair.first
+print(swapped.second)
+```
+
+```text output
+Ada
+37
+Ada
+```
+
+## `Map<K, V>`
+
+A map is built by passing its entries to `Map`: `Map("Ada" -> 36, "Bo" -> 9)`. An empty map needs its type written: `empty: Map<String, Int> = Map()`. A later entry with the same key wins.
+
+Keys must be `Int`, `Float`, `String` or `Bool`. Maps are ordered by key, so `keys()`, `values()` and `entries()` always come out sorted, never in an order that depends on hashing or insertion.
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `map[key]` | `V ! KeyError` | Fails when the key is missing |
+| `get(key)` | `V?` | `none` when the key is missing |
+| `contains_key(key)` | `Bool` | |
+| `length()` | `Int` | |
+| `is_empty()` | `Bool` | |
+| `with(key, value)` | `Map<K, V>` | Adds or replaces one entry |
+| `without(key)` | `Map<K, V>` | |
+| `with_all(other)` | `Map<K, V>` | The other map's values win |
+| `keys()` | `List<K>` | Sorted |
+| `values()` | `List<V>` | In the order of their keys |
+| `entries()` | `List<Pair<K, V>>` | Sorted by key |
+
+A list of pairs becomes a map with `to_map()`.
+
+```murmur
+fun describe(entry: Pair<String, Int>) -> String {
+    "{entry.first}={entry.second}"
+}
+
+ages = Map("Zoé" -> 30, "Ada" -> 36, "Bo" -> 9)
+print(ages["Ada"]?)
+print(ages.get("Eve") ?? 0)
+print(match ages["Eve"] {
+    Failure(error) => error.to_string()
+    age => "{age}"
+})
+print(ages.keys().join(", "))
+older = ages.with("Bo", 10).without("Zoé")
+print(older.entries().map(describe).join(" "))
+print(ages.length())                      // ages itself did not change
+print(ages.with_all(Map("Ada" -> 1, "Eve" -> 2)).entries().map(describe).join(" "))
+print(["x" -> 1, "y" -> 2].to_map().contains_key("y"))
+```
+
+```text output
+36
+0
+key not found: Eve
+Ada, Bo, Zoé
+Ada=36 Bo=10
+3
+Ada=1 Bo=9 Eve=2 Zoé=30
+true
+```
+
+A common way to build a map from a list is to turn each item into a pair, then call `to_map()`:
+
+```murmur
+class User {
+    id: Int
+    name: String
+}
+
+fun by_id(user: User) -> Pair<Int, User> { user.id -> user }
+
+users = [User(7, "Ada"), User(3, "Bo")]
+index = users.map(by_id).to_map()
+print(index[7]?.name)
+print(index.keys().length())
+```
+
+```text output
+Ada
+2
+```
+
+## `Set<T>`
+
+A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates are kept once. Items must be `Int`, `Float`, `String` or `Bool`, and come out sorted.
+
+| Method | Gives |
+| --- | --- |
+| `contains(item)` | `Bool` |
+| `length()`, `is_empty()` | `Int`, `Bool` |
+| `with(item)`, `without(item)` | `Set<T>` |
+| `union(other)`, `intersection(other)`, `difference(other)` | `Set<T>` |
+| `to_list()` | `List<T>`, sorted |
+
+A list becomes a set with `to_set()`.
+
+```murmur
+fun text(number: Int) -> String { "{number}" }
+
+colors = Set("red", "green", "red")
+print(colors.length())
+print(colors.contains("blue"))
+warm = Set("red", "orange")
+print(colors.union(warm).to_list().join(" "))
+print(colors.intersection(warm).to_list().join(" "))
+print(colors.difference(warm).to_list().join(" "))
+print([3, 1, 3, 2, 1].to_set().to_list().map(text).join(" "))
+```
+
+```text output
+2
+false
+green orange red
+red
+green
+1 2 3
+```

@@ -1,0 +1,261 @@
+# Text, lists and numbers
+
+These methods are built into the compiler and need no import. Nothing changes in place: every method returns a new value. Positions and lengths count characters (Unicode code points), not bytes.
+
+The global functions are here too:
+
+| Function | Type | Notes |
+| --- | --- | --- |
+| `print(value)` | `Unit` | Writes `value.to_string()` and a line break to the console |
+| `read_line()` | `String?` | One line from standard input, without its line break; `none` at the end of input |
+| `panic(message)` | never returns | Stops the program: prints `panic: message`, exit code 101 |
+
+`print` and `read_line` act on the console, so they keep their order. File functions moved to the [`files` module](files-and-paths.md).
+
+## `String`
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `length()` | `Int` | Characters, not bytes |
+| `is_empty()` | `Bool` | |
+| `to_int()` | `Int?` | An optional sign and digits only, no spaces |
+| `to_float()` | `Float?` | What C's `strtod` reads, without leading spaces |
+| `to_string()` | `String` | The text itself |
+| `contains(part)` | `Bool` | |
+| `starts_with(prefix)` | `Bool` | |
+| `ends_with(suffix)` | `Bool` | |
+| `index_of(part)` | `Int?` | Position of the first match |
+| `split(separator)` | `List<String>` | `split("")` gives the characters |
+| `lines()` | `List<String>` | Splits at `\n`, drops a `\r` before it; a final line break adds no empty line |
+| `characters()` | `List<String>` | One string per character |
+| `trim()`, `trim_start()`, `trim_end()` | `String` | Removes ASCII white space |
+| `uppercase()`, `lowercase()` | `String` | Latin (with accents), Greek and Cyrillic letters, one to one |
+| `replace(old, new)` | `String` | Every occurrence |
+| `repeat(times)` | `String` | |
+| `slice(start, end)` | `String` | From `start` up to, not including, `end`; bounds are clamped |
+
+Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\t`, `\"`, `\\` and `\{`.
+
+```murmur
+line = "  Hello, Wörld!  "
+text = line.trim()
+print(text.length())
+print(text.uppercase())
+print(text.contains("Wörld"))
+print(text.index_of("W") ?? -1)
+print(text.slice(7, 99))                 // clamped to the end
+print("a,b,,c".split(",").join(" | "))
+print("first\nsecond\n".lines().length())
+print("banana".replace("an", "AN"))
+print("ab".repeat(3))
+print("42".to_int() ?? 0)
+print("forty".to_int() ?? 0)
+print("2.5".to_float() ?? 0.0)
+print("Ada" < "Bo")
+```
+
+```text output
+13
+HELLO, WÖRLD!
+true
+7
+Wörld!
+a | b |  | c
+2
+bANANa
+ababab
+42
+0
+2.5
+true
+```
+
+## `List<T>`
+
+Lists are written `[1, 2, 3]`. An empty list needs its type written somewhere: `empty: List<Int> = []`.
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `list[index]` | `T ! IndexError` | Fails outside `0..length` |
+| `get(index)` | `T?` | `none` outside the list |
+| `length()` | `Int` | |
+| `is_empty()` | `Bool` | |
+| `first()`, `last()` | `T?` | |
+| `append(item)` | `List<T>` | |
+| `append_all(items)` | `List<T>` | |
+| `reversed()` | `List<T>` | |
+| `slice(start, end)` | `List<T>` | Bounds are clamped |
+| `take(count)`, `skip(count)` | `List<T>` | Clamped too |
+| `map(transform)` | `List<U>` | `transform: (T) -> U` |
+| `filter(keep)` | `List<T>` | `keep: (T) -> Bool` |
+| `fold(initial, combine)` | `U` | `combine: (U, T) -> U`, from the first item to the last |
+| `find(test)` | `T?` | The first item passing `test` |
+| `any(test)`, `all(test)` | `Bool` | Stop as soon as the answer is known |
+| `count(test)` | `Int` | |
+| `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`; stable |
+
+Some methods only exist for some items:
+
+| Method | Items | Gives |
+| --- | --- | --- |
+| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, or classes with `equals`) | `Bool`, `Int?` |
+| `sorted()` | `Int`, `Float` or `String` | `List<T>`, stable |
+| `minimum()`, `maximum()` | `Int`, `Float` or `String` | `T?`, the first of equal items |
+| `sum()` | `Int` or `Float` | `T` (0 for an empty list) |
+| `join(separator)` | `String` | `String` |
+| `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)) | `Set<T>` |
+| `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
+
+Methods taking a function take a named function or a local function; there are no anonymous lambdas.
+
+```murmur
+class Person {
+    name: String
+    age: Int
+}
+
+fun age_of(person: Person) -> Int { person.age }
+fun name_of(person: Person) -> String { person.name }
+fun is_adult(person: Person) -> Bool { person.age >= 18 }
+fun text(number: Int) -> String { "{number}" }
+fun add(total: Int, number: Int) -> Int { total + number }
+
+people = [Person("Ada", 36), Person("Bo", 9), Person("Cy", 18)]
+print(people.sorted_by(age_of).map(name_of).join(", "))
+print(people.filter(is_adult).length())
+print(people.count(is_adult))
+adult = people.find(is_adult)
+print(adult ? adult.name : "nobody")
+print(people.all(is_adult))
+
+numbers = [5, 3, 8, 1, 9, 2]
+print(numbers.sorted().map(text).join(" "))
+print(numbers.reversed().take(2).map(text).join(" "))
+print(numbers.slice(1, 3).map(text).join(" "))
+print(numbers.sum())
+print(numbers.fold(100, add))
+print(numbers.maximum() ?? 0)
+print(numbers.contains(8))
+print(numbers[2]?)
+print(numbers.get(10) ?? -1)
+```
+
+```text output
+Bo, Cy, Ada
+2
+2
+Ada
+false
+1 2 3 5 8 9
+2 9
+3 8
+28
+128
+9
+true
+8
+-1
+```
+
+The `adult = people.find(is_adult)
+print(adult ? adult.name : "nobody")` line works because the top level of a script passes `none` up like a failure; inside a function returning `T?` it does the same.
+
+### Generators
+
+A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold` and `to_list()`. A generator can be consumed only once; call `to_list()` to keep the items.
+
+```murmur
+fun text(number: Int) -> String { "{number}" }
+fun add(total: Int, number: Int) -> Int { total + number }
+
+squares = for n in 1..=5 { n * n }
+print(squares.to_list().map(text).join(" "))
+print((1..=100).fold(0, add))
+```
+
+```text output
+1 4 9 16 25
+5050
+```
+
+## `Int`
+
+`Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
+
+| Method | Gives |
+| --- | --- |
+| `to_string()` | `String` |
+| `to_float()` | `Float` |
+| `absolute()` | `Int` |
+| `minimum(other)`, `maximum(other)` | `Int` |
+
+```murmur
+big = 9223372036854775807 + 1
+print(big)
+print(big * big)
+print((-7).absolute())
+print(3.maximum(10))
+print(7 / 2)
+print(-7 % 3)
+print((10 / 0) ?? -1)
+```
+
+```text output
+9223372036854775808
+85070591730234615865843651857942052864
+7
+10
+3
+-1
+-1
+```
+
+## `Float`
+
+A 64-bit floating point number. It prints as the shortest text that reads back as the same number, always with a decimal point or an exponent: `3.0`, `0.1`, `1.5e+21`. Division by zero gives infinity or NaN.
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `to_string()` | `String` | |
+| `to_int()` | `Int ! FloatError` | Rounds toward zero; fails for infinity and NaN |
+| `absolute()` | `Float` | |
+| `square_root()` | `Float` | |
+| `floor()`, `ceiling()`, `round()` | `Float` | `round` goes half away from zero |
+| `power(exponent)` | `Float` | |
+| `minimum(other)`, `maximum(other)` | `Float` | |
+
+```murmur
+print(2.0.square_root())
+print(2.5.round())
+print((-2.5).floor())
+print(2.0.power(10.0))
+print(0.1 + 0.2)
+print(7.9.to_int()?)
+print((1.0 / 0.0).to_int() ?? 0)
+print(3.to_float() / 2.0)
+```
+
+```text output
+1.4142135623730951
+3.0
+-3.0
+1024.0
+0.30000000000000004
+7
+0
+1.5
+```
+
+## `Bool`
+
+`true` and `false`, with `&&`, `||` and `!`. `to_string()` gives `"true"` or `"false"`. An `if` condition must be a `Bool` (or a value with a `to_bool()` method); nothing else counts as true or false.
+
+## Built-in errors
+
+| Class | Fields | Prints as |
+| --- | --- | --- |
+| `IndexError` | `index: Int`, `length: Int` | `index 5 is out of bounds for a list of length 2` |
+| `KeyError` | `key: String` | `key not found: Bob` |
+| `DivisionByZero` | `dividend: Int` | `division by zero` |
+| `FloatError` | `value: Float` | `infinity has no Int value` |
+| `FileError` | `path: String`, `message: String` | `notes.txt: No such file or directory` |

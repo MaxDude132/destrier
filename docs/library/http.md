@@ -1,0 +1,139 @@
+# HTTP
+
+```murmur
+from http import get, post, put, delete, send, Request, Response, HttpError
+```
+
+The `http` module makes web requests. Every request gives `Response ! HttpError`. A status of 400 or more is a failure too, and the error keeps the status and the body the server sent, so `?` stops at a 404 just as it does at a network error.
+
+## Functions
+
+| Function | Gives |
+| --- | --- |
+| `get(url)` | `Response ! HttpError` |
+| `post(url, body)` | `Response ! HttpError` |
+| `put(url, body)` | `Response ! HttpError` |
+| `delete(url)` | `Response ! HttpError` |
+| `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
+
+Murmur has no default parameter values, so the four plain functions send no headers and use a 30 second timeout. Use `send` with a `Request` for anything else.
+
+```murmur network
+from http import get
+from json import parse
+
+class Info {
+    name: String
+    summary: String
+}
+
+class Package {
+    info: Info
+}
+
+page = get("https://pypi.org/pypi/requests/json")?
+print(page.status)
+print(page.header("Content-Type") ?? "unknown")
+package = parse<Package>(page.body)?
+print(package.info.name)
+```
+
+```text output
+200
+application/json
+requests
+```
+
+A missing page is a failure that can be matched on:
+
+```murmur network
+from http import get
+
+print(match get("https://pypi.org/pypi/no-such-package-for-murmur-docs/json") {
+    Failure(error) => "failed with {error.status ?? 0}: {error.message}"
+    page => "found it ({page.status})"
+})
+```
+
+```text output
+failed with 404: status 404
+```
+
+## `Request`
+
+A `Request` describes a request for `send`. Start from one of its functions, then change what you need with `with_header` or `with`:
+
+| Function or method | Gives | Notes |
+| --- | --- | --- |
+| `Request.get(url)`, `Request.head(url)`, `Request.delete(url)` | `Request` | No headers, an empty body, a 30 second timeout |
+| `Request.post(url, body)`, `Request.put(url, body)` | `Request` | The same, with a body |
+| `with_header(name, value)` | `Request` | Adds or replaces one header |
+| `with(timeout = ..., ...)` | `Request` | A copy with any fields changed, as for every class |
+
+Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: String` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)).
+
+```murmur check
+from http import send, Request
+from time import Duration
+
+request = Request.post("https://example.com/notes", "\{\"text\": \"hello\"}")
+    .with_header("Content-Type", "application/json")
+    .with_header("Authorization", "Bearer my-token")
+    .with(timeout = Duration.of_seconds(5))
+saved = send(request)?
+print("{saved.status} {saved.reason}")
+```
+
+## `Response`
+
+`Response { status: Int, reason: String, headers: Map<String, String>, body: String }`.
+
+- `header(name)` gives a header's value (`String?`), finding it by its name in any case.
+- Header names in `headers` are lowercase. A header sent twice has its values joined with `", "`.
+- Bodies are text, both ways. Redirects are followed, and compressed answers are decompressed.
+
+## `HttpError`
+
+`HttpError { url: String, status: Int?, message: String, body: String? }`, whose `to_string()` gives `url: message`.
+
+- When the server answered with a status of 400 or more, `status` and `body` hold its answer and `message` is the status line, like `404 Not Found`, or `status 404` when the server sends no reason phrase (HTTP/2 never does).
+- When no answer came (no connection, a bad URL, a timeout), `status` and `body` are `none` and `message` says what went wrong.
+
+```murmur check
+from http import post, HttpError
+
+fun explain(error: HttpError) -> String {
+    status = error.status
+    status? {
+        "the server said {status}: {error.body ?? ""}"
+    } else {
+        "no answer: {error.message}"
+    }
+}
+
+print(match post("https://example.com/notes", "hello") {
+    Failure(error) => explain(error)
+    response => "saved: {response.body}"
+})
+```
+
+## Effects
+
+Each URL, exactly as written and query included, is a target:
+
+- Requests to the same URL keep their source order. `GET` and `HEAD` are reads, so they may overlap one another; other methods are writes, and wait for every earlier request to that URL, like writes to a file.
+- Requests to different URLs run at the same time. Fetching ten pages one after the other in the source fetches them all at once.
+- `get`, `post`, `put` and `delete` with a literal URL, or a name bound to one, have their target known when compiling. `send(request)` learns its URL only when it runs, so it waits for earlier requests that might share it.
+- Inside an [`atomic` block](../tutorial.md#atomic-blocks), requests happen right away, and a failed block does not undo them: the server has already seen them.
+
+```murmur check
+from http import get
+
+// Both requests start at once; the prints still come out in this order.
+first = get("https://example.com/a")?
+second = get("https://example.com/b")?
+print(first.body.length())
+print(second.body.length())
+```
+
+Requests go through libcurl, which the program loads the first time it makes a request, so building a program needs neither curl's headers nor linking with it. On a machine without libcurl, requests fail with `libcurl is not installed`.

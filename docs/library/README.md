@@ -1,0 +1,19 @@
+# Standard library reference
+
+Murmur's standard library comes in two parts.
+
+**Built in, no import.** Methods on the built-in types, and the few global functions (`print`, `read_line`, `panic`):
+
+- [Text, lists and numbers](text-lists-numbers.md): `String`, `List<T>`, generators, `Int`, `Float`, `Bool`, the global functions and the built-in error classes.
+- [Maps, sets and pairs](maps-sets-pairs.md): `Map<K, V>`, `Set<T>` and `Pair<A, B>` (`a -> b`).
+
+**Modules, imported by name.** `from json import parse`, with no prefix:
+
+- [Files and paths](files-and-paths.md): the `files` module (reading, writing, appending, deleting, folders) and the `path` module (pure helpers on path text).
+- [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
+- [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
+- [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
+
+A file of your project with the same name as a library module (`json.mur`, `path.mur`) makes the import an error until one of them is renamed.
+
+Every value in the library is immutable, like every other Murmur value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`), and every effect (the console, a file, a URL, the clock) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.
