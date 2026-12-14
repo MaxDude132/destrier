@@ -45,6 +45,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         let empty = Program {
             items: Vec::new(),
             private: Vec::new(),
+            migrations: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

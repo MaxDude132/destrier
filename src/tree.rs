@@ -114,6 +114,9 @@ impl Printer {
                 self.line(format!("Database {}", database.name.name));
                 self.nested(|printer| {
                     printer.labelled("Location", &database.location);
+                    if database.migrate_on_open.is_some() {
+                        printer.line("Migrate on open");
+                    }
                     for member in &database.members {
                         match member {
                             DatabaseMember::Table(table) => {
@@ -155,6 +158,86 @@ impl Printer {
                                 printer.nested(|printer| printer.labelled("Body", &trigger.body));
                             }
                         }
+                    }
+                });
+            }
+            Item::Migration(migration) => {
+                self.line(format!("Migration {}", migration.database.name));
+                self.nested(|printer| {
+                    for step in &migration.steps {
+                        let mut line = if step.destructive.is_some() {
+                            "Destructive ".to_string()
+                        } else {
+                            String::new()
+                        };
+                        line.push_str(&match &step.kind {
+                            StepKind::CreateTable(table) => format!(
+                                "Create table {} ({})",
+                                table.name.name,
+                                table
+                                    .columns
+                                    .iter()
+                                    .map(|column| format!(
+                                        "{}: {}",
+                                        column.field.name.name,
+                                        type_text(&column.field.type_expression)
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            StepKind::DropTable(name) => format!("Drop table {}", name.name),
+                            StepKind::RenameTable { from, to } => {
+                                format!("Rename table {} to {}", from.name, to.name)
+                            }
+                            StepKind::AddColumn {
+                                table,
+                                column,
+                                after,
+                            } => format!(
+                                "Add {}.{}: {}{}",
+                                table.name,
+                                column.field.name.name,
+                                type_text(&column.field.type_expression),
+                                after.as_ref().map_or(String::new(), |after| format!(
+                                    " after {}",
+                                    after.name
+                                ))
+                            ),
+                            StepKind::DropColumn { table, column } => {
+                                format!("Drop {}.{}", table.name, column.name)
+                            }
+                            StepKind::RenameColumn { table, from, to } => {
+                                format!("Rename {}.{} to {}", table.name, from.name, to.name)
+                            }
+                            StepKind::MoveColumn {
+                                table,
+                                column,
+                                after,
+                            } => {
+                                format!("Move {}.{} after {}", table.name, column.name, after.name)
+                            }
+                            StepKind::ChangeColumn { table, column } => format!(
+                                "Change {}.{}: {}",
+                                table.name,
+                                column.field.name.name,
+                                type_text(&column.field.type_expression)
+                            ),
+                            StepKind::CreateView(view) => format!("Create view {}", view.name.name),
+                            StepKind::DropView(name) => format!("Drop view {}", name.name),
+                            StepKind::CreateTrigger(trigger) => {
+                                format!("Create trigger {}", trigger.name.name)
+                            }
+                            StepKind::DropTrigger(name) => format!("Drop trigger {}", name.name),
+                        });
+                        printer.line(line);
+                    }
+                    if let Some(data) = &migration.data {
+                        printer.line("Data");
+                        printer.nested(|printer| {
+                            for statement in &data.statements {
+                                printer.statement(statement);
+                            }
+                        });
                     }
                 });
             }

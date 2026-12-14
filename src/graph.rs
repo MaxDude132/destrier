@@ -774,7 +774,11 @@ impl<'a> Analyzer<'a> {
                     analyzer.classes.push(class);
                 }
                 Item::Statement(statement) => analyzer.script.push(statement),
-                Item::TypeDeclaration(_) | Item::Enum(_) | Item::Import(_) | Item::Database(_) => {}
+                Item::TypeDeclaration(_)
+                | Item::Enum(_)
+                | Item::Import(_)
+                | Item::Database(_)
+                | Item::Migration(_) => {}
             }
         }
         analyzer
@@ -1696,6 +1700,11 @@ impl<'a> Analyzer<'a> {
                     let database = slots[0].and_then(|index| self.literal(&arguments[index].value));
                     let tables = slots[4].and_then(|index| self.literal(&arguments[index].value));
                     match (database, tables) {
+                        // Applying migrations: everything before it comes
+                        // first, everything after waits.
+                        (_, Some(tables)) if tables == crate::sql::MIGRATE => {
+                            value.effects.insert(Target::Pause);
+                        }
                         (Some(database), Some(tables)) => {
                             for entry in tables.split_whitespace() {
                                 let (table, table_use) = match entry.rsplit_once(':') {

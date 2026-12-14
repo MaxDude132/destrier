@@ -288,6 +288,13 @@ typedef struct Database {
     char **version_tables;
     int64_t *versions;
     size_t version_count;
+    // While migrations are applied: the connection they use, in their
+    // transaction, which the statements of `data` blocks share in turn.
+    Connection *migration;
+    pthread_mutex_t migration_lock;
+    // `mur migrate` prints what it does.
+    bool report;
+    int applied;
     struct Database *next;
 } Database;
 
@@ -310,6 +317,7 @@ static Database *database_for(const char *name, const char *driver, const char *
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
         pthread_cond_init(&database->single_free, NULL);
+        pthread_mutex_init(&database->migration_lock, NULL);
         database->next = databases;
         databases = database;
     }
@@ -367,13 +375,20 @@ static void sqlite_disconnect(Connection *connection);
 static char *sqlite_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
                             int64_t *changed);
-static char *sqlite_ready(Connection *connection, const char *schema, const char *name);
+static char *sqlite_compare(Connection *connection, const char *schema, const char *name,
+                            bool *empty);
+static char *sqlite_create(Connection *connection, const char *schema, const char *name,
+                           const char *also);
 static char *postgres_connect(Database *database, Connection *connection);
 static void postgres_disconnect(Connection *connection);
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed);
-static char *postgres_ready(Connection *connection, const char *schema, const char *name);
+static char *postgres_compare(Connection *connection, const char *schema, const char *name,
+                              bool *empty);
+static char *postgres_create(Connection *connection, const char *schema, const char *name,
+                             const char *also);
+static char *schema_ready(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -419,7 +434,9 @@ static char *connection_take(Database *database, const char *schema, Connection 
     if (connection != NULL) {
         database->idle = connection->next;
     }
-    bool ready = database->ready;
+    // No schema: a connection for applying migrations, which sets up the
+    // schema itself.
+    bool ready = database->ready || schema == NULL;
     // The first user keeps the lock while it creates or checks the schema,
     // so that no one else sees it half done.
     if (ready) {
@@ -439,9 +456,7 @@ static char *connection_take(Database *database, const char *schema, Connection 
     }
     if (!ready) {
         if (error == NULL) {
-            error = database->driver == DRIVER_SQLITE
-                        ? sqlite_ready(connection, schema, database->name)
-                        : postgres_ready(connection, schema, database->name);
+            error = schema_ready(database, connection, schema);
             if (error == NULL) {
                 database->ready = true;
             }
@@ -614,10 +629,24 @@ static void sql_group_abort(Group *group) {
 
 // Runs `statement` on the database `name`, which lives at `address`. On
 // failure returns NULL and sets `*error`.
+static List *migration_command(Database *database, const char *schema, const char *command,
+                               List *parameters, const TypeInfo *info, String **error);
+static List *migration_statement(Database *database, const char *tables, const char *statement,
+                                 List *parameters, const TypeInfo *info, String **error);
+
 List *murmur_sql_run(String *name, String *driver, String *address, String *schema,
                      String *tables, String *statement, List *parameters, const TypeInfo *info,
                      String **error) {
     Database *database = database_for(name->bytes, driver->bytes, address->bytes);
+    if (strcmp(tables->bytes, "#migrate") == 0) {
+        return migration_command(database, schema->bytes, statement->bytes, parameters, info,
+                                 error);
+    }
+    // The statements of a migration's `data` block run in its transaction.
+    if (schema->bytes[0] == '\x1d') {
+        return migration_statement(database, tables->bytes, statement->bytes, parameters, info,
+                                   error);
+    }
     // The empty statement asks how often the tables were written.
     if (statement->length == 0) {
         Expected expected = expected_parse(tables->bytes);
@@ -913,10 +942,46 @@ static void master_free(Master *master) {
     free(master->rows);
 }
 
-static char *sqlite_ready(Connection *connection, const char *schema, const char *name) {
+// Creates the database from the schema, all or nothing, with the statements
+// `also` (separated by \x1f) in the same transaction.
+static char *sqlite_create(Connection *connection, const char *schema, const char *name,
+                           const char *also) {
+    sqlite3 *db = connection->handle;
+    char *section = schema_section(schema, 0);
+    char **statements = NULL;
+    size_t count = split_in_place(section, '\x1f', &statements);
+    Text script = {0};
+    text_add_c(&script, "BEGIN IMMEDIATE;\n");
+    for (size_t index = 0; index < count; index++) {
+        text_add_c(&script, statements[index]);
+        text_add_c(&script, ";\n");
+    }
+    if (also != NULL) {
+        text_add_c(&script, also);
+    }
+    text_add_c(&script, "COMMIT;");
+    char *error = NULL;
+    char *failure = NULL;
+    if (sqlite3_exec(db, script.bytes, NULL, NULL, &error) != SQLITE_OK) {
+        failure = text_format("cannot create the tables of %s: %s", name,
+                              error != NULL ? error : sqlite3_errmsg(db));
+        sqlite3_free(error);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    free(script.bytes);
+    free(statements);
+    free(section);
+    return failure;
+}
+
+// Compares the database with the schema. `*empty` tells whether it holds
+// nothing at all, which leaves it to be created.
+static char *sqlite_compare(Connection *connection, const char *schema, const char *name,
+                            bool *empty) {
     sqlite3 *db = connection->handle;
     Master master = {0};
     char *error = NULL;
+    *empty = false;
     if (sqlite3_exec(db,
                      "SELECT type, name, tbl_name, sql FROM sqlite_master "
                      "WHERE name NOT LIKE 'sqlite_%'",
@@ -927,73 +992,60 @@ static char *sqlite_ready(Connection *connection, const char *schema, const char
         master_free(&master);
         return message;
     }
+    if (master.count == 0) {
+        *empty = true;
+        master_free(&master);
+        return NULL;
+    }
     char *section = schema_section(schema, 0);
     char **statements = NULL;
     size_t count = split_in_place(section, '\x1f', &statements);
     char *failure = NULL;
-    if (master.count == 0) {
-        // An empty database: create everything, all or nothing.
-        Text script = {0};
-        text_add_c(&script, "BEGIN IMMEDIATE;\n");
-        for (size_t index = 0; index < count; index++) {
-            text_add_c(&script, statements[index]);
-            text_add_c(&script, ";\n");
-        }
-        text_add_c(&script, "COMMIT;");
-        if (sqlite3_exec(db, script.bytes, NULL, NULL, &error) != SQLITE_OK) {
-            failure = text_format("cannot create the tables of %s: %s", name,
-                                  error != NULL ? error : sqlite3_errmsg(db));
-            sqlite3_free(error);
-            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        }
-        free(script.bytes);
-    } else {
-        // Every declared table, view and trigger, exactly as declared.
-        char **tables = allocate_bytes((count + 1) * sizeof(char *));
-        size_t table_count = 0;
-        for (size_t index = 0; index < count && failure == NULL; index++) {
-            bool found = false;
-            for (size_t row = 0; row < master.count; row++) {
-                if (strcmp(master.rows[row].sql, statements[index]) == 0) {
-                    found = true;
-                    if (strcmp(master.rows[row].type, "table") == 0) {
-                        tables[table_count++] = master.rows[row].name;
-                    }
-                    break;
+    // Every declared table, view and trigger, exactly as declared.
+    char **tables = allocate_bytes((count + 1) * sizeof(char *));
+    size_t table_count = 0;
+    for (size_t index = 0; index < count && failure == NULL; index++) {
+        bool found = false;
+        for (size_t row = 0; row < master.count; row++) {
+            if (strcmp(master.rows[row].sql, statements[index]) == 0) {
+                found = true;
+                if (strcmp(master.rows[row].type, "table") == 0) {
+                    tables[table_count++] = master.rows[row].name;
                 }
-            }
-            if (!found) {
-                failure = text_format(
-                    "the database does not match the schema declared for %s: it has no %s",
-                    name, statements[index]);
+                break;
             }
         }
-        // No trigger of its own on the declared tables.
-        for (size_t row = 0; row < master.count && failure == NULL; row++) {
-            if (strcmp(master.rows[row].type, "trigger") != 0) {
-                continue;
-            }
-            bool declared = false;
-            for (size_t index = 0; index < count; index++) {
-                if (strcmp(master.rows[row].sql, statements[index]) == 0) {
-                    declared = true;
-                }
-            }
-            bool on_declared_table = false;
-            for (size_t index = 0; index < table_count; index++) {
-                if (strcasecmp(master.rows[row].table, tables[index]) == 0) {
-                    on_declared_table = true;
-                }
-            }
-            if (!declared && on_declared_table) {
-                failure = text_format("the database does not match the schema declared for %s: "
-                                      "it has a trigger %s on table %s that the schema does "
-                                      "not declare",
-                                      name, master.rows[row].name, master.rows[row].table);
-            }
+        if (!found) {
+            failure = text_format(
+                "the database does not match the schema declared for %s: it has no %s", name,
+                statements[index]);
         }
-        free(tables);
     }
+    // No trigger of its own on the declared tables.
+    for (size_t row = 0; row < master.count && failure == NULL; row++) {
+        if (strcmp(master.rows[row].type, "trigger") != 0) {
+            continue;
+        }
+        bool declared = false;
+        for (size_t index = 0; index < count; index++) {
+            if (strcmp(master.rows[row].sql, statements[index]) == 0) {
+                declared = true;
+            }
+        }
+        bool on_declared_table = false;
+        for (size_t index = 0; index < table_count; index++) {
+            if (strcasecmp(master.rows[row].table, tables[index]) == 0) {
+                on_declared_table = true;
+            }
+        }
+        if (!declared && on_declared_table) {
+            failure = text_format("the database does not match the schema declared for %s: "
+                                  "it has a trigger %s on table %s that the schema does "
+                                  "not declare",
+                                  name, master.rows[row].name, master.rows[row].table);
+        }
+    }
+    free(tables);
     free(statements);
     free(section);
     master_free(&master);
@@ -2038,14 +2090,46 @@ static bool has_line(char **lines, size_t count, const char *line) {
     return false;
 }
 
-static char *postgres_ready(Connection *connection, const char *schema, const char *name) {
+static char *postgres_create(Connection *connection, const char *schema, const char *name,
+                             const char *also) {
     char *creation = schema_section(schema, 1);
+    Text script = {0};
+    text_add_c(&script, "BEGIN;\n");
+    char **statements = NULL;
+    size_t count = split_in_place(creation, '\x1f', &statements);
+    for (size_t index = 0; index < count; index++) {
+        text_add_c(&script, statements[index]);
+        text_add_c(&script, ";\n");
+    }
+    free(statements);
+    if (also != NULL) {
+        text_add_c(&script, also);
+    }
+    text_add_c(&script, "COMMIT;");
+    char *failure = NULL;
+    char *error = driver_command(connection, script.bytes);
+    free(script.bytes);
+    if (error != NULL) {
+        failure = text_format("cannot create the tables of %s: %s", name, error);
+        free(error);
+        if (!connection->broken) {
+            char *ignored = driver_command(connection, "ROLLBACK");
+            free(ignored);
+        }
+    }
+    free(creation);
+    return failure;
+}
+
+static char *postgres_compare(Connection *connection, const char *schema, const char *name,
+                              bool *empty) {
     char *check = schema_section(schema, 2);
     char *expected = schema_section(schema, 3);
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
     List none = {0};
+    *empty = false;
     char *failure = postgres_execute(connection, check, &none, NULL, &cells, &columns, &changed);
     if (failure == NULL && (cells.count != 2 || cells.items[0]->bytes[0] != 'i')) {
         failure = copy_text("cannot read the schema of the database");
@@ -2055,27 +2139,8 @@ static char *postgres_ready(Connection *connection, const char *schema, const ch
         free(failure);
         failure = message;
     } else if (strtoll(cells.items[0]->bytes + 1, NULL, 10) == 0) {
-        // None of the tables exists: create everything, all or nothing.
-        Text script = {0};
-        text_add_c(&script, "BEGIN;\n");
-        char **statements = NULL;
-        size_t count = split_in_place(creation, '\x1f', &statements);
-        for (size_t index = 0; index < count; index++) {
-            text_add_c(&script, statements[index]);
-            text_add_c(&script, ";\n");
-        }
-        free(statements);
-        text_add_c(&script, "COMMIT;");
-        char *error = driver_command(connection, script.bytes);
-        free(script.bytes);
-        if (error != NULL) {
-            failure = text_format("cannot create the tables of %s: %s", name, error);
-            free(error);
-            if (!connection->broken) {
-                char *ignored = driver_command(connection, "ROLLBACK");
-                free(ignored);
-            }
-        }
+        // None of the tables exists.
+        *empty = true;
     } else {
         const char *found = cells.items[1]->bytes + 1;
         if (strcmp(found, expected) != 0) {
@@ -2111,8 +2176,463 @@ static char *postgres_ready(Connection *connection, const char *schema, const ch
         }
     }
     cells_free(&cells);
-    free(creation);
     free(check);
     free(expected);
     return failure;
+}
+
+// ----- Migrations ---------------------------------------------------------------------
+
+#define MIGRATION_TABLE "\"murmur_migration\""
+
+static char *driver_compare(Connection *connection, const char *schema, const char *name,
+                            bool *empty) {
+    return connection->driver == DRIVER_SQLITE ? sqlite_compare(connection, schema, name, empty)
+                                               : postgres_compare(connection, schema, name, empty);
+}
+
+static char *driver_create(Connection *connection, const char *schema, const char *name,
+                           const char *also) {
+    return connection->driver == DRIVER_SQLITE ? sqlite_create(connection, schema, name, also)
+                                               : postgres_create(connection, schema, name, also);
+}
+
+// `text` as a SQL string literal.
+static char *sql_text(const char *text) {
+    Text out = {0};
+    text_add_c(&out, "'");
+    for (const char *cursor = text; *cursor != '\0'; cursor++) {
+        if (*cursor == '\'') {
+            text_add_c(&out, "'");
+        }
+        text_add(&out, cursor, 1);
+    }
+    text_add_c(&out, "'");
+    return out.bytes;
+}
+
+// Runs a query with no parameters, giving its cells.
+static char *driver_query(Connection *connection, const char *statement, Cells *cells,
+                          int64_t *columns) {
+    int64_t changed = 0;
+    List none = {0};
+    return driver_execute(connection, statement, &none, NULL, cells, columns, &changed);
+}
+
+static const char *migration_table_statement(void) {
+    return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" TEXT NOT NULL, "
+           "\"name\" TEXT NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY (\"database\", "
+           "\"name\"))";
+}
+
+// The statement that records `migration` as applied to `database`.
+static char *migration_record(Connection *connection, const char *database,
+                              const char *migration) {
+    char *quoted_database = sql_text(database);
+    char *quoted_name = sql_text(migration);
+    char *statement = text_format(
+        "INSERT INTO " MIGRATION_TABLE " VALUES (%s, %s, %s)", quoted_database, quoted_name,
+        connection->driver == DRIVER_SQLITE ? "datetime('now')" : "now()::text");
+    free(quoted_database);
+    free(quoted_name);
+    return statement;
+}
+
+// The migrations recorded for `database`, in `*names` (cells with a tag
+// letter); none when the table of migrations does not exist yet.
+static char *migrations_applied(Connection *connection, const char *database, Cells *names) {
+    Cells cells = {0};
+    int64_t columns = 0;
+    const char *exists =
+        connection->driver == DRIVER_SQLITE
+            ? "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = "
+              "'murmur_migration'"
+            : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+              "WHERE n.nspname = current_schema() AND c.relname = 'murmur_migration'";
+    char *failure = driver_query(connection, exists, &cells, &columns);
+    if (failure != NULL) {
+        return failure;
+    }
+    bool found = cells.count == 1 && strcmp(cells.items[0]->bytes, "i0") != 0;
+    cells_free(&cells);
+    if (!found) {
+        return NULL;
+    }
+    char *quoted = sql_text(database);
+    char *query = text_format("SELECT \"name\" FROM " MIGRATION_TABLE
+                              " WHERE \"database\" = %s ORDER BY \"name\"",
+                              quoted);
+    free(quoted);
+    failure = driver_query(connection, query, names, &columns);
+    free(query);
+    return failure;
+}
+
+static bool has_cell(Cells *cells, const char *text) {
+    for (size_t index = 0; index < cells->count; index++) {
+        if (strcmp(cells->items[index]->bytes + 1, text) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The first migration recorded that is not one of `names`: one applied by
+// a newer program.
+static const char *migration_unknown(Cells *applied, char **names, size_t count) {
+    for (size_t index = 0; index < applied->count; index++) {
+        const char *name = applied->items[index]->bytes + 1;
+        if (!has_line(names, count, name)) {
+            return name;
+        }
+    }
+    return NULL;
+}
+
+// Creates the schema or checks it, on the first use of a database. With
+// migrations (the schema's fifth section: the database's name, then the
+// migrations), a new database is created and every migration recorded; an
+// existing one must have had exactly those migrations.
+static char *schema_ready(Database *database, Connection *connection, const char *schema) {
+    const char *name = database->name;
+    char *history = schema_section(schema, 4);
+    bool empty = false;
+    char *failure = driver_compare(connection, schema, name, &empty);
+    if (history[0] == '\0') {
+        free(history);
+        if (failure == NULL && empty) {
+            failure = driver_create(connection, schema, name, NULL);
+        }
+        return failure;
+    }
+    char **parts = NULL;
+    size_t count = split_in_place(history, '\x1f', &parts);
+    const char *short_name = parts[0];
+    char **names = parts + 1;
+    size_t name_count = count - 1;
+    Cells applied = {0};
+    char *error = migrations_applied(connection, short_name, &applied);
+    if (error != NULL) {
+        free(failure);
+        failure = text_format("cannot read the migrations of %s: %s", name, error);
+        free(error);
+    } else if (applied.count == 0) {
+        if (failure == NULL && empty) {
+            // A new database: as declared, with every migration recorded.
+            Text also = {0};
+            text_add_c(&also, migration_table_statement());
+            text_add_c(&also, ";\n");
+            for (size_t index = 0; index < name_count; index++) {
+                char *record = migration_record(connection, short_name, names[index]);
+                text_add_c(&also, record);
+                text_add_c(&also, ";\n");
+                free(record);
+            }
+            failure = driver_create(connection, schema, name, also.bytes);
+            free(also.bytes);
+        } else {
+            free(failure);
+            failure = copy_text("the database has no record of its migrations: run `mur "
+                                "migrate` to apply or record them");
+        }
+    } else {
+        const char *unknown = migration_unknown(&applied, names, name_count);
+        Text pending = {0};
+        for (size_t index = 0; index < name_count; index++) {
+            if (!has_cell(&applied, names[index])) {
+                text_add_c(&pending, pending.length > 0 ? ", " : "");
+                text_add_c(&pending, names[index]);
+            }
+        }
+        if (unknown != NULL) {
+            free(failure);
+            failure = text_format("the database has had the migration %s, which this program does not "
+                                  "have: it was migrated by a newer program",
+                                  unknown);
+        } else if (pending.length > 0) {
+            free(failure);
+            failure = text_format("the database has migrations to apply: %s; run `mur migrate`, or "
+                                  "declare the database with `migrate on open`",
+                                  pending.bytes);
+        }
+        free(pending.bytes);
+    }
+    cells_free(&applied);
+    free(parts);
+    free(history);
+    return failure;
+}
+
+static const char *parameter_text(List *parameters, int64_t index) {
+    if (parameters == NULL || index >= parameters->length) {
+        return "";
+    }
+    String *value;
+    memcpy(&value, parameters->data + index * sizeof(String *), sizeof(String *));
+    return value->bytes;
+}
+
+static List *migration_failed(String **error, char *message) {
+    *error = string_from_c(message);
+    free(message);
+    return NULL;
+}
+
+static List *migration_done(int64_t changed, const TypeInfo *info) {
+    Cells cells = {0};
+    return cells_list(&cells, 0, changed, info);
+}
+
+// The statements a migration's `data` block runs.
+static List *migration_statement(Database *database, const char *tables, const char *statement,
+                                 List *parameters, const TypeInfo *info, String **error) {
+    pthread_mutex_lock(&database->migration_lock);
+    Connection *connection = database->migration;
+    if (connection == NULL) {
+        pthread_mutex_unlock(&database->migration_lock);
+        return migration_failed(error, copy_text("a migration's data block ran outside its "
+                                                 "migration"));
+    }
+    Expected expected = expected_parse(tables);
+    Cells cells = {0};
+    int64_t columns = 0;
+    int64_t changed = 0;
+    char *failure = driver_execute(connection, statement, parameters, &expected, &cells,
+                                   &columns, &changed);
+    database_wrote(database, &expected);
+    expected_free(&expected);
+    pthread_mutex_unlock(&database->migration_lock);
+    if (failure != NULL) {
+        cells_free(&cells);
+        return migration_failed(error, failure);
+    }
+    return cells_list(&cells, columns, changed, info);
+}
+
+// Runs the statements of `script`, separated by \x1f, one by one.
+static char *run_each(Connection *connection, const char *script) {
+    char *copy = copy_text(script);
+    char **statements = NULL;
+    size_t count = split_in_place(copy, '\x1f', &statements);
+    char *failure = NULL;
+    for (size_t index = 0; index < count && failure == NULL; index++) {
+        failure = driver_command(connection, statements[index]);
+        if (failure != NULL) {
+            char *message = text_format("%s (in `%s`)", failure, statements[index]);
+            free(failure);
+            failure = message;
+        }
+    }
+    free(statements);
+    free(copy);
+    return failure;
+}
+
+// The steps of applying migrations, which the code written for a database
+// with migrations runs in order:
+//
+// - `start` (whether to report, the database's name and its migrations
+//   separated by \x1f, the schema after the first migration): takes a
+//   connection, and checks the migrations recorded. A database with tables
+//   but no record of migrations that matches the first migration has it
+//   recorded.
+// - `begin` (a migration's name): begins its transaction; the number of
+//   rows changed is 1 when it is to be applied, 0 when it was already.
+// - `ddl` (its statements for SQLite, for Postgres): changes the schema.
+// - `end` (its name): records it and commits.
+// - `finish`: gives the connection back and checks the schema.
+static List *migration_command(Database *database, const char *schema, const char *command,
+                               List *parameters, const TypeInfo *info, String **error) {
+    const char *name = database->name;
+    bool sqlite = database->driver == DRIVER_SQLITE;
+    if (strcmp(command, "start") == 0) {
+        database->report = strcmp(parameter_text(parameters, 0), "1") == 0;
+        database->applied = 0;
+        char *history = copy_text(parameter_text(parameters, 1));
+        const char *first = parameter_text(parameters, 2);
+        char **parts = NULL;
+        size_t count = split_in_place(history, '\x1f', &parts);
+        const char *short_name = parts[0];
+        Connection *connection = NULL;
+        char *failure = connection_take(database, NULL, &connection);
+        if (failure == NULL) {
+            database->migration = connection;
+            Cells applied = {0};
+            failure = migrations_applied(connection, short_name, &applied);
+            const char *unknown =
+                failure == NULL ? migration_unknown(&applied, parts + 1, count - 1) : NULL;
+            if (unknown != NULL) {
+                failure = text_format("the database has had the migration %s, which this program does "
+                                      "not have: it was migrated by a newer program",
+                                      unknown);
+            } else if (failure == NULL && applied.count == 0 && count > 1) {
+                // Tables made before there were migrations: they must be
+                // what the first migration makes, which is then recorded.
+                bool empty = false;
+                failure = driver_compare(connection, first, name, &empty);
+                if (failure != NULL) {
+                    char *message = text_format(
+                        "the database has tables but no record of its migrations, and they are not "
+                        "what its first migration (%s) makes: %s",
+                        parts[1], failure);
+                    free(failure);
+                    failure = message;
+                } else if (!empty) {
+                    char *record = migration_record(connection, short_name, parts[1]);
+                    failure = driver_command(connection, migration_table_statement());
+                    if (failure == NULL) {
+                        failure = driver_command(connection, record);
+                    }
+                    free(record);
+                    if (failure == NULL && database->report) {
+                        printf("%s: recorded %s, which the database already had\n", short_name,
+                               parts[1]);
+                        fflush(stdout);
+                    }
+                }
+            }
+            if (failure == NULL) {
+                failure = driver_command(connection, migration_table_statement());
+            }
+            cells_free(&applied);
+        }
+        free(parts);
+        free(history);
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        return migration_done(0, info);
+    }
+    Connection *connection = database->migration;
+    if (connection == NULL) {
+        return migration_failed(error, text_format("%s: migrations were not started", name));
+    }
+    if (strcmp(command, "begin") == 0) {
+        const char *migration = parameter_text(parameters, 0);
+        char *failure = NULL;
+        if (sqlite) {
+            failure = driver_command(connection, "PRAGMA foreign_keys = OFF");
+            if (failure == NULL) {
+                failure = driver_command(connection, "BEGIN IMMEDIATE");
+            }
+        } else {
+            failure = driver_command(connection, "BEGIN");
+            // One program applies migrations at a time.
+            if (failure == NULL) {
+                failure = driver_command(connection, "SELECT pg_advisory_xact_lock(7268391)");
+            }
+        }
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        Cells applied = {0};
+        Text query = {0};
+        char *history = schema_section(schema, 4);
+        char *separator = strchr(history, '\x1f');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
+        char *quoted_name = sql_text(migration);
+        char *quoted_database = sql_text(history);
+        free(history);
+        text_add_c(&query, "SELECT count(*) FROM " MIGRATION_TABLE " WHERE \"database\" = ");
+        text_add_c(&query, quoted_database);
+        text_add_c(&query, " AND \"name\" = ");
+        text_add_c(&query, quoted_name);
+        free(quoted_name);
+        free(quoted_database);
+        int64_t columns = 0;
+        failure = driver_query(connection, query.bytes, &applied, &columns);
+        free(query.bytes);
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        bool done = applied.count == 1 && strcmp(applied.items[0]->bytes, "i0") != 0;
+        cells_free(&applied);
+        if (done) {
+            failure = driver_command(connection, "COMMIT");
+            if (failure == NULL && sqlite) {
+                failure = driver_command(connection, "PRAGMA foreign_keys = ON");
+            }
+            if (failure != NULL) {
+                return migration_failed(error, failure);
+            }
+            return migration_done(0, info);
+        }
+        return migration_done(1, info);
+    }
+    if (strcmp(command, "ddl") == 0) {
+        char *failure = run_each(connection, parameter_text(parameters, sqlite ? 0 : 1));
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        return migration_done(0, info);
+    }
+    if (strcmp(command, "end") == 0) {
+        const char *migration = parameter_text(parameters, 0);
+        char *history = schema_section(schema, 4);
+        char *separator = strchr(history, '\x1f');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
+        char *record = migration_record(connection, history, migration);
+        char *failure = driver_command(connection, record);
+        free(record);
+        if (failure == NULL && sqlite) {
+            // With references unchecked while tables were rebuilt: is every
+            // reference still to a row that exists?
+            Cells problems = {0};
+            int64_t columns = 0;
+            failure = driver_query(connection, "PRAGMA foreign_key_check", &problems, &columns);
+            if (failure == NULL && problems.count > 0) {
+                failure = text_format("after the migration %s, table %s has a row (id %s) that "
+                                      "refers to a missing row of %s",
+                                      migration, problems.items[0]->bytes + 1,
+                                      problems.count > 1 ? problems.items[1]->bytes + 1 : "?",
+                                      problems.count > 2 ? problems.items[2]->bytes + 1 : "?");
+            }
+            cells_free(&problems);
+        }
+        if (failure == NULL) {
+            failure = driver_command(connection, "COMMIT");
+        }
+        if (failure == NULL && sqlite) {
+            failure = driver_command(connection, "PRAGMA foreign_keys = ON");
+        }
+        if (failure == NULL) {
+            database->applied++;
+            if (database->report) {
+                printf("%s: applied %s\n", history, migration);
+                fflush(stdout);
+            }
+        }
+        free(history);
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        return migration_done(0, info);
+    }
+    if (strcmp(command, "finish") == 0) {
+        database->migration = NULL;
+        connection_give_back(database, connection, false);
+        // The schema must now be the declared one.
+        Connection *checked = NULL;
+        char *failure = connection_take(database, schema, &checked);
+        if (failure != NULL) {
+            return migration_failed(error, failure);
+        }
+        connection_give_back(database, checked, false);
+        if (database->report && database->applied == 0) {
+            char *history = schema_section(schema, 4);
+            char *separator = strchr(history, '\x1f');
+            if (separator != NULL) {
+                *separator = '\0';
+            }
+            printf("%s: up to date\n", history);
+            fflush(stdout);
+            free(history);
+        }
+        return migration_done(0, info);
+    }
+    return migration_failed(error, text_format("unknown migration step %s", command));
 }

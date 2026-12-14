@@ -77,6 +77,49 @@ pub struct Analysis {
     pub columns: Option<Vec<Column>>,
     /// The type of each parameter (`$1` is 1), and whether it may be none.
     pub parameters: HashMap<usize, (Kind, bool)>,
+    /// Text to put in place of bytes `start..end` of the statement: `*`
+    /// spelled out as the columns it stands for, and the columns of an
+    /// `INSERT` that names none. A table's columns may lie in another order
+    /// in the database than in the schema (a migration adds a column at the
+    /// end on Postgres), so nothing may depend on that order.
+    pub rewrites: Vec<(usize, usize, String)>,
+}
+
+impl Analysis {
+    /// The statement with its rewrites made.
+    pub fn rewritten(&self, text: &str) -> String {
+        let mut rewrites = self.rewrites.clone();
+        rewrites.sort_by_key(|(start, _, _)| *start);
+        let mut out = String::new();
+        let mut at = 0;
+        for (start, end, replacement) in rewrites {
+            if start < at || end > text.len() {
+                continue;
+            }
+            out.push_str(&text[at..start]);
+            out.push_str(&replacement);
+            at = end;
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+}
+
+/// `"source"."a", "source"."b"`: the columns of a source, spelled out.
+fn spelled_out(source: &Source) -> String {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    source
+        .columns
+        .iter()
+        .map(|column| {
+            if source.name.is_empty() {
+                quote(&column.name)
+            } else {
+                format!("{}.{}", quote(&source.name), quote(&column.name))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Why a statement could not be read, with the byte where the problem is.
@@ -783,6 +826,10 @@ impl Parser<'_> {
                 if sources.is_empty() {
                     return Err(self.problem("`*` needs a FROM clause"));
                 }
+                let spelled: Vec<String> = sources.iter().map(spelled_out).collect();
+                self.analysis
+                    .rewrites
+                    .push((start, start + 1, spelled.join(", ")));
                 for source in sources {
                     columns.extend(source.columns);
                 }
@@ -803,6 +850,10 @@ impl Parser<'_> {
                         offset: start,
                         unsupported: false,
                     })?;
+                let end = self.tokens[self.position - 1].offset + 1;
+                self.analysis
+                    .rewrites
+                    .push((start, end, spelled_out(&source)));
                 columns.extend(source.columns);
             } else {
                 let typed = self.expression()?;
@@ -971,6 +1022,17 @@ impl Parser<'_> {
             self.expect_symbol(")")?;
         } else {
             targets = all.clone();
+            if !self.at_keyword("default") {
+                // The columns named, in the schema's order.
+                let at = self.peek().offset;
+                let names: Vec<String> = all
+                    .iter()
+                    .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
+                    .collect();
+                self.analysis
+                    .rewrites
+                    .push((at, at, format!("({}) ", names.join(", "))));
+            }
         }
         if self.eat_keyword("default") {
             self.expect_keyword("values")?;

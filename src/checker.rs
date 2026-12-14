@@ -534,7 +534,9 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {
+                    continue;
+                }
             };
             let reserved = crate::modules::BUILT_IN_NAMES.contains(&name.name.as_str())
                 && !built_in_items.contains(&position);
@@ -5454,7 +5456,7 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) => {}
+                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

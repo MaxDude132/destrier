@@ -9,6 +9,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Usage: mur <command> <file.mur>
        mur run <file.mur> [arguments for the program]...
+       mur migrations make [--name label] <file.mur>
        mur format [--check] <file.mur or folder>...
        mur lsp
 
@@ -20,6 +21,10 @@ Commands:
   build    Compile the file to a native program, named after the file
   run      Compile the file and run it
   llvm     Print the LLVM IR generated for the file
+  migrate  Apply the pending migrations of the file's databases
+  migrations make [--name label]
+           Write the migrations that take the file's databases from their
+           last migration to the schema declared
   format   Rewrite files in the Murmur style; with --check, only list the
            files that would change (exit code 1 if any). A folder means
            every .mur file in it.
@@ -41,6 +46,12 @@ fn main() -> ExitCode {
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);
     }
+    if arguments
+        .first()
+        .is_some_and(|command| command == "migrations")
+    {
+        return make_migrations(&arguments[1..]);
+    }
     let (command, path) = match arguments.as_slice() {
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
@@ -56,7 +67,7 @@ fn main() -> ExitCode {
     };
     if !matches!(
         command,
-        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm"
+        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm" | "migrate"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
@@ -83,6 +94,26 @@ fn main() -> ExitCode {
         }
     };
 
+    if command == "migrate" {
+        // A program that applies the migrations and does nothing else.
+        let mut any = false;
+        for migrations in &mut program.migrations {
+            if !migrations.files.is_empty() {
+                migrations.run = true;
+                migrations.report = true;
+                any = true;
+            }
+        }
+        if !any {
+            println!(
+                "no database of `{path}` has migrations: write the first with `mur migrations make {path}`"
+            );
+            return ExitCode::SUCCESS;
+        }
+        program
+            .items
+            .retain(|item| !matches!(item, murmur::syntax::Item::Statement(_)));
+    }
     let (mut checked, diagnostics) = json::check(&mut program, &mut source);
     if !diagnostics.is_empty() {
         eprint!("{}", render_all(&diagnostics, &source));
@@ -129,6 +160,7 @@ fn main() -> ExitCode {
                 Err(error) => report(error),
             }
         }
+        // `run` and `migrate`.
         _ => {
             let work = match driver::WorkDirectory::new() {
                 Ok(work) => work,
@@ -139,7 +171,11 @@ fn main() -> ExitCode {
                 return report(error);
             }
             match std::process::Command::new(&executable)
-                .args(&arguments[2..])
+                .args(if command == "run" {
+                    &arguments[2..]
+                } else {
+                    &[]
+                })
                 .status()
             {
                 Ok(status) => match status.code() {
@@ -260,4 +296,119 @@ fn collect_murmur_files(directory: &std::path::Path, files: &mut Vec<std::path::
             files.push(path);
         }
     }
+}
+
+/// `mur migrations make [--name label] file.mur`
+fn make_migrations(arguments: &[String]) -> ExitCode {
+    let mut label = None;
+    let mut path = None;
+    let mut rest = arguments.iter();
+    let Some(sub) = rest.next().filter(|sub| *sub == "make") else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let _ = sub;
+    while let Some(argument) = rest.next() {
+        if argument == "--name" {
+            match rest.next() {
+                Some(name) => label = Some(name.clone()),
+                None => {
+                    eprint!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if path.is_none() {
+            path = Some(argument.clone());
+        } else {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(path) = path else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if let Some(label) = &label
+        && !label
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        eprintln!("error: a migration's name holds letters, digits and `_` only");
+        return ExitCode::from(2);
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("error: cannot read `{path}`: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let program = match modules::load(&path, text) {
+        Ok(loaded) => loaded.program,
+        Err((diagnostics, sources)) => {
+            eprint!("{}", render_all(&diagnostics, &sources));
+            return ExitCode::FAILURE;
+        }
+    };
+    if program.migrations.is_empty() {
+        println!("`{path}` declares no database");
+        return ExitCode::SUCCESS;
+    }
+    let mut ask = |question: &str| -> bool {
+        use std::io::Write;
+        eprint!("{question} [y/N] ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            eprintln!();
+            return false;
+        }
+        matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
+    };
+    for migrations in &program.migrations {
+        let number = migrations
+            .files
+            .iter()
+            .filter_map(|file| {
+                file.name
+                    .split('_')
+                    .next()
+                    .and_then(|digits| digits.parse::<usize>().ok())
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let planned = murmur::sql::make::plan(
+            &migrations.state,
+            &migrations.declared,
+            number,
+            label.as_deref(),
+            &mut ask,
+        );
+        if planned.is_empty() {
+            println!("{}: no changes", migrations.short);
+            continue;
+        }
+        if let Err(error) = std::fs::create_dir_all(&migrations.folder) {
+            eprintln!(
+                "error: cannot create `{}`: {error}",
+                migrations.folder.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        for file in planned {
+            let target = migrations
+                .folder
+                .join(format!("{}.{}", file.name, modules::EXTENSION));
+            if let Err(error) = std::fs::write(&target, &file.text) {
+                eprintln!("error: cannot write `{}`: {error}", target.display());
+                return ExitCode::FAILURE;
+            }
+            println!("{}: wrote {}", migrations.short, target.display());
+            if file.todo {
+                println!("  replace each TODO_ value in it with the value existing rows get");
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }

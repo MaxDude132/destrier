@@ -66,7 +66,7 @@ pub fn resolve(program: &mut Program) {
                     }
                 }
             }
-            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) => {}
+            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Migration(_) => {}
         }
     }
 }

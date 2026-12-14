@@ -167,9 +167,73 @@ pub fn load_with(
     let mut index_of: HashMap<String, usize> = HashMap::new();
     index_of.insert(entry_name, 0);
 
-    // Read every imported file, breadth first.
+    // Read every imported file, breadth first, and the migrations of each
+    // database declared along the way.
+    let mut migration_files: Vec<MigrationModule> = Vec::new();
     let mut next = 0;
     while next < modules.len() {
+        let databases: Vec<Identifier> = modules[next]
+            .program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Database(database) => Some(database.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for database in databases {
+            let folder = migration_folder(&root, path, &modules[next].name, &database.name);
+            let prefix = match modules[next].name.rsplit_once('.') {
+                Some((parent, _)) => format!("{parent}.migrations.{}", database.name),
+                None if modules[next].name.is_empty() => format!("migrations.{}", database.name),
+                None => format!("migrations.{}", database.name),
+            };
+            let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|file| {
+                    file.extension()
+                        .is_some_and(|extension| extension == EXTENSION)
+                })
+                .filter_map(|file| {
+                    let stem = file.file_stem()?.to_string_lossy().into_owned();
+                    (!stem.contains('.')).then_some((stem, file))
+                })
+                .collect();
+            found.sort();
+            let mut files = Vec::new();
+            for (stem, file) in found {
+                let shown = file.display().to_string();
+                let text = match read(&file) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("cannot read the migration `{shown}`: {error}"),
+                                database.span,
+                            )
+                            .with_label("a migration of this database"),
+                        );
+                        continue;
+                    }
+                };
+                let base = sources.end() + 1;
+                let (program, mut problems) = parser::parse_program_at(&text, base);
+                diagnostics.append(&mut problems);
+                sources.files.push(SourceFile::new(shown, text).at(base));
+                let name = format!("{prefix}.{stem}");
+                index_of.insert(name.clone(), modules.len());
+                files.push((stem, modules.len()));
+                modules.push(Module::new(name, program));
+            }
+            migration_files.push(MigrationModule {
+                module: next,
+                database: database.name.clone(),
+                folder,
+                files,
+            });
+        }
         let imports: Vec<Import> = modules[next]
             .program
             .items
@@ -302,6 +366,20 @@ pub fn load_with(
         }
     }
 
+    // Replay the migrations: each file's `migration` item is taken out, and
+    // a file with a `data` block gets the database as it is at that point,
+    // and the block as a function.
+    let mut migrations = Vec::new();
+    for found in &migration_files {
+        match replay_migrations(&mut modules, found) {
+            Ok(replayed) => migrations.push(replayed),
+            Err(mut problems) => diagnostics.append(&mut problems),
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err((diagnostics, sources));
+    }
+
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     for module in &modules {
@@ -396,6 +474,17 @@ pub fn load_with(
         return Err((diagnostics, sources));
     }
 
+    // The full names the migrations' declarations get.
+    for (replayed, found) in migrations.iter_mut().zip(&migration_files) {
+        replayed.database = modules[found.module].full_name(&found.database);
+        for (file, (_, module)) in replayed.files.iter_mut().zip(&found.files) {
+            file.module = modules[*module].name.clone();
+            if file.data.is_some() {
+                file.data = Some(modules[*module].full_name(crate::sql::migrate::DATA_FUNCTION));
+            }
+        }
+    }
+
     // Rename, and merge: the entry script first, so that its statements
     // stay the program's.
     let mut items = Vec::new();
@@ -425,7 +514,11 @@ pub fn load_with(
         .files
         .push(SourceFile::new(BUILT_IN_FILE, BUILT_IN.to_string()).at(base));
     items.extend(built_in.items);
-    let mut program = Program { items, private };
+    let mut program = Program {
+        items,
+        private,
+        migrations,
+    };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
     Ok(Loaded { program, sources })
@@ -451,7 +544,7 @@ impl Module {
                     }
                     &database.name
                 }
-                Item::Statement(_) | Item::Import(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => continue,
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
             if !name.name.contains('.') {
@@ -535,6 +628,185 @@ fn module_name(importer: &str, import: &Import) -> Result<String, Diagnostic> {
 }
 
 /// `root/geometry/shapes.mur` for `geometry.shapes`.
+/// The migrations of a database found while loading.
+struct MigrationModule {
+    /// The module declaring the database.
+    module: usize,
+    database: String,
+    folder: PathBuf,
+    /// Each migration file's name and module, in order.
+    files: Vec<(String, usize)>,
+}
+
+/// `migrations/Shop` in the folder of the file that declares `Shop`.
+fn migration_folder(root: &Path, entry: &str, module: &str, database: &str) -> PathBuf {
+    let file = if module.is_empty() {
+        PathBuf::from(entry)
+    } else {
+        module_file(root, module)
+    };
+    let folder = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    folder.join("migrations").join(database)
+}
+
+/// Replays the migration files of one database, changing their modules
+/// for the merge (see [`crate::sql::migrate`]).
+fn replay_migrations(
+    modules: &mut [Module],
+    found: &MigrationModule,
+) -> Result<crate::sql::migrate::DatabaseMigrations, Vec<Diagnostic>> {
+    use crate::sql::migrate;
+    let declared = modules[found.module]
+        .program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Database(database) if database.name.name == found.database => {
+                Some(database.clone())
+            }
+            _ => None,
+        })
+        .expect("found while loading");
+    let mut state = migrate::empty_state(&declared);
+    let mut files = Vec::new();
+    let mut first = None;
+    let mut errors = Vec::new();
+    for (name, module) in &found.files {
+        let module = &mut modules[*module];
+        let mut migration = None;
+        let mut index = 0;
+        while index < module.program.items.len() {
+            if matches!(module.program.items[index], Item::Migration(_)) {
+                let Item::Migration(item) = module.program.items.remove(index) else {
+                    unreachable!("just matched");
+                };
+                if migration.is_some() {
+                    errors.push(
+                        Diagnostic::error("a migration file holds one migration", item.span)
+                            .with_label("a second one"),
+                    );
+                } else {
+                    migration = Some(item);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        let Some(migration) = migration else {
+            errors.push(
+                Diagnostic::error(
+                    format!(
+                        "`{}` is in the migrations of `{}` but holds no migration",
+                        found.folder.join(format!("{name}.{EXTENSION}")).display(),
+                        found.database
+                    ),
+                    declared.name.span,
+                )
+                .with_label("the database")
+                .with_help(format!(
+                    "the file starts with `migration {} {{`",
+                    found.database
+                )),
+            );
+            continue;
+        };
+        if migration.database.name != found.database {
+            errors.push(
+                Diagnostic::error(
+                    format!(
+                        "this file is a migration of `{}`, not `{}`",
+                        found.database, migration.database.name
+                    ),
+                    migration.database.span,
+                )
+                .with_label("by the folder it is in"),
+            );
+            continue;
+        }
+        let replayed = match migrate::replay(&mut state, &migration) {
+            Ok(replayed) => replayed,
+            Err(mut problems) => {
+                errors.append(&mut problems);
+                break;
+            }
+        };
+        if first.is_none() {
+            first = Some(state.clone());
+        }
+        let data = migration.data.map(|body| {
+            // The tables as they are now, under the database's own name.
+            let mut historical = state.clone();
+            historical.migrate_on_open = None;
+            // Its statements run on the migration's own connection: where
+            // it lives is never read.
+            historical.location = Expression {
+                kind: ExpressionKind::String(Vec::new()),
+                span: historical.location.span,
+            };
+            module
+                .declared
+                .insert(migrate::DATA_FUNCTION.to_string(), body.span);
+            module
+                .declared
+                .insert(historical.name.name.clone(), historical.name.span);
+            for member in &historical.members {
+                if let DatabaseMember::Table(table) = member {
+                    module
+                        .declared
+                        .insert(table.name.name.clone(), table.name.span);
+                }
+            }
+            module.program.items.push(Item::Database(historical));
+            module
+                .program
+                .items
+                .push(Item::Function(migrate::data_function(body)));
+            String::new()
+        });
+        files.push(migrate::MigrationFile {
+            name: name.clone(),
+            sqlite: replayed.sqlite,
+            postgres: replayed.postgres,
+            data,
+            module: String::new(),
+        });
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let creation = |state: &Database| -> Result<String, Vec<Diagnostic>> {
+        let schema = crate::sql::schema::read(state)?;
+        schema.creation().map_err(|message| {
+            vec![Diagnostic::error(message, declared.span).with_label("its migrations")]
+        })
+    };
+    let first = match &first {
+        Some(first) => creation(first)?,
+        None => String::new(),
+    };
+    let last = if files.is_empty() {
+        String::new()
+    } else {
+        creation(&state)?
+    };
+    Ok(migrate::DatabaseMigrations {
+        database: String::new(),
+        short: found.database.clone(),
+        folder: found.folder.clone(),
+        files,
+        on_open: declared.migrate_on_open.is_some(),
+        run: declared.migrate_on_open.is_some(),
+        report: false,
+        declared,
+        state,
+        first,
+        last,
+    })
+}
+
 fn module_file(root: &Path, name: &str) -> PathBuf {
     let mut file = root.to_path_buf();
     for part in name.split('.') {
@@ -734,7 +1006,7 @@ impl Renamer {
                 }
                 self.locals = saved;
             }
-            Item::Import(_) => {}
+            Item::Import(_) | Item::Migration(_) => {}
         }
     }
 
