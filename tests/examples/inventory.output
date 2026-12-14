@@ -1,0 +1,20 @@
+Corner Shop, 4 items
+apple: 120 at 0.5
+bread: 8 at 2.25
+milk: 0 at 1.1
+cheese: 3 at 6.0 from Ferme Duval
+{
+  "store": "Corner Shop",
+  "total_value": 96,
+  "out_of_stock": [
+    "milk"
+  ],
+  "tags": {
+    "bakery": 1,
+    "dairy": 2,
+    "fresh": 2,
+    "fruit": 1
+  }
+}
+first item: apple
+missing key: true

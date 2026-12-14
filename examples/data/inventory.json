@@ -1,0 +1,9 @@
+{
+  "store": "Corner Shop",
+  "items": [
+    {"name": "apple", "price": 0.5, "quantity": 120, "tags": ["fruit", "fresh"]},
+    {"name": "bread", "price": 2.25, "quantity": 8, "tags": ["bakery"]},
+    {"name": "milk", "price": 1.1, "quantity": 0, "tags": ["dairy", "fresh"]},
+    {"name": "cheese", "price": 6.0, "quantity": 3, "tags": ["dairy"], "supplier": "Ferme Duval"}
+  ]
+}

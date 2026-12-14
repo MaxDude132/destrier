@@ -1,0 +1,36 @@
+// Fetches a list of URLs at the same time and reports each status, size and
+// how long it took. Different URLs are different targets, so the requests
+// run in parallel; the prints keep their order.
+//
+//     mur run examples/fetch_status.mur < urls.txt
+//
+// Reads one URL a line from standard input, until an empty line or the end.
+from http import get, HttpError
+from time import now, Instant
+
+class Report {
+    url: String
+    outcome: String
+}
+
+fun urls_from_input(found: List<String>) -> List<String> {
+    line = read_line() ?? ""
+    if line.trim().is_empty() { found } else { urls_from_input(found.append(line.trim())) }
+}
+
+fun check(url: String) -> Report {
+    start = now()
+    outcome = match get(url) {
+        Failure(error) => "failed: {error}"
+        response => "{response.status}, {response.body.length()} characters"
+    }
+    took = now().since(start).whole_milliseconds()
+    Report(url, "{outcome} in {took} ms")
+}
+
+no_urls: List<String> = []
+urls = urls_from_input(no_urls)
+print("checking {urls.length()} URLs")
+for report in urls.map(check) {
+    print("{report.url}: {report.outcome}")
+}

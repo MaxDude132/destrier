@@ -194,6 +194,19 @@ enum Weekday {
     Friday
     Saturday
     Sunday
+
+    // The day's English name: "Monday".
+    fun to_string() -> String {
+        match self {
+            Weekday.Monday => "Monday"
+            Weekday.Tuesday => "Tuesday"
+            Weekday.Wednesday => "Wednesday"
+            Weekday.Thursday => "Thursday"
+            Weekday.Friday => "Friday"
+            Weekday.Saturday => "Saturday"
+            Weekday.Sunday => "Sunday"
+        }
+    }
 }
 
 // A day of the calendar, with no time and no zone.
