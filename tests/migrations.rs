@@ -242,6 +242,12 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          create view Big { \"SELECT * FROM purchase WHERE total > 10\" }\n\
          }\n"
     );
+    // What the generator writes is already in the formatter's style.
+    assert_eq!(
+        succeeds(work, &["format", "--check", "migrations"], ""),
+        "",
+        "the generated migrations are formatted"
+    );
     // A TODO_ value stops `mur migrate` before it touches the database.
     let errors = fails(work, &["migrate", "app.mur"]);
     assert!(errors.contains("unknown name `TODO_full_name`"), "{errors}");

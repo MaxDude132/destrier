@@ -52,6 +52,55 @@
           }
         },
         {
+          "match": "\\b(database|table|view|migration)\\s+([A-Z][A-Za-z0-9_]*)(?:\\s+(on)\\b)?",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.murmur" },
+            "2": { "name": "entity.name.type.murmur" },
+            "3": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
+          "match": "\\b(trigger)\\s+([a-z_][A-Za-z0-9_]*)\\s+(before|after)\\s+(insert|update|delete)\\s+(on)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.murmur" },
+            "2": { "name": "entity.name.function.murmur" },
+            "3": { "name": "keyword.other.murmur" },
+            "4": { "name": "keyword.other.murmur" },
+            "5": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
+          "match": "^\\s*(destructive\\s+)?(create|drop|rename|add|change|move)\\s+(?=(table|view|trigger)\\b|[A-Z][A-Za-z0-9_]*\\.)",
+          "captures": {
+            "1": { "name": "keyword.other.destructive.murmur" },
+            "2": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
+          "match": "^\\s*(migrate)\\s+(on)\\s+(open)\\b",
+          "captures": {
+            "1": { "name": "keyword.other.murmur" },
+            "2": { "name": "keyword.other.murmur" },
+            "3": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
+          "match": "^\\s*(data)\\s*(?=\\{)",
+          "captures": { "1": { "name": "keyword.other.murmur" } }
+        },
+        {
+          "match": "\\b(on)\\s+(delete)\\s+(cascade|clear|restrict)\\b",
+          "captures": {
+            "1": { "name": "keyword.other.murmur" },
+            "2": { "name": "keyword.other.murmur" },
+            "3": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
+          "match": "(?<=[A-Za-z0-9_?>\\]])\\s+(unique)\\b",
+          "captures": { "1": { "name": "storage.modifier.murmur" } }
+        },
+        {
           "match": "^\\s*(from)\\s+([.A-Za-z0-9_]+)\\s+(import)\\b",
           "captures": {
             "1": { "name": "keyword.control.import.murmur" },

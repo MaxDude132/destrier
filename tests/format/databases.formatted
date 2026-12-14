@@ -1,0 +1,27 @@
+from sql import sqlite
+
+database Shop on sqlite("shop.db") { // where the shop lives
+    migrate on open
+    table User { // people
+        name: String
+        email: String unique // one account each
+    }
+    view BigOrder {
+        "SELECT * FROM \"order\" WHERE total > 100 AND total < 100000 AND user_id IS NOT NULL"
+    }
+    trigger counted after insert on Order {
+        "UPDATE \"user\" SET name = name WHERE id = new.user_id"
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float = 0.0
+    }
+}
+
+fun label(count: Int) -> String {
+    if count == 1 {
+        "one order for the customer who ordered"
+    } else {
+        "{count} orders for the customer"
+    }
+}

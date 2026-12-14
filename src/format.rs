@@ -125,6 +125,9 @@ enum Doc {
     Group(Box<Doc>, bool),
     /// The first text when the group is broken, the second when flat.
     IfBreak(&'static str, &'static str),
+    /// The first document laid out flat if it fits, otherwise the second,
+    /// broken.
+    Choice(Box<Doc>, Box<Doc>),
 }
 
 fn text(value: impl Into<String>) -> Doc {
@@ -150,7 +153,7 @@ fn must_break(doc: &Doc) -> bool {
         Doc::Concat(parts) => parts.iter().any(must_break),
         Doc::Nest(inner) => must_break(inner),
         Doc::Group(_, broken) => *broken,
-        Doc::Text(_) | Doc::Line | Doc::SoftLine | Doc::IfBreak(..) => false,
+        Doc::Text(_) | Doc::Line | Doc::SoftLine | Doc::IfBreak(..) | Doc::Choice(..) => false,
     }
 }
 
@@ -243,6 +246,19 @@ fn render(doc: &Doc) -> String {
                 out.push_str(value);
                 column += value.len();
             }
+            Doc::Choice(first, second) => {
+                if mode == Mode::Flat
+                    || fits(
+                        WIDTH as isize - column as isize,
+                        (indent, Mode::Flat, first),
+                        &stack,
+                    )
+                {
+                    stack.push((indent, Mode::Flat, first));
+                } else {
+                    stack.push((indent, Mode::Break, second));
+                }
+            }
         }
     }
     out
@@ -294,6 +310,10 @@ fn fits(mut width: isize, next: (usize, Mode, &Doc), rest: &[(usize, Mode, &Doc)
                 let value = if mode == Mode::Break { broken } else { flat };
                 width -= value.len() as isize;
             }
+            Doc::Choice(first, second) => match mode {
+                Mode::Flat => local.push((indent, mode, first)),
+                Mode::Break => local.push((indent, mode, second)),
+            },
         }
     }
 }
@@ -628,6 +648,7 @@ impl Formatter<'_> {
             Some(member) => member_span(member),
             None => database.migrate_on_open.expect("present"),
         };
+        let opening = self.opening_comment(database.location.span.end);
         let lines = self.lines(
             &entries,
             span_of,
@@ -637,7 +658,6 @@ impl Formatter<'_> {
             },
             database.span.end,
         );
-        let opening = self.opening_comment(database.location.span.end);
         concat(vec![
             self.private(&database.name),
             text(format!("database {} on ", database.name.name)),
@@ -655,22 +675,25 @@ impl Formatter<'_> {
         }
     }
 
+    /// `view Name { "SQL" }`, on one line when it fits.
     fn view(&self, view: &View) -> Doc {
+        let opening = self.opening_comment(view.name.span.end);
         concat(vec![
-            text(format!("view {} {{ ", view.name.name)),
-            self.expression(&view.query),
-            text(" }"),
+            text(format!("view {} ", view.name.name)),
+            self.body(view.span, 1, opening, self.expression(&view.query)),
         ])
     }
 
+    /// `trigger name after insert on Table { "SQL" }`, on one line when it
+    /// fits.
     fn trigger(&self, trigger: &Trigger) -> Doc {
+        let opening = self.opening_comment(trigger.table.span.end);
         concat(vec![
             text(format!(
-                "trigger {} {} {} on {} {{ ",
+                "trigger {} {} {} on {} ",
                 trigger.name.name, trigger.timing.name, trigger.event.name, trigger.table.name
             )),
-            self.expression(&trigger.body),
-            text(" }"),
+            self.body(trigger.span, 1, opening, self.expression(&trigger.body)),
         ])
     }
 
@@ -692,6 +715,7 @@ impl Formatter<'_> {
         if migration.data.is_some() {
             entries.push(None);
         }
+        let opening = self.opening_comment(migration.database.span.end);
         let lines = self.lines(
             &entries,
             |entry| match entry {
@@ -707,7 +731,6 @@ impl Formatter<'_> {
             },
             migration.span.end,
         );
-        let opening = self.opening_comment(migration.database.span.end);
         concat(vec![
             text(format!("migration {} ", migration.database.name)),
             self.body(migration.span, 2, opening, lines),
@@ -768,13 +791,13 @@ impl Formatter<'_> {
 
     /// `table Name { columns }`, one column per line.
     fn table(&self, table: &Table) -> Doc {
+        let opening = self.opening_comment(table.name.span.end);
         let lines = self.lines(
             &table.columns,
             |column| column.field.name.span.to(column.field.type_expression.span),
             |column| self.column(column),
             table.span.end,
         );
-        let opening = self.opening_comment(table.name.span.end);
         let count = if table.columns.len() <= 1 {
             table.columns.len()
         } else {
@@ -1264,9 +1287,19 @@ impl Formatter<'_> {
                 else_branch,
             } => {
                 // When the whole `if ... else ...` spans several lines, so
-                // does each of its blocks.
-                let broken = else_branch.is_some() && self.is_multiline(expression.span);
-                self.if_chain(condition, then_block, else_branch.as_deref(), broken)
+                // does each of its blocks; one written on one line stays
+                // there only if all of it fits.
+                let else_branch = else_branch.as_deref();
+                if else_branch.is_none() {
+                    self.if_chain(condition, then_block, None, false)
+                } else if self.is_multiline(expression.span) || self.has_comments(expression.span) {
+                    self.if_chain(condition, then_block, else_branch, true)
+                } else {
+                    Doc::Choice(
+                        Box::new(self.if_chain(condition, then_block, else_branch, false)),
+                        Box::new(self.if_chain(condition, then_block, else_branch, true)),
+                    )
+                }
             }
             ExpressionKind::Match { subject, arms } => {
                 let opening = self.opening_comment(subject.span.end);
@@ -1623,6 +1656,7 @@ fn render_flat(doc: &Doc) -> String {
             Doc::Concat(parts) => stack.extend(parts.iter().rev()),
             Doc::Nest(inner) | Doc::Group(inner, _) => stack.push(inner),
             Doc::IfBreak(_, flat) => out.push_str(flat),
+            Doc::Choice(first, _) => stack.push(first),
         }
     }
     out
