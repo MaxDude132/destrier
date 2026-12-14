@@ -1,0 +1,69 @@
+// `map_failure` changes a failure into another; `?` converts through the
+// target class's `from`; `==` takes an optional; lists join with `+`.
+class Low {
+    message: String
+}
+
+class Other {
+    code: Int
+}
+
+class High {
+    text: String
+
+    fun from(error: Low) -> High {
+        High("high: {error.message}")
+    }
+
+    fun from_other(error: Other) -> High {
+        High("other {error.code}")
+    }
+}
+
+fun risky(n: Int) -> Int ! Low {
+    if n > 1 { fail Low("too big {n}") }
+    n
+}
+
+fun other(n: Int) -> Int ! Other {
+    if n < 0 { fail Other(n) }
+    n
+}
+
+fun nothing(fails: Bool) -> () ! Low {
+    if fails { fail Low("nothing") }
+}
+
+fun total(a: Int, b: Int) -> Int ! High {
+    fun coded(error: Other) -> High {
+        High("code {error.code} after {a}")
+    }
+    first = risky(a)?
+    second = other(b).map_failure(coded)?
+    nothing(a == 0)?
+    first + second
+}
+
+fun show(value: Int ! High) {
+    match value {
+        Failure(error) => print(error.text)
+        number => print(number)
+    }
+}
+
+show(total(1, 2))
+show(total(5, 2))
+show(total(1, -3))
+show(total(0, 2))
+show(other(-1).map_failure(High.from_other))
+
+owner: Int? = 3
+nobody: Int? = none
+print("{owner == 3} {owner != 3} {nobody == 3} {3 == nobody} {owner == nobody} {nobody == nobody}")
+words = ["serve", "x"]
+print("{words.first() == "serve"} {words.get(9) == "serve"}")
+
+header = ["id,title"]
+rows = ["1,a", "2,b"]
+print(header + rows)
+print([] + [1] + [2, 3])

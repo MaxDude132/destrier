@@ -14,6 +14,7 @@ pub mod defaults;
 pub mod diagnostic;
 pub mod driver;
 pub mod enums;
+pub mod failures;
 pub mod format;
 pub mod graph;
 pub mod json;

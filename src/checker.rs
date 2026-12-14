@@ -51,6 +51,10 @@ pub struct Checked {
     /// Built-in functions and methods used as values, for which wrapper
     /// functions are generated (see [`crate::values`]).
     pub value_requests: Vec<ValueRequest>,
+    /// `.map_failure(f)` calls and `?` that convert a failure through the
+    /// target class's `from`, rewritten to calls of a helper (see
+    /// [`crate::failures`]).
+    pub failure_requests: Vec<FailureRequest>,
     /// Reads of a field path narrowed by a presence check (`item.supplier`
     /// inside `item.supplier ? a : b`), by span: whether absence and whether
     /// failure are taken off the field's value.
@@ -92,6 +96,17 @@ pub struct ValueRequest {
     pub return_type: Type,
 }
 
+/// A failure changed into another, rewritten before code generation.
+#[derive(Clone, Debug)]
+pub enum FailureRequest {
+    /// `value.map_failure(change)`, by the span of the whole call.
+    Map(Span),
+    /// `value?` in a function failing with a class whose static
+    /// `from(error)` takes the value's failure: by the span of the `?`
+    /// expression, with the class's full name.
+    Convert(Span, String),
+}
+
 /// One call needing JSON code generated for a type.
 #[derive(Clone, Debug)]
 pub struct JsonRequest {
@@ -121,6 +136,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         json_requests: std::mem::take(&mut checker.json_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         value_requests: std::mem::take(&mut checker.value_requests),
+        failure_requests: std::mem::take(&mut checker.failure_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
         fetches: std::mem::take(&mut checker.fetches),
@@ -421,6 +437,7 @@ struct Checker {
     json_requests: Vec<JsonRequest>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
+    failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
     /// Generators already consumed on the path being checked: the root local
@@ -3257,6 +3274,7 @@ impl Checker {
             BinaryOperator::Equal | BinaryOperator::NotEqual => {
                 // An optional compares with a value of its type, or with
                 // another optional: absence equals only absence.
+                let (written_left, written_right) = (left_type.clone(), right_type.clone());
                 let (left_type, right_type) = match (&left_type, &right_type) {
                     (Type::Optional(left_inner), Type::Optional(right_inner)) => {
                         ((**left_inner).clone(), (**right_inner).clone())
@@ -3285,8 +3303,8 @@ impl Checker {
                     let mut diagnostic = Diagnostic::error(
                         format!(
                             "`{symbol}` cannot compare `{}` with `{}`",
-                            self.display(&left_type),
-                            self.display(&right_type)
+                            self.display(&written_left),
+                            self.display(&written_right)
                         ),
                         span,
                     )
@@ -3460,7 +3478,12 @@ impl Checker {
             Type::Fallible(success, error) => {
                 match &return_type {
                     Type::Fallible(_, expected) => {
-                        if !self.types.fits(error, expected) {
+                        if !self.types.fits(error, expected)
+                            && let Some(class) = self.converts_through_from(error, expected)
+                        {
+                            self.failure_requests
+                                .push(FailureRequest::Convert(span, class));
+                        } else if !self.types.fits(error, expected) {
                             let message = if is_script {
                                 format!(
                                     "`?` would end the script with a `{}`, which cannot be printed",
@@ -3477,6 +3500,13 @@ impl Checker {
                                 .with_label("incompatible error type");
                             if let Some(reason) = self.types.missing_member(error, expected) {
                                 diagnostic = diagnostic.with_help(reason);
+                            }
+                            if matches!(expected.as_ref(), Type::Class(_)) && !is_script {
+                                diagnostic = diagnostic.with_help(format!(
+                                    "to convert it, give `{expected_name}` a `fun from(error: {error_name}) -> {expected_name}`, or use `.map_failure(change)`",
+                                    expected_name = self.display(expected),
+                                    error_name = self.display(error)
+                                ));
                             }
                             self.error(diagnostic);
                         }
@@ -3515,6 +3545,27 @@ impl Checker {
                 ty
             }
         }
+    }
+
+    /// The class `?` converts a failure to: `expected` when it is a class
+    /// with a static `fun from(error: E) -> C` that takes `error`.
+    fn converts_through_from(&self, error: &Type, expected: &Type) -> Option<String> {
+        let Type::Class(class) = expected else {
+            return None;
+        };
+        let info = &self.types.classes[*class];
+        if !info.type_parameters.is_empty() {
+            return None;
+        }
+        let from = info
+            .static_methods
+            .iter()
+            .find(|method| method.name == "from")?;
+        let [(_, parameter)] = from.parameters.as_slice() else {
+            return None;
+        };
+        (self.types.fits(error, parameter) && self.types.fits(&from.return_type, expected))
+            .then(|| info.name.clone())
     }
 
     /// The present (or successful) type of the subject of `value? { }` or `value ? a : b`.
@@ -4528,6 +4579,51 @@ impl Checker {
         span: Span,
     ) -> Option<Type> {
         match (object_type, field.name.as_str()) {
+            (Type::Fallible(success, error), "map_failure") => {
+                let [argument] = arguments else {
+                    self.error(
+                        Diagnostic::error("`map_failure` takes one function", span)
+                            .with_label("wrong number of arguments")
+                            .with_help("write `value.map_failure(change)`, where `change` takes the failure and gives the new one"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Some(Type::Error);
+                };
+                let change = self.expression(&argument.value, true);
+                if change.is_error() {
+                    return Some(Type::Error);
+                }
+                let Some(signature) = self.callable(&change) else {
+                    self.error(
+                        Diagnostic::error("`map_failure` takes a function", argument.value.span)
+                            .with_label(format!("this is `{}`", self.display(&change)))
+                            .with_help("pass a function taking the failure and giving the new one"),
+                    );
+                    return Some(Type::Error);
+                };
+                let fits = match signature.parameters.as_slice() {
+                    [(_, parameter)] => self.types.fits(error, parameter),
+                    _ => false,
+                };
+                if !fits {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "`map_failure` needs a function taking a `{}`",
+                                self.display(error)
+                            ),
+                            argument.value.span,
+                        )
+                        .with_label(format!("this is `{}`", self.display(&change))),
+                    );
+                    return Some(Type::Error);
+                }
+                self.failure_requests.push(FailureRequest::Map(span));
+                Some(Type::Fallible(
+                    success.clone(),
+                    Box::new(signature.return_type.clone()),
+                ))
+            }
             (Type::Class(class), "with") => {
                 let info = self.types.classes[*class].clone();
                 if let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) {
