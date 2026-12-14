@@ -1,0 +1,42 @@
+# Tests
+
+```sh
+cargo test
+```
+
+runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler.
+
+## Case files
+
+Each case is a `.mur` file under `tests/cases`, with one or more expectation files next to it:
+
+| File | Meaning |
+| --- | --- |
+| `name.tree` | The file parses, and `mur parse` prints exactly this tree |
+| `name.types` | The file type checks, and `mur check` prints exactly this summary |
+| `name.graph` | `mur graph` prints exactly these effects and graphs (cases under `tests/cases/graph`) |
+| `name.errors` | The file fails, and these are exactly the errors printed |
+| `name.output` | `mur run` prints exactly this (cases under `tests/cases/run`) |
+
+Programs under `tests/cases/run` run with `MURMUR_CHECK_LEAKS` set, so a value that is never freed fails the case. To add a case, write the `.mur` file, record the compiler's current output, and review it:
+
+```sh
+MURMUR_BLESS=1 cargo test --test cases   # writes the expectation files
+git diff tests/cases                       # check they are right
+cargo test --test cases -- match           # run only the cases whose path contains "match"
+```
+
+## Other suites
+
+| Test | What it checks |
+| --- | --- |
+| `tests/docs.rs` | Every Murmur example in `docs/` runs and prints what the page shows (see [Writing these docs](docs.md)) |
+| `tests/examples.rs` | Every program in `examples/` prints `tests/examples/<name>.output`, with its input and arguments |
+| `tests/parallel.rs` | Every run case, many times with 1, 2, 4 and 8 threads (`MURMUR_STRESS_RUNS`, 25 by default), prints the same and frees everything; programs under `tests/parallel` really overlap |
+| `tests/graph_properties.rs` | For every case, with random run-time targets and branches, any two effects on the same target stay ordered |
+| `tests/format.rs` | Formatting keeps the syntax tree and comments of every case, and formatting twice changes nothing |
+| `tests/lsp.rs` | The language server, driven as an editor would |
+| `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `MURMUR_POSTGRES_URL` set, the SQL cases run on Postgres too |
+| `tests/server.rs`, `tests/server_auth.rs`, `tests/http.rs` | The web server and the HTTP client, against local servers |
+
+Benchmarks live in `benchmarks/`, with their own README.

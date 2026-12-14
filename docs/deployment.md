@@ -51,7 +51,7 @@ app.serve(port = port, host = host, tls = tls)?
 | --- | --- | --- |
 | `PORT` | the app | `8000` |
 | `HOST` | the app | `0.0.0.0` in a container, `127.0.0.1` behind a proxy on the same machine |
-| `DATABASE_URL` | the app, for [`connect`](library/sql.md#databases) | `postgres://notes:secret@db:5432/notes`, `sqlite:/data/notes.db` |
+| `DATABASE_URL` | the app, for [`connect`](library/sql.md#declaring-a-database) | `postgres://notes:secret@db:5432/notes`, `sqlite:/data/notes.db` |
 | `TLS_CERT`, `TLS_KEY` | the app, for [HTTPS](#https) | `/run/secrets/cert.pem` |
 | `API_DOCS` | the app | `off` to hide `/docs` and `/openapi.json` |
 | `PGUSER`, `PGPASSWORD`, ... | `postgres(...)` itself, for the parts the URL leaves out | |
