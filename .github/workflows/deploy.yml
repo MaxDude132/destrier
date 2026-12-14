@@ -23,6 +23,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Check that the nightly release exists
+        # The Dockerfile installs mur from it; say so plainly when it is not
+        # there yet, rather than failing inside the image build.
+        run: |
+          if ! curl -fsSLI -o /dev/null "https://github.com/${{ github.repository }}/releases/download/nightly/SHA256SUMS"; then
+            echo "::error::No nightly release of mur is published yet, so the Dockerfile has nothing to install. Re-run this job once the Release workflow on main has published one."
+            exit 1
+          fi
       - name: Build and check the image
         run: deploy/test-docker.sh
       - name: Run the example with Postgres
