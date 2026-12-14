@@ -316,6 +316,12 @@ impl Parser {
                         Item::Enum(enumeration) => Some(&enumeration.name),
                         Item::TypeDeclaration(declaration) => Some(&declaration.name),
                         Item::Database(database) => Some(&database.name),
+                        Item::Annotated(annotated) => match annotated.item.as_ref() {
+                            Item::Function(function) => Some(&function.name),
+                            Item::Class(class) => Some(&class.name),
+                            _ => None,
+                        },
+                        Item::App(app) => Some(&app.name),
                         Item::Statement(_) | Item::Import(_) | Item::Migration(_) => None,
                     };
                     private.extend(name.cloned());
@@ -336,6 +342,7 @@ impl Parser {
             items,
             private,
             migrations: Vec::new(),
+            openapi: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -370,6 +377,7 @@ impl Parser {
 
     fn item(&mut self) -> Result<Item> {
         match self.peek_kind() {
+            TokenKind::At => Ok(Item::Annotated(self.annotated()?)),
             TokenKind::Fun => Ok(Item::Function(self.function()?)),
             TokenKind::Class => Ok(Item::Class(self.class()?)),
             TokenKind::Type => Ok(Item::TypeDeclaration(self.type_declaration()?)),
@@ -391,13 +399,49 @@ impl Parser {
                 if word == "from"
                     && matches!(
                         self.nth_kind(1),
-                        TokenKind::Identifier(_) | TokenKind::Dot | TokenKind::DotDot
+                        TokenKind::Identifier(_)
+                            | TokenKind::Dot
+                            | TokenKind::DotDot
+                            | TokenKind::Ellipsis
                     ) =>
             {
                 Ok(Item::Import(self.import()?))
             }
             _ => Ok(Item::Statement(self.statement()?)),
         }
+    }
+
+    /// `@expression` lines before a function or a class.
+    fn annotated(&mut self) -> Result<Annotated> {
+        let start = self.peek().span.start;
+        let mut annotations = Vec::new();
+        while self.eat(&TokenKind::At) {
+            annotations.push(self.postfix()?);
+            if !self.at(&TokenKind::Newline)
+                && !self.at(&TokenKind::At)
+                && !self.at(&TokenKind::Fun)
+                && !self.at(&TokenKind::Class)
+            {
+                return Err(self.expected("a new line after the annotation").with_help(
+                    "an annotation is `@name` or `@name(arguments)`, before `fun` or `class`",
+                ));
+            }
+            self.skip_newlines();
+        }
+        let item = match self.peek_kind() {
+            TokenKind::Fun => Item::Function(self.function()?),
+            TokenKind::Class => Item::Class(self.class()?),
+            _ => {
+                return Err(self
+                    .expected("`fun` or `class` after the annotations")
+                    .with_help("annotations go before a function or a class declaration"));
+            }
+        };
+        Ok(Annotated {
+            annotations,
+            item: Box::new(item),
+            span: self.span_from(start),
+        })
     }
 
     /// `from a.b import x, y`, or `from .a import x` relative to this file.
@@ -412,6 +456,8 @@ impl Parser {
                 level += 1;
             } else if self.eat(&TokenKind::DotDot) {
                 level += 2;
+            } else if self.eat(&TokenKind::Ellipsis) {
+                level += 3;
             } else {
                 break;
             }
@@ -493,6 +539,19 @@ impl Parser {
                     .with_help(
                         "methods get `self` implicitly: write `fun name()` and use `self.field` in the body",
                     ));
+            } else if self.at(&TokenKind::Ellipsis) {
+                let start = self.advance().span.start;
+                let name = self.identifier("a parameter name")?;
+                self.expect(&TokenKind::Colon, "`:` and the argument pack's type")?;
+                let pack = self.identifier("the name of an argument pack type")?;
+                parameters.push(Parameter::Named {
+                    name,
+                    type_expression: TypeExpression {
+                        kind: TypeKind::Pack(pack),
+                        span: self.span_from(start),
+                    },
+                    default: None,
+                });
             } else {
                 let name = self.identifier("a parameter name")?;
                 if !self.eat(&TokenKind::Colon) {
@@ -1332,6 +1391,23 @@ impl Parser {
         let mut parameters = Vec::new();
         self.skip_newlines();
         while !self.at(&TokenKind::RightParenthesis) {
+            if self.at(&TokenKind::Ellipsis) {
+                let start = self.advance().span.start;
+                let pack = self.identifier("the name of an argument pack type")?;
+                parameters.push(FunctionTypeParameter {
+                    name: None,
+                    type_expression: TypeExpression {
+                        kind: TypeKind::Pack(pack),
+                        span: self.span_from(start),
+                    },
+                });
+                self.skip_newlines();
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                self.skip_newlines();
+                continue;
+            }
             let name = match (self.peek_kind(), self.nth_kind(1)) {
                 (TokenKind::Identifier(_), TokenKind::Colon) => {
                     let name = self.identifier("a parameter name")?;
@@ -1864,7 +1940,16 @@ impl Parser {
                     }
                     _ => None,
                 };
-                let value = parser.expression()?;
+                let value = if name.is_none() && parser.at(&TokenKind::Ellipsis) {
+                    let start = parser.advance().span.start;
+                    let inner = parser.expression()?;
+                    Expression {
+                        kind: ExpressionKind::Spread(Box::new(inner)),
+                        span: parser.span_from(start),
+                    }
+                } else {
+                    parser.expression()?
+                };
                 if name.is_none()
                     && let Some(named) = arguments
                         .iter()

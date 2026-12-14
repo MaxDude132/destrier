@@ -443,7 +443,10 @@ impl Server {
         let mut symbols = Vec::new();
         let mut index = 0;
         while index < program.items.len() {
-            let item = &program.items[index];
+            let item = match &program.items[index] {
+                Item::Annotated(annotated) => annotated.item.as_ref(),
+                item => item,
+            };
             index += 1;
             match item {
                 Item::Function(function) => {
@@ -579,7 +582,17 @@ impl Server {
                         children,
                     ));
                 }
-                Item::Statement(_) | Item::Import(_) => {}
+                Item::App(app) => {
+                    symbols.push(symbol(
+                        &text,
+                        &app.name.name,
+                        13,
+                        app.span,
+                        app.name.span,
+                        Vec::new(),
+                    ));
+                }
+                Item::Statement(_) | Item::Import(_) | Item::Annotated(_) => {}
             }
         }
         Value::Array(symbols)
@@ -658,6 +671,15 @@ impl<'p> Index<'p> {
     fn build(program: &'p Program) -> Self {
         let mut index = Index::default();
         for item in &program.items {
+            let item = match item {
+                Item::Annotated(annotated) => {
+                    for annotation in &annotated.annotations {
+                        index.expression(annotation, annotated.span);
+                    }
+                    annotated.item.as_ref()
+                }
+                item => item,
+            };
             match item {
                 Item::Function(function) => {
                     // A migration's `data` block is a function the
@@ -731,7 +753,15 @@ impl<'p> Index<'p> {
                         }
                     }
                 }
-                Item::Import(_) | Item::Migration(_) => {}
+                Item::App(app) => {
+                    index
+                        .declarations
+                        .push((app.name.name.clone(), app.name.span, app.span));
+                    for argument in &app.arguments {
+                        index.expression(&argument.value, app.span);
+                    }
+                }
+                Item::Import(_) | Item::Migration(_) | Item::Annotated(_) => {}
             }
         }
         index
@@ -772,7 +802,7 @@ impl<'p> Index<'p> {
                     self.type_expression(argument);
                 }
             }
-            TypeKind::Unit => {}
+            TypeKind::Unit | TypeKind::Pack(_) => {}
             TypeKind::Shape(members) => {
                 for member in members {
                     match member {
@@ -913,9 +943,9 @@ impl<'p> Index<'p> {
                 self.expression(object, scope);
                 self.expression(index, scope);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => {
-                self.expression(inner, scope)
-            }
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner, scope),
             ExpressionKind::Presence {
                 subject,
                 then_block,

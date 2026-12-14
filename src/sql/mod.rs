@@ -78,7 +78,11 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 Item::Enum(enumeration) => &enumeration.name.name,
                 Item::TypeDeclaration(declaration) => &declaration.name.name,
                 Item::Database(database) => &database.name.name,
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => return true,
+                Item::Statement(_)
+                | Item::Import(_)
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => return true,
             };
             !unused
                 .iter()
@@ -1270,7 +1274,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.expression(object);
                 self.expression(index);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => self.expression(inner),
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner),
             ExpressionKind::Presence {
                 subject,
                 then_block,

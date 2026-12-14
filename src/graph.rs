@@ -778,7 +778,9 @@ impl<'a> Analyzer<'a> {
                 | Item::Enum(_)
                 | Item::Import(_)
                 | Item::Database(_)
-                | Item::Migration(_) => {}
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {}
             }
         }
         analyzer
@@ -1418,6 +1420,9 @@ impl<'a> Analyzer<'a> {
                 }
                 self.mark_exit();
             }
+            ExpressionKind::Spread(inner) => {
+                value.effects = self.expression(inner, true).effects;
+            }
             ExpressionKind::Fail(error) => {
                 value.effects = self.expression(error, true).effects;
                 self.mark_exit();
@@ -1723,6 +1728,25 @@ impl<'a> Analyzer<'a> {
                             value.effects.insert(Target::Any);
                         }
                     }
+                    return value;
+                }
+                "server_run" => {
+                    // Serving runs until the program is stopped.
+                    value.effects.insert(Target::Pause);
+                    return value;
+                }
+                short @ ("server_publish" | "server_stream") => {
+                    // Messages to websockets, and the chunks of a streamed
+                    // answer, keep their order.
+                    let target = if short == "server_publish" {
+                        "#topics"
+                    } else {
+                        "#stream"
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(target.to_string()),
+                        FileUse::Write,
+                    ));
                     return value;
                 }
                 short @ ("http_read" | "http_write") => {
@@ -2755,9 +2779,9 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(object, names);
             expression_names(index, names);
         }
-        ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => {
-            expression_names(inner, names)
-        }
+        ExpressionKind::PassUp(inner)
+        | ExpressionKind::Fail(inner)
+        | ExpressionKind::Spread(inner) => expression_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,

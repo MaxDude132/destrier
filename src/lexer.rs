@@ -54,6 +54,10 @@ pub enum TokenKind {
     Dot,
     DotDot,
     DotDotEqual,
+    /// `...`, before an argument pack.
+    Ellipsis,
+    /// `@`, before an annotation.
+    At,
     Colon,
     Arrow,
     FatArrow,
@@ -144,6 +148,8 @@ impl TokenKind {
             TokenKind::Dot => ".",
             TokenKind::DotDot => "..",
             TokenKind::DotDotEqual => "..=",
+            TokenKind::Ellipsis => "...",
+            TokenKind::At => "@",
             TokenKind::Colon => ":",
             TokenKind::Arrow => "->",
             TokenKind::FatArrow => "=>",
@@ -623,6 +629,8 @@ impl<'a> Lexer<'a> {
             (']', _) => (K::RightBracket, 1),
             (',', _) => (K::Comma, 1),
             ('.', Some('.')) if next_next == Some('=') => (K::DotDotEqual, 3),
+            ('.', Some('.')) if next_next == Some('.') => (K::Ellipsis, 3),
+            ('@', _) => (K::At, 1),
             ('.', Some('.')) => (K::DotDot, 2),
             ('.', _) => (K::Dot, 1),
             (':', _) => (K::Colon, 1),

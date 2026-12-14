@@ -1,0 +1,48 @@
+fun logged<Arguments, R>(handler: (...Arguments) -> R) -> (...Arguments) -> R {
+    fun wrapped(...arguments: Arguments) -> R {
+        print("calling")
+        handler(...arguments)
+    }
+    wrapped
+}
+
+fun retry<Arguments, R, E>(action: (...Arguments) -> R ! E, times: Int) -> (...Arguments) -> R ! E {
+    fun attempt(...arguments: Arguments) -> R ! E {
+        fun go(left: Int) -> R ! E {
+            match action(...arguments) {
+                Failure(error) => if left <= 1 { fail error } else { go(left - 1) }
+                value => value
+            }
+        }
+        go(times)
+    }
+    attempt
+}
+
+class Oops {
+    message: String
+}
+
+@logged
+fun add(a: Int, b: Int = 10) -> Int {
+    a + b
+}
+
+@logged
+@retry(3)
+fun risky(n: Int) -> Int ! Oops {
+    print("trying {n}")
+    if n > 0 { fail Oops("too big") }
+    n
+}
+
+print(add(1, 2))
+print(add(5))
+print(match risky(1) {
+    Failure(e) => e.message
+    v => "{v}"
+})
+print(match risky(0) {
+    Failure(e) => e.message
+    v => "{v}"
+})

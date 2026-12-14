@@ -1,0 +1,12 @@
+from server import Server
+
+app = Server()
+
+class Missing {
+    message: String
+}
+
+@app.get("/things/{id}")
+fun thing(id: Int) -> String ! Missing {
+    fail Missing("no thing {id}")
+}

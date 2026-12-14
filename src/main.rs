@@ -23,6 +23,7 @@ Commands:
   run      Compile the file and run it
   llvm     Print the LLVM IR generated for the file
   migrate  Apply the pending migrations of the file's databases
+  openapi  Print the OpenAPI document of the file's web server
   migrations make [--name label]
            Write the migrations that take the file's databases from their
            last migration to the schema declared
@@ -80,7 +81,7 @@ fn main() -> ExitCode {
     };
     if !matches!(
         command,
-        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm" | "migrate"
+        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm" | "migrate" | "openapi"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
@@ -152,6 +153,29 @@ fn main() -> ExitCode {
             print!("{}", checked.summary);
             ExitCode::SUCCESS
         }
+        "openapi" => match program.openapi.as_slice() {
+            [] => {
+                eprintln!("error: `{path}` declares no web server (`app = Server(...)`)");
+                ExitCode::FAILURE
+            }
+            [(_, document)] => {
+                println!("{}", pretty_json(document));
+                ExitCode::SUCCESS
+            }
+            documents => {
+                // Several servers: one document each, by name.
+                let mut all = serde_json::Map::new();
+                for (name, document) in documents {
+                    let value = serde_json::from_str(document).unwrap_or(serde_json::Value::Null);
+                    all.insert(name.clone(), value);
+                }
+                println!(
+                    "{}",
+                    pretty_json(&serde_json::Value::Object(all).to_string())
+                );
+                ExitCode::SUCCESS
+            }
+        },
         "graph" => {
             let program_graph = graph::build(&program, &checked);
             print!("{}", graph::print(&program_graph, &source));
@@ -424,4 +448,12 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// JSON text, indented.
+fn pretty_json(text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string()),
+        Err(_) => text.to_string(),
+    }
 }

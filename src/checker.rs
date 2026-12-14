@@ -534,7 +534,12 @@ impl Checker {
                         Declaration::Enum(self.types.enums.len() - 1),
                     )
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {
+                Item::Statement(_)
+                | Item::Import(_)
+                | Item::Database(_)
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {
                     continue;
                 }
             };
@@ -1372,6 +1377,19 @@ impl Checker {
     fn resolve_type(&mut self, ty: &TypeExpression, declarations: &[&TypeDeclaration]) -> Type {
         match &ty.kind {
             TypeKind::Unit => Type::Unit,
+            TypeKind::Pack(name) => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "`...{}` is an argument pack, allowed only in an annotation's function",
+                            name.name
+                        ),
+                        ty.span,
+                    )
+                    .with_label("not expanded"),
+                );
+                Type::Error
+            }
             TypeKind::Named { name, arguments } => {
                 self.resolve_named_type(name, arguments, ty.span, declarations)
             }
@@ -2828,6 +2846,17 @@ impl Checker {
                     }
                 }
                 Type::Never
+            }
+            ExpressionKind::Spread(inner) => {
+                self.error(
+                    Diagnostic::error(
+                        "`...` passes an argument pack, in a function with one",
+                        span,
+                    )
+                    .with_label("no argument pack here"),
+                );
+                self.expression(inner, true);
+                Type::Error
             }
             ExpressionKind::Fail(value) => {
                 self.note_lazy_exit(span, "`fail`");
@@ -4377,6 +4406,41 @@ impl Checker {
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
+            "server_run" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                let answer = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![text("request")],
+                    return_type: Type::String,
+                }));
+                (
+                    vec![
+                        text("host"),
+                        ("port".to_string(), Type::Int),
+                        text("certificate"),
+                        text("key"),
+                        text("files"),
+                        text("sockets"),
+                        ("answer".to_string(), answer),
+                    ],
+                    Type::String,
+                )
+            }
+            "server_publish" => (
+                vec![
+                    ("topic".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::Unit,
+            ),
+            "server_stream" => (
+                vec![
+                    ("connection".to_string(), Type::Int),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::Bool,
+            ),
             "sql_run" => {
                 let text = |name: &str| (name.to_string(), Type::String);
                 (
@@ -5460,7 +5524,12 @@ impl Checker {
                     }
                     function_index += 1;
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Database(_) | Item::Migration(_) => {}
+                Item::Statement(_)
+                | Item::Import(_)
+                | Item::Database(_)
+                | Item::Migration(_)
+                | Item::Annotated(_)
+                | Item::App(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

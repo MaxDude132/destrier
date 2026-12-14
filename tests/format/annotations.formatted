@@ -1,0 +1,17 @@
+from server import Server, Header
+app = Server(title = "Shop")
+// Logs each call.
+fun logged<Arguments, R>(handler: (...Arguments) -> R) -> (...Arguments) -> R {
+    fun wrapped(...arguments: Arguments) -> R {
+        print("calling")
+        handler(...arguments)
+    }
+    wrapped
+}
+@app.get("/users/{id}", summary = "One user")
+@logged
+fun show(id: Int, token: Header<String>? = none) -> String { "user {id}" }
+@app.websocket("/chat")
+class Chat {
+    count: Int = 0
+}

@@ -64,7 +64,9 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::TypeDeclaration(_)
             | Item::Import(_)
             | Item::Database(_)
-            | Item::Migration(_) => {}
+            | Item::Migration(_)
+            | Item::Annotated(_)
+            | Item::App(_) => {}
         }
     }
     for function in lifter.lifted {
@@ -305,9 +307,9 @@ impl Lifter<'_> {
                 self.expression(object, outer);
                 self.expression(index, outer);
             }
-            ExpressionKind::PassUp(inner) | ExpressionKind::Fail(inner) => {
-                self.expression(inner, outer)
-            }
+            ExpressionKind::PassUp(inner)
+            | ExpressionKind::Fail(inner)
+            | ExpressionKind::Spread(inner) => self.expression(inner, outer),
             ExpressionKind::Presence {
                 subject,
                 then_block,

@@ -23,6 +23,9 @@ const RUNTIME: &str = include_str!("../runtime/runtime.c");
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 
+/// The runtime's part for web servers, added to programs that serve.
+const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
+
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
 
@@ -124,20 +127,33 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
     let runtime = work.path.join("runtime.c");
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
-    // A program that runs SQL gets the runtime's SQL part and the bundled
-    // libraries.
+    // A program that runs SQL gets the runtime's SQL part, one that serves
+    // the server part, and both the bundled libraries (SQLite, Mbed TLS).
     let uses_sql = module.get_function("murmur_sql_run").is_some();
+    let uses_server = [
+        "murmur_server_run",
+        "murmur_server_publish",
+        "murmur_server_stream",
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
     let mut extra = Vec::new();
+    let mut source = RUNTIME.to_string();
     if uses_sql {
-        std::fs::write(&runtime, format!("{RUNTIME}\n#include \"sql.c\"\n"))
-            .map_err(write_error)?;
+        source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
+        extra.push("-DMURMUR_SQL".into());
+    }
+    if uses_server {
+        source.push_str("\n#include \"server.c\"\n");
+        std::fs::write(work.path.join("server.c"), SERVER_RUNTIME).map_err(write_error)?;
+        extra.push("-DMURMUR_SERVER".into());
+    }
+    std::fs::write(&runtime, source).map_err(write_error)?;
+    if uses_sql || uses_server {
         let library = work.path.join("libmurmur_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
-        extra.push("-DMURMUR_SQL".into());
         extra.push(library.into_os_string());
-    } else {
-        std::fs::write(&runtime, RUNTIME).map_err(write_error)?;
     }
 
     // The C compiler compiles the runtime and links everything.

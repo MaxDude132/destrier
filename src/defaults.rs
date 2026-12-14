@@ -40,12 +40,16 @@ pub fn is_helper(name: &str) -> bool {
 
 /// Checks the program, first writing the helpers its calls need.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let problems = crate::sql::expand(program, sources);
+    let mut problems = crate::web::expand(program, sources);
+    if problems.is_empty() {
+        problems = crate::sql::expand(program, sources);
+    }
     if !problems.is_empty() {
         let empty = Program {
             items: Vec::new(),
             private: Vec::new(),
             migrations: Vec::new(),
+            openapi: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

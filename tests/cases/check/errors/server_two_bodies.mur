@@ -1,0 +1,12 @@
+from server import Server
+
+app = Server()
+
+class Note {
+    text: String
+}
+
+@app.post("/notes")
+fun add(first: Note, second: Note) -> Note {
+    first
+}

@@ -1150,6 +1150,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
+            "murmur_server_run" => pointer_return.fn_type(
+                &[
+                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, pointer,
+                ],
+                false,
+            ),
+            "murmur_server_publish" => void.fn_type(&[pointer, pointer], false),
+            "murmur_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)

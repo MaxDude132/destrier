@@ -1,0 +1,2046 @@
+// ----- Library: web servers --------------------------------------------------
+//
+// Included at the end of runtime.c (with MURMUR_SERVER defined) in programs
+// that use the `server` module. `app.serve(...)` calls `murmur_server_run`,
+// which listens, and answers each connection on a thread of its own:
+// HTTP/1.1 with keep-alive, HTTPS over the bundled Mbed TLS (tls.c),
+// static files, streamed answers and websockets.
+//
+// Requests cross to Murmur as text made of fields, each written as its
+// length in characters, `:`, then the text (see library/server.mur): the
+// generated `answer` function reads them and gives the response the same
+// way.
+//
+// A handler's statements run in order on its connection's thread: the
+// thread pool is left to the script. Handlers are atomic, so their writes
+// to files, their prints and their publishes wait for the end of the
+// handler; requests that write the same file take turns, in the order they
+// arrived (see "Order of writes across requests").
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <strings.h>
+#include <sys/socket.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+typedef struct MurmurTls MurmurTls;
+typedef struct MurmurTlsServer MurmurTlsServer;
+MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key, char **error);
+void murmur_tls_server_end(MurmurTlsServer *server);
+MurmurTls *murmur_tls_accept(MurmurTlsServer *server, int socket);
+int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length);
+long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length);
+long murmur_tls_pending(MurmurTls *tls);
+void murmur_tls_end(MurmurTls *tls);
+void murmur_sha1(const unsigned char *input, size_t length, unsigned char out[20]);
+void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room);
+
+#define WEB_HEAD_LIMIT (64 * 1024)
+#define WEB_BODY_LIMIT (32 * 1024 * 1024)
+#define WEB_MESSAGE_LIMIT (16 * 1024 * 1024)
+#define WEB_IDLE_MILLISECONDS 60000
+#define WEB_READ_MILLISECONDS 30000
+#define WEB_DRAIN_SECONDS 10
+
+// ----- Growing text -------------------------------------------------------------
+
+typedef struct WebText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} WebText;
+
+static void web_add(WebText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            out_of_memory();
+        }
+        text->capacity = capacity;
+    }
+    memcpy(text->bytes + text->length, bytes, length);
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+static void web_add_c(WebText *text, const char *bytes) {
+    web_add(text, bytes, strlen(bytes));
+}
+
+static void web_add_format(WebText *text, const char *format, ...) {
+    char small[512];
+    va_list arguments;
+    va_start(arguments, format);
+    int length = vsnprintf(small, sizeof small, format, arguments);
+    va_end(arguments);
+    if (length < 0) {
+        return;
+    }
+    if ((size_t)length < sizeof small) {
+        web_add(text, small, (size_t)length);
+        return;
+    }
+    char *large = allocate_bytes((size_t)length + 1);
+    va_start(arguments, format);
+    vsnprintf(large, (size_t)length + 1, format, arguments);
+    va_end(arguments);
+    web_add(text, large, (size_t)length);
+    free(large);
+}
+
+static char *web_copy(const char *bytes, size_t length) {
+    char *copy = allocate_bytes(length + 1);
+    memcpy(copy, bytes, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+// ----- UTF-8 and fields -----------------------------------------------------------
+
+// The length of the well-formed UTF-8 sequence at `bytes`, or 0.
+static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
+    unsigned char first = bytes[0];
+    if (first < 0x80) {
+        return 1;
+    }
+    size_t length;
+    uint32_t point;
+    if (first >= 0xC2 && first <= 0xDF) {
+        length = 2;
+        point = first & 0x1F;
+    } else if (first >= 0xE0 && first <= 0xEF) {
+        length = 3;
+        point = first & 0x0F;
+    } else if (first >= 0xF0 && first <= 0xF4) {
+        length = 4;
+        point = first & 0x07;
+    } else {
+        return 0;
+    }
+    if (left < length) {
+        return 0;
+    }
+    for (size_t index = 1; index < length; index++) {
+        if ((bytes[index] & 0xC0) != 0x80) {
+            return 0;
+        }
+        point = (point << 6) | (bytes[index] & 0x3F);
+    }
+    if ((length == 3 && (point < 0x800 || (point >= 0xD800 && point <= 0xDFFF))) ||
+        (length == 4 && (point < 0x10000 || point > 0x10FFFF))) {
+        return 0;
+    }
+    return length;
+}
+
+// Adds text as a field: its length in characters, `:`, then the text, with
+// each byte that is not part of well-formed UTF-8 replaced by U+FFFD.
+static void web_field(WebText *text, const char *bytes, size_t length) {
+    WebText clean = {0};
+    size_t characters = 0;
+    size_t index = 0;
+    while (index < length) {
+        size_t sequence = web_utf8_sequence((const unsigned char *)bytes + index, length - index);
+        if (sequence == 0) {
+            web_add(&clean, "\xEF\xBF\xBD", 3);
+            index++;
+        } else {
+            web_add(&clean, bytes + index, sequence);
+            index += sequence;
+        }
+        characters++;
+    }
+    web_add_format(text, "%zu:", characters);
+    if (clean.length > 0) {
+        web_add(text, clean.bytes, clean.length);
+    }
+    free(clean.bytes);
+}
+
+static void web_field_c(WebText *text, const char *bytes) {
+    web_field(text, bytes, strlen(bytes));
+}
+
+// Reads the field at `*at` (before `end`): sets its bytes and length and
+// moves past it. False when the text is not a field.
+static bool web_read_field(const char **at, const char *end, const char **bytes,
+                           size_t *length) {
+    const char *cursor = *at;
+    size_t characters = 0;
+    if (cursor >= end || !isdigit((unsigned char)*cursor)) {
+        return false;
+    }
+    while (cursor < end && isdigit((unsigned char)*cursor)) {
+        characters = characters * 10 + (size_t)(*cursor - '0');
+        cursor++;
+    }
+    if (cursor >= end || *cursor != ':') {
+        return false;
+    }
+    cursor++;
+    const char *start = cursor;
+    while (characters > 0) {
+        if (cursor >= end) {
+            return false;
+        }
+        cursor++;
+        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+            cursor++;
+        }
+        characters--;
+    }
+    *bytes = start;
+    *length = (size_t)(cursor - start);
+    *at = cursor;
+    return true;
+}
+
+// The fields of a text, as copies.
+typedef struct WebFields {
+    char **items;
+    size_t *lengths;
+    size_t count;
+} WebFields;
+
+static WebFields web_fields(const char *bytes, size_t length) {
+    WebFields fields = {0};
+    const char *at = bytes;
+    const char *end = bytes + length;
+    const char *item;
+    size_t item_length;
+    while (web_read_field(&at, end, &item, &item_length)) {
+        fields.items = realloc(fields.items, (fields.count + 1) * sizeof(char *));
+        fields.lengths = realloc(fields.lengths, (fields.count + 1) * sizeof(size_t));
+        if (fields.items == NULL || fields.lengths == NULL) {
+            out_of_memory();
+        }
+        fields.items[fields.count] = web_copy(item, item_length);
+        fields.lengths[fields.count] = item_length;
+        fields.count++;
+    }
+    return fields;
+}
+
+static void web_fields_free(WebFields *fields) {
+    for (size_t index = 0; index < fields->count; index++) {
+        free(fields->items[index]);
+    }
+    free(fields->items);
+    free(fields->lengths);
+    *fields = (WebFields){0};
+}
+
+static const char *web_field_at(WebFields *fields, size_t index) {
+    return index < fields->count ? fields->items[index] : "";
+}
+
+// ----- The server's state ------------------------------------------------------------
+
+// One server runs at a time.
+static pthread_mutex_t web_running_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool web_running = false;
+
+static Closure *web_answer;
+static Adapter1 web_adapter;
+static MurmurTlsServer *web_tls;
+static int web_stop[2] = {-1, -1};
+static WebFields web_mounts;   // alternating: path, folder
+static WebFields web_sockets;  // websocket paths, by index
+
+// Connections still open, so that stopping waits for them.
+static pthread_mutex_t web_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t web_changed = PTHREAD_COND_INITIALIZER;
+static int64_t web_active = 0;
+static _Atomic int64_t web_next_connection = 1;
+
+typedef struct WebMessage {
+    char *topic;
+    char *text;
+    struct WebMessage *next;
+} WebMessage;
+
+typedef struct WebConnection {
+    int socket;
+    MurmurTls *tls;
+    int64_t id;
+    char address[64];
+    // Received bytes, from `start` to `end`, not used yet.
+    char *buffer;
+    size_t start;
+    size_t end;
+    size_t capacity;
+    bool failed;
+    // The request being answered.
+    bool http10;
+    bool head_only;
+    bool stream_started;
+    // Websocket: topic messages waiting, and a pipe that wakes the thread.
+    pthread_mutex_t queue_lock;
+    WebMessage *messages;
+    WebMessage *last_message;
+    int wake[2];
+} WebConnection;
+
+// The connection whose request this thread answers.
+static _Thread_local WebConnection *web_current = NULL;
+
+static void web_stop_signal(int signal) {
+    (void)signal;
+    if (web_stop[1] >= 0) {
+        char byte = 1;
+        ssize_t written = write(web_stop[1], &byte, 1);
+        (void)written;
+    }
+}
+
+static bool web_stopping(void) {
+    struct pollfd watch = {web_stop[0], POLLIN, 0};
+    return poll(&watch, 1, 0) > 0;
+}
+
+static void web_close_on_exec(int descriptor) {
+    fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+}
+
+// ----- Order of writes across requests --------------------------------------------
+//
+// Each request gets a turn when it arrives. Inside its handler's atomic
+// group, the first write to a file claims the file until the group ends.
+// A claim held by a request that arrived earlier is waited for; one held by
+// a request that arrived later is taken back: that request gives way, its
+// group is undone and runs again. So two requests that write the same file
+// do it one after the other, in the order they arrived, and an append is
+// never lost. A wait that lasts too long (a wait the other way, on a
+// database) also gives way.
+
+#define WEB_CLAIM_PATIENCE 2000000000LL  // nanoseconds
+
+typedef struct WebTurn {
+    int64_t number;
+    char **targets;  // the files it claimed
+    size_t count;
+    // An earlier request needs one of its files: it must give way.
+    bool wounded;
+    struct WebTurn *next;
+} WebTurn;
+
+static pthread_mutex_t web_turn_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t web_turn_changed = PTHREAD_COND_INITIALIZER;
+static WebTurn *web_turns = NULL;
+static WebTurn *web_last_turn = NULL;
+static int64_t web_turn_counter = 0;
+static _Thread_local WebTurn *web_turn = NULL;
+
+static void web_turn_begin(void) {
+    WebTurn *turn = allocate_bytes(sizeof(WebTurn));
+    memset(turn, 0, sizeof(WebTurn));
+    pthread_mutex_lock(&web_turn_lock);
+    turn->number = ++web_turn_counter;
+    if (web_last_turn == NULL) {
+        web_turns = turn;
+    } else {
+        web_last_turn->next = turn;
+    }
+    web_last_turn = turn;
+    pthread_mutex_unlock(&web_turn_lock);
+    web_turn = turn;
+}
+
+static void web_clear_targets(WebTurn *turn) {
+    for (size_t index = 0; index < turn->count; index++) {
+        free(turn->targets[index]);
+    }
+    free(turn->targets);
+    turn->targets = NULL;
+    turn->count = 0;
+    turn->wounded = false;
+}
+
+static void web_turn_end(void) {
+    WebTurn *turn = web_turn;
+    if (turn == NULL) {
+        return;
+    }
+    web_turn = NULL;
+    pthread_mutex_lock(&web_turn_lock);
+    WebTurn *previous = NULL;
+    for (WebTurn *other = web_turns; other != NULL; other = other->next) {
+        if (other == turn) {
+            if (previous == NULL) {
+                web_turns = turn->next;
+            } else {
+                previous->next = turn->next;
+            }
+            if (web_last_turn == turn) {
+                web_last_turn = previous;
+            }
+            break;
+        }
+        previous = other;
+    }
+    web_clear_targets(turn);
+    pthread_cond_broadcast(&web_turn_changed);
+    pthread_mutex_unlock(&web_turn_lock);
+    free(turn);
+}
+
+static bool web_holds(WebTurn *turn, const char *target) {
+    for (size_t index = 0; index < turn->count; index++) {
+        if (strcmp(turn->targets[index], target) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Claims a file for the thread's request, waiting for an earlier request
+// that holds it. False when the request must give way (its group then runs
+// again).
+static bool server_claim(const char *normalized) {
+    WebTurn *turn = web_turn;
+    if (turn == NULL) {
+        return true;
+    }
+    int64_t started = now();
+    pthread_mutex_lock(&web_turn_lock);
+    for (;;) {
+        if (web_holds(turn, normalized)) {
+            pthread_mutex_unlock(&web_turn_lock);
+            return true;
+        }
+        if (turn->wounded) {
+            break;
+        }
+        WebTurn *holder = NULL;
+        for (WebTurn *other = web_turns; other != NULL && holder == NULL; other = other->next) {
+            if (other != turn && web_holds(other, normalized)) {
+                holder = other;
+            }
+        }
+        if (holder == NULL) {
+            turn->targets = realloc(turn->targets, (turn->count + 1) * sizeof(char *));
+            if (turn->targets == NULL) {
+                out_of_memory();
+            }
+            turn->targets[turn->count++] = copy_text(normalized);
+            pthread_mutex_unlock(&web_turn_lock);
+            return true;
+        }
+        if (holder->number > turn->number && !holder->wounded) {
+            holder->wounded = true;
+            pthread_cond_broadcast(&web_turn_changed);
+        }
+        if (now() - started > WEB_CLAIM_PATIENCE) {
+            break;
+        }
+        struct timespec limit;
+        clock_gettime(CLOCK_REALTIME, &limit);
+        limit.tv_nsec += 50000000;
+        if (limit.tv_nsec >= 1000000000) {
+            limit.tv_sec++;
+            limit.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&web_turn_changed, &web_turn_lock, &limit);
+    }
+    pthread_mutex_unlock(&web_turn_lock);
+    atomic_conflict = true;
+    return false;
+}
+
+// Whether the thread's request must give way before it commits.
+static bool server_must_retry(void) {
+    WebTurn *turn = web_turn;
+    if (turn == NULL) {
+        return false;
+    }
+    pthread_mutex_lock(&web_turn_lock);
+    bool wounded = turn->wounded;
+    pthread_mutex_unlock(&web_turn_lock);
+    return wounded;
+}
+
+// Once the thread's outermost group is done: its files are free.
+static void server_turn_done(void) {
+    WebTurn *turn = web_turn;
+    if (turn == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&web_turn_lock);
+    web_clear_targets(turn);
+    pthread_cond_broadcast(&web_turn_changed);
+    pthread_mutex_unlock(&web_turn_lock);
+}
+
+// ----- Topics -------------------------------------------------------------------------
+
+typedef struct WebMember {
+    char *topic;
+    WebConnection *connection;
+    struct WebMember *next;
+} WebMember;
+
+static pthread_mutex_t web_topics_lock = PTHREAD_MUTEX_INITIALIZER;
+static WebMember *web_members = NULL;
+
+static void web_join(WebConnection *connection, const char *topic) {
+    pthread_mutex_lock(&web_topics_lock);
+    bool found = false;
+    for (WebMember *member = web_members; member != NULL && !found; member = member->next) {
+        found = member->connection == connection && strcmp(member->topic, topic) == 0;
+    }
+    if (!found) {
+        WebMember *member = allocate_bytes(sizeof(WebMember));
+        member->topic = copy_text(topic);
+        member->connection = connection;
+        member->next = web_members;
+        web_members = member;
+    }
+    pthread_mutex_unlock(&web_topics_lock);
+}
+
+// Leaves `topic`, or every topic when it is NULL.
+static void web_leave(WebConnection *connection, const char *topic) {
+    pthread_mutex_lock(&web_topics_lock);
+    WebMember **slot = &web_members;
+    while (*slot != NULL) {
+        WebMember *member = *slot;
+        if (member->connection == connection &&
+            (topic == NULL || strcmp(member->topic, topic) == 0)) {
+            *slot = member->next;
+            free(member->topic);
+            free(member);
+        } else {
+            slot = &member->next;
+        }
+    }
+    pthread_mutex_unlock(&web_topics_lock);
+}
+
+static void web_deliver(const char *topic, const char *text) {
+    pthread_mutex_lock(&web_topics_lock);
+    for (WebMember *member = web_members; member != NULL; member = member->next) {
+        if (strcmp(member->topic, topic) != 0) {
+            continue;
+        }
+        WebConnection *connection = member->connection;
+        WebMessage *message = allocate_bytes(sizeof(WebMessage));
+        message->topic = copy_text(topic);
+        message->text = copy_text(text);
+        message->next = NULL;
+        pthread_mutex_lock(&connection->queue_lock);
+        if (connection->last_message == NULL) {
+            connection->messages = message;
+        } else {
+            connection->last_message->next = message;
+        }
+        connection->last_message = message;
+        pthread_mutex_unlock(&connection->queue_lock);
+        char byte = 1;
+        ssize_t written = write(connection->wake[1], &byte, 1);
+        (void)written;
+    }
+    pthread_mutex_unlock(&web_topics_lock);
+}
+
+// Publishes made inside an atomic group wait for it to commit.
+typedef struct WebHeld {
+    Group *group;
+    char *topic;
+    char *text;
+    struct WebHeld *next;
+} WebHeld;
+
+static _Thread_local WebHeld *web_held = NULL;
+
+void murmur_server_publish(String *topic, String *text) {
+    if (current_group == NULL) {
+        web_deliver(topic->bytes, text->bytes);
+        return;
+    }
+    WebHeld *held = allocate_bytes(sizeof(WebHeld));
+    held->group = current_group;
+    held->topic = copy_text(topic->bytes);
+    held->text = copy_text(text->bytes);
+    held->next = NULL;
+    WebHeld **slot = &web_held;
+    while (*slot != NULL) {
+        slot = &(*slot)->next;
+    }
+    *slot = held;
+}
+
+// An atomic group ended: its publishes go to its parent, out (when it was
+// the outermost and committed), or away (when it was undone).
+static void server_group_done(Group *group, Group *parent, bool committed) {
+    WebHeld **slot = &web_held;
+    while (*slot != NULL) {
+        WebHeld *held = *slot;
+        if (held->group != group) {
+            slot = &held->next;
+            continue;
+        }
+        if (committed && parent != NULL) {
+            held->group = parent;
+            slot = &held->next;
+            continue;
+        }
+        *slot = held->next;
+        if (committed) {
+            web_deliver(held->topic, held->text);
+        }
+        free(held->topic);
+        free(held->text);
+        free(held);
+    }
+}
+
+// ----- Connections ----------------------------------------------------------------------
+
+static bool web_send(WebConnection *connection, const char *bytes, size_t length) {
+    if (connection->failed) {
+        return false;
+    }
+    if (connection->tls != NULL) {
+        if (murmur_tls_send(connection->tls, (const unsigned char *)bytes, length) != 0) {
+            connection->failed = true;
+        }
+        return !connection->failed;
+    }
+    while (length > 0) {
+        ssize_t sent = send(connection->socket, bytes, length, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            connection->failed = true;
+            return false;
+        }
+        bytes += sent;
+        length -= (size_t)sent;
+    }
+    return true;
+}
+
+static bool web_send_text(WebConnection *connection, WebText *text) {
+    return web_send(connection, text->bytes, text->length);
+}
+
+// Waits until the connection has bytes to read: 1, or 0 after
+// `milliseconds`, or -1 when the server stops (if `watch_stop`) or the
+// connection failed.
+static int web_wait(WebConnection *connection, int milliseconds, bool watch_stop) {
+    if (connection->tls != NULL && murmur_tls_pending(connection->tls) > 0) {
+        return 1;
+    }
+    struct pollfd watch[2] = {{connection->socket, POLLIN, 0}, {web_stop[0], POLLIN, 0}};
+    for (;;) {
+        int ready = poll(watch, watch_stop ? 2 : 1, milliseconds);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready < 0) {
+            return -1;
+        }
+        if (ready == 0) {
+            return 0;
+        }
+        if (watch_stop && (watch[1].revents & POLLIN)) {
+            return -1;
+        }
+        return 1;
+    }
+}
+
+// Receives more bytes into the buffer. False when the connection ended,
+// failed, timed out or the server stops (if `watch_stop`).
+static bool web_fill(WebConnection *connection, int milliseconds, bool watch_stop) {
+    if (connection->failed || web_wait(connection, milliseconds, watch_stop) != 1) {
+        return false;
+    }
+    if (connection->start > 0) {
+        memmove(connection->buffer, connection->buffer + connection->start,
+                connection->end - connection->start);
+        connection->end -= connection->start;
+        connection->start = 0;
+    }
+    if (connection->capacity - connection->end < 16384) {
+        connection->capacity = connection->capacity == 0 ? 32768 : connection->capacity * 2;
+        connection->buffer = realloc(connection->buffer, connection->capacity);
+        if (connection->buffer == NULL) {
+            out_of_memory();
+        }
+    }
+    long received;
+    size_t room = connection->capacity - connection->end;
+    if (connection->tls != NULL) {
+        received = murmur_tls_receive(connection->tls,
+                                      (unsigned char *)connection->buffer + connection->end, room);
+    } else {
+        do {
+            received = (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
+        } while (received < 0 && errno == EINTR);
+    }
+    if (received <= 0) {
+        connection->failed = true;
+        return false;
+    }
+    connection->end += (size_t)received;
+    return true;
+}
+
+static size_t web_buffered(WebConnection *connection) {
+    return connection->end - connection->start;
+}
+
+// Makes sure `length` bytes are buffered.
+static bool web_need(WebConnection *connection, size_t length) {
+    while (web_buffered(connection) < length) {
+        if (!web_fill(connection, WEB_READ_MILLISECONDS, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ----- Requests -------------------------------------------------------------------------
+
+typedef struct WebRequest {
+    char *method;
+    char *path;   // percent-decoded
+    char *query;  // as sent
+    char *version;
+    char **names;  // lowercase
+    char **values;
+    size_t header_count;
+    char *body;
+    size_t body_length;
+    bool keep_alive;
+} WebRequest;
+
+static void web_request_free(WebRequest *request) {
+    free(request->method);
+    free(request->path);
+    free(request->query);
+    free(request->version);
+    for (size_t index = 0; index < request->header_count; index++) {
+        free(request->names[index]);
+        free(request->values[index]);
+    }
+    free(request->names);
+    free(request->values);
+    free(request->body);
+    *request = (WebRequest){0};
+}
+
+static const char *web_header(WebRequest *request, const char *name) {
+    for (size_t index = 0; index < request->header_count; index++) {
+        if (strcmp(request->names[index], name) == 0) {
+            return request->values[index];
+        }
+    }
+    return NULL;
+}
+
+// Whether a comma-separated header value holds `token` (any case).
+static bool web_has_token(const char *value, const char *token) {
+    if (value == NULL) {
+        return false;
+    }
+    size_t length = strlen(token);
+    const char *at = value;
+    while (*at != '\0') {
+        while (*at == ' ' || *at == '\t' || *at == ',') {
+            at++;
+        }
+        const char *end = at;
+        while (*end != '\0' && *end != ',') {
+            end++;
+        }
+        const char *last = end;
+        while (last > at && (last[-1] == ' ' || last[-1] == '\t')) {
+            last--;
+        }
+        if ((size_t)(last - at) == length && strncasecmp(at, token, length) == 0) {
+            return true;
+        }
+        at = end;
+    }
+    return false;
+}
+
+static int web_hex(char digit) {
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+    return -1;
+}
+
+// Percent-decodes (and, in a query, turns `+` into a space).
+static char *web_decode(const char *bytes, size_t length, bool query, size_t *decoded_length) {
+    char *out = allocate_bytes(length + 1);
+    size_t written = 0;
+    for (size_t index = 0; index < length; index++) {
+        char byte = bytes[index];
+        if (byte == '%' && index + 2 < length && web_hex(bytes[index + 1]) >= 0 &&
+            web_hex(bytes[index + 2]) >= 0) {
+            out[written++] = (char)(web_hex(bytes[index + 1]) * 16 + web_hex(bytes[index + 2]));
+            index += 2;
+        } else if (query && byte == '+') {
+            out[written++] = ' ';
+        } else {
+            out[written++] = byte;
+        }
+    }
+    out[written] = '\0';
+    *decoded_length = written;
+    return out;
+}
+
+// Answers a request the server refuses before Murmur sees it.
+static void web_refuse(WebConnection *connection, int status, const char *reason) {
+    WebText text = {0};
+    char body[256];
+    int body_length = snprintf(body, sizeof body, "{\"detail\":\"%s\"}", reason);
+    web_add_format(&text,
+                   "HTTP/1.1 %d %s\r\ncontent-type: application/json\r\ncontent-length: %d\r\n"
+                   "connection: close\r\n\r\n%s",
+                   status, reason, body_length, body);
+    web_send_text(connection, &text);
+    free(text.bytes);
+}
+
+// Reads a chunked body.
+static bool web_read_chunks(WebConnection *connection, WebText *body, int *status) {
+    for (;;) {
+        char *line_end;
+        for (;;) {
+            line_end = memmem(connection->buffer + connection->start, web_buffered(connection),
+                              "\r\n", 2);
+            if (line_end != NULL) {
+                break;
+            }
+            if (web_buffered(connection) > 1024 ||
+                !web_fill(connection, WEB_READ_MILLISECONDS, false)) {
+                *status = 400;
+                return false;
+            }
+        }
+        char *line = connection->buffer + connection->start;
+        size_t size = 0;
+        bool digits = false;
+        for (char *at = line; at < line_end && web_hex(*at) >= 0; at++) {
+            size = size * 16 + (size_t)web_hex(*at);
+            digits = true;
+            if (size > WEB_BODY_LIMIT) {
+                *status = 413;
+                return false;
+            }
+        }
+        if (!digits) {
+            *status = 400;
+            return false;
+        }
+        connection->start += (size_t)(line_end - line) + 2;
+        if (size == 0) {
+            // Trailers, up to the empty line.
+            for (;;) {
+                char *end;
+                while ((end = memmem(connection->buffer + connection->start,
+                                     web_buffered(connection), "\r\n", 2)) == NULL) {
+                    if (web_buffered(connection) > WEB_HEAD_LIMIT ||
+                        !web_fill(connection, WEB_READ_MILLISECONDS, false)) {
+                        *status = 400;
+                        return false;
+                    }
+                }
+                bool empty = end == connection->buffer + connection->start;
+                connection->start = (size_t)(end - connection->buffer) + 2;
+                if (empty) {
+                    return true;
+                }
+            }
+        }
+        if (body->length + size > WEB_BODY_LIMIT) {
+            *status = 413;
+            return false;
+        }
+        if (!web_need(connection, size + 2)) {
+            *status = 400;
+            return false;
+        }
+        web_add(body, connection->buffer + connection->start, size);
+        connection->start += size + 2;
+    }
+}
+
+// Reads the next request. Returns 1, 0 when the connection ends quietly,
+// or an HTTP status to refuse it with.
+static int web_read_request(WebConnection *connection, WebRequest *request) {
+    char *head_end;
+    for (;;) {
+        // Empty lines before a request are allowed.
+        while (web_buffered(connection) >= 2 &&
+               memcmp(connection->buffer + connection->start, "\r\n", 2) == 0) {
+            connection->start += 2;
+        }
+        head_end = web_buffered(connection) == 0
+                       ? NULL
+                       : memmem(connection->buffer + connection->start, web_buffered(connection),
+                                "\r\n\r\n", 4);
+        if (head_end != NULL) {
+            break;
+        }
+        if (web_buffered(connection) > WEB_HEAD_LIMIT) {
+            return 431;
+        }
+        bool waiting = web_buffered(connection) == 0;
+        if (!web_fill(connection, waiting ? WEB_IDLE_MILLISECONDS : WEB_READ_MILLISECONDS,
+                      waiting)) {
+            return waiting ? 0 : 400;
+        }
+    }
+    char *head = connection->buffer + connection->start;
+    size_t head_length = (size_t)(head_end - head) + 4;
+    // The request line.
+    char *line_end = memmem(head, head_length, "\r\n", 2);
+    char *first_space = memchr(head, ' ', (size_t)(line_end - head));
+    char *second_space =
+        first_space == NULL ? NULL : memchr(first_space + 1, ' ', (size_t)(line_end - first_space - 1));
+    if (first_space == NULL || second_space == NULL || first_space == head) {
+        return 400;
+    }
+    request->method = web_copy(head, (size_t)(first_space - head));
+    char *target = first_space + 1;
+    size_t target_length = (size_t)(second_space - target);
+    request->version = web_copy(second_space + 1, (size_t)(line_end - second_space - 1));
+    if (strcmp(request->version, "HTTP/1.1") != 0 && strcmp(request->version, "HTTP/1.0") != 0) {
+        return 505;
+    }
+    if (target_length == 0) {
+        return 400;
+    }
+    // An absolute URL: keep its path.
+    if (target_length > 7 && (strncmp(target, "http://", 7) == 0 || strncmp(target, "https://", 8) == 0)) {
+        char *slash = memchr(target + 8, '/', target_length - 8);
+        if (slash == NULL) {
+            target = "/";
+            target_length = 1;
+        } else {
+            target_length -= (size_t)(slash - target);
+            target = slash;
+        }
+    }
+    char *question = memchr(target, '?', target_length);
+    size_t path_length = question == NULL ? target_length : (size_t)(question - target);
+    size_t decoded;
+    request->path = web_decode(target, path_length, false, &decoded);
+    if (strlen(request->path) != decoded) {
+        return 400;  // a NUL in the path
+    }
+    request->query = question == NULL ? copy_text("")
+                                      : web_copy(question + 1, target_length - path_length - 1);
+    // The headers.
+    char *at = line_end + 2;
+    while (at < head_end + 2) {
+        char *end = memmem(at, (size_t)(head_end + 2 - at), "\r\n", 2);
+        if (end == NULL || end == at) {
+            break;
+        }
+        if (*at == ' ' || *at == '\t') {
+            return 400;  // folded lines are not allowed
+        }
+        char *colon = memchr(at, ':', (size_t)(end - at));
+        if (colon == NULL || colon == at || request->header_count >= 200) {
+            return colon == NULL || colon == at ? 400 : 431;
+        }
+        char *value = colon + 1;
+        while (value < end && (*value == ' ' || *value == '\t')) {
+            value++;
+        }
+        char *value_end = end;
+        while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t')) {
+            value_end--;
+        }
+        request->names = realloc(request->names, (request->header_count + 1) * sizeof(char *));
+        request->values = realloc(request->values, (request->header_count + 1) * sizeof(char *));
+        if (request->names == NULL || request->values == NULL) {
+            out_of_memory();
+        }
+        char *name = web_copy(at, (size_t)(colon - at));
+        for (char *letter = name; *letter != '\0'; letter++) {
+            *letter = (char)tolower((unsigned char)*letter);
+        }
+        request->names[request->header_count] = name;
+        request->values[request->header_count] = web_copy(value, (size_t)(value_end - value));
+        request->header_count++;
+        at = end + 2;
+    }
+    connection->start += head_length;
+    connection->http10 = strcmp(request->version, "HTTP/1.0") == 0;
+    const char *connection_header = web_header(request, "connection");
+    request->keep_alive = connection->http10 ? web_has_token(connection_header, "keep-alive")
+                                             : !web_has_token(connection_header, "close");
+    // The body.
+    const char *encoding = web_header(request, "transfer-encoding");
+    const char *length_text = web_header(request, "content-length");
+    bool chunked = encoding != NULL && web_has_token(encoding, "chunked");
+    size_t length = 0;
+    if (!chunked && length_text != NULL) {
+        char *end;
+        errno = 0;
+        unsigned long long parsed = strtoull(length_text, &end, 10);
+        if (errno != 0 || *end != '\0' || end == length_text || !isdigit((unsigned char)*length_text)) {
+            return 400;
+        }
+        if (parsed > WEB_BODY_LIMIT) {
+            return 413;
+        }
+        length = (size_t)parsed;
+    }
+    if ((chunked || length > 0) && web_has_token(web_header(request, "expect"), "100-continue") &&
+        !connection->http10) {
+        static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        web_send(connection, go_on, sizeof go_on - 1);
+    }
+    if (chunked) {
+        WebText body = {0};
+        int status = 0;
+        if (!web_read_chunks(connection, &body, &status)) {
+            free(body.bytes);
+            return status;
+        }
+        request->body = body.bytes == NULL ? copy_text("") : body.bytes;
+        request->body_length = body.length;
+    } else {
+        if (!web_need(connection, length)) {
+            return 400;
+        }
+        request->body = web_copy(connection->buffer + connection->start, length);
+        request->body_length = length;
+        connection->start += length;
+    }
+    return 1;
+}
+
+// ----- Calling Murmur ------------------------------------------------------------------
+
+// Gives `text` to the program's answer function; NULL when it panicked.
+static String *web_call(WebText *text) {
+    String *argument = murmur_string_new(text->bytes == NULL ? "" : text->bytes,
+                                         (int64_t)text->length);
+    String *result = NULL;
+    Boundary here;
+    here.outer = boundary;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        web_adapter(web_answer, &argument, &result);
+        boundary = here.outer;
+        return result;
+    }
+    boundary = here.outer;
+    fflush(stdout);
+    fprintf(stderr, "server: a request panicked: %s\n",
+            panic_message != NULL ? panic_message : "(no message)");
+    free(panic_message);
+    panic_message = NULL;
+    // Undo what the handler's open atomic groups did.
+    while (current_group != NULL) {
+        murmur_atomic_abort();
+    }
+    draining = false;
+    pending_count = 0;
+    return NULL;
+}
+
+static const char *web_reason(int status) {
+    switch (status) {
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 413: return "Content Too Large";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 505: return "HTTP Version Not Supported";
+    default: return "Error";
+    }
+}
+
+static void web_date(char *out, size_t room) {
+    time_t moment = time(NULL);
+    struct tm parts;
+    gmtime_r(&moment, &parts);
+    strftime(out, room, "%a, %d %b %Y %H:%M:%S GMT", &parts);
+}
+
+// Adds a header line, leaving out line breaks a value could smuggle in.
+static void web_add_header(WebText *text, const char *name, size_t name_length,
+                           const char *value, size_t value_length) {
+    for (size_t index = 0; index < name_length; index++) {
+        char letter = name[index];
+        if (letter != '\r' && letter != '\n' && letter != ':') {
+            web_add(text, &letter, 1);
+        }
+    }
+    web_add(text, ": ", 2);
+    for (size_t index = 0; index < value_length; index++) {
+        char letter = value[index];
+        if (letter != '\r' && letter != '\n') {
+            web_add(text, &letter, 1);
+        }
+    }
+    web_add(text, "\r\n", 2);
+}
+
+static void web_add_common_headers(WebText *text, bool keep_alive) {
+    char date[64];
+    web_date(date, sizeof date);
+    web_add_format(text, "date: %s\r\nserver: murmur\r\n", date);
+    if (!keep_alive) {
+        web_add_c(text, "connection: close\r\n");
+    } else {
+        web_add_c(text, "connection: keep-alive\r\n");
+    }
+}
+
+// Sends the response Murmur gave. Gives its status.
+static int web_send_response(WebConnection *connection, String *response, bool keep_alive) {
+    const char *at = response->bytes;
+    const char *end = response->bytes + response->length;
+    const char *status_text, *reason, *headers, *body;
+    size_t status_length, reason_length, headers_length, body_length;
+    if (!web_read_field(&at, end, &status_text, &status_length) ||
+        !web_read_field(&at, end, &reason, &reason_length) ||
+        !web_read_field(&at, end, &headers, &headers_length) ||
+        !web_read_field(&at, end, &body, &body_length)) {
+        web_refuse(connection, 500, "Internal Server Error");
+        return 500;
+    }
+    char status_digits[16] = {0};
+    memcpy(status_digits, status_text, status_length < 15 ? status_length : 15);
+    int status = atoi(status_digits);
+    if (status < 100 || status > 999) {
+        status = 500;
+    }
+    WebText text = {0};
+    web_add_format(&text, "HTTP/1.1 %d ", status);
+    web_add(&text, reason, reason_length);
+    web_add(&text, "\r\n", 2);
+    bool has_server = false;
+    const char *header_at = headers;
+    const char *headers_end = headers + headers_length;
+    const char *name, *value;
+    size_t name_length, value_length;
+    while (web_read_field(&header_at, headers_end, &name, &name_length) &&
+           web_read_field(&header_at, headers_end, &value, &value_length)) {
+        if ((name_length == 14 && strncasecmp(name, "content-length", 14) == 0) ||
+            (name_length == 17 && strncasecmp(name, "transfer-encoding", 17) == 0) ||
+            (name_length == 10 && strncasecmp(name, "connection", 10) == 0) ||
+            (name_length == 4 && strncasecmp(name, "date", 4) == 0)) {
+            continue;
+        }
+        if (name_length == 6 && strncasecmp(name, "server", 6) == 0) {
+            has_server = true;
+        }
+        web_add_header(&text, name, name_length, value, value_length);
+    }
+    char date[64];
+    web_date(date, sizeof date);
+    web_add_format(&text, "date: %s\r\n", date);
+    if (!has_server) {
+        web_add_c(&text, "server: murmur\r\n");
+    }
+    web_add_c(&text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
+    bool bodiless = status < 200 || status == 204 || status == 304;
+    if (!bodiless) {
+        web_add_format(&text, "content-length: %zu\r\n", body_length);
+    }
+    web_add(&text, "\r\n", 2);
+    if (!bodiless && !connection->head_only) {
+        web_add(&text, body, body_length);
+    }
+    web_send_text(connection, &text);
+    free(text.bytes);
+    return status;
+}
+
+// The Murmur text of a request.
+static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
+    web_field_c(text, "request");
+    char number[32];
+    snprintf(number, sizeof number, "%" PRId64, connection->id);
+    web_field_c(text, number);
+    web_field_c(text, request->method);
+    web_field_c(text, request->path);
+    // The query's names and values, decoded.
+    WebText query = {0};
+    const char *at = request->query;
+    while (*at != '\0') {
+        const char *end = strchr(at, '&');
+        if (end == NULL) {
+            end = at + strlen(at);
+        }
+        if (end > at) {
+            const char *equal = memchr(at, '=', (size_t)(end - at));
+            const char *name_end = equal == NULL ? end : equal;
+            size_t length;
+            char *name = web_decode(at, (size_t)(name_end - at), true, &length);
+            web_field(&query, name, length);
+            free(name);
+            if (equal == NULL) {
+                web_field(&query, "", 0);
+            } else {
+                char *value = web_decode(equal + 1, (size_t)(end - equal - 1), true, &length);
+                web_field(&query, value, length);
+                free(value);
+            }
+        }
+        at = *end == '\0' ? end : end + 1;
+    }
+    web_field(text, query.bytes == NULL ? "" : query.bytes, query.length);
+    free(query.bytes);
+    WebText headers = {0};
+    for (size_t index = 0; index < request->header_count; index++) {
+        web_field_c(&headers, request->names[index]);
+        web_field_c(&headers, request->values[index]);
+    }
+    web_field(text, headers.bytes == NULL ? "" : headers.bytes, headers.length);
+    free(headers.bytes);
+    web_field(text, request->body, request->body_length);
+}
+
+// ----- Static files ---------------------------------------------------------------------
+
+static const char *web_media_type(const char *path) {
+    static const char *const types[][2] = {
+        {".html", "text/html; charset=utf-8"},
+        {".htm", "text/html; charset=utf-8"},
+        {".css", "text/css; charset=utf-8"},
+        {".js", "text/javascript; charset=utf-8"},
+        {".mjs", "text/javascript; charset=utf-8"},
+        {".json", "application/json"},
+        {".map", "application/json"},
+        {".txt", "text/plain; charset=utf-8"},
+        {".md", "text/markdown; charset=utf-8"},
+        {".csv", "text/csv; charset=utf-8"},
+        {".xml", "application/xml"},
+        {".svg", "image/svg+xml"},
+        {".png", "image/png"},
+        {".jpg", "image/jpeg"},
+        {".jpeg", "image/jpeg"},
+        {".gif", "image/gif"},
+        {".webp", "image/webp"},
+        {".avif", "image/avif"},
+        {".ico", "image/x-icon"},
+        {".woff", "font/woff"},
+        {".woff2", "font/woff2"},
+        {".ttf", "font/ttf"},
+        {".otf", "font/otf"},
+        {".wasm", "application/wasm"},
+        {".pdf", "application/pdf"},
+        {".zip", "application/zip"},
+        {".gz", "application/gzip"},
+        {".mp3", "audio/mpeg"},
+        {".wav", "audio/wav"},
+        {".mp4", "video/mp4"},
+        {".webm", "video/webm"},
+    };
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    if (dot != NULL && (slash == NULL || dot > slash)) {
+        for (size_t index = 0; index < sizeof types / sizeof types[0]; index++) {
+            if (strcasecmp(dot, types[index][0]) == 0) {
+                return types[index][1];
+            }
+        }
+    }
+    return "application/octet-stream";
+}
+
+// Serves a file from a folder given in `files`, when the path is under one
+// and the file exists. Otherwise the app answers.
+static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
+                       int *status) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return false;
+    }
+    const char *path = request->path;
+    size_t best = (size_t)-1;
+    size_t best_length = 0;
+    for (size_t index = 0; index + 1 < web_mounts.count; index += 2) {
+        const char *prefix = web_mounts.items[index];
+        size_t length = strlen(prefix);
+        while (length > 0 && prefix[length - 1] == '/') {
+            length--;
+        }
+        if (strncmp(path, prefix, length) == 0 && (path[length] == '/' || path[length] == '\0') &&
+            (best == (size_t)-1 || length >= best_length)) {
+            best = index;
+            best_length = length;
+        }
+    }
+    if (best == (size_t)-1) {
+        return false;
+    }
+    const char *rest = path + best_length;
+    // No way out of the folder.
+    for (const char *at = rest; *at != '\0';) {
+        while (*at == '/') {
+            at++;
+        }
+        const char *end = strchr(at, '/');
+        size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
+        if ((length == 2 && strncmp(at, "..", 2) == 0) || memchr(at, '\\', length) != NULL) {
+            return false;
+        }
+        at += length;
+    }
+    WebText file = {0};
+    web_add_c(&file, web_mounts.items[best + 1]);
+    web_add_c(&file, "/");
+    web_add_c(&file, rest);
+    struct stat information;
+    if (stat(file.bytes, &information) == 0 && S_ISDIR(information.st_mode)) {
+        web_add_c(&file, "/index.html");
+    }
+    int descriptor = open(file.bytes, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0 || fstat(descriptor, &information) != 0 ||
+        !S_ISREG(information.st_mode)) {
+        if (descriptor >= 0) {
+            close(descriptor);
+        }
+        free(file.bytes);
+        return false;
+    }
+    WebText head = {0};
+    web_add_format(&head, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %lld\r\n",
+                   web_media_type(file.bytes), (long long)information.st_size);
+    char modified[64];
+    struct tm parts;
+    gmtime_r(&information.st_mtime, &parts);
+    strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &parts);
+    web_add_format(&head, "last-modified: %s\r\n", modified);
+    web_add_common_headers(&head, keep_alive);
+    web_add(&head, "\r\n", 2);
+    bool sent = web_send_text(connection, &head);
+    free(head.bytes);
+    free(file.bytes);
+    if (sent && !connection->head_only) {
+        char chunk[65536];
+        for (;;) {
+            ssize_t got = read(descriptor, chunk, sizeof chunk);
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0 || !web_send(connection, chunk, (size_t)got)) {
+                break;
+            }
+        }
+    }
+    close(descriptor);
+    *status = 200;
+    return true;
+}
+
+// ----- Streamed answers -----------------------------------------------------------------
+
+// Called by `server.stream`: the first call sends the head (fields: the
+// status and the media type), each later one a piece of the body. False
+// once the client is gone.
+bool murmur_server_stream(int64_t connection_word, String *text) {
+    (void)connection_word;
+    WebConnection *connection = web_current;
+    if (connection == NULL || connection->failed) {
+        return false;
+    }
+    if (!connection->stream_started) {
+        connection->stream_started = true;
+        WebFields head = web_fields(text->bytes, (size_t)text->length);
+        WebText out = {0};
+        int status = atoi(web_field_at(&head, 0));
+        if (status < 100 || status > 999) {
+            status = 200;
+        }
+        const char *reason = web_field_at(&head, 2);
+        web_add_format(&out, "HTTP/1.1 %d %s\r\n", status, reason[0] != '\0' ? reason : "OK");
+        const char *media = web_field_at(&head, 1);
+        web_add_header(&out, "content-type", 12, media, strlen(media));
+        if (!connection->http10) {
+            web_add_c(&out, "transfer-encoding: chunked\r\n");
+        }
+        web_add_c(&out, "cache-control: no-cache\r\n");
+        web_add_common_headers(&out, !connection->http10);
+        web_add(&out, "\r\n", 2);
+        bool sent = web_send_text(connection, &out);
+        free(out.bytes);
+        web_fields_free(&head);
+        return sent;
+    }
+    if (text->length == 0 || connection->head_only) {
+        return true;
+    }
+    if (connection->http10) {
+        return web_send(connection, text->bytes, (size_t)text->length);
+    }
+    WebText out = {0};
+    web_add_format(&out, "%zx\r\n", (size_t)text->length);
+    web_add(&out, text->bytes, (size_t)text->length);
+    web_add(&out, "\r\n", 2);
+    bool sent = web_send_text(connection, &out);
+    free(out.bytes);
+    return sent;
+}
+
+// ----- Websockets -----------------------------------------------------------------------
+
+static bool web_send_frame(WebConnection *connection, int opcode, const char *bytes,
+                           size_t length) {
+    WebText frame = {0};
+    unsigned char head[10];
+    size_t head_length = 2;
+    head[0] = (unsigned char)(0x80 | opcode);
+    if (length < 126) {
+        head[1] = (unsigned char)length;
+    } else if (length < 65536) {
+        head[1] = 126;
+        head[2] = (unsigned char)(length >> 8);
+        head[3] = (unsigned char)length;
+        head_length = 4;
+    } else {
+        head[1] = 127;
+        for (int index = 0; index < 8; index++) {
+            head[2 + index] = (unsigned char)((uint64_t)length >> (56 - 8 * index));
+        }
+        head_length = 10;
+    }
+    web_add(&frame, (const char *)head, head_length);
+    if (length > 0) {
+        web_add(&frame, bytes, length);
+    }
+    bool sent = web_send_text(connection, &frame);
+    free(frame.bytes);
+    return sent;
+}
+
+static void web_send_close(WebConnection *connection, int code) {
+    char payload[2] = {(char)(code >> 8), (char)(code & 0xFF)};
+    web_send_frame(connection, 8, payload, 2);
+}
+
+// Reads one frame: gives its opcode (and sets `payload`, which the caller
+// frees, `length` and `final`), -1 when the connection failed or broke the
+// protocol, -2 when the frame is too large.
+static int web_read_frame(WebConnection *connection, char **payload, size_t *length,
+                          bool *final) {
+    if (!web_need(connection, 2)) {
+        return -1;
+    }
+    unsigned char *bytes = (unsigned char *)connection->buffer + connection->start;
+    *final = (bytes[0] & 0x80) != 0;
+    int opcode = bytes[0] & 0x0F;
+    bool masked = (bytes[1] & 0x80) != 0;
+    uint64_t size = bytes[1] & 0x7F;
+    size_t head = 2;
+    if (size == 126) {
+        if (!web_need(connection, 4)) {
+            return -1;
+        }
+        bytes = (unsigned char *)connection->buffer + connection->start;
+        size = ((uint64_t)bytes[2] << 8) | bytes[3];
+        head = 4;
+    } else if (size == 127) {
+        if (!web_need(connection, 10)) {
+            return -1;
+        }
+        bytes = (unsigned char *)connection->buffer + connection->start;
+        size = 0;
+        for (int index = 0; index < 8; index++) {
+            size = (size << 8) | bytes[2 + index];
+        }
+        head = 10;
+    }
+    if (!masked) {
+        return -1;  // clients must mask what they send
+    }
+    if (size > WEB_MESSAGE_LIMIT) {
+        return -2;
+    }
+    if (!web_need(connection, head + 4 + (size_t)size)) {
+        return -1;
+    }
+    bytes = (unsigned char *)connection->buffer + connection->start;
+    unsigned char *mask = bytes + head;
+    char *out = allocate_bytes((size_t)size + 1);
+    for (size_t index = 0; index < size; index++) {
+        out[index] = (char)(bytes[head + 4 + index] ^ mask[index % 4]);
+    }
+    out[size] = '\0';
+    connection->start += head + 4 + (size_t)size;
+    *payload = out;
+    *length = (size_t)size;
+    return opcode;
+}
+
+// Gives an event to the socket's handler and does what its reply says.
+// False when the connection should close.
+static bool web_socket_event(WebConnection *connection, size_t index, const char *kind,
+                             char **state, const char *text, size_t text_length,
+                             const char *topic) {
+    WebText event = {0};
+    web_field_c(&event, "socket");
+    char number[32];
+    snprintf(number, sizeof number, "%" PRId64, connection->id);
+    web_field_c(&event, number);
+    snprintf(number, sizeof number, "%zu", index);
+    web_field_c(&event, number);
+    web_field_c(&event, kind);
+    web_field_c(&event, *state);
+    web_field(&event, text, text_length);
+    web_field_c(&event, topic);
+    String *reply = web_call(&event);
+    free(event.bytes);
+    if (reply == NULL) {
+        web_send_close(connection, 1011);
+        return false;
+    }
+    WebFields step = web_fields(reply->bytes, (size_t)reply->length);
+    murmur_release(reply);
+    free(*state);
+    *state = copy_text(web_field_at(&step, 0));
+    bool close_now = web_field_at(&step, 1)[0] != '\0';
+    bool open = strcmp(kind, "close") != 0;
+    const char *lists[4];
+    for (int list = 0; list < 4; list++) {
+        lists[list] = web_field_at(&step, 2 + (size_t)list);
+    }
+    WebFields sends = web_fields(lists[0], strlen(lists[0]));
+    for (size_t item = 0; item < sends.count && open; item++) {
+        open = web_send_frame(connection, 1, sends.items[item], sends.lengths[item]);
+    }
+    web_fields_free(&sends);
+    WebFields joins = web_fields(lists[1], strlen(lists[1]));
+    for (size_t item = 0; item < joins.count && strcmp(kind, "close") != 0; item++) {
+        web_join(connection, joins.items[item]);
+    }
+    web_fields_free(&joins);
+    WebFields leaves = web_fields(lists[2], strlen(lists[2]));
+    for (size_t item = 0; item < leaves.count; item++) {
+        web_leave(connection, leaves.items[item]);
+    }
+    web_fields_free(&leaves);
+    WebFields publishes = web_fields(lists[3], strlen(lists[3]));
+    for (size_t item = 0; item + 1 < publishes.count; item += 2) {
+        web_deliver(publishes.items[item], publishes.items[item + 1]);
+    }
+    web_fields_free(&publishes);
+    web_fields_free(&step);
+    if (close_now && open) {
+        web_send_close(connection, 1000);
+    }
+    return open && !close_now;
+}
+
+static bool web_wants_socket(WebRequest *request) {
+    return strcmp(request->method, "GET") == 0 &&
+           web_has_token(web_header(request, "upgrade"), "websocket") &&
+           web_header(request, "sec-websocket-key") != NULL;
+}
+
+// Runs a websocket connection until either side closes it.
+static void web_socket(WebConnection *connection, WebRequest *request, size_t index) {
+    const char *version = web_header(request, "sec-websocket-version");
+    if (version == NULL || strcmp(version, "13") != 0) {
+        static const char refusal[] =
+            "HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\ncontent-length: "
+            "0\r\nconnection: close\r\n\r\n";
+        web_send(connection, refusal, sizeof refusal - 1);
+        return;
+    }
+    WebText key = {0};
+    web_add_c(&key, web_header(request, "sec-websocket-key"));
+    web_add_c(&key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    unsigned char digest[20];
+    murmur_sha1((const unsigned char *)key.bytes, key.length, digest);
+    free(key.bytes);
+    char accept[64];
+    murmur_base64(digest, sizeof digest, accept, sizeof accept);
+    WebText head = {0};
+    web_add_format(&head,
+                   "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: "
+                   "Upgrade\r\nsec-websocket-accept: %s\r\nserver: murmur\r\n\r\n",
+                   accept);
+    bool open = web_send_text(connection, &head);
+    free(head.bytes);
+    if (!open) {
+        return;
+    }
+    if (pipe(connection->wake) != 0) {
+        connection->wake[0] = connection->wake[1] = -1;
+        web_send_close(connection, 1011);
+        return;
+    }
+    web_close_on_exec(connection->wake[0]);
+    web_close_on_exec(connection->wake[1]);
+    fcntl(connection->wake[1], F_SETFL, O_NONBLOCK);
+    char *state = copy_text("");
+    open = web_socket_event(connection, index, "open", &state, "", 0, "");
+    WebText message = {0};
+    bool in_message = false;
+    while (open && !connection->failed) {
+        bool readable = connection->tls != NULL && murmur_tls_pending(connection->tls) > 0;
+        if (!readable) {
+            struct pollfd watch[3] = {
+                {connection->socket, POLLIN, 0},
+                {connection->wake[0], POLLIN, 0},
+                {web_stop[0], POLLIN, 0},
+            };
+            int ready = poll(watch, 3, 30000);
+            if (ready < 0 && errno == EINTR) {
+                continue;
+            }
+            if (ready < 0) {
+                break;
+            }
+            if (ready == 0) {
+                // Keeps proxies from closing a quiet connection.
+                open = web_send_frame(connection, 9, "", 0);
+                continue;
+            }
+            if (watch[2].revents & POLLIN) {
+                web_send_close(connection, 1001);
+                break;
+            }
+            if (watch[1].revents & POLLIN) {
+                char drained[64];
+                while (read(connection->wake[0], drained, sizeof drained) == (ssize_t)sizeof drained) {
+                }
+                pthread_mutex_lock(&connection->queue_lock);
+                WebMessage *messages = connection->messages;
+                connection->messages = connection->last_message = NULL;
+                pthread_mutex_unlock(&connection->queue_lock);
+                while (messages != NULL) {
+                    WebMessage *next = messages->next;
+                    if (open) {
+                        open = web_socket_event(connection, index, "topic", &state, messages->text,
+                                                strlen(messages->text), messages->topic);
+                    }
+                    free(messages->topic);
+                    free(messages->text);
+                    free(messages);
+                    messages = next;
+                }
+            }
+            readable = (watch[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        }
+        if (!readable || !open) {
+            continue;
+        }
+        char *payload = NULL;
+        size_t length = 0;
+        bool final = false;
+        int opcode = web_read_frame(connection, &payload, &length, &final);
+        if (opcode == -2) {
+            web_send_close(connection, 1009);
+            break;
+        }
+        if (opcode < 0) {
+            break;
+        }
+        if (opcode == 8) {
+            if (length >= 2) {
+                web_send_frame(connection, 8, payload, 2);
+            } else {
+                web_send_frame(connection, 8, "", 0);
+            }
+            free(payload);
+            break;
+        }
+        if (opcode == 9) {
+            web_send_frame(connection, 10, payload, length);
+        } else if (opcode == 10) {
+            // A pong: nothing to do.
+        } else if (opcode == 0 || opcode == 1 || opcode == 2) {
+            if ((opcode == 0) != in_message || message.length + length > WEB_MESSAGE_LIMIT) {
+                web_send_close(connection, opcode == 0 || opcode == 1 || opcode == 2 ? 1002 : 1009);
+                free(payload);
+                break;
+            }
+            web_add(&message, payload, length);
+            in_message = !final;
+            if (final) {
+                open = web_socket_event(connection, index, "message", &state,
+                                        message.bytes == NULL ? "" : message.bytes, message.length,
+                                        "");
+                message.length = 0;
+            }
+        } else {
+            web_send_close(connection, 1002);
+            free(payload);
+            break;
+        }
+        free(payload);
+    }
+    free(message.bytes);
+    web_leave(connection, NULL);
+    web_socket_event(connection, index, "close", &state, "", 0, "");
+    web_leave(connection, NULL);
+    free(state);
+    pthread_mutex_lock(&connection->queue_lock);
+    WebMessage *messages = connection->messages;
+    connection->messages = connection->last_message = NULL;
+    pthread_mutex_unlock(&connection->queue_lock);
+    while (messages != NULL) {
+        WebMessage *next = messages->next;
+        free(messages->topic);
+        free(messages->text);
+        free(messages);
+        messages = next;
+    }
+}
+
+// ----- A connection's thread ------------------------------------------------------------
+
+static void web_log(WebConnection *connection, const char *method, const char *path, int status,
+                    int64_t started) {
+    double milliseconds = (double)(now() - started) / 1e6;
+    fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
+            milliseconds);
+}
+
+static void *web_connection_main(void *argument) {
+    WebConnection *connection = argument;
+    serial_thread = true;
+    prepare_thread_stack();
+    if (web_tls != NULL) {
+        connection->tls = murmur_tls_accept(web_tls, connection->socket);
+        if (connection->tls == NULL) {
+            connection->failed = true;
+        }
+    }
+    web_current = connection;
+    while (!connection->failed) {
+        WebRequest request = {0};
+        int read = web_read_request(connection, &request);
+        if (read == 0) {
+            web_request_free(&request);
+            break;
+        }
+        int64_t started = now();
+        if (read != 1) {
+            web_refuse(connection, read, web_reason(read));
+            web_log(connection, request.method != NULL ? request.method : "-",
+                    request.path != NULL ? request.path : "-", read, started);
+            web_request_free(&request);
+            break;
+        }
+        bool keep_alive = request.keep_alive && !web_stopping();
+        connection->head_only = strcmp(request.method, "HEAD") == 0;
+        connection->stream_started = false;
+        int status = 0;
+        if (web_wants_socket(&request)) {
+            size_t index = 0;
+            while (index < web_sockets.count && strcmp(web_sockets.items[index], request.path) != 0) {
+                index++;
+            }
+            if (index < web_sockets.count) {
+                web_log(connection, "WEBSOCKET", request.path, 101, started);
+                web_socket(connection, &request, index);
+                web_request_free(&request);
+                break;
+            }
+        }
+        if (!web_static(connection, &request, keep_alive, &status)) {
+            web_turn_begin();
+            WebText text = {0};
+            web_request_text(connection, &request, &text);
+            String *response = web_call(&text);
+            free(text.bytes);
+            if (response == NULL) {
+                status = 500;
+                if (connection->stream_started) {
+                    keep_alive = false;
+                } else {
+                    web_refuse(connection, 500, "Internal Server Error");
+                    keep_alive = false;
+                }
+            } else if (connection->stream_started) {
+                status = 200;
+                if (connection->http10) {
+                    keep_alive = false;
+                } else {
+                    static const char last[] = "0\r\n\r\n";
+                    web_send(connection, last, sizeof last - 1);
+                }
+                murmur_release(response);
+            } else {
+                status = web_send_response(connection, response, keep_alive);
+                murmur_release(response);
+            }
+            web_turn_end();
+        }
+        web_log(connection, request.method, request.path, status, started);
+        fflush(stdout);
+        web_request_free(&request);
+        if (!keep_alive) {
+            break;
+        }
+    }
+    web_current = NULL;
+    murmur_tls_end(connection->tls);
+    close(connection->socket);
+    if (connection->wake[0] >= 0) {
+        close(connection->wake[0]);
+        close(connection->wake[1]);
+    }
+    pthread_mutex_destroy(&connection->queue_lock);
+    free(connection->buffer);
+    free(connection);
+    pthread_mutex_lock(&web_lock);
+    web_active--;
+    pthread_cond_broadcast(&web_changed);
+    pthread_mutex_unlock(&web_lock);
+    return NULL;
+}
+
+// ----- Listening ------------------------------------------------------------------------
+
+static String *web_problem(const char *format, ...) {
+    char message[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(message, sizeof message, format, arguments);
+    va_end(arguments);
+    return string_from_c(message);
+}
+
+static int web_listen(const char *host, int port, String **problem, int *bound_port) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    char service[16];
+    snprintf(service, sizeof service, "%d", port);
+    struct addrinfo *found = NULL;
+    int result = getaddrinfo(host[0] == '\0' ? NULL : host, service, &hints, &found);
+    if (result != 0) {
+        *problem = web_problem("cannot listen on %s:%d: %s", host, port, gai_strerror(result));
+        return -1;
+    }
+    int listener = -1;
+    int last_error = 0;
+    for (struct addrinfo *address = found; address != NULL; address = address->ai_next) {
+        listener = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (listener < 0) {
+            last_error = errno;
+            continue;
+        }
+        web_close_on_exec(listener);
+        int yes = 1;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        if (bind(listener, address->ai_addr, address->ai_addrlen) == 0 &&
+            listen(listener, 512) == 0) {
+            break;
+        }
+        last_error = errno;
+        close(listener);
+        listener = -1;
+    }
+    freeaddrinfo(found);
+    if (listener < 0) {
+        *problem = web_problem("cannot listen on %s:%d: %s", host, port, strerror(last_error));
+        return -1;
+    }
+    struct sockaddr_storage bound;
+    socklen_t bound_length = sizeof bound;
+    *bound_port = port;
+    if (getsockname(listener, (struct sockaddr *)&bound, &bound_length) == 0) {
+        if (bound.ss_family == AF_INET) {
+            *bound_port = ntohs(((struct sockaddr_in *)&bound)->sin_port);
+        } else if (bound.ss_family == AF_INET6) {
+            *bound_port = ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+        }
+    }
+    return listener;
+}
+
+static void web_address(struct sockaddr_storage *peer, char *out, size_t room) {
+    if (peer->ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((struct sockaddr_in *)peer)->sin_addr, out, (socklen_t)room);
+    } else if (peer->ss_family == AF_INET6) {
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)peer)->sin6_addr, out, (socklen_t)room);
+    } else {
+        snprintf(out, room, "-");
+    }
+}
+
+// Serves until SIGINT or SIGTERM, then waits (a while) for the requests
+// already started. Gives "" or why the server could not start.
+String *murmur_server_run(String *host, int64_t port_word, String *certificate, String *key,
+                          String *files, String *sockets, Closure *answer, Adapter1 adapter) {
+    if (!is_small(port_word) || small_value(port_word) < 0 || small_value(port_word) > 65535) {
+        return web_problem("the port must be between 0 and 65535");
+    }
+    int port = (int)small_value(port_word);
+    pthread_mutex_lock(&web_running_lock);
+    if (web_running) {
+        pthread_mutex_unlock(&web_running_lock);
+        return web_problem("a server is already running in this program");
+    }
+    web_running = true;
+    pthread_mutex_unlock(&web_running_lock);
+
+    String *problem = NULL;
+    web_tls = NULL;
+    if (certificate->length > 0) {
+        char *error = NULL;
+        web_tls = murmur_tls_server_new(certificate->bytes, key->bytes, &error);
+        if (web_tls == NULL) {
+            problem = web_problem("%s", error != NULL ? error : "cannot set up TLS");
+            free(error);
+        }
+    }
+    int bound_port = port;
+    int listener = problem == NULL ? web_listen(host->bytes, port, &problem, &bound_port) : -1;
+    if (problem == NULL && pipe(web_stop) != 0) {
+        problem = web_problem("cannot listen: %s", strerror(errno));
+    }
+    if (problem != NULL) {
+        if (listener >= 0) {
+            close(listener);
+        }
+        murmur_tls_server_end(web_tls);
+        web_tls = NULL;
+        pthread_mutex_lock(&web_running_lock);
+        web_running = false;
+        pthread_mutex_unlock(&web_running_lock);
+        return problem;
+    }
+    web_close_on_exec(web_stop[0]);
+    web_close_on_exec(web_stop[1]);
+    web_answer = answer;
+    web_adapter = adapter;
+    web_mounts = web_fields(files->bytes, (size_t)files->length);
+    web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
+
+    struct sigaction stop_action, old_interrupt, old_terminate, old_pipe;
+    memset(&stop_action, 0, sizeof stop_action);
+    stop_action.sa_handler = web_stop_signal;
+    sigemptyset(&stop_action.sa_mask);
+    sigaction(SIGINT, &stop_action, &old_interrupt);
+    sigaction(SIGTERM, &stop_action, &old_terminate);
+    struct sigaction ignore;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGPIPE, &ignore, &old_pipe);
+
+    fflush(stdout);
+    fprintf(stderr, "server: listening on %s://%s:%d (Ctrl-C to stop)\n",
+            web_tls != NULL ? "https" : "http", host->bytes[0] == '\0' ? "0.0.0.0" : host->bytes,
+            bound_port);
+
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
+    for (;;) {
+        struct pollfd watch[2] = {{listener, POLLIN, 0}, {web_stop[0], POLLIN, 0}};
+        int ready = poll(watch, 2, -1);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready < 0 || (watch[1].revents & POLLIN)) {
+            break;
+        }
+        struct sockaddr_storage peer;
+        socklen_t peer_length = sizeof peer;
+        int client = accept(listener, (struct sockaddr *)&peer, &peer_length);
+        if (client < 0) {
+            if (errno == EMFILE || errno == ENFILE) {
+                struct timespec pause = {0, 10000000};
+                nanosleep(&pause, NULL);
+            }
+            continue;
+        }
+        web_close_on_exec(client);
+        int yes = 1;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+#ifdef SO_NOSIGPIPE
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+#endif
+        struct timeval send_limit = {WEB_READ_MILLISECONDS / 1000, 0};
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof send_limit);
+        WebConnection *connection = allocate_bytes(sizeof(WebConnection));
+        memset(connection, 0, sizeof(WebConnection));
+        connection->socket = client;
+        connection->id = atomic_fetch_add(&web_next_connection, 1);
+        connection->wake[0] = connection->wake[1] = -1;
+        pthread_mutex_init(&connection->queue_lock, NULL);
+        web_address(&peer, connection->address, sizeof connection->address);
+        pthread_mutex_lock(&web_lock);
+        web_active++;
+        pthread_mutex_unlock(&web_lock);
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, web_connection_main, connection) != 0) {
+            close(client);
+            pthread_mutex_destroy(&connection->queue_lock);
+            free(connection);
+            pthread_mutex_lock(&web_lock);
+            web_active--;
+            pthread_mutex_unlock(&web_lock);
+        }
+    }
+    pthread_attr_destroy(&attributes);
+    close(listener);
+    fprintf(stderr, "server: stopping\n");
+
+    // The requests already started finish, for a while.
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += WEB_DRAIN_SECONDS;
+    pthread_mutex_lock(&web_lock);
+    while (web_active > 0) {
+        if (pthread_cond_timedwait(&web_changed, &web_lock, &limit) != 0) {
+            break;
+        }
+    }
+    bool finished = web_active == 0;
+    pthread_mutex_unlock(&web_lock);
+
+    sigaction(SIGINT, &old_interrupt, NULL);
+    sigaction(SIGTERM, &old_terminate, NULL);
+    sigaction(SIGPIPE, &old_pipe, NULL);
+    if (finished) {
+        // Connections that did not finish still use these.
+        close(web_stop[0]);
+        close(web_stop[1]);
+        web_stop[0] = web_stop[1] = -1;
+        murmur_tls_server_end(web_tls);
+        web_tls = NULL;
+        web_fields_free(&web_mounts);
+        web_fields_free(&web_sockets);
+        pthread_mutex_lock(&web_running_lock);
+        web_running = false;
+        pthread_mutex_unlock(&web_running_lock);
+    }
+    fflush(stdout);
+    return string_from_c("");
+}

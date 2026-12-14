@@ -5,6 +5,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
+    { "include": "#annotations" },
     { "include": "#declarations" },
     { "include": "#keywords" },
     { "include": "#numbers" },
@@ -32,6 +33,18 @@
           "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.murmur" } },
           "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.murmur" } },
           "patterns": [{ "include": "$self" }]
+        }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        {
+          "name": "meta.annotation.murmur",
+          "match": "(@)([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.annotation.murmur" },
+            "2": { "name": "entity.name.function.decorator.murmur" }
+          }
         }
       ]
     },

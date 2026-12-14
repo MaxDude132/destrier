@@ -1,0 +1,8 @@
+error: the router `extra` is in no server
+ --> check/errors/server_router_unused.mur:4:1
+  |
+4 | extra = Router(prefix = "/extra")
+  | ^^^^^ its routes are never served
+  = help: add it to a server: `Server(routers = [...])`
+
+1 error found in check/errors/server_router_unused.mur
