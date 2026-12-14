@@ -1,0 +1,30 @@
+// Many small tasks: a recursion whose body has two independent calls (a
+// block the compiler may split at every level), and a short function with
+// independent statements called a million times. Measures what a block costs.
+fun tree(depth: Int) -> Int {
+    if depth == 0 {
+        1
+    } else {
+        left = tree(depth - 1)
+        right = tree(depth - 1)
+        left + right + 1
+    }
+}
+
+fun mix(n: Int) -> Int {
+    a = n * 3 + 1
+    b = n * 5 + 2
+    c = n % 7
+    a + b + c
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun mixed_sum(count: Int) -> Int {
+    (for n in 0..count { mix(n) }).fold(0, add)
+}
+
+print(tree(22))
+print(mixed_sum(2000000))

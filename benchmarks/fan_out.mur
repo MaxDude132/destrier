@@ -1,0 +1,18 @@
+// Pure-compute fan-out: independent slow calls, a parallel map over a list,
+// and a loop whose pure line runs ahead on the pool. Spreads over every
+// thread with almost no task overhead.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+a = fibonacci(30)
+b = fibonacci(30)
+c = fibonacci(30)
+d = fibonacci(30)
+mapped = [27, 28, 27, 28, 27, 28, 27, 28, 27, 28, 27, 28, 27, 28, 27, 28].map(fibonacci)
+looped = (for n in 0..16 { fibonacci(26 + n % 3) }).to_list()
+print(a + b + c + d + mapped.fold(0, add) + looped.fold(0, add))

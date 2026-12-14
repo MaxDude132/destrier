@@ -58,17 +58,46 @@ static void *allocate_bytes(size_t size) {
     return memory;
 }
 
+// The pool's threads are numbered from 0, the thread running the script
+// (see "The thread pool" below).
+#define MAXIMUM_THREADS 256
+static _Thread_local int thread_index;
+
 // Objects allocated and not yet freed, checked at the end of the program
-// when the environment variable MURMUR_CHECK_LEAKS is set.
-static _Atomic int64_t live_objects;
+// when the environment variable MURMUR_CHECK_LEAKS is set. Each thread
+// counts in a slot of its own (an object freed on another thread than the
+// one that made it makes one count negative), so that allocating costs no
+// write to memory other threads write too; the sum is read once all is
+// done.
+typedef struct LiveCount {
+    _Alignas(64) _Atomic int64_t count;
+} LiveCount;
+static LiveCount live_objects[MAXIMUM_THREADS];
+
+static inline void count_live(int64_t change) {
+    _Atomic int64_t *count = &live_objects[thread_index].count;
+    atomic_store_explicit(count, atomic_load_explicit(count, memory_order_relaxed) + change,
+                          memory_order_relaxed);
+}
+
+static int64_t live_total(void) {
+    int64_t total = 0;
+    for (int index = 0; index < MAXIMUM_THREADS; index++) {
+        total += atomic_load(&live_objects[index].count);
+    }
+    return total;
+}
+
 // The most objects alive at once, tracked only with MURMUR_STATS.
 static bool track_peak;
+static _Atomic int64_t tracked_objects;
 static _Atomic int64_t peak_objects;
 
 void *murmur_allocate(int64_t size, void (*drop)(Object *)) {
     Object *object = allocate_bytes((size_t)size);
-    int64_t live = atomic_fetch_add_explicit(&live_objects, 1, memory_order_relaxed) + 1;
+    count_live(1);
     if (track_peak) {
+        int64_t live = atomic_fetch_add_explicit(&tracked_objects, 1, memory_order_relaxed) + 1;
         int64_t peak = atomic_load_explicit(&peak_objects, memory_order_relaxed);
         while (live > peak && !atomic_compare_exchange_weak_explicit(&peak_objects, &peak, live,
                                                                       memory_order_relaxed,
@@ -121,7 +150,10 @@ void murmur_release(void *value) {
             next->drop(next);
         }
         free(next);
-        atomic_fetch_sub_explicit(&live_objects, 1, memory_order_relaxed);
+        count_live(-1);
+        if (track_peak) {
+            atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
+        }
     }
     draining = false;
 }
@@ -132,7 +164,7 @@ static void print_statistics(void);
 int32_t murmur_finish(void) {
     fflush(stdout);
     print_statistics();
-    int64_t live = atomic_load(&live_objects);
+    int64_t live = live_total();
     if (getenv("MURMUR_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
@@ -3787,8 +3819,9 @@ void murmur_generator_fold(Generator *generator, void *total, Closure *function,
 // worker never waits in the middle of a node. A thread that waits for a
 // block to finish runs other queued nodes meanwhile. Each thread has its own
 // queue: it takes its newest node first, and an idle thread steals the
-// oldest node of another queue. Threads with nothing to do sleep until a
-// node is queued or a block finishes.
+// oldest node of another queue. A thread with nothing to do spins for a
+// moment, then sleeps until a node is queued (one sleeper is woken per node)
+// or the block it waits for finishes (its owner is woken).
 //
 // A node returns 0 when it finishes, or 1 when it leaves the function early
 // (`?`, `return`, `fail`), having stored what the function returns in the
@@ -3796,10 +3829,11 @@ void murmur_generator_fold(Generator *generator, void *total, Closure *function,
 // have not started are skipped, nodes before it still run (spec item 43). A
 // panic counts as an exit, and is raised again once the block is done.
 //
-// When the pool is busy (more queued nodes than threads), a block runs its
-// nodes one after the other on the calling thread instead, in source order,
-// which respects every edge. This keeps deep recursion from flooding the
-// queues with tiny tasks.
+// When the pool is busy (more queued nodes than threads), or a block's past
+// runs held too little work to gain from the pool, the block runs its nodes
+// one after the other on the calling thread instead, in source order, which
+// respects every edge. This keeps deep recursion from flooding the queues
+// with tiny tasks, and costs little more than plain calls.
 
 typedef struct Block Block;
 typedef int32_t (*NodeFunction)(void *frame, Block *block, int32_t node);
@@ -3816,11 +3850,13 @@ typedef struct NodeInfo {
     const Successor *successors;
 } NodeInfo;
 
-// How long a block took in the past: blocks whose runs are too short to
-// gain from the pool run in order (see `should_run_in_parallel`).
+// How much a block could gain from the pool, from its past runs: blocks
+// with too little to gain run in order (see `should_run_in_parallel`). Written only
+// when a run is measured, so that threads running the same block (a
+// recursion) do not fight over its cache line.
 struct BlockProfile {
-    _Atomic int64_t runs;
-    _Atomic int64_t average;  // nanoseconds, a moving average
+    _Atomic int64_t runs;     // measured runs
+    _Atomic int64_t average;  // nanoseconds `parallel_gain` gives, a moving average
 };
 
 typedef struct BlockInfo {
@@ -3840,8 +3876,11 @@ struct Block {
     const BlockInfo *info;
     void *frame;
     bool parallel;
+    int32_t owner;               // the thread waiting for the block
     _Atomic int32_t remaining;   // nodes not finished yet
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
+    _Atomic int64_t work;        // nanoseconds of work in the nodes
+    int64_t *node_work;          // per node
     _Atomic int32_t *waiting;    // per node: edges not released yet
     _Atomic bool *released;      // per edge
     int8_t *status;              // per node, read once the block is done
@@ -3853,28 +3892,50 @@ typedef struct Task {
     int32_t node;
 } Task;
 
-// A thread's queue: a ring buffer behind a lock. Nodes are coarse (whole
-// statements), so a lock per queue costs little.
+#define CACHE_LINE 64
+
+// A thread's queue: a ring buffer behind a lock. `count` may be read
+// without the lock, to skip empty queues when stealing.
 typedef struct Queue {
-    pthread_mutex_t lock;
+    _Alignas(CACHE_LINE) pthread_mutex_t lock;
     Task *tasks;
     size_t head;
-    size_t count;
+    _Atomic size_t count;
     size_t capacity;
 } Queue;
 
+// Where a thread sleeps. `sleeping` is set by the thread before it checks
+// for work one last time, and cleared by whoever wakes it.
+typedef struct Parker {
+    _Alignas(CACHE_LINE) _Atomic int32_t sleeping;
+    bool notified;
+    pthread_mutex_t lock;
+    pthread_cond_t condition;
+} Parker;
+
 static int thread_count = 1;
 static Queue *queues;
-static _Thread_local int thread_index;  // 0 is the main thread
-static _Atomic int64_t queued;
-
-static pthread_mutex_t sleep_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t sleep_condition = PTHREAD_COND_INITIALIZER;
-static _Atomic uint64_t epoch;
-static _Atomic int32_t sleepers;
+static Parker *parkers;
+static _Alignas(CACHE_LINE) _Atomic int64_t queued;
+static _Alignas(CACHE_LINE) _Atomic int32_t sleepers;
+static _Alignas(CACHE_LINE) _Atomic bool pool_ready;
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+// Counts blocks so that one run in 16 is measured: a per-thread count, so
+// that it costs no shared write.
+static _Thread_local uint32_t tick;
+// What a block's work is measured with. A thread waiting for a block runs
+// nodes of any block meanwhile, or sleeps: that time is not the waiting
+// node's work, but the work of the block it waits for is. So a thread adds
+// up the time it spends waiting for blocks (`waited`) and the work of those
+// blocks (`awaited_work`), and a node's work is its time minus the first
+// plus the second.
+static _Thread_local int64_t waited;
+static _Thread_local int64_t awaited_work;
 
 // Statistics printed at the end when MURMUR_STATS is set, used by tests to
-// check that work really overlapped.
+// check that work really overlapped. Counted only then: they are shared
+// counters, which would cost every node a contended write.
+static bool statistics;
 static _Atomic int64_t parallel_blocks;
 static _Atomic int64_t sequential_blocks;
 static _Atomic int64_t nodes_run;
@@ -3897,19 +3958,6 @@ static void print_statistics(void) {
             atomic_load(&peak_objects));
 }
 
-// Wakes every sleeping thread: a node was queued or a block finished.
-static void wake_all(void) {
-    atomic_fetch_add(&epoch, 1);
-    if (atomic_load(&sleepers) > 0) {
-        pthread_mutex_lock(&sleep_lock);
-        pthread_cond_broadcast(&sleep_condition);
-        pthread_mutex_unlock(&sleep_lock);
-    }
-}
-
-// Sleeps until `wake_all` runs after `seen` was read from `epoch`. The
-// sleeper is counted before the epoch is checked and the waker bumps the
-// epoch before reading the count, so no wake-up is lost.
 static void become_busy(void) {
     int32_t busy = atomic_fetch_add(&busy_threads, 1) + 1;
     int32_t peak = atomic_load(&peak_busy);
@@ -3917,29 +3965,90 @@ static void become_busy(void) {
     }
 }
 
-static void sleep_until_woken(uint64_t seen) {
-    if (node_depth > 0) {
+static inline void cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+static void notify(Parker *parker) {
+    pthread_mutex_lock(&parker->lock);
+    parker->notified = true;
+    pthread_cond_signal(&parker->condition);
+    pthread_mutex_unlock(&parker->lock);
+}
+
+// Wakes the given thread if it sleeps.
+static void wake_thread(int index) {
+    Parker *parker = &parkers[index];
+    int32_t expected = 1;
+    if (atomic_load(&parker->sleeping) == 1 &&
+        atomic_compare_exchange_strong(&parker->sleeping, &expected, 0)) {
+        notify(parker);
+    }
+}
+
+// Wakes one sleeping thread, if any: a node was queued.
+static void wake_one(void) {
+    if (atomic_load(&sleepers) == 0) {
+        return;
+    }
+    for (int offset = 1; offset <= thread_count; offset++) {
+        Parker *parker = &parkers[(thread_index + offset) % thread_count];
+        int32_t expected = 1;
+        if (atomic_load(&parker->sleeping) == 1 &&
+            atomic_compare_exchange_strong(&parker->sleeping, &expected, 0)) {
+            notify(parker);
+            return;
+        }
+    }
+}
+
+// Sleeps until woken, unless there is work or the awaited block is done.
+// The sleeper sets its flag and counts itself before checking, and a waker
+// changes what is checked before reading the count and the flag, so no
+// wake-up is lost (all of these are sequentially consistent).
+static void park(_Atomic int32_t *remaining) {
+    Parker *parker = &parkers[thread_index];
+    atomic_store(&parker->sleeping, 1);
+    atomic_fetch_add(&sleepers, 1);
+    if (atomic_load(&queued) > 0 || atomic_load(remaining) == 0) {
+        int32_t expected = 1;
+        if (atomic_compare_exchange_strong(&parker->sleeping, &expected, 0)) {
+            atomic_fetch_sub(&sleepers, 1);
+            return;
+        }
+        // Someone is waking this thread already: take the notification.
+    }
+    if (statistics && node_depth > 0) {
         atomic_fetch_sub(&busy_threads, 1);
     }
-    pthread_mutex_lock(&sleep_lock);
-    atomic_fetch_add(&sleepers, 1);
-    while (atomic_load(&epoch) == seen) {
-        pthread_cond_wait(&sleep_condition, &sleep_lock);
+    pthread_mutex_lock(&parker->lock);
+    while (!parker->notified) {
+        pthread_cond_wait(&parker->condition, &parker->lock);
     }
+    parker->notified = false;
+    pthread_mutex_unlock(&parker->lock);
     atomic_fetch_sub(&sleepers, 1);
-    pthread_mutex_unlock(&sleep_lock);
-    if (node_depth > 0) {
+    if (statistics && node_depth > 0) {
         become_busy();
     }
 }
 
-static void push_task(Block *block, int32_t node) {
+// Queues a node on this thread's queue. With `eager` false, no sleeping
+// thread is woken for the first node of the queue: this thread takes that
+// one itself right after (it calls this only when it goes back to its queue
+// next), and a chain of nodes stays on one thread without a system call.
+static void push_task(Block *block, int32_t node, bool eager) {
     Queue *queue = &queues[thread_index];
     pthread_mutex_lock(&queue->lock);
-    if (queue->count == queue->capacity) {
+    size_t count = atomic_load_explicit(&queue->count, memory_order_relaxed);
+    if (count == queue->capacity) {
         size_t capacity = queue->capacity == 0 ? 64 : queue->capacity * 2;
         Task *tasks = allocate_bytes(capacity * sizeof(Task));
-        for (size_t index = 0; index < queue->count; index++) {
+        for (size_t index = 0; index < count; index++) {
             tasks[index] = queue->tasks[(queue->head + index) % queue->capacity];
         }
         free(queue->tasks);
@@ -3947,11 +4056,13 @@ static void push_task(Block *block, int32_t node) {
         queue->head = 0;
         queue->capacity = capacity;
     }
-    queue->tasks[(queue->head + queue->count) % queue->capacity] = (Task){block, node};
-    queue->count++;
+    queue->tasks[(queue->head + count) % queue->capacity] = (Task){block, node};
+    atomic_store_explicit(&queue->count, count + 1, memory_order_relaxed);
     pthread_mutex_unlock(&queue->lock);
     atomic_fetch_add(&queued, 1);
-    wake_all();
+    if (eager || count > 0) {
+        wake_one();
+    }
 }
 
 // The newest task of this thread's queue, or else the oldest of another's.
@@ -3959,16 +4070,20 @@ static bool find_task(Task *out) {
     for (int offset = 0; offset < thread_count; offset++) {
         int index = (thread_index + offset) % thread_count;
         Queue *queue = &queues[index];
+        if (atomic_load_explicit(&queue->count, memory_order_relaxed) == 0) {
+            continue;
+        }
         pthread_mutex_lock(&queue->lock);
-        bool found = queue->count > 0;
+        size_t count = atomic_load_explicit(&queue->count, memory_order_relaxed);
+        bool found = count > 0;
         if (found) {
             if (offset == 0) {
-                *out = queue->tasks[(queue->head + queue->count - 1) % queue->capacity];
+                *out = queue->tasks[(queue->head + count - 1) % queue->capacity];
             } else {
                 *out = queue->tasks[queue->head];
                 queue->head = (queue->head + 1) % queue->capacity;
             }
-            queue->count--;
+            atomic_store_explicit(&queue->count, count - 1, memory_order_relaxed);
         }
         pthread_mutex_unlock(&queue->lock);
         if (found) {
@@ -3979,27 +4094,42 @@ static bool find_task(Task *out) {
     return false;
 }
 
-// Returns false when the edge was already released.
-static bool release_edge(Block *block, Successor successor) {
+// Returns false when the edge was already released. `eager` as for
+// `push_task`.
+static bool release_edge(Block *block, Successor successor, bool eager) {
     if (atomic_exchange(&block->released[successor.edge], true)) {
         return false;
     }
     if (atomic_fetch_sub(&block->waiting[successor.node], 1) == 1) {
-        push_task(block, successor.node);
+        push_task(block, successor.node, eager);
     }
     return true;
 }
 
+static int64_t now(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
+// Runs a node of a block on the pool.
 static void run_node(Block *block, int32_t node) {
     int8_t status;
     if (atomic_load(&block->exit_index) < node) {
         // Written after an exit that already happened: cancelled.
         status = NODE_SKIPPED;
     } else {
-        if (node_depth++ == 0) {
+        if (node_depth++ == 0 && statistics) {
             become_busy();
         }
-        atomic_fetch_add(&nodes_run, 1);
+        if (statistics) {
+            atomic_fetch_add(&nodes_run, 1);
+        }
+        int64_t started = now();
+        int64_t outer_waited = waited;
+        int64_t outer_awaited = awaited_work;
+        waited = 0;
+        awaited_work = 0;
         Boundary here;
         here.outer = boundary;
         if (sigsetjmp(here.jump, 0) == 0) {
@@ -4012,7 +4142,12 @@ static void run_node(Block *block, int32_t node) {
             panic_message = NULL;
         }
         boundary = here.outer;
-        if (--node_depth == 0) {
+        int64_t work = now() - started - waited + awaited_work;
+        waited = outer_waited;
+        awaited_work = outer_awaited;
+        block->node_work[node] = work;
+        atomic_fetch_add_explicit(&block->work, work, memory_order_relaxed);
+        if (--node_depth == 0 && statistics) {
             atomic_fetch_sub(&busy_threads, 1);
         }
         if (status != NODE_DONE) {
@@ -4023,17 +4158,19 @@ static void run_node(Block *block, int32_t node) {
         }
     }
     block->status[node] = status;
-    if (!block->parallel) {
-        return;
-    }
     const NodeInfo *info = &block->info->nodes[node];
     for (int32_t index = 0; index < info->successor_count; index++) {
-        release_edge(block, info->successors[index]);
+        release_edge(block, info->successors[index], false);
     }
     if (atomic_fetch_sub(&block->remaining, 1) == 1) {
-        wake_all();
+        wake_thread(block->owner);
     }
 }
+
+// About how many times a thread with nothing to do checks again before it
+// sleeps: waking a sleeping thread costs a system call on both sides, far
+// more than most nodes.
+#define SPINS 4000
 
 // Runs queued nodes until `remaining` reaches zero.
 static void help_until_done(_Atomic int32_t *remaining) {
@@ -4046,7 +4183,13 @@ static void help_until_done(_Atomic int32_t *remaining) {
             run_node(task.block, task.node);
             continue;
         }
-        uint64_t seen = atomic_load(&epoch);
+        for (int spin = 0; spin < SPINS; spin++) {
+            cpu_relax();
+            if (atomic_load_explicit(&queued, memory_order_relaxed) > 0 ||
+                atomic_load_explicit(remaining, memory_order_relaxed) == 0) {
+                break;
+            }
+        }
         if (atomic_load(remaining) == 0) {
             return;
         }
@@ -4054,7 +4197,7 @@ static void help_until_done(_Atomic int32_t *remaining) {
             run_node(task.block, task.node);
             continue;
         }
-        sleep_until_woken(seen);
+        park(remaining);
     }
 }
 
@@ -4068,9 +4211,8 @@ static void *worker_main(void *argument) {
     return NULL;
 }
 
-static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
-
 static void start_pool(void) {
+    statistics = getenv("MURMUR_STATS") != NULL;
     long count = 0;
     const char *wanted = getenv("MURMUR_THREADS");
     if (wanted != NULL) {
@@ -4082,15 +4224,20 @@ static void start_pool(void) {
     if (count <= 0) {
         count = 1;
     }
-    if (count > 256) {
-        count = 256;
+    if (count > MAXIMUM_THREADS) {
+        count = MAXIMUM_THREADS;
     }
-    queues = calloc((size_t)count, sizeof(Queue));
-    if (queues == NULL) {
+    queues = aligned_alloc(CACHE_LINE, (size_t)count * sizeof(Queue));
+    parkers = aligned_alloc(CACHE_LINE, (size_t)count * sizeof(Parker));
+    if (queues == NULL || parkers == NULL) {
         out_of_memory();
     }
+    memset(queues, 0, (size_t)count * sizeof(Queue));
+    memset(parkers, 0, (size_t)count * sizeof(Parker));
     for (long index = 0; index < count; index++) {
         pthread_mutex_init(&queues[index].lock, NULL);
+        pthread_mutex_init(&parkers[index].lock, NULL);
+        pthread_cond_init(&parkers[index].condition, NULL);
     }
     thread_count = (int)count;
     pthread_attr_t attributes;
@@ -4107,97 +4254,232 @@ static void start_pool(void) {
         }
     }
     pthread_attr_destroy(&attributes);
+    atomic_store_explicit(&pool_ready, true, memory_order_release);
 }
 
-static int64_t now(void) {
-    struct timespec time;
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+static inline void ensure_pool(void) {
+    if (!atomic_load_explicit(&pool_ready, memory_order_acquire)) {
+        pthread_once(&pool_once, start_pool);
+    }
 }
 
-// Below this many nanoseconds per run, handing nodes to other threads costs
-// more than it gains.
+// Below this many nanoseconds of work that could overlap, handing nodes to
+// other threads costs more than it gains.
 #define WORTH_SPLITTING 20000
 
 // A block runs on the pool when the pool has room and the block's past runs
-// were long enough. Its first runs always use the pool, and every 64th run
-// tries it again while threads are idle, so a block whose work grew (or
-// whose first calls were the short ones of a recursion) gets another chance.
+// held enough work that could overlap. Its first runs always use the pool, and now and then
+// (one block in 1024 per thread) one is tried again while threads are idle,
+// so a block whose work grew (or whose first calls were the short ones of a
+// recursion) gets another chance.
 static bool should_run_in_parallel(const BlockInfo *info) {
-    if (thread_count <= 1 || atomic_load(&queued) >= thread_count || in_atomic_group()) {
+    if (thread_count <= 1 ||
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
+        in_atomic_group()) {
         return false;
     }
-    int64_t runs = atomic_load_explicit(&info->profile->runs, memory_order_relaxed);
-    if (runs < 4) {
+    if (atomic_load_explicit(&info->profile->runs, memory_order_relaxed) < 4) {
         return true;
     }
     if (atomic_load_explicit(&info->profile->average, memory_order_relaxed) >= WORTH_SPLITTING) {
         return true;
     }
-    return runs % 1024 == 0 && atomic_load(&sleepers) > 0;
+    return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
 }
 
-// Whether to time this run: always on the pool, and one run in 16 otherwise,
-// since reading the clock costs as much as a short block.
-static bool should_time(const BlockInfo *info, bool parallel) {
-    return parallel ||
-           atomic_load_explicit(&info->profile->runs, memory_order_relaxed) % 16 == 0;
-}
-
-static void record_run(const BlockInfo *info, int64_t elapsed) {
-    BlockProfile *profile = info->profile;
+static void record_run(BlockProfile *profile, int64_t gain) {
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     // Races between threads only blur the average, which is a hint.
-    average = runs == 0 ? elapsed : average + (elapsed - average) / 8;
+    average = runs == 0 ? gain : average + (gain - average) / 8;
     atomic_store_explicit(&profile->average, average, memory_order_relaxed);
+    atomic_store_explicit(&profile->runs, runs + 1, memory_order_relaxed);
 }
 
-// Runs a block and returns the index of the node through which the function
-// leaves, or -1 when every node finished. A panic in a node is raised again
-// here, once the nodes before it are done.
-static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel);
+// The most a run of a block could have gained from the pool, given the work
+// of each node: all of it, less the longest chain of nodes that wait for
+// each other. A block whose nodes form one chain gains nothing, however
+// long. `scratch` holds a number per node.
+static int64_t parallel_gain(const BlockInfo *info, const int64_t *work, int64_t *scratch) {
+    int32_t count = info->node_count;
+    int64_t total = 0;
+    int64_t longest = 0;
+    for (int32_t node = 0; node < count; node++) {
+        scratch[node] = 0;  // when the node could start at the earliest
+    }
+    for (int32_t node = 0; node < count; node++) {
+        int64_t finish = scratch[node] + work[node];
+        total += work[node];
+        if (finish > longest) {
+            longest = finish;
+        }
+        const NodeInfo *node_info = &info->nodes[node];
+        for (int32_t index = 0; index < node_info->successor_count; index++) {
+            int32_t successor = node_info->successors[index].node;
+            if (successor <= node) {
+                // Not in order (the compiler numbers nodes in order): say
+                // the block could gain all of its work.
+                return total;
+            }
+            if (scratch[successor] < finish) {
+                scratch[successor] = finish;
+            }
+        }
+    }
+    return total - longest;
+}
 
-// In a block run in order: counts down the helpers waiting for `node` and
-// runs those that wait for nothing else any more.
-static void run_ready_helpers(Block *block, int32_t node) {
-    const BlockInfo *info = block->info;
+static int32_t run_on_pool(const BlockInfo *info, void *frame);
+static int32_t run_in_order(const BlockInfo *info, void *frame);
+
+int32_t murmur_run_block(const BlockInfo *info, void *frame) {
+    ensure_pool();
+    tick++;
+    if (should_run_in_parallel(info)) {
+        return run_on_pool(info, frame);
+    }
+    return run_in_order(info, frame);
+}
+
+// What a block run in order keeps track of.
+typedef struct InOrder {
+    const BlockInfo *info;
+    void *frame;
+    Block *block;
+    int32_t *waiting;  // per helper: edges not done yet, or -1 once it ran
+    int64_t *work;     // per node, when the run is measured, or NULL
+} InOrder;
+
+static int32_t run_measured(InOrder *run, int32_t node) {
+    if (run->work == NULL) {
+        return run->info->nodes[node].run(run->frame, run->block, node);
+    }
+    int64_t started = now();
+    int64_t outer_waited = waited;
+    int64_t outer_awaited = awaited_work;
+    int32_t result = run->info->nodes[node].run(run->frame, run->block, node);
+    run->work[node] = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+    return result;
+}
+
+// Runs the helpers waiting for `node` that wait for nothing else any more,
+// and those waiting for them in turn.
+static void run_ready_helpers(InOrder *run, int32_t node) {
+    const BlockInfo *info = run->info;
     const NodeInfo *node_info = &info->nodes[node];
     for (int32_t index = 0; index < node_info->successor_count; index++) {
-        Successor successor = node_info->successors[index];
-        if (successor.node < info->statement_count) {
+        int32_t helper = node_info->successors[index].node;
+        if (helper < info->statement_count) {
             continue;
         }
-        if (atomic_fetch_sub_explicit(&block->waiting[successor.node], 1, memory_order_relaxed) == 1) {
-            run_node(block, successor.node);
-            atomic_store_explicit(&block->waiting[successor.node], -1, memory_order_relaxed);
-            run_ready_helpers(block, successor.node);
+        if (--run->waiting[helper - info->statement_count] == 0) {
+            run_measured(run, helper);
+            run->waiting[helper - info->statement_count] = -1;
+            run_ready_helpers(run, helper);
         }
     }
 }
 
-int32_t murmur_run_block(const BlockInfo *info, void *frame) {
-    pthread_once(&pool_once, start_pool);
-    return run_block_with(info, frame, should_run_in_parallel(info));
+// Runs a block's nodes in source order on this thread, returning like
+// `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
+// panic in a node goes straight up: the nodes before it are done, and the
+// ones after it would be skipped. One run in 16 times each node, to learn
+// what the pool could gain.
+static int32_t run_in_order(const BlockInfo *info, void *frame) {
+    if (statistics) {
+        atomic_fetch_add(&sequential_blocks, 1);
+        atomic_fetch_add(&nodes_run, info->node_count);
+        if (node_depth++ == 0) {
+            become_busy();
+        }
+    }
+    int32_t count = info->node_count;
+    int32_t helper_count = count - info->statement_count;
+    bool timed = info->profile != NULL && (tick & 15) == 0;
+    // Room for the helpers' counts and, when measured, two numbers a node.
+    size_t bytes = (size_t)helper_count * sizeof(int32_t) +
+                   (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);
+    _Alignas(8) char few[256];
+    char *memory = bytes <= sizeof(few) ? few : allocate_bytes(bytes);
+    Block block;
+    block.info = info;
+    block.frame = frame;
+    block.parallel = false;
+    InOrder run = {info, frame, &block, NULL, NULL};
+    if (timed) {
+        run.work = (int64_t *)memory;
+        memset(run.work, 0, (size_t)count * sizeof(int64_t));
+        run.waiting = (int32_t *)(memory + (size_t)count * 2 * sizeof(int64_t));
+    } else {
+        run.waiting = (int32_t *)memory;
+    }
+    for (int32_t index = 0; index < helper_count; index++) {
+        run.waiting[index] = info->nodes[info->statement_count + index].predecessors;
+    }
+    int32_t exit = -1;
+    for (int32_t node = 0; node < info->statement_count; node++) {
+        if (run_measured(&run, node) != 0) {
+            exit = node;
+            break;
+        }
+        if (helper_count > 0) {
+            run_ready_helpers(&run, node);
+        }
+    }
+    if (exit < 0) {
+        // Helpers waiting for no statement.
+        for (int32_t index = 0; index < helper_count; index++) {
+            if (run.waiting[index] != -1) {
+                run_measured(&run, info->statement_count + index);
+            }
+        }
+    }
+    if (timed) {
+        record_run(info->profile, parallel_gain(info, run.work, run.work + count));
+    }
+    if (memory != few) {
+        free(memory);
+    }
+    if (statistics && --node_depth == 0) {
+        atomic_fetch_sub(&busy_threads, 1);
+    }
+    return exit;
 }
 
-static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel) {
+// Runs a block's nodes on the pool and returns the index of the node
+// through which the function leaves, or -1 when every node finished. A
+// panic in a node is raised again here, once the nodes before it are done.
+static int32_t run_on_pool(const BlockInfo *info, void *frame) {
+    if (statistics) {
+        atomic_fetch_add(&parallel_blocks, 1);
+    }
     int32_t count = info->node_count;
     Block block;
     block.info = info;
     block.frame = frame;
-    block.parallel = parallel;
-    bool timed = info->profile != NULL && should_time(info, block.parallel);
-    int64_t started = timed ? now() : 0;
+    block.parallel = true;
+    block.owner = thread_index;
     atomic_init(&block.exit_index, INT32_MAX);
     atomic_init(&block.remaining, count);
-    size_t node_bytes = (size_t)count * (sizeof(_Atomic int32_t) + sizeof(int8_t) + sizeof(char *));
-    char *memory = allocate_bytes(node_bytes + (size_t)info->edge_count * sizeof(_Atomic bool) + 1);
-    block.panic_messages = (char **)memory;
-    block.waiting = (_Atomic int32_t *)(memory + (size_t)count * sizeof(char *));
-    block.status = (int8_t *)(memory + (size_t)count * (sizeof(char *) + sizeof(_Atomic int32_t)));
+    atomic_init(&block.work, 0);
+    // Per node: its work and a number for `parallel_gain`, the panic
+    // message, the edges it waits for and its status; then per edge.
+    size_t node_bytes = (size_t)count * (2 * sizeof(int64_t) + sizeof(char *) +
+                                         sizeof(_Atomic int32_t) + sizeof(int8_t));
+    size_t bytes = node_bytes + (size_t)info->edge_count * sizeof(_Atomic bool) + 1;
+    _Alignas(8) char few[512];
+    char *memory = bytes <= sizeof(few) ? few : allocate_bytes(bytes);
+    char *next = memory;
+    block.node_work = (int64_t *)next;
+    next += (size_t)count * 2 * sizeof(int64_t);
+    block.panic_messages = (char **)next;
+    next += (size_t)count * sizeof(char *);
+    block.waiting = (_Atomic int32_t *)next;
+    next += (size_t)count * sizeof(_Atomic int32_t);
+    block.status = (int8_t *)next;
     block.released = (_Atomic bool *)(memory + node_bytes);
     for (int32_t node = 0; node < count; node++) {
+        block.node_work[node] = 0;
         block.panic_messages[node] = NULL;
         atomic_init(&block.waiting[node], info->nodes[node].predecessors);
     }
@@ -4205,35 +4487,19 @@ static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel)
         atomic_init(&block.released[edge], false);
     }
 
-    if (block.parallel) {
-        atomic_fetch_add(&parallel_blocks, 1);
-        // Pushed last to first, so this thread takes them in source order
-        // and other threads steal from the end.
-        for (int32_t node = count - 1; node >= 0; node--) {
-            if (info->nodes[node].predecessors == 0) {
-                push_task(&block, node);
-            }
-        }
-        help_until_done(&block.remaining);
-    } else {
-        atomic_fetch_add(&sequential_blocks, 1);
-        for (int32_t node = 0; node < info->statement_count; node++) {
-            run_node(&block, node);
-            run_ready_helpers(&block, node);
-        }
-        for (int32_t node = info->statement_count; node < count; node++) {
-            if (atomic_load_explicit(&block.waiting[node], memory_order_relaxed) != -1) {
-                // A helper waiting for no statement.
-                run_node(&block, node);
-            }
+    // Pushed last to first, so this thread takes them in source order and
+    // other threads steal from the end.
+    for (int32_t node = count - 1; node >= 0; node--) {
+        if (info->nodes[node].predecessors == 0) {
+            push_task(&block, node, false);
         }
     }
-
-    if (timed) {
-        record_run(info, now() - started);
-    }
+    int64_t started = now();
+    help_until_done(&block.remaining);
+    waited += now() - started;
+    awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
-        atomic_fetch_add_explicit(&info->profile->runs, 1, memory_order_relaxed);
+        record_run(info->profile, parallel_gain(info, block.node_work, block.node_work + count));
     }
 
     int32_t winner = atomic_load(&block.exit_index);
@@ -4245,7 +4511,9 @@ static int32_t run_block_with(const BlockInfo *info, void *frame, bool parallel)
             free(block.panic_messages[node]);
         }
     }
-    free(memory);
+    if (memory != few) {
+        free(memory);
+    }
     if (raised != NULL) {
         raise_panic(raised);
     }
@@ -4260,7 +4528,8 @@ void murmur_release_edges(Block *block, int32_t node, const Successor *successor
         return;
     }
     for (int32_t index = 0; index < count; index++) {
-        if (release_edge(block, successors[index])) {
+        // The node goes on running: wake a thread for what it releases.
+        if (release_edge(block, successors[index], true) && statistics) {
             atomic_fetch_add(&edges_dropped, 1);
         }
     }
@@ -4391,7 +4660,7 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
 // Runs the calls of a batch, on the pool when the calls are long enough.
 // The profile holds the average time of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
-    pthread_once(&pool_once, start_pool);
+    ensure_pool();
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     bool parallel = thread_count > 1 && batch->count >= 2 &&
@@ -4410,7 +4679,7 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
             nodes[index] = (NodeInfo){batch_chunk, 0, 0, NULL};
         }
         BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
-        run_block_with(&info, batch, true);
+        run_on_pool(&info, batch);
         free(nodes);
     } else {
         batch->chunk = batch->count;
@@ -4644,7 +4913,7 @@ static bool batch_next(Iterator *iterator, void *out) {
 }
 
 static Iterator *batch_start(Generator *generator, bool filter) {
-    pthread_once(&pool_once, start_pool);
+    ensure_pool();
     Mapped *mapped = (Mapped *)generator;
     BatchIterator *batch = murmur_allocate(sizeof(BatchIterator), batch_iterator_drop);
     batch->iterator.next = batch_next;
