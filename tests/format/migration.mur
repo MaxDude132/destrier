@@ -1,0 +1,9 @@
+migration Shop {
+  create table Order { user: User on delete cascade
+  total: Float }
+  destructive   drop User.age
+
+
+  add User.nickname : String?   after name
+  data { for user in User.all()? { user.with(nickname = user.name).save()? } }
+}

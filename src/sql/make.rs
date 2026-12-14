@@ -475,7 +475,11 @@ pub fn plan(
                     }
                 }
             }
-            previous = name.clone();
+            // A column whose type changes ends where its new column is.
+            previous = retyped
+                .iter()
+                .find(|(original, _)| original == name)
+                .map_or_else(|| name.clone(), |(_, temporary)| temporary.clone());
         }
         // The order the columns end in, put back to the declared one.
         let mut order: Vec<String> = present
