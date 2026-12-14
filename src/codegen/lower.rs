@@ -472,7 +472,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Call { callee, arguments } => {
                 self.lower_call(callee, arguments, span, tail)
             }
-            ExpressionKind::Field { object, field } => self.lower_field(object, field, span),
+            ExpressionKind::Field { object, field } => {
+                let value = self.lower_field(object, field, span)?;
+                // A read of a narrowed path (`item.supplier` inside
+                // `item.supplier ? a : b`) is known to be there.
+                match self.checked.narrowed_fields.get(&span).copied() {
+                    Some((none, failure)) => self.strip(value.value, &value.ty, none, failure),
+                    None => Ok(value),
+                }
+            }
             ExpressionKind::Index { object, index } => {
                 let (list, owned) = self.lower_operand(object)?;
                 let index = self.lower(index)?;

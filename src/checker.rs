@@ -48,6 +48,10 @@ pub struct Checked {
     /// The calls that leave out arguments with default values, for which
     /// helper functions are generated (see [`crate::defaults`]).
     pub default_requests: Vec<DefaultRequest>,
+    /// Reads of a field path narrowed by a presence check (`item.supplier`
+    /// inside `item.supplier ? a : b`), by span: whether absence and whether
+    /// failure are taken off the field's value.
+    pub narrowed_fields: HashMap<Span, (bool, bool)>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -88,6 +92,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         local_functions: std::mem::take(&mut checker.local_functions),
         json_requests: std::mem::take(&mut checker.json_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
+        narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
     };
     (checked, checker.diagnostics)
 }
@@ -362,6 +367,7 @@ struct Checker {
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
     default_requests: Vec<DefaultRequest>,
+    narrowed_fields: HashMap<Span, (bool, bool)>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -2058,12 +2064,70 @@ impl Checker {
     }
 
     /// Gives a name a more precise type inside a branch (`user? { ... }`).
+    /// A path of fields (`item.supplier`, from [`Checker::path_key`]) is
+    /// narrowed the same way, as a local named by the path: nothing can
+    /// change, so every read of the path gives the same value.
     fn narrow(&mut self, name: &str, ty: Type) {
+        if let Some((root, _)) = name.split_once('.') {
+            if let Some(index) = self.lookup(root) {
+                let origin = self.locals[index].origin.unwrap_or(index);
+                let span = self.locals[index].span;
+                self.push_local(name, ty, span, Some(origin));
+            } else if root == "self" {
+                // `self` is not a local: the path stands on its own, and is
+                // never reported as unused.
+                let index = self.push_local(name, ty, Span::default(), None);
+                self.locals[index].used = true;
+            }
+            return;
+        }
         if let Some(index) = self.lookup(name) {
             let origin = self.locals[index].origin.unwrap_or(index);
             let span = self.locals[index].span;
             self.push_local(name, ty, span, Some(origin));
         }
+    }
+
+    /// What a presence check narrows: a name, or a path of fields from a
+    /// name or `self` (`item.supplier`, `self.owner.email`).
+    fn path_key(&self, expression: &Expression) -> Option<String> {
+        match &expression.kind {
+            ExpressionKind::Name(name) => Some(name.clone()),
+            ExpressionKind::SelfValue => Some("self".to_string()),
+            ExpressionKind::Field { object, field } => {
+                let object = self.path_key(object)?;
+                // A class's static method (`Zone.utc`) is not a path.
+                let root = object.split('.').next().unwrap_or_default();
+                if root != "self" && self.lookup(root).is_none() {
+                    return None;
+                }
+                Some(format!("{object}.{}", field.name))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of a field read: its narrowed type when the path is narrowed
+    /// here, recorded for code generation.
+    fn narrowed_path(&mut self, expression: &Expression, ty: Type) -> Type {
+        let Some(key) = self.path_key(expression) else {
+            return ty;
+        };
+        let Some(index) = self.lookup(&key) else {
+            return ty;
+        };
+        self.mark_used(index);
+        let narrowed = self.locals[index].ty.clone();
+        let before = parts(&ty);
+        let after = parts(&narrowed);
+        let none = before.optional && !after.optional;
+        let failure = before.error.is_some() && after.error.is_none();
+        if ty.is_error() || !(none || failure) {
+            return ty;
+        }
+        self.narrowed_fields
+            .insert(expression.span, (none, failure));
+        narrowed
     }
 
     fn mark_used(&mut self, index: usize) {
@@ -2382,7 +2446,10 @@ impl Checker {
                 right,
             } => self.binary(*operator, left, right, span),
             ExpressionKind::Call { callee, arguments } => self.call(callee, arguments, span),
-            ExpressionKind::Field { object, field } => self.field(object, field),
+            ExpressionKind::Field { object, field } => {
+                let ty = self.field(object, field);
+                self.narrowed_path(expression, ty)
+            }
             ExpressionKind::Index { object, index } => {
                 let object_type = self.expression(object, true);
                 let index_type = self.expression(index, true);
@@ -2439,7 +2506,8 @@ impl Checker {
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
                 self.push_scope();
-                if let ExpressionKind::Name(name) = &subject.kind {
+                let subject_key = self.path_key(subject);
+                if let Some(name) = &subject_key {
                     self.narrow(name, success);
                 }
                 let then_type = self.block(then_block, used);
@@ -2454,10 +2522,10 @@ impl Checker {
                         let else_type = else_type.expect("checked with the else block");
                         // `name? { } else { exit }` narrows `name` afterwards.
                         if else_type == Type::Never
-                            && let ExpressionKind::Name(name) = &subject.kind
+                            && let Some(name) = subject_key
                             && !success_type.is_error()
                         {
-                            self.exit_narrowing = Some((span, name.clone(), success_type));
+                            self.exit_narrowing = Some((span, name, success_type));
                         }
                         self.join_branches(&then_type, &else_type, else_block.span, used)
                     }
@@ -2472,8 +2540,8 @@ impl Checker {
                 let subject_type = self.expression(subject, true);
                 let success = self.presence_subject(&subject_type, subject.span, "`value ? a : b`");
                 self.push_scope();
-                if let ExpressionKind::Name(name) = &subject.kind {
-                    self.narrow(name, success);
+                if let Some(name) = self.path_key(subject) {
+                    self.narrow(&name, success);
                 }
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
@@ -2513,7 +2581,7 @@ impl Checker {
                     for (name, ty, span) in bindings {
                         self.bind(&name, ty, span);
                     }
-                    if let ExpressionKind::Name(name) = &value.kind {
+                    if let Some(name) = self.path_key(value) {
                         let Parts {
                             success,
                             optional,

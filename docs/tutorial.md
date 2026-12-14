@@ -482,7 +482,27 @@ The tools for an optional value:
 
 `?` always asks "is it there?", never "is it true?". A `Bool` is chosen on with `if`.
 
-The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block.
+The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. Paths of fields narrow the same way, since nothing can change between two reads:
+
+```murmur
+class Item {
+    name: String
+    supplier: String?
+}
+
+fun line(item: Item) -> String {
+    supplier = item.supplier ? " from {item.supplier}" : ""
+    "{item.name}{supplier}"
+}
+
+print(line(Item("cheese", "Ferme Duval")))
+print(line(Item("bread", none)))
+```
+
+```text output
+cheese from Ferme Duval
+bread
+```
 
 ## Failures: `T ! E`
 
