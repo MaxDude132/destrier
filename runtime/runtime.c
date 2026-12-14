@@ -4208,8 +4208,11 @@ static void run_node(Block *block, int32_t node) {
     for (int32_t index = 0; index < info->successor_count; index++) {
         release_edge(block, info->successors[index], false);
     }
+    // Read before the count: once it reaches zero, the owner may return and
+    // the block, which lives in the owner's stack frame, is gone.
+    int owner = block->owner;
     if (atomic_fetch_sub(&block->remaining, 1) == 1) {
-        wake_thread(block->owner);
+        wake_thread(owner);
     }
 }
 
