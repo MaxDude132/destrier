@@ -53,3 +53,7 @@ scripts/check-release.sh target/release/mur
 ```
 
 If Cargo already built `llvm-sys` against another LLVM, run `cargo clean -p llvm-sys` first.
+
+## When GitHub has no macOS runner
+
+GitHub sometimes finds no free macOS Apple Silicon runner within 15 minutes and cancels that build, which fails the release. [release-retry.yml](../.github/workflows/release-retry.yml) then runs the cancelled builds again, up to twice; a build that failed on its own is not retried. If a release still fails this way, open the run on the Actions tab and choose "Re-run failed jobs".
