@@ -49,7 +49,7 @@ Points the V1 spec left open or ambiguous, found while writing the compiler. The
 
 7. **Mixing named and positional arguments.** Allowed, positional arguments first: `add(1, b = 2)` is fine, `add(a = 1, 2)` is an error.
 
-8. **Fields with defaults.** No longer an open question: fields and parameters can have default values since item 71.
+8. **Fields with defaults.** No longer an open question: fields and parameters can have default values since item 72.
 
 ### Ambiguities
 
@@ -407,7 +407,7 @@ Build step 5 (the thread pool) needed these.
       - `DateTime`: a date and a time with no zone.
       - `Zone`: a name and its offset changes.
       - `ZonedDateTime`: the date and time with the offset in force.
-      - `Weekday`: an enum, Monday to Sunday.
+      - `Weekday`: an enum, Monday to Sunday. `to_string()` gives the day's English name (`Friday`), so a weekday can be printed (added after the sample programs, item 71).
       - `TimeError`: what parsing, `Date.of`, `Time.of` and `Zone.named` fail with.
     - Making values: `Date.of(year, month, day)` and `Time.of(hour, minute, second)` give `T ! TimeError` for days and times that do not exist. The plain constructors `Date(year = ..)` still exist (Murmur has no private fields), and are trusted as given.
     - Methods in place of operators: `plus`, `minus`, `since`, `is_before`, `is_after`, `equals`. Durations are made by `Duration.of_seconds(5)` and its siblings. `plus_months` and `plus_years` keep the day when the month has it and otherwise use the month's last day (Jan 31 plus one month is Feb 28 or 29).
@@ -493,7 +493,7 @@ Build step 5 (the thread pool) needed these.
       - When no answer came (no connection, a bad URL, a timeout), both are `none` and the message comes from libcurl.
       - `to_string()` gives `url: message`.
     - `Request { method, url, headers: Map<String, String>, body, timeout: Duration }`.
-      - Decided by Maxime on 2026-12-14, with default values (item 71): `get`, `post`, `put` and `delete` take optional `headers: Map<String, String>` (none by default) and `timeout: Duration` (30 seconds by default), as in `get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`. Their URL stays known at compile time. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
+      - Decided by Maxime on 2026-12-14, with default values (item 72): `get`, `post`, `put` and `delete` take optional `headers: Map<String, String>` (none by default) and `timeout: Duration` (30 seconds by default), as in `get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`. Their URL stays known at compile time. `Request.get(url)`, `head`, `post(url, body)`, `put` and `delete` make a request with no headers, an empty body and a 30 second timeout. `with_header(name, value)` and `with(...)` change it.
       - The method is sent in capitals.
     - Bodies are text both ways. Redirects are followed, and compressed answers are decompressed.
     - Effects: GET and HEAD read their URL, and other methods write it, with the same rule as files. Reads of one URL may overlap, and a write waits for every earlier read and write of it.
@@ -504,7 +504,21 @@ Build step 5 (the thread pool) needed these.
     - How it works: `library/http.mur` is written in Murmur. It calls two private compiler functions, `http_read` and `http_write`, which share one runtime function, `murmur_http`. That function loads libcurl with `dlopen` at the first request, so building a program needs neither curl's headers nor linking with it. A machine without libcurl gets a failure (`libcurl is not installed`), not a crash.
     - Tests: `tests/http.rs` starts a small server in the test and runs `tests/http/requests.mur` against it with 1 and 4 threads.
 
-71. **Default values (decided in part).** Decided by Maxime on 2026-12-14: parameters and class fields can have default values, Kotlin style, written after the type (rejected: constants only; defaulted parameters anywhere in the list).
+71. **What the sample programs found (decided).** Eight programs in `examples/` (a word counter, a JSON inventory tool, a CSV report, a meeting planner across time zones, a dice simulation, a note indexer, a to-do list on standard input and a URL checker) are run by `tests/examples.rs`. Most compiled at the first or second try, and the error messages pointed at the fix every time. One library gap was fixed (`Weekday` could not be printed; it now has `to_string`). Maxime answered every question on 2026-12-14; the answers are not built yet.
+    1. **Effects inside `map` run one item at a time.** `urls.map(check)` where `check` does `get(url)` takes three seconds for three one-second requests, while three separate statements `a = check(u1)` ... take one second (item 49 only spreads `map` over the pool when the function acts on no target). Different URLs are different targets, so running the items together would follow the target rule. Should `map`, and `for` statements, run items at the same time when their targets differ at run time, keeping the order only between items that share a target? **Decided: yes, for `map` and for `for` statements** (rejected: only `map` and `for` expressions; keeping items in order).
+    2. **Timing a piece of work reads 0 ms.** `start = now()`, `get(url)`, `took = now().since(start)` gives 0 ms, because clock reads are ordered only with each other (item 68). The rejected `measure` helper, or a clock read that waits for the statements above it in its block, would make this work. Revisit? **Decided: `now()` waits for every statement above it in its block**, so timing before and after a piece of work just works (rejected: a `measure` helper; both; keeping the strict rule). This replaces the clock rule of item 68.
+    3. **Narrowing a field.** `item.supplier ? " from {item.supplier}" : ""` is an error: only names narrow (item 23). Since nothing can change, narrowing a path of fields (`item.supplier`, `a.b.c`) is safe. Allow it? **Decided: any path of fields narrows like a name** (rejected: one field deep only; names only).
+    4. **Many failures into one.** A lazy `for` cannot use `?` (item 29), and there is no way to turn a `List<T ! E>` into `List<T> ! E` (first failure wins), so reading every file of a folder needs a hand-written recursive function (`read_notes` in `examples/note_index.mur`). Add a list method for it, for example `list.all_or_failure()`, or allow `?` in a `for` expression that is consumed at once with `.to_list()`? **Decided: both**: `?` is allowed in a `for` expression consumed at once with `.to_list()`, and `list.all_or_failure()` turns a `List<T ! E>` into `List<T> ! E` (rejected: only one of the two; neither).
+    5. **Program arguments and environment.** A program cannot read its command-line arguments or environment variables, so every example reads its input from standard input or a fixed path. Add them, for example `arguments() -> List<String>` and `environment(name) -> String?` in a `system` module? **Decided: a `system` module**, `from system import arguments, environment` (rejected: global built-ins; arguments only; neither).
+    6. **Small library gaps** met while writing the programs: printing a Float with a fixed number of decimals (`1.1 * 3.0` prints `3.3000000000000003`, and the CSV report formats cents by hand); padding text to a width (`pad_start`, `pad_end`) for tables; splitting on runs of white space (`words()`); numbering items (`with_index()` or `zip`); sorting from largest to smallest without negating the key; and dropping the absent items of a `List<T?>`. Add these to the library? **Decided: all six**, with proposed names `Float.to_string_with(decimals)`, `pad_start` and `pad_end`, `words()`, `with_index()`, `sorted_by_descending()` and `present()` (rejected: only the formatting ones; only the list helpers; none).
+
+    Smaller notes, no decision needed:
+    - Error messages name library and imported types with their module (`time.Weekday cannot be printed`), though the program wrote `Weekday`.
+    - `mur format` writes `(for x in items { ... }).to_list()` with parentheses and puts each call of the chain on its own line, and turns `(index + 2) -> (line ?? "")` into `index + 2 -> line ?? ""`, which is correct but harder to read.
+    - `fold` used as a counting loop needs a parameter for the item it ignores (`turn` in `examples/dice.mur`).
+    - `" 12".to_int()` is absent: numbers are not trimmed.
+
+72. **Default values (decided in part).** Decided by Maxime on 2026-12-14: parameters and class fields can have default values, Kotlin style, written after the type (rejected: constants only; defaulted parameters anywhere in the list).
 
     ```murmur
     fun connect(host: String, port: Int = 80, secure: Bool = port == 443) -> String {

@@ -1,0 +1,42 @@
+// Rolls two dice many times and draws how often each total comes up, next to
+// the exact odds. Random values are plain values: every draw gives the value
+// and the generator for the next draw. A fixed seed gives the same run every
+// time; use `Random.from_system()` for a different one.
+//
+//     mur run examples/dice.mur
+from random import Random
+
+class Tally {
+    counts: Map<Int, Int>
+    random: Random
+}
+
+fun roll(tally: Tally, turn: Int) -> Tally {
+    first = tally.random.int_between(1, 6)
+    second = first.next.int_between(1, 6)
+    total = first.value + second.value
+    Tally(
+        counts = tally.counts.with(total, (tally.counts.get(total) ?? 0) + 1),
+        random = second.next,
+    )
+}
+
+// The number of ways two dice make `total`, out of 36.
+fun ways(total: Int) -> Int {
+    6 - (total - 7).absolute()
+}
+
+fun bar(length: Int) -> String {
+    "#".repeat(length)
+}
+
+rolls = 3600
+empty: Map<Int, Int> = Map()
+start = Tally(counts = empty, random = Random.seeded(2026))
+tally = (0..rolls).to_list().fold(start, roll)
+for total in 2..13 {
+    count = tally.counts.get(total) ?? 0
+    expected = rolls * ways(total) / 36
+    label = if total < 10 { " {total}" } else { "{total}" }
+    print("{label} {bar(count / 20)} {count} (expected {expected})")
+}
