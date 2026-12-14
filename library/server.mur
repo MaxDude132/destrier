@@ -38,6 +38,10 @@ class Server {
     middleware: List<(Request, (Request) -> Response) -> Response> = []
     // The largest request body taken, in bytes; larger ones get a 413.
     body_limit: Int = 33554432
+    // A page program built with the server and served at `/`:
+    // `frontend = "web/app.mur"`, from this file's folder. Its files
+    // (`/index.html`, `/murmur.js`, `/<name>.wasm`) are kept in the program.
+    frontend: String = ""
 }
 
 // A group of routes declared in a file of its own:

@@ -1,0 +1,34 @@
+from browser import Page, Html, Step, div, button, h1, text, on_click, classes
+
+enum Msg {
+    Increment
+    Decrement
+    Reset
+}
+
+class Counter {
+    count: Int = 0
+}
+
+fun view(counter: Counter) -> Html<Msg> {
+    div([classes("counter")], [
+        h1([], [text("Count: {counter.count}")]),
+        button([on_click(Msg.Decrement)], [text("-")]),
+        button([on_click(Msg.Increment)], [text("+")]),
+        button([on_click(Msg.Reset)], [text("Reset")]),
+    ])
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Increment => Step(counter.with(count = counter.count + 1))
+        Msg.Decrement => Step(counter.with(count = counter.count - 1))
+        Msg.Reset => Step(Counter())
+    }
+}
+
+page = Page(Counter(), view, update)
+
+
+
+page.start()

@@ -20,6 +20,9 @@ use std::sync::Once;
 /// The runtime's source, compiled and linked into every program.
 const RUNTIME: &str = include_str!("../runtime/runtime.c");
 
+/// The runtime's stand-ins for threads and signals in a browser.
+const WEB_HEADER: &str = include_str!("../runtime/web.h");
+
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 
@@ -89,6 +92,27 @@ fn target_machine() -> Result<TargetMachine, BuildError> {
         })
 }
 
+/// The target machine for the browser build: 32-bit WebAssembly with
+/// wasi-libc underneath the runtime.
+fn web_machine() -> Result<TargetMachine, BuildError> {
+    Target::initialize_webassembly(&InitializationConfig::default());
+    let triple = inkwell::targets::TargetTriple::create("wasm32-unknown-wasi");
+    let target =
+        Target::from_triple(&triple).map_err(|error| BuildError::Tool(error.to_string()))?;
+    target
+        .create_target_machine(
+            &triple,
+            "generic",
+            "+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint",
+            OptimizationLevel::Default,
+            RelocMode::Static,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| {
+            BuildError::Tool("LLVM cannot create a target machine for WebAssembly".to_string())
+        })
+}
+
 /// Generates and optimizes the module for a program.
 fn optimized_module<'ctx>(
     context: &'ctx Context,
@@ -116,6 +140,53 @@ pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildErro
 
 /// Compiles a program to a native executable at `output`.
 pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), BuildError> {
+    build_with(program, checked, output, &[])
+}
+
+/// The C source of files a server keeps in the program and serves itself
+/// (its frontend): `(served path, bytes)`.
+fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
+    use std::fmt::Write;
+    let mut source = String::from(
+        "typedef struct WebEmbedded {\n    const char *path;\n    const unsigned char *bytes;\n    size_t length;\n} WebEmbedded;\n",
+    );
+    for (index, (_, bytes)) in files.iter().enumerate() {
+        let _ = write!(
+            source,
+            "static const unsigned char murmur_frontend_{index}[] = {{"
+        );
+        for (at, byte) in bytes.iter().enumerate() {
+            if at % 24 == 0 {
+                source.push('\n');
+            }
+            let _ = write!(source, "{byte},");
+        }
+        source.push_str("0};\n");
+    }
+    source.push_str("static const WebEmbedded murmur_frontend_files[] = {\n");
+    for (index, (path, bytes)) in files.iter().enumerate() {
+        let _ = writeln!(
+            source,
+            "    {{\"{}\", murmur_frontend_{index}, {}}},",
+            path.replace('\\', "\\\\").replace('"', "\\\""),
+            bytes.len()
+        );
+    }
+    let _ = writeln!(
+        source,
+        "}};\nstatic const size_t murmur_frontend_count = {};",
+        files.len()
+    );
+    source
+}
+
+/// Like [`build`], with files a server serves from memory (its frontend).
+pub fn build_with(
+    program: &Program,
+    checked: &Checked,
+    output: &Path,
+    embedded: &[(String, Vec<u8>)],
+) -> Result<(), BuildError> {
     let machine = target_machine()?;
     let context = Context::create();
     let module = optimized_module(&context, program, checked, &machine)?;
@@ -149,6 +220,12 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
         extra.push("-DMURMUR_SQL".into());
+    }
+    if uses_server && !embedded.is_empty() {
+        source.push_str("\n#include \"frontend.c\"\n");
+        std::fs::write(work.path.join("frontend.c"), embedded_source(embedded))
+            .map_err(write_error)?;
+        extra.push("-DMURMUR_FRONTEND".into());
     }
     if uses_server {
         source.push_str("\n#include \"server.c\"\n");
@@ -220,4 +297,143 @@ impl Drop for WorkDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// What the browser build writes next to the program: the page's script.
+pub const PAGE_SCRIPT: &str = include_str!("../runtime/murmur.js");
+
+/// The modules a page cannot use: they need files, a network server or the
+/// process (spec item: what runs in the browser).
+pub const NOT_IN_BROWSER: [&str; 6] = ["files", "system", "sql", "server", "http", "security"];
+
+/// The page that loads a program built for the browser. `reload` adds the
+/// script `mur dev` uses to reload the page when the program changes.
+pub fn page_html(name: &str, reload: Option<u16>) -> String {
+    let reload = match reload {
+        Some(port) => format!(
+            "\n    <script>new EventSource(\"http://\" + location.hostname + \":{port}/\").onmessage = () => location.reload();</script>"
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{name}</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module">
+      import {{ run }} from "./murmur.js";
+      run("{name}.wasm", document.getElementById("app"));
+    </script>{reload}
+  </body>
+</html>
+"#
+    )
+}
+
+/// The C compiler for the browser build: `MURMUR_WEB_CC`, or the first
+/// `clang` found that can target WebAssembly.
+fn web_compiler() -> Result<String, BuildError> {
+    if let Ok(compiler) = std::env::var("MURMUR_WEB_CC") {
+        return Ok(compiler);
+    }
+    let candidates = ["clang", "clang-20", "clang-19", "clang-18", "clang-17"];
+    for candidate in candidates {
+        let works = Command::new(candidate)
+            .arg("--target=wasm32-wasi")
+            .arg("--print-target-triple")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if works {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(BuildError::Tool(
+        "the browser build needs clang with the WebAssembly target, wasm-ld and wasi-libc \
+         (on Debian or Ubuntu: `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the wasi-sdk, with \
+         MURMUR_WEB_CC=<wasi-sdk>/bin/clang); none was found"
+            .to_string(),
+    ))
+}
+
+/// Compiles a program to WebAssembly for a browser page: writes
+/// `<name>.wasm`, `murmur.js` and `index.html` into `folder`. The runtime
+/// is its browser build (`-DMURMUR_WEB`, runtime/web.h), linked as a
+/// reactor: the page's script calls `murmur_page_main`, then sends events.
+pub fn build_web(
+    program: &Program,
+    checked: &Checked,
+    folder: &Path,
+    name: &str,
+    reload: Option<u16>,
+) -> Result<(), BuildError> {
+    let machine = web_machine()?;
+    let context = Context::create();
+    let module = optimized_module(&context, program, checked, &machine)?;
+    // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
+    if let Some(main) = module.get_function("main") {
+        main.as_global_value().set_name("__main_argc_argv");
+    }
+    let work = WorkDirectory::new()?;
+    let object = work.path.join("program.o");
+    machine
+        .write_to_file(&module, FileType::Object, &object)
+        .map_err(|error| {
+            BuildError::Tool(format!("LLVM could not write the object file: {error}"))
+        })?;
+    let write_error =
+        |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
+    let runtime = work.path.join("runtime.c");
+    std::fs::write(&runtime, RUNTIME).map_err(write_error)?;
+    std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
+    std::fs::create_dir_all(folder).map_err(|error| {
+        BuildError::Tool(format!("cannot create `{}`: {error}", folder.display()))
+    })?;
+    let wasm = folder.join(format!("{name}.wasm"));
+    let compiler = web_compiler()?;
+    let mut command = Command::new(&compiler);
+    command
+        .arg("--target=wasm32-wasi")
+        .arg("-mexec-model=reactor")
+        .arg("-O2")
+        .arg("-std=c11")
+        .arg("-DMURMUR_WEB")
+        .arg("-Wl,-z,stack-size=8388608")
+        .arg("-Wl,--strip-debug");
+    if let Ok(sysroot) = std::env::var("MURMUR_WASI_SYSROOT") {
+        command.arg(format!("--sysroot={sysroot}"));
+    }
+    let result = command
+        .arg("-o")
+        .arg(&wasm)
+        .arg(&object)
+        .arg(&runtime)
+        .arg("-lm")
+        .output()
+        .map_err(|error| {
+            BuildError::Tool(format!(
+                "cannot run `{compiler}` to link the WebAssembly program: {error}"
+            ))
+        })?;
+    if !result.status.success() {
+        return Err(BuildError::Tool(format!(
+            "linking with `{compiler}` failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    let write = |file: &str, text: &str| {
+        std::fs::write(folder.join(file), text).map_err(|error| {
+            BuildError::Tool(format!(
+                "cannot write `{}`: {error}",
+                folder.join(file).display()
+            ))
+        })
+    };
+    write("murmur.js", PAGE_SCRIPT)?;
+    write("index.html", &page_html(name, reload))?;
+    Ok(())
 }

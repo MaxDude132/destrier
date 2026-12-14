@@ -1886,6 +1886,30 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
     if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
         return false;
     }
+#ifdef MURMUR_FRONTEND
+    // The page built from `Server(frontend = ...)`, kept in the program.
+    const char *wanted = strcmp(request->path, "/") == 0 ? "/index.html" : request->path;
+    for (size_t index = 0; index < murmur_frontend_count; index++) {
+        const WebEmbedded *embedded = &murmur_frontend_files[index];
+        if (strcmp(wanted, embedded->path) != 0) {
+            continue;
+        }
+        WebText head = {0};
+        web_add_format(&head,
+                       "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %lld\r\n"
+                       "cache-control: no-cache\r\n",
+                       web_media_type(embedded->path), (long long)embedded->length);
+        web_add_common_headers(&head, keep_alive);
+        web_add(&head, "\r\n", 2);
+        bool sent = web_send_text(connection, &head);
+        free(head.bytes);
+        if (sent && !connection->head_only) {
+            web_send(connection, (const char *)embedded->bytes, embedded->length);
+        }
+        *status = 200;
+        return true;
+    }
+#endif
     const char *path = request->path;
     size_t best = (size_t)-1;
     size_t best_length = 0;

@@ -4543,6 +4543,15 @@ impl Checker {
                 ],
                 Type::String,
             ),
+            "browser_next" => {
+                let handler = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![("event".to_string(), Type::String)],
+                    return_type: Type::String,
+                }));
+                (vec![("handler".to_string(), handler)], Type::Unit)
+            }
             "server_publish" => (
                 vec![
                     ("topic".to_string(), Type::String),

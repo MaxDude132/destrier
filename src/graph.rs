@@ -1763,6 +1763,14 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
+                "browser_next" => {
+                    // The page's next handler: set in order.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#page".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
                 short @ ("server_publish" | "server_stream") => {
                     // Messages to websockets, and the chunks of a streamed
                     // answer, keep their order.

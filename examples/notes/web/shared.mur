@@ -1,0 +1,11 @@
+// The classes both sides use: the server reads and writes them as JSON,
+// and so does the page.
+
+class Note {
+    id: Int
+    text: String
+}
+
+class NewNote {
+    text: String
+}

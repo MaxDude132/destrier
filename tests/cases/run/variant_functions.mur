@@ -1,0 +1,69 @@
+// A variant with fields, written without parentheses, is its constructor as
+// a function value; a variant passed for a type parameter stands for its
+// enum; empty lists and generic values meet the types they are used as.
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float }
+    Dot
+}
+
+fun area(shape: Shape) -> Float {
+    match shape {
+        Shape.Circle { radius } => 3.0 * radius * radius
+        Shape.Square { side } => side * side
+        Shape.Dot => 0.0
+    }
+}
+
+print([1.0, 2.0].map(Shape.Circle).map(area))
+print([3.0].map(Shape.Square).map(area))
+
+enum Box<T> {
+    Full { item: T, rest: List<Box<T>> }
+    Empty
+}
+
+fun full<T>(item: T, rest: List<Box<T>>) -> Box<T> {
+    Box.Full(item, rest)
+}
+
+fun empty<T>() -> Box<T> {
+    Box.Empty
+}
+
+fun count<T>(box: Box<T>) -> Int {
+    match box {
+        Box.Empty => 0
+        Box.Full { item, rest } => 1 + rest.map(count).sum()
+    }
+}
+
+fun items<T>(box: Box<T>) -> List<T> {
+    match box {
+        Box.Empty => []
+        Box.Full { item, rest } => [item]
+    }
+}
+
+boxes: Box<Int> = full(1, [empty(), full(2, []), Box.Empty])
+print(count(boxes))
+print(items(boxes))
+
+class Pair2<A, B> {
+    first: A
+    rest: List<B> = []
+}
+
+fun pick(flag: Bool) -> Pair2<Int, Shape> {
+    if flag { Pair2(1) } else { Pair2(2, [Shape.Dot]) }
+}
+
+print(pick(true).rest.length())
+print(pick(false).rest.map(area))
+
+fun first_of<T>(values: List<T>) -> T? {
+    values.get(0)
+}
+
+shapes = [Shape.Dot, Shape.Circle(1.0)]
+print(area(first_of(shapes) ?? Shape.Dot))

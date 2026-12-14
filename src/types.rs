@@ -1090,16 +1090,22 @@ impl Types {
         match (pattern, actual) {
             (_, Type::Error) => {}
             (Type::Parameter(parameter), _) => {
+                // A variant stands for its enum: `on_click(Msg.Increment)`
+                // gives an `Attribute<Msg>`, which the other messages fit.
+                let actual = match actual {
+                    Type::Class(_) => self.enum_of(actual).map_or(actual.clone(), Type::Enum),
+                    _ => actual.clone(),
+                };
                 match bindings
                     .iter_mut()
                     .find(|(name, _)| *name == parameter.name)
                 {
                     Some((_, previous)) => {
-                        if let Some(joined) = self.join(previous, actual) {
+                        if let Some(joined) = self.join(previous, &actual) {
                             *previous = joined;
                         }
                     }
-                    None => bindings.push((parameter.name.clone(), actual.clone())),
+                    None => bindings.push((parameter.name.clone(), actual)),
                 }
             }
             (Type::List(pattern), Type::List(actual))

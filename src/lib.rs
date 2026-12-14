@@ -16,6 +16,7 @@ pub mod driver;
 pub mod enums;
 pub mod failures;
 pub mod format;
+pub mod frontend;
 pub mod graph;
 pub mod json;
 pub mod lexer;

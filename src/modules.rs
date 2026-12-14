@@ -37,7 +37,8 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 8] = [
+const LIBRARY: [(&str, &str); 9] = [
+    ("browser", include_str!("../library/browser.mur")),
     ("http", include_str!("../library/http.mur")),
     ("json", include_str!("../library/json.mur")),
     ("path", include_str!("../library/path.mur")),
@@ -51,7 +52,8 @@ const LIBRARY: [(&str, &str); 8] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 11] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 12] = [
+    ("browser", &["browser_next"], true),
     ("http", &["http_read", "http_write"], true),
     ("sql", &["sql_run"], true),
     (
@@ -191,6 +193,9 @@ pub const EXTENSION: &str = "mur";
 pub struct Loaded {
     pub program: Program,
     pub sources: SourceMap,
+    /// Every import of a library module, by the module's name, with the
+    /// import's span: the browser build refuses some of them.
+    pub library_imports: Vec<(String, Span)>,
 }
 
 /// One file of the program.
@@ -451,6 +456,7 @@ pub fn load_with(
 
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
+    let mut library_imports = Vec::new();
     for module in &modules {
         let mut names: HashMap<String, String> = module
             .declared
@@ -463,6 +469,13 @@ pub fn load_with(
             let Ok(target) = module_name(&module.name, import) else {
                 continue;
             };
+            let library = library_module(&target).is_some()
+                || COMPILER_FUNCTIONS
+                    .iter()
+                    .any(|(name, _, _)| *name == target);
+            if library && library_module(&module.name).is_none() {
+                library_imports.push((target.clone(), import.span));
+            }
             let Some(&target) = index_of.get(&target) else {
                 continue;
             };
@@ -591,7 +604,11 @@ pub fn load_with(
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
-    Ok(Loaded { program, sources })
+    Ok(Loaded {
+        program,
+        sources,
+        library_imports,
+    })
 }
 
 impl Module {

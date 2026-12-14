@@ -1,0 +1,179 @@
+// Runs a page built with `mur build --target web` in Node, with just enough
+// of a DOM for runtime/murmur.js, then follows a script of steps given as
+// JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
+// `{"submit": form index}`, `{"wait": milliseconds}`. Prints the page's text
+// (`#app`'s HTML) after the start and after each step.
+//
+//     node tests/browser/page.mjs <folder> <name> '<steps>'
+//
+// `fetch` answers from a fake notes server (examples/notes): `GET
+// /api/notes` lists the notes, `POST` adds one, `DELETE /api/notes/<id>`
+// removes one.
+
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+
+class Node {
+  constructor(name) {
+    this.nodeName = name;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.ownerDocument = document;
+  }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    this.childNodes = this.childNodes.filter((each) => each !== child);
+    child.parentNode = null;
+    return child;
+  }
+  replaceChild(next, old) {
+    const at = this.childNodes.indexOf(old);
+    if (next.parentNode) next.parentNode.removeChild(next);
+    this.childNodes[at] = next;
+    next.parentNode = this;
+    old.parentNode = null;
+    return old;
+  }
+  get firstChild() {
+    return this.childNodes[0] ?? null;
+  }
+  get textContent() {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(value) {
+    this.childNodes = [];
+    if (value !== "") this.appendChild(new Text(value));
+  }
+}
+
+class Text extends Node {
+  constructor(value) {
+    super("#text");
+    this.nodeValue = value;
+  }
+  get textContent() {
+    return this.nodeValue;
+  }
+  get html() {
+    return this.nodeValue.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  }
+}
+
+class Element extends Node {
+  constructor(tag) {
+    super(tag.toUpperCase());
+    this.tagName = tag;
+    this.attributes = new Map();
+    this.listeners = {};
+    this.style = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+  }
+  get type() {
+    return this.attributes.get("type") ?? "";
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+  addEventListener(name, listener) {
+    (this.listeners[name] ??= []).push(listener);
+  }
+  dispatch(name) {
+    let prevented = false;
+    for (const listener of this.listeners[name] ?? []) {
+      listener({ target: this, preventDefault: () => (prevented = true) });
+    }
+    return prevented;
+  }
+  get html() {
+    const attributes = [...this.attributes].map(([name, value]) => ` ${name}="${value}"`).join("");
+    const properties = this.tagName === "input" ? ` value="${this.value}"${this.checked ? " checked" : ""}` : "";
+    return `<${this.tagName}${attributes}${properties}>${this.childNodes.map((child) => child.html).join("")}</${this.tagName}>`;
+  }
+}
+
+globalThis.document = {
+  createElement: (tag) => new Element(tag),
+  createTextNode: (value) => new Text(value),
+  body: null,
+  title: "",
+};
+document.body = new Element("body");
+const storage = new Map();
+globalThis.localStorage = {
+  getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+  setItem: (key, value) => storage.set(key, String(value)),
+  removeItem: (key) => storage.delete(key),
+};
+
+const [folder, name, stepsText] = process.argv.slice(2);
+const notes = [];
+globalThis.fetch = async (url, options = {}) => {
+  if (url.endsWith(".wasm")) {
+    const bytes = await readFile(path.join(folder, url));
+    return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) };
+  }
+  const method = options.method ?? "GET";
+  let status = 200;
+  let body = JSON.stringify(notes);
+  if (url === "/api/notes" && method === "POST") {
+    const { text } = JSON.parse(options.body);
+    if (text.trim() === "") {
+      status = 422;
+      body = "[]";
+    } else {
+      notes.push({ id: notes.length + 1, text });
+      status = 201;
+      body = JSON.stringify(notes.at(-1));
+    }
+  }
+  const removed = url.match(/^\/api\/notes\/(\d+)$/);
+  if (removed && method === "DELETE") {
+    const at = notes.findIndex((note) => note.id === Number(removed[1]));
+    if (at >= 0) notes.splice(at, 1);
+    body = JSON.stringify(notes);
+  }
+  return { status, text: async () => body };
+};
+// Streaming compilation needs a real Response.
+globalThis.Response = undefined;
+
+const settle = (milliseconds = 20) => new Promise((done) => setTimeout(done, milliseconds));
+const { run } = await import(pathToFileURL(path.join(folder, "murmur.js")).href);
+const root = new Element("div");
+root.setAttribute("id", "app");
+document.body.appendChild(root);
+await run(`${name}.wasm`, root);
+await settle();
+
+const all = (node, tag) =>
+  node.childNodes.flatMap((child) => (child instanceof Element ? [...(child.tagName === tag ? [child] : []), ...all(child, tag)] : []));
+const shown = () => root.childNodes.map((child) => child.html).join("");
+console.log(shown());
+for (const step of JSON.parse(stepsText)) {
+  if (step.click !== undefined) {
+    const button = all(root, "button").find((each) => each.textContent === step.click);
+    button.dispatch("click");
+  } else if (step.type !== undefined) {
+    const [index, text] = step.type;
+    const input = all(root, "input")[index];
+    input.value = text;
+    input.dispatch("input");
+  } else if (step.submit !== undefined) {
+    all(root, "form")[step.submit].dispatch("submit");
+  }
+  await settle(step.wait ?? 20);
+  console.log(shown());
+}
+const problems = document.body.childNodes.filter((child) => child !== root);
+for (const problem of problems) console.log(`problem: ${problem.textContent}`);

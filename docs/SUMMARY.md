@@ -29,6 +29,7 @@
 
 - [Databases and migrations](library/sql.md)
 - [Web servers](library/server.md)
+- [Pages in the browser](library/browser.md)
 - [Security](library/security.md)
 - [Deploying a web app](deployment.md)
 
@@ -52,6 +53,7 @@
 - [The standard library](rationale/library.md)
 - [Databases](rationale/databases.md)
 - [Web servers](rationale/web.md)
+- [Pages in the browser](rationale/browser.md)
 - [Tooling](rationale/tooling.md)
 
 # Reference
