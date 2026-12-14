@@ -7,7 +7,7 @@
 //! names the program's classes and the `json` module's helpers through
 //! placeholders (`Name3`), renamed to their full names after parsing.
 
-use crate::checker::{self, Checked};
+use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
@@ -56,7 +56,9 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     crate::modules::rename_items(&mut program.items, HashMap::new(), calls);
     program.items.extend(generated.items);
     crate::enums::resolve(program);
-    checker::check_program(program)
+    // A class read with fields left out calls its constructor without
+    // them, which needs the defaults' helpers.
+    crate::defaults::check_defaults(program, sources)
 }
 
 struct Generator<'a> {
@@ -127,6 +129,15 @@ impl Generator<'_> {
             Type::Enum(id) => {
                 let name = self.types.enums[*id].name.clone();
                 self.name(&name)
+            }
+            // Only written: the fields it requires are all the writer reads.
+            Type::Shape(shape) => {
+                let fields: Vec<String> = shape
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| format!("{name}: {}", self.type_text(ty)))
+                    .collect();
+                format!("{{ {} }}", fields.join(", "))
             }
             other => unreachable!("the checker refuses JSON for {other:?}"),
         }
@@ -237,14 +248,37 @@ impl Generator<'_> {
                 let fields = self.helper("read_fields");
                 let field_of = self.helper("field_of");
                 let class_fields = self.types.classes[*id].fields.clone();
+                // Fields with a default may be left out of the JSON: they
+                // then take the default, from a value built with the
+                // required fields alone.
+                let required = self.types.classes[*id]
+                    .defaults
+                    .as_ref()
+                    .map_or(class_fields.len(), |defaults| defaults.required);
                 let mut body = format!("    fields = {fields}(value, path)?\n");
                 let mut arguments = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     let read = self.reader(field_type);
-                    let _ = writeln!(
-                        body,
-                        "    field{index} = {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")?"
-                    );
+                    if index == required {
+                        let constructor = self.constructor(*id);
+                        let _ = writeln!(
+                            body,
+                            "    defaulted = {constructor}({})",
+                            arguments.join(", ")
+                        );
+                    }
+                    if index >= required {
+                        let has_field = self.helper("has_field");
+                        let _ = writeln!(
+                            body,
+                            "    field{index} = if {has_field}(fields, \"{field}\") {{ {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")? }} else {{ defaulted.{field} }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            body,
+                            "    field{index} = {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")?"
+                        );
+                    }
                     arguments.push(format!("{field} = field{index}"));
                 }
                 let constructor = self.constructor(*id);
@@ -313,6 +347,18 @@ impl Generator<'_> {
                 let class_fields = self.types.classes[*id].fields.clone();
                 let mut entries = Vec::new();
                 for (field, field_type) in &class_fields {
+                    let write = self.writer(field_type);
+                    entries.push(format!("\"{field}\" -> {write}(value.{field})"));
+                }
+                format!(
+                    "    fields: List<Pair<String, {json}>> = [{}]\n    {object}(fields)",
+                    entries.join(", ")
+                )
+            }
+            Type::Shape(shape) => {
+                let object = self.helper("write_object");
+                let mut entries = Vec::new();
+                for (field, field_type) in &shape.fields {
                     let write = self.writer(field_type);
                     entries.push(format!("\"{field}\" -> {write}(value.{field})"));
                 }

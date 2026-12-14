@@ -62,8 +62,12 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
 }
 
 /// Checks the program, writing the helpers for calls that leave arguments
-/// out.
-fn check_defaults(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+/// out. Code written later (the JSON readers) runs it again for its own
+/// calls; helpers written before are reused.
+pub fn check_defaults(
+    program: &mut Program,
+    sources: &mut SourceMap,
+) -> (Checked, Vec<Diagnostic>) {
     let (checked, diagnostics) = crate::values::check(program, sources);
     if !diagnostics.is_empty() || checked.default_requests.is_empty() {
         return (checked, diagnostics);
@@ -137,6 +141,10 @@ impl Writer {
             DefaultsOwner::Function(name) => {
                 let function = find_function(program, name)?.clone();
                 let helper_name = format!("{name}#{mask}");
+                if find_function(program, &helper_name).is_some() {
+                    self.helpers.insert(key, helper_name.clone());
+                    return Some(helper_name);
+                }
                 let callee = self.expression(ExpressionKind::Name(name.clone()));
                 let helper =
                     self.function_helper(&function, &helper_name, &request.given, 0, callee);
@@ -187,6 +195,15 @@ impl Writer {
                     .find(|function| function.name.name == *method)?
                     .clone();
                 let helper_method = format!("{method}#{mask}");
+                if declared
+                    .methods
+                    .iter()
+                    .any(|function| function.name.name == helper_method)
+                {
+                    let callee = format!(".{helper_method}");
+                    self.helpers.insert(key, callee.clone());
+                    return Some(callee);
+                }
                 let takes_self = function
                     .parameters
                     .iter()
@@ -209,6 +226,10 @@ impl Writer {
             DefaultsOwner::Constructor(class) => {
                 let declared = find_class(program, class)?.clone();
                 let helper_name = format!("{class}#{mask}");
+                if find_function(program, &helper_name).is_some() {
+                    self.helpers.insert(key, helper_name.clone());
+                    return Some(helper_name);
+                }
                 let helper = self.constructor_helper(&declared, &helper_name, &request.given);
                 self.items.push(Item::Function(helper));
                 helper_name

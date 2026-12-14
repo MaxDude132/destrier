@@ -1,0 +1,74 @@
+-- signing in
+GET /health -> 200
+    ok, 0 tasks
+GET /me -> 401
+    {"message":"sign in with 'authorization: Bearer <token>'"}
+GET /me -> 401
+    {"message":"no member has this token"}
+GET /me -> 200
+    {"id":1,"name":"Ana Lima","open_points":0}
+-- adding tasks
+POST /tasks -> 201
+    {"id":1,"title":"Write the release notes","notes":"","points":3,"status":"open","author":"Ana Lima","owner":null}
+POST /tasks -> 201
+    {"id":2,"title":"Fix the login page","notes":"Safari only","points":5,"status":"open","author":"Ben Okafor","owner":null}
+POST /tasks -> 201
+    {"id":3,"title":"Plan the offsite","notes":"","points":2,"status":"open","author":"Ana Lima","owner":null}
+POST /tasks -> 422
+    {"detail":[{"location":"body","field":"title","message":"a task needs a title"}]}
+POST /tasks -> 422
+    {"detail":[{"location":"body","field":"title","message":"expected text, found null or nothing"}]}
+-- taking and finishing
+POST /tasks/2/take -> 200
+    {"id":2,"title":"Fix the login page","notes":"Safari only","points":5,"status":"taken","author":"Ben Okafor","owner":"Chloé Martin"}
+POST /tasks/1/take -> 200
+    {"id":1,"title":"Write the release notes","notes":"","points":3,"status":"taken","author":"Ana Lima","owner":"Chloé Martin"}
+POST /tasks/2/take -> 409
+    {"message":"task 2 is taken"}
+POST /tasks/3/take -> 409
+    {"message":"Chloé Martin already holds 8 points; 2 more is too many"}
+POST /tasks/2/done -> 403
+    {"message":"only the member who took task 2 can finish it"}
+POST /tasks/2/done -> 200
+    {"id":2,"title":"Fix the login page","notes":"Safari only","points":5,"status":"done","author":"Ben Okafor","owner":"Chloé Martin"}
+GET /me -> 200
+    {"id":3,"name":"Chloé Martin","open_points":3}
+-- changing and removing
+PATCH /tasks/3 -> 200
+    {"id":3,"title":"Plan the offsite","notes":"In March","points":2,"status":"open","author":"Ana Lima","owner":null}
+PATCH /tasks/2 -> 409
+    {"message":"task 2 is done"}
+DELETE /tasks/3 -> 403
+    {"message":"only the author of task 3 can remove it"}
+DELETE /tasks/3 -> 204
+GET /tasks/3 -> 404
+    {"message":"no task 3"}
+GET /tasks/abc -> 422
+    {"detail":[{"location":"path","field":"id","message":"\"abc\" is not a whole number"}]}
+-- listing
+GET /tasks?status=taken -> 200
+    [{"id":1,"title":"Write the release notes","notes":"","points":3,"status":"taken","author":"Ana Lima","owner":"Chloé Martin"}]
+GET /tasks?status=lost -> 404
+    {"message":"no status lost: use one of open, taken, done"}
+GET /tasks?mine=yes -> 200
+    [{"id":1,"title":"Write the release notes","notes":"","points":3,"status":"taken","author":"Ana Lima","owner":"Chloé Martin"},{"id":2,"title":"Fix the login page","notes":"Safari only","points":5,"status":"done","author":"Ben Okafor","owner":"Chloé Martin"}]
+GET /tasks?page=2&size=1 -> 200
+    [{"id":2,"title":"Fix the login page","notes":"Safari only","points":5,"status":"done","author":"Ben Okafor","owner":"Chloé Martin"}]
+GET /tasks.csv -> 200
+    id,title,points,status
+1,"Write the release notes",3,taken
+2,"Fix the login page",5,done
+
+-- the rest of the API
+OPTIONS /tasks -> 204
+cors *, version 1
+PUT /tasks/1 -> 405
+    {"detail":"method PUT is not allowed here"}
+GET /nowhere -> 404
+    {"detail":"no route for /nowhere"}
+openapi.json: true, lists /tasks/{id}/take: true
+-- a websocket, method by method
+open: following the board, joins board
+topic: board: added 4 Water the plants
+messages: pong, 1 changes so far
+quiet: quiet now, leaves board, quiet true
