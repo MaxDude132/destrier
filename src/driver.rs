@@ -26,6 +26,9 @@ const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 /// The runtime's part for web servers, added to programs that serve.
 const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 
+/// The runtime's security part: password hashes and sealed tokens.
+const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
+
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
 
@@ -135,9 +138,11 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         "murmur_server_publish",
         "murmur_server_stream",
         "murmur_server_fields",
+        "murmur_server_state",
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());
+    let uses_security = module.get_function("murmur_security_run").is_some();
     let mut extra = Vec::new();
     let mut source = RUNTIME.to_string();
     if uses_sql {
@@ -150,8 +155,13 @@ pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), 
         std::fs::write(work.path.join("server.c"), SERVER_RUNTIME).map_err(write_error)?;
         extra.push("-DMURMUR_SERVER".into());
     }
+    if uses_security {
+        source.push_str("\n#include \"security.c\"\n");
+        std::fs::write(work.path.join("security.c"), SECURITY_RUNTIME).map_err(write_error)?;
+        extra.push("-DMURMUR_SECURITY".into());
+    }
     std::fs::write(&runtime, source).map_err(write_error)?;
-    if uses_sql || uses_server {
+    if uses_sql || uses_server || uses_security {
         let library = work.path.join("libmurmur_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());

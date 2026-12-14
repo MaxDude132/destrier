@@ -1,0 +1,389 @@
+// The runtime's security part: password hashes, random tokens, sealed
+// tokens and HMAC signatures, for the `security` module. Included in the
+// runtime (with -DMURMUR_SECURITY) for programs that use it, and linked with
+// the bundled libraries, which hold Argon2id and Mbed TLS.
+//
+// The module calls `murmur_security_run` with an operation's name and its
+// arguments as fields (each its length in characters, `:`, then the text),
+// and gets fields back: "ok" and the results, or "error" and why.
+
+int murmur_random_bytes(unsigned char *out, size_t length);
+void murmur_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+void murmur_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
+                        size_t length, unsigned char out[32]);
+int murmur_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
+                        const unsigned char *input, size_t length, unsigned char *out);
+int murmur_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
+                        const unsigned char *input, size_t length, unsigned char *out);
+int murmur_argon2id(const unsigned char *password, size_t password_length,
+                    const unsigned char *salt, size_t salt_length, const unsigned char *secret,
+                    size_t secret_length, const unsigned char *data, size_t data_length,
+                    uint32_t passes, uint32_t memory_kib, uint32_t lanes, unsigned char *tag,
+                    uint32_t tag_length);
+
+// The cost of new password hashes: OWASP's first Argon2id setting (19 MiB,
+// two passes, one lane).
+#define SECURITY_MEMORY_KIB 19456
+#define SECURITY_PASSES 2
+#define SECURITY_LANES 1
+
+typedef struct SecurityText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} SecurityText;
+
+static void security_add(SecurityText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 64 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            abort();
+        }
+        text->capacity = capacity;
+    }
+    memcpy(text->bytes + text->length, bytes, length);
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+static size_t security_characters(const char *bytes, size_t length) {
+    size_t count = 0;
+    for (size_t index = 0; index < length; index++) {
+        if (((unsigned char)bytes[index] & 0xC0) != 0x80) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void security_field(SecurityText *text, const char *bytes, size_t length) {
+    char size[32];
+    int written = snprintf(size, sizeof size, "%zu:", security_characters(bytes, length));
+    security_add(text, size, (size_t)written);
+    security_add(text, bytes, length);
+}
+
+static void security_field_c(SecurityText *text, const char *bytes) {
+    security_field(text, bytes, strlen(bytes));
+}
+
+// The fields of `bytes`, at most `room`; gives how many. Each points into
+// `bytes`, with its length in bytes.
+static size_t security_fields(const char *bytes, size_t length, const char **starts,
+                              size_t *lengths, size_t room) {
+    size_t count = 0;
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end && count < room) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        starts[count] = start;
+        lengths[count] = (size_t)(stop - start);
+        count++;
+        at = stop;
+    }
+    return count;
+}
+
+// ----- Base64 ---------------------------------------------------------------------------
+
+static const char security_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char security_url_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+// Base64 without padding, in the URL alphabet when `url`.
+static void security_base64(SecurityText *text, const unsigned char *bytes, size_t length,
+                            bool url) {
+    const char *alphabet = url ? security_url_alphabet : security_alphabet;
+    for (size_t index = 0; index < length; index += 3) {
+        uint32_t group = (uint32_t)bytes[index] << 16;
+        if (index + 1 < length) {
+            group |= (uint32_t)bytes[index + 1] << 8;
+        }
+        if (index + 2 < length) {
+            group |= bytes[index + 2];
+        }
+        char out[4] = {alphabet[(group >> 18) & 63], alphabet[(group >> 12) & 63],
+                       alphabet[(group >> 6) & 63], alphabet[group & 63]};
+        size_t count = length - index >= 3 ? 4 : length - index + 1;
+        security_add(text, out, count);
+    }
+}
+
+// Decodes base64 in either alphabet, padded or not, into a new buffer;
+// NULL when it is not base64.
+static unsigned char *security_unbase64(const char *bytes, size_t length, size_t *out_length) {
+    while (length > 0 && bytes[length - 1] == '=') {
+        length--;
+    }
+    if (length % 4 == 1) {
+        return NULL;
+    }
+    unsigned char *out = malloc(length * 3 / 4 + 3);
+    if (out == NULL) {
+        abort();
+    }
+    size_t written = 0;
+    uint32_t group = 0;
+    int bits = 0;
+    for (size_t index = 0; index < length; index++) {
+        char c = bytes[index];
+        int value;
+        if (c >= 'A' && c <= 'Z') {
+            value = c - 'A';
+        } else if (c >= 'a' && c <= 'z') {
+            value = c - 'a' + 26;
+        } else if (c >= '0' && c <= '9') {
+            value = c - '0' + 52;
+        } else if (c == '+' || c == '-') {
+            value = 62;
+        } else if (c == '/' || c == '_') {
+            value = 63;
+        } else {
+            free(out);
+            return NULL;
+        }
+        group = (group << 6) | (uint32_t)value;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[written++] = (unsigned char)(group >> bits);
+        }
+    }
+    *out_length = written;
+    return out;
+}
+
+static bool security_same(const unsigned char *a, const unsigned char *b, size_t length) {
+    unsigned char difference = 0;
+    for (size_t index = 0; index < length; index++) {
+        difference |= a[index] ^ b[index];
+    }
+    return difference == 0;
+}
+
+// ----- Operations ------------------------------------------------------------------------
+
+static void security_hash_password(SecurityText *out, const char *password, size_t length) {
+    unsigned char salt[16];
+    unsigned char tag[32];
+    if (murmur_random_bytes(salt, sizeof salt) != 0 ||
+        murmur_argon2id((const unsigned char *)password, length, salt, sizeof salt, NULL, 0, NULL,
+                        0, SECURITY_PASSES, SECURITY_MEMORY_KIB, SECURITY_LANES, tag,
+                        sizeof tag) != 0) {
+        security_field_c(out, "error");
+        security_field_c(out, "cannot hash the password");
+        return;
+    }
+    SecurityText phc = {0};
+    char head[96];
+    int written = snprintf(head, sizeof head, "$argon2id$v=19$m=%d,t=%d,p=%d$",
+                           SECURITY_MEMORY_KIB, SECURITY_PASSES, SECURITY_LANES);
+    security_add(&phc, head, (size_t)written);
+    security_base64(&phc, salt, sizeof salt, false);
+    security_add(&phc, "$", 1);
+    security_base64(&phc, tag, sizeof tag, false);
+    security_field_c(out, "ok");
+    security_field(out, phc.bytes, phc.length);
+    free(phc.bytes);
+}
+
+// Whether `password` gives the PHC string `hash` ($argon2id$v=19$m=,t=,p=$salt$tag).
+static bool security_verify_password(const char *password, size_t length, const char *hash,
+                                     size_t hash_length) {
+    char *copy = malloc(hash_length + 1);
+    if (copy == NULL) {
+        abort();
+    }
+    memcpy(copy, hash, hash_length);
+    copy[hash_length] = '\0';
+    unsigned memory = 0, passes = 0, lanes = 0;
+    int consumed = 0;
+    bool fits = sscanf(copy, "$argon2id$v=19$m=%u,t=%u,p=%u$%n", &memory, &passes, &lanes,
+                       &consumed) == 3 &&
+                consumed > 0;
+    bool same = false;
+    if (fits && memory <= 4u * 1024 * 1024 && passes <= 64 && lanes <= 64) {
+        char *salt_text = copy + consumed;
+        char *dollar = strchr(salt_text, '$');
+        if (dollar != NULL) {
+            size_t salt_length = 0, tag_length = 0;
+            unsigned char *salt =
+                security_unbase64(salt_text, (size_t)(dollar - salt_text), &salt_length);
+            unsigned char *tag = security_unbase64(dollar + 1, strlen(dollar + 1), &tag_length);
+            if (salt != NULL && tag != NULL && tag_length >= 4 && tag_length <= 64) {
+                unsigned char computed[64];
+                if (murmur_argon2id((const unsigned char *)password, length, salt, salt_length,
+                                    NULL, 0, NULL, 0, passes, memory, lanes, computed,
+                                    (uint32_t)tag_length) == 0) {
+                    same = security_same(computed, tag, tag_length);
+                }
+            }
+            free(salt);
+            free(tag);
+        }
+    }
+    free(copy);
+    return same;
+}
+
+// The key sealed tokens use: derived from the program's secret.
+static void security_key(const char *secret, size_t length, const char *purpose,
+                         unsigned char key[32]) {
+    murmur_hmac_sha256((const unsigned char *)secret, length, (const unsigned char *)purpose,
+                       strlen(purpose), key);
+}
+
+static void security_seal(SecurityText *out, const char *secret, size_t secret_length,
+                          const char *text, size_t length) {
+    unsigned char key[32];
+    security_key(secret, secret_length, "murmur sealed token", key);
+    unsigned char *sealed = malloc(12 + length + 16);
+    if (sealed == NULL) {
+        abort();
+    }
+    if (murmur_random_bytes(sealed, 12) != 0 ||
+        murmur_aes_gcm_seal(key, sealed, (const unsigned char *)text, length, sealed + 12) != 0) {
+        free(sealed);
+        security_field_c(out, "error");
+        security_field_c(out, "cannot seal the token");
+        return;
+    }
+    SecurityText token = {0};
+    security_base64(&token, sealed, 12 + length + 16, true);
+    free(sealed);
+    security_field_c(out, "ok");
+    security_field(out, token.bytes == NULL ? "" : token.bytes, token.length);
+    free(token.bytes);
+}
+
+static void security_unseal(SecurityText *out, const char *secret, size_t secret_length,
+                            const char *token, size_t length) {
+    size_t sealed_length = 0;
+    unsigned char *sealed = security_unbase64(token, length, &sealed_length);
+    if (sealed == NULL || sealed_length < 12 + 16) {
+        free(sealed);
+        security_field_c(out, "error");
+        security_field_c(out, "not a sealed token");
+        return;
+    }
+    unsigned char key[32];
+    security_key(secret, secret_length, "murmur sealed token", key);
+    size_t text_length = sealed_length - 12 - 16;
+    unsigned char *text = malloc(text_length + 1);
+    if (text == NULL) {
+        abort();
+    }
+    if (murmur_aes_gcm_open(key, sealed, sealed + 12, text_length, text) != 0) {
+        security_field_c(out, "error");
+        security_field_c(out, "the token was not sealed with this secret, or was changed");
+    } else {
+        security_field_c(out, "ok");
+        security_field(out, (const char *)text, text_length);
+    }
+    free(text);
+    free(sealed);
+}
+
+String *murmur_security_run(String *operation, String *arguments) {
+    const char *starts[4] = {0};
+    size_t lengths[4] = {0};
+    size_t count = security_fields(arguments->bytes, (size_t)arguments->length, starts, lengths, 4);
+    for (size_t index = count; index < 4; index++) {
+        starts[index] = "";
+        lengths[index] = 0;
+    }
+    SecurityText out = {0};
+    const char *name = operation->bytes;
+    if (strcmp(name, "hash_password") == 0) {
+        security_hash_password(&out, starts[0], lengths[0]);
+    } else if (strcmp(name, "verify_password") == 0) {
+        bool same = security_verify_password(starts[0], lengths[0], starts[1], lengths[1]);
+        security_field_c(&out, "ok");
+        security_field_c(&out, same ? "true" : "false");
+    } else if (strcmp(name, "random_token") == 0) {
+        long size = strtol(starts[0], NULL, 10);
+        if (size < 1 || size > 1024) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "a token has 1 to 1024 bytes");
+        } else {
+            unsigned char bytes[1024];
+            if (murmur_random_bytes(bytes, (size_t)size) != 0) {
+                security_field_c(&out, "error");
+                security_field_c(&out, "no random bytes");
+            } else {
+                SecurityText token = {0};
+                security_base64(&token, bytes, (size_t)size, true);
+                security_field_c(&out, "ok");
+                security_field(&out, token.bytes, token.length);
+                free(token.bytes);
+            }
+        }
+    } else if (strcmp(name, "seal") == 0) {
+        security_seal(&out, starts[0], lengths[0], starts[1], lengths[1]);
+    } else if (strcmp(name, "unseal") == 0) {
+        security_unseal(&out, starts[0], lengths[0], starts[1], lengths[1]);
+    } else if (strcmp(name, "sign") == 0) {
+        // HMAC-SHA256 of the text with the secret, in base64url.
+        unsigned char signature[32];
+        murmur_hmac_sha256((const unsigned char *)starts[0], lengths[0],
+                           (const unsigned char *)starts[1], lengths[1], signature);
+        SecurityText text = {0};
+        security_base64(&text, signature, sizeof signature, true);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "same") == 0) {
+        // Comparing in constant time.
+        bool same = lengths[0] == lengths[1] &&
+                    security_same((const unsigned char *)starts[0],
+                                  (const unsigned char *)starts[1], lengths[0]);
+        security_field_c(&out, "ok");
+        security_field_c(&out, same ? "true" : "false");
+    } else if (strcmp(name, "base64url") == 0) {
+        SecurityText text = {0};
+        security_base64(&text, (const unsigned char *)starts[0], lengths[0], true);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes == NULL ? "" : text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "unbase64") == 0) {
+        size_t length = 0;
+        unsigned char *bytes = security_unbase64(starts[0], lengths[0], &length);
+        // Only text comes out: a value that is not UTF-8 is not one.
+        bool text = bytes != NULL;
+        for (size_t index = 0; text && index < length; index++) {
+            text = bytes[index] != 0;
+        }
+        if (!text) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "not base64 text");
+        } else {
+            security_field_c(&out, "ok");
+            security_field(&out, (const char *)bytes, length);
+        }
+        free(bytes);
+    } else {
+        security_field_c(&out, "error");
+        security_field_c(&out, "unknown operation");
+    }
+    String *result = murmur_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
+    free(out.bytes);
+    return result;
+}

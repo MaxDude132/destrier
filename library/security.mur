@@ -1,0 +1,213 @@
+// Passwords, random tokens, sealed tokens and JSON Web Tokens.
+//
+//     from security import hash_password, verify_password
+//
+//     stored = hash_password("correct horse")
+//     verify_password("correct horse", stored)   // true
+//
+// All of it is native: Argon2id for passwords, AES-256-GCM for sealed
+// tokens, HMAC-SHA256 for signatures, with randomness from the system.
+
+from json import parse, Json
+from time import Duration, now
+
+// Why a token was refused: not a token, signed with another secret,
+// changed, or expired.
+class TokenError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// The hash of a password, to store instead of the password: Argon2id with
+// a random salt, as a PHC string (`$argon2id$v=19$m=19456,t=2,p=1$...`).
+// Two hashes of one password differ; `verify_password` checks one.
+fun hash_password(password: String) -> String {
+    match run("hash_password", [password]) {
+        Failure(error) => panic("security: {error.message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+// Whether `password` is the one `hash` was made from. Hashes made with
+// other Argon2id settings are checked with their own settings.
+fun verify_password(password: String, hash: String) -> Bool {
+    match run("verify_password", [password, hash]) {
+        Failure(_) => false
+        results => results.get(0) ?? "" == "true"
+    }
+}
+
+// A random token of `bytes` random bytes (32 by default), in base64url:
+// for API keys, password reset links, session ids...
+fun random_token(bytes: Int = 32) -> String {
+    match run("random_token", ["{bytes}"]) {
+        Failure(error) => panic("security: {error.message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+// The HMAC-SHA256 signature of `text` with `secret`, in base64url: to
+// check that a text (a webhook's body, a link) came from who knows the
+// secret.
+fun sign(text: String, secret: String) -> String {
+    match run("sign", [secret, text]) {
+        Failure(error) => panic("security: {error.message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+// Whether two texts are the same, taking as long whatever they hold: for
+// comparing signatures and tokens.
+fun same_text(first: String, second: String) -> Bool {
+    match run("same", [first, second]) {
+        Failure(_) => false
+        results => results.get(0) ?? "" == "true"
+    }
+}
+
+// ----- Sealed tokens ---------------------------------------------------------
+
+// A text sealed into a token: encrypted and signed (AES-256-GCM) with a key
+// made from `secret`, so that only who knows the secret can read it or make
+// one. `expires_in` makes `unseal` refuse it after that long. The secret
+// needs at least 32 characters. To seal a value, seal its JSON:
+// `seal(to_json(user), secret)`, then `parse<User>(unseal(token, secret)?)`.
+fun seal(text: String, secret: String, expires_in: Duration? = none) -> String {
+    check_secret(secret)
+    expires = expires_in? { now().unix_seconds() + expires_in.nanoseconds / 1000000000 } else { 0 }
+    match run("seal", [secret, "{expires}:{text}"]) {
+        Failure(error) => panic("security: {error.message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+// The text `seal` sealed into `token`; fails when the token was not sealed
+// with `secret`, was changed or has expired.
+fun unseal(token: String, secret: String) -> String ! TokenError {
+    check_secret(secret)
+    sealed = run("unseal", [secret, token])?.get(0) ?? ""
+    colon = sealed.index_of(":") ?? fail TokenError("not a sealed token")
+    expires = sealed.slice(0, colon).to_int() ?? fail TokenError("not a sealed token")
+    if expires != 0 && expires <= now().unix_seconds() {
+        fail TokenError("the token has expired")
+    }
+    sealed.slice(colon + 1, sealed.length())
+}
+
+// ----- JSON Web Tokens -------------------------------------------------------
+
+// A JSON Web Token holding `claims`, a JSON object (`to_json(claims)`),
+// signed with HS256. `expires_in` adds the `exp` claim. For tokens that
+// other services read; within one app, `seal` keeps the claims private too.
+fun encode_jwt(claims: String, secret: String, expires_in: Duration? = none) -> String {
+    check_secret(secret)
+    header = base64url("\{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    written = claims.trim()
+    body = expires_in? {
+        expires = now().unix_seconds() + expires_in.nanoseconds / 1000000000
+        if written == "\{}" {
+            "\{\"exp\":{expires}}"
+        } else {
+            "\{\"exp\":{expires},{written.slice(1, written.length())}"
+        }
+    } else {
+        written
+    }
+    signed = "{header}.{base64url(body)}"
+    "{signed}.{sign(signed, secret)}"
+}
+
+// The claims of a JSON Web Token signed with HS256 and `secret`, as JSON
+// text (`parse<Claims>(decode_jwt(token, secret)?)`). Fails when the token
+// is not one, uses another algorithm, has another signature, has expired
+// (`exp`) or is not valid yet (`nbf`).
+fun decode_jwt(token: String, secret: String) -> String ! TokenError {
+    check_secret(secret)
+    parts = token.split(".")
+    if parts.length() != 3 {
+        fail TokenError("not a JSON Web Token")
+    }
+    first = parts.get(0) ?? ""
+    second = parts.get(1) ?? ""
+    third = parts.get(2) ?? ""
+    header = json_of(unbase64url(first)?)?
+    if header.get("alg").as_text() ?? "" != "HS256" {
+        fail TokenError("the token is not signed with HS256")
+    }
+    if !same_text(sign("{first}.{second}", secret), third) {
+        fail TokenError("the token's signature is wrong")
+    }
+    body = unbase64url(second)?
+    claims = json_of(body)?
+    time = now().unix_seconds()
+    expired = claims.get("exp").as_int() ?? time + 1 <= time
+    if expired {
+        fail TokenError("the token has expired")
+    }
+    early = claims.get("nbf").as_int() ?? time > time
+    if early {
+        fail TokenError("the token is not valid yet")
+    }
+    body
+}
+
+// ----- What the module uses --------------------------------------------------
+
+private fun check_secret(secret: String) {
+    if secret.length() < 32 {
+        panic("security: a secret needs at least 32 characters, to be hard to guess")
+    }
+}
+
+private fun json_of(text: String) -> Json ! TokenError {
+    match parse(text) {
+        Failure(_) => fail TokenError("not a JSON Web Token")
+        found => found
+    }
+}
+
+private fun base64url(text: String) -> String {
+    match run("base64url", [text]) {
+        Failure(error) => panic("security: {error.message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+private fun unbase64url(text: String) -> String ! TokenError {
+    match run("unbase64", [text]) {
+        Failure(_) => fail TokenError("not a JSON Web Token")
+        results => results.get(0) ?? ""
+    }
+}
+
+// Runs an operation of the runtime: arguments and results go as fields.
+private fun run(operation: String, arguments: List<String>) -> List<String> ! TokenError {
+    given = arguments.map(field).join("")
+    results = fields(security_run(operation, given))
+    if results.get(0) ?? "" == "ok" {
+        results.slice(1, results.length())
+    } else {
+        fail TokenError(results.get(1) ?? "security: unknown error")
+    }
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        if rest.is_empty() {
+            return found
+        }
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    from(text, [])
+}

@@ -20,6 +20,34 @@ class Response {
     fun header(name: String) -> String? {
         self.headers.get(name.lowercase())
     }
+
+    // The same response, also setting a cookie in the client: `name=value`,
+    // for `path` and below, for `max_age` (until the browser closes when
+    // none). `http_only` hides it from the page's scripts, `secure` sends
+    // it over HTTPS only, and `same_site` ("Lax", "Strict" or "None") says
+    // whether other sites' requests carry it. A response may set several:
+    // their `set-cookie` lines are kept apart by newlines.
+    fun with_cookie(
+        name: String,
+        value: String,
+        max_age: Duration? = none,
+        path: String = "/",
+        http_only: Bool = true,
+        secure: Bool = false,
+        same_site: String = "Lax",
+    ) -> Response {
+        age = max_age? { "; Max-Age={max_age.nanoseconds / 1000000000}" } else { "" }
+        only = if http_only { "; HttpOnly" } else { "" }
+        safe = if secure || same_site == "None" { "; Secure" } else { "" }
+        line = "{name}={value}; Path={path}{age}{only}{safe}; SameSite={same_site}"
+        earlier = self.headers.get("set-cookie")
+        self.with(
+            headers = self.headers.with(
+                "set-cookie",
+                earlier? { "{earlier}\n{line}" } else { line },
+            ),
+        )
+    }
 }
 
 // Why a request failed: `status` and `body` are there when the server
@@ -44,6 +72,11 @@ class Request {
     headers: Map<String, String>
     body: String
     timeout: Duration
+    // On a server: the address of the client that sent it.
+    client: String = ""
+    // On a server: what the server and its middleware attach to a request
+    // for the handlers ("scheme", "signed_in"...). Never sent.
+    attributes: Map<String, String> = Map()
 
     fun get(url: String) -> Request {
         Request("GET", url, Map(), "", Duration.of_seconds(30))

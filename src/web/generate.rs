@@ -39,6 +39,15 @@ pub enum Source {
     Request,
     /// `depends(function)`.
     Dependency(String),
+    /// `Form<T>`: the body, as an HTML form, read into this class. Its
+    /// fields' kinds, for the reading: `name:number,tags:strings,...`.
+    Form(String),
+    /// `SignedIn<T>`: who the session says is signed in.
+    SignedIn { optional: bool },
+    /// `Bearer`: the token of an `authorization: Bearer ...` header.
+    Bearer { optional: bool },
+    /// `server.Basic`: the user name and password of HTTP basic auth.
+    Basic { optional: bool },
 }
 
 /// A parameter as the generated code sees it.
@@ -245,9 +254,30 @@ fn marker(type_expression: &TypeExpression) -> Option<(&'static str, TypeExpress
             "server.Header" => "header",
             "server.Cookie" => "cookie",
             "server.Query" => "query",
+            "server.Form" => "form",
+            "server.SignedIn" => "signed_in",
             _ => return None,
         };
         return Some((location, arguments[0].clone()));
+    }
+    // `Bearer` is a `String` inside the handler.
+    if let TypeKind::Named { name, arguments } = &type_expression.kind
+        && arguments.is_empty()
+        && name.name == "server.Bearer"
+    {
+        return Some((
+            "bearer",
+            TypeExpression {
+                kind: TypeKind::Named {
+                    name: Identifier {
+                        name: "String".to_string(),
+                        span: name.span,
+                    },
+                    arguments: Vec::new(),
+                },
+                span: type_expression.span,
+            },
+        ));
     }
     None
 }
@@ -681,8 +711,33 @@ impl Generator {
                 continue;
             }
             let basic = basic_kind(&inner);
+            let optional = matches!(inner.kind, TypeKind::Optional(_));
+            let plain = match &inner.kind {
+                TypeKind::Optional(value) => type_text(value),
+                _ => type_text(&inner),
+            };
             let source = if type_text(&inner) == "http.Request" {
                 Source::Request
+            } else if location == Some("signed_in") {
+                Source::SignedIn { optional }
+            } else if location == Some("bearer") {
+                Source::Bearer { optional }
+            } else if location.is_none() && plain == "server.Basic" {
+                Source::Basic { optional }
+            } else if location == Some("form") {
+                bodies += 1;
+                if bodies > 1 {
+                    self.error(
+                        Diagnostic::error("a handler can read only one body", name.span)
+                            .with_label("a second body")
+                            .with_help("put both in one class"),
+                    );
+                    continue;
+                }
+                match self.form_kinds(&inner, type_expression.span) {
+                    Some(kinds) => Source::Form(kinds),
+                    None => continue,
+                }
             } else if path_names.contains(&name.name) {
                 match basic {
                     Some((kind, false, false)) => Source::Value {
@@ -761,12 +816,89 @@ impl Generator {
     fn read_inputs(&mut self, owner: &str, inputs: &[Input], out: &mut String) -> Vec<String> {
         let mut checked = Vec::new();
         let mut passed = Vec::new();
+        // Who is asking comes first: a request that is not signed in gets a
+        // 401, whatever else is wrong with it.
+        for (index, input) in inputs.iter().enumerate() {
+            let binding = format!("parameter{}", index + 1);
+            match &input.source {
+                Source::SignedIn { optional } => {
+                    let parse = self.name("json.parse");
+                    let (value_type, reader, check) = match &input.type_expression.kind {
+                        TypeKind::Optional(value) if *optional => (
+                            self.type_text(value),
+                            "signed_in_optional",
+                            "signed_in_maybe",
+                        ),
+                        _ => (
+                            self.type_text(&input.type_expression),
+                            "signed_in_text",
+                            "signed_in_value",
+                        ),
+                    };
+                    let reader = self.server(reader);
+                    let check = self.server(check);
+                    if *optional {
+                        writeln!(out, "    signed{} = {reader}(context)", index + 1).unwrap();
+                        writeln!(
+                            out,
+                            "    {binding} = signed{0}? {{ {check}({parse}<{value_type}>(signed{0})) }} else {{ none }}",
+                            index + 1
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(out, "    signed{} = {reader}(context)?", index + 1).unwrap();
+                        writeln!(
+                            out,
+                            "    {binding} = {check}({parse}<{value_type}>(signed{}))?",
+                            index + 1
+                        )
+                        .unwrap();
+                    }
+                }
+                Source::Bearer { optional } | Source::Basic { optional } => {
+                    let kind = if matches!(input.source, Source::Bearer { .. }) {
+                        "bearer"
+                    } else {
+                        "basic"
+                    };
+                    if *optional {
+                        let reader = self.server(&format!("read_optional_{kind}"));
+                        writeln!(out, "    {binding} = {reader}(context)").unwrap();
+                    } else {
+                        let reader = self.server(&format!("read_{kind}"));
+                        writeln!(out, "    {binding} = {reader}(context)?").unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
         for (index, input) in inputs.iter().enumerate() {
             let binding = format!("parameter{}", index + 1);
             let read = match &input.source {
                 Source::Request => {
                     passed.push("context.request".to_string());
                     continue;
+                }
+                Source::SignedIn { .. } | Source::Bearer { .. } | Source::Basic { .. } => {
+                    passed.push(binding);
+                    continue;
+                }
+                Source::Form(kinds) => {
+                    let parse = self.name("json.parse");
+                    let problem = self.server("body_problem");
+                    let form = self.server("form_json");
+                    let ty = self.type_text(&input.type_expression);
+                    let read = format!(
+                        "{problem}({parse}<{ty}>({form}(context, \"{}\")))",
+                        escape(kinds)
+                    );
+                    let class = type_text(&input.type_expression);
+                    if self.has_method(&class, "validate") {
+                        let validator = self.validator(&class);
+                        format!("{}({read}, {validator})", self.server("validated"))
+                    } else {
+                        read
+                    }
                 }
                 Source::Dependency(function) => {
                     let reader = self.dependency_reader(function);
@@ -888,6 +1020,51 @@ impl Generator {
             span,
         });
         placeholder
+    }
+
+    /// The kinds of a form class's fields, as the form reader takes them:
+    /// `name:string,age:number,tags:strings,photo:upload`.
+    fn form_kinds(&mut self, class_type: &TypeExpression, span: Span) -> Option<String> {
+        let name = type_text(class_type);
+        let Some(class) = self.classes.get(&name).cloned() else {
+            self.error(
+                Diagnostic::error("a form is read into a class", span)
+                    .with_label("not a class")
+                    .with_help("declare a class with a field for each input of the form"),
+            );
+            return None;
+        };
+        let mut kinds = Vec::new();
+        for field in &class.fields {
+            let ty = match &field.type_expression.kind {
+                TypeKind::Optional(inner) => type_text(inner),
+                _ => type_text(&field.type_expression),
+            };
+            let kind = match ty.as_str() {
+                "String" => "string",
+                "Int" | "Float" => "number",
+                "Bool" => "bool",
+                "List<String>" => "strings",
+                "List<Int>" | "List<Float>" => "numbers",
+                "List<Bool>" => "bools",
+                "server.Upload" => "upload",
+                "List<server.Upload>" => "uploads",
+                _ => {
+                    self.error(
+                        Diagnostic::error(
+                            format!("a form cannot fill the field `{}`", field.name.name),
+                            field.type_expression.span,
+                        )
+                        .with_label("not a form value")
+                        .with_related(span, "read as a form here")
+                        .with_help("a form gives texts, numbers, true or false, lists of them, and `Upload` files"),
+                    );
+                    return None;
+                }
+            };
+            kinds.push(format!("{}:{kind}", field.name.name));
+        }
+        Some(kinds.join(","))
     }
 
     /// The function calling a class's `validate`.
@@ -1069,6 +1246,14 @@ impl Generator {
                 format!("{}({status})", self.server("empty_response"))
             }
             "http.Response" => value.to_string(),
+            "server.SignOut" => format!("{}({value})", self.server("sign_out_response")),
+            sign_in if sign_in.starts_with("server.SignIn<") => {
+                let to_json = self.name("json.to_json");
+                format!(
+                    "{}({value}.redirect, {value}.token, {to_json}({value}.value))",
+                    self.server("sign_in_response")
+                )
+            }
             "String" => match &placed.media_type {
                 Some(media_type) => format!(
                     "{}({status}, \"{}\", {value})",

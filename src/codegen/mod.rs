@@ -1151,12 +1151,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "murmur_server_run" => pointer_return.fn_type(
                 &[
-                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, pointer,
+                    pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
+                    pointer,
                 ],
                 false,
             ),
             "murmur_server_publish" => void.fn_type(&[pointer, pointer], false),
             "murmur_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_server_state" | "murmur_security_run" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
             "murmur_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_list_map" | "murmur_generator_map" => {
@@ -1584,7 +1588,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Enum(id) => {
                 let shape = self.checked.types.enum_shape(ty);
                 let Some((template, arguments)) = self.checked.types.enum_arguments(*id) else {
-                    return self.dynamic_for(&shape).map(CType::Dynamic);
+                    // Its own concrete type, even when another enum has the
+                    // same shape (no fields shared by every variant, say):
+                    // its methods are found by it.
+                    return self
+                        .dynamic_for_enum(&shape, *id, Vec::new())
+                        .map(CType::Dynamic);
                 };
                 let mut bindings = Vec::new();
                 let parameters = self.checked.types.enums[template].type_parameters.clone();

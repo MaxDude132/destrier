@@ -943,10 +943,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "key".into(),
                 "files".into(),
                 "sockets".into(),
+                "body_limit".into(),
                 "answer".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
             "server_fields" => vec!["text".into()],
+            "server_state" | "security_run" => vec!["operation".into(), "arguments".into()],
             "server_stream" => vec!["connection".into(), "text".into()],
             "sql_run" => vec![
                 "name".into(),
@@ -1056,8 +1058,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "server_run" => {
-                let [host, port, certificate, key, files, sockets, answer] =
-                    <[Value<'ctx>; 7]>::try_from(values).expect("seven arguments");
+                let [
+                    host,
+                    port,
+                    certificate,
+                    key,
+                    files,
+                    sockets,
+                    body_limit,
+                    answer,
+                ] = <[Value<'ctx>; 8]>::try_from(values).expect("eight arguments");
                 let CType::Function(function_type) = answer.ty.clone() else {
                     return Err(CodegenError::new(
                         "internal error: a server answers with a function",
@@ -1074,6 +1084,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         key.value,
                         files.value,
                         sockets.value,
+                        body_limit.value,
                         answer.value,
                         adapter.as_global_value().as_pointer_value().into(),
                     ],
@@ -1085,6 +1096,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (key, CType::String),
                     (files, CType::String),
                     (sockets, CType::String),
+                    (body_limit, CType::Int),
                 ] {
                     self.release(value.value, &ty)?;
                 }
@@ -1103,6 +1115,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: fields,
                     ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            short @ ("server_state" | "security_run") => {
+                let [operation, arguments] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let runtime = if short == "server_state" {
+                    "murmur_server_state"
+                } else {
+                    "murmur_security_run"
+                };
+                let result =
+                    self.call_runtime_value(runtime, &[operation.value, arguments.value])?;
+                self.release(operation.value, &CType::String)?;
+                self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
                 }
             }
             "server_publish" => {
