@@ -7,7 +7,7 @@
 #
 #     scripts/build-llvm.sh <install folder>
 #
-# Needs cmake, ninja, a C++ compiler, curl and xz. Takes 30 to 90 minutes.
+# Needs cmake, ninja, Python 3, a C++ compiler, curl and xz. Takes 30 to 90 minutes.
 set -eu
 
 version=18.1.8

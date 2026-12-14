@@ -64,7 +64,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build curl xz-utils git ca-certificates binutils
+            build-essential cmake ninja-build python3 curl xz-utils git ca-certificates binutils
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         run: brew install ninja

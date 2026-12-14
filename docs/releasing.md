@@ -47,7 +47,7 @@ scripts/check-release.sh target/release/mur
 ## Building a release binary by hand
 
 ```sh
-scripts/build-llvm.sh ~/llvm-murmur          # once; needs cmake, ninja, a C++ compiler
+scripts/build-llvm.sh ~/llvm-murmur          # once; needs cmake, ninja, Python 3, a C++ compiler
 LLVM_SYS_181_PREFIX=~/llvm-murmur cargo build --release
 scripts/check-release.sh target/release/mur
 ```
