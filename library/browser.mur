@@ -229,6 +229,7 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     Remove { key: String }
     Title { text: String }
+    Meta { name: String, content: String }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -268,6 +269,12 @@ fun title<M>(text: String) -> Command<M> {
     Command.Title(text)
 }
 
+// Sets the content of the head's `<meta>` tag named `name` (`description`,
+// or a property such as `og:title`), adding the tag if there is none.
+fun set_meta<M>(name: String, content: String) -> Command<M> {
+    Command.Meta(name, content)
+}
+
 // What `update` gives: the next state, and commands for the page to run.
 class Step<S, M> {
     state: S
@@ -283,6 +290,10 @@ class Page<S, M> {
     view: (S) -> Html<M>
     update: (S, M) -> Step<S, M>
     run: List<Command<M>> = []
+    // The page's title, language and head tags. The build writes it into
+    // index.html, so it must be written out in the program: strings, lists,
+    // and the head functions below, or a top-level name bound to them.
+    head: Head = Head()
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -308,6 +319,12 @@ class PageTest<S, M> {
     fun send(message: M) -> PageTest<S, M> {
         step = self.page.update(self.state, message)
         PageTest(self.page, step.state, step.run)
+    }
+
+    // The page's head as the build writes it into index.html (without the
+    // tags the build adds itself: charset, viewport and the page's script).
+    fun head_html() -> String {
+        head_text(self.page.head)
     }
 
     // The view of the current state as HTML text.
@@ -337,6 +354,102 @@ fun html_text<M>(html: Html<M>) -> String {
             }
         }
     }
+}
+
+// ----- The page's head --------------------------------------------------------
+//
+//     head = Head(
+//         title = "Maxime Toussaint",
+//         tags = [
+//             meta("description", "Developer and writer"),
+//             icon("/static/favicon.png"),
+//             stylesheet("https://fonts.googleapis.com/css2?family=Inter"),
+//             script("https://cdn.tailwindcss.com"),
+//         ],
+//     )
+//     Page(Site(), view, update, head = head).start()
+
+// What goes in the page's `<head>`. An empty title is the program's name.
+class Head {
+    title: String = ""
+    // The `lang` of the page's `<html>`.
+    language: String = "en"
+    tags: List<HeadTag> = []
+}
+
+// A tag in the head: `<link rel="icon" href="...">`. `text` is what goes
+// between the start and end tags of a `script` or `style`, as written.
+class HeadTag {
+    tag: String
+    attributes: List<Pair<String, String>> = []
+    text: String = ""
+}
+
+// `<meta name="description" content="...">`.
+fun meta(name: String, content: String) -> HeadTag {
+    HeadTag("meta", ["name" -> name, "content" -> content])
+}
+
+// `<meta property="og:title" content="...">`, for link previews.
+fun meta_property(property: String, content: String) -> HeadTag {
+    HeadTag("meta", ["property" -> property, "content" -> content])
+}
+
+// `<link rel="stylesheet" href="...">`.
+fun stylesheet(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "stylesheet", "href" -> href])
+}
+
+// The page's icon: `<link rel="icon" href="...">`.
+fun icon(href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> "icon", "href" -> href])
+}
+
+// Any `<link>`: `link("preconnect", "https://fonts.gstatic.com")`.
+fun link(rel: String, href: String) -> HeadTag {
+    HeadTag("link", ["rel" -> rel, "href" -> href])
+}
+
+// A script loaded from `src` before the page starts: `<script src="...">`.
+fun script(src: String) -> HeadTag {
+    HeadTag("script", ["src" -> src])
+}
+
+// A script written in the head: `<script>code</script>`.
+fun inline_script(code: String) -> HeadTag {
+    HeadTag("script", [], code)
+}
+
+// A style sheet written in the head: `<style>css</style>`.
+fun inline_style(css: String) -> HeadTag {
+    HeadTag("style", [], css)
+}
+
+// Any other tag: `head_tag("link", ["rel" -> "preconnect", "href" -> url, "crossorigin" -> ""])`.
+// An attribute with an empty value is written bare (`crossorigin`).
+fun head_tag(tag: String, attributes: List<Pair<String, String>>, text: String = "") -> HeadTag {
+    HeadTag(tag, attributes, text)
+}
+
+// The head's HTML, one tag a line, as the build writes it.
+private fun head_text(head: Head) -> String {
+    fun shown(found: String, each: Pair<String, String>) -> String {
+        if each.second == "" {
+            "{found} {each.first}"
+        } else {
+            "{found} {each.first}=\"{escape(each.second)}\""
+        }
+    }
+    fun tag_text(each: HeadTag) -> String {
+        opened = "<{each.tag}{each.attributes.fold("", shown)}>"
+        if ["meta", "link", "base"].contains(each.tag) {
+            "{opened}\n"
+        } else {
+            "{opened}{each.text}</{each.tag}>\n"
+        }
+    }
+    title = if head.title == "" { "" } else { "<title>{escape(head.title)}</title>\n" }
+    title + head.tags.map(tag_text).join("")
 }
 
 private fun escape(text: String) -> String {
@@ -539,6 +652,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         ])
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
+        Command.Meta { name, content } => object(
+            ["do" -> text_json("meta"), "name" -> text_json(name), "content" -> text_json(content)],
+        )
     }
 }
 

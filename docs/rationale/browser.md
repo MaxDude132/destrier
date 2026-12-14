@@ -32,6 +32,10 @@ Importing `files`, `sql`, `server`, `system`, `http` or `security` in a page sto
 
 `mur build --target web` writes a folder of three files that any static host serves. `mur dev` rebuilds on save and reloads the page, since that loop is most of frontend work. A single HTML file with the WebAssembly inlined was rejected: a third bigger, and the program could not be cached apart from the page.
 
+## The head is written at build time
+
+A page's head (`Page(..., head = Head(...))`) is Murmur, type checked like the rest, but the build reads it and writes it into index.html instead of the program adding the tags once it runs. Style sheets and scripts such as Tailwind then load before the first view, so the page does not flash unstyled, and crawlers and link previews, which never run the WebAssembly, see the title and meta tags. The price is that the head must be written out, not computed; what changes while the page runs (its title, a meta tag) goes through commands like any other effect. An HTML file copied into the head was rejected: it would work, but it is a second language beside the program, with no checking.
+
 ## A server can carry its page
 
 `Server(frontend = "web/app.mur")` builds the page with the server and keeps it in the program, served at `/`. One command builds and runs the whole app, the page and the API share an origin (no CORS), and the page imports the classes the server reads and writes, so both sides agree on the JSON. Serving a page built on its own as static files works too; both ways were kept.
