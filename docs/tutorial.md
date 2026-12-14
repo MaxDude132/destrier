@@ -680,7 +680,7 @@ This is safe because nothing is ever mutated: two statements cannot race on the 
 - `print` and `read_line` act on the console;
 - file functions act on one file (a folder counts as the files inside it);
 - web requests act on one URL;
-- `now()` acts on the clock.
+- `now()` acts on the clock, and waits for every statement above it in its block, so that timing some work just works.
 
 Effects on the same target happen in the order they are written, so the console output and each file's contents are exactly what a one-thread run gives. Effects on different targets may happen at the same time. The compiler infers all of this; a function is effectful simply because it does something effectful.
 

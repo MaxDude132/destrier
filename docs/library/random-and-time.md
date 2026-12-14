@@ -87,7 +87,27 @@ The `time` module has instants, durations, calendar dates, times of day and time
 | `now()` | `Instant` | Reads the clock |
 | `sleep(duration)` | `Unit` | Pauses its block |
 
-`now()` acts on the clock target, so it is ordered only with other clock reads. A clock read written after a slow pure computation may run before that computation finishes, since it does not read its result. To time some work, make the clock read depend on it, or put a `sleep` or a print in between.
+`now()` waits for every statement above it in its block, so a clock read sees the work written before it done, even work whose result it does not read. Statements below it do not wait for it, unless they use what it read. Timing some work is just two clock reads around it:
+
+```murmur
+from time import now
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+start = now()
+a = fibonacci(25)
+b = fibonacci(25)                       // runs at the same time as `a`
+took = now().since(start)               // waits for both
+print("{a + b}, measured: {took.nanoseconds > 0}")
+```
+
+```text output
+150050, measured: true
+```
+
+A call to a function that reads the clock waits the same way in the block of the call.
 
 `sleep(duration)` is a barrier: every statement above it in its block happens first, and every statement below it waits for it.
 

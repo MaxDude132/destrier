@@ -45,7 +45,10 @@ use std::fmt::Write;
 pub enum Target {
     /// Standard input and output: `print` and `read_line`.
     Console,
-    /// The system clock: `now`.
+    /// The system clock: `now`. A clock read comes after every statement
+    /// written before it in its block, so that it sees their work done; it
+    /// needs no order with other clock reads, which that already gives
+    /// within a block.
     Clock,
     /// `sleep`: a pause that everything written before it in its block
     /// comes before, and everything written after it comes after.
@@ -113,9 +116,7 @@ pub fn overlap(first: &Target, second: &Target) -> Overlap {
         (Target::Any | Target::Argument(_), _) | (_, Target::Any | Target::Argument(_)) => {
             Overlap::Maybe
         }
-        (Target::Console, Target::Console)
-        | (Target::Clock, Target::Clock)
-        | (Target::Pause, Target::Pause) => Overlap::Same,
+        (Target::Console, Target::Console) | (Target::Pause, Target::Pause) => Overlap::Same,
         (Target::File(first, _), Target::File(second, _)) => path_overlap(first, second),
         (Target::Web(first, _), Target::Web(second, _)) => url_overlap(first, second),
         _ => Overlap::Different,
@@ -952,7 +953,16 @@ impl<'a> Analyzer<'a> {
             }
 
             // A pause comes after every earlier statement, and every later
-            // statement comes after the last pause before it.
+            // statement comes after the last pause before it. A clock read
+            // comes after every earlier statement too.
+            if result.effects.contains(&Target::Clock) && !result.effects.contains(&Target::Pause) {
+                for earlier in 0..nodes.len() {
+                    after
+                        .entry(earlier)
+                        .or_default()
+                        .push(Reason::Target(Target::Clock));
+                }
+            }
             if result.effects.contains(&Target::Pause) {
                 for earlier in 0..nodes.len() {
                     after
