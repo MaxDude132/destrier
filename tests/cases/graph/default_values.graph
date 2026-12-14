@@ -1,0 +1,18 @@
+fun log
+  effects: file <file>
+  6: write_file(file, message)?
+     effects: file <file>
+     may leave early
+
+top level
+  effects: file "log.txt", file "other.txt"
+  9: log("one")?
+     effects: file "log.txt"
+     may leave early
+  10: log("two", file = "other.txt")?
+      effects: file "other.txt"
+      may leave early
+  11: log("three")?
+      effects: file "log.txt"
+      after: 9 (file "log.txt")
+      may leave early

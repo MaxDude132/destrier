@@ -1,0 +1,9 @@
+fun greet(name: String, greeting: String) -> String
+class Request
+  url: String
+  retries: Int
+  fun describe(label: String) -> String
+script
+  message: String
+  request: Request
+  text: String

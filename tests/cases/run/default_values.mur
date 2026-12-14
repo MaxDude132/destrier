@@ -1,0 +1,92 @@
+// Default values for parameters and fields.
+
+fun greet(name: String, greeting: String = "Hello", mark: String = if greeting == "Hello" { "!" } else { "." }) -> String {
+    "{greeting}, {name}{mark}"
+}
+
+// A default can call a function and use a parameter before it.
+fun double(value: Int) -> Int {
+    value * 2
+}
+
+fun span(start: Int, length: Int = double(start)) -> String {
+    "{start}..{start + length}"
+}
+
+// Generic, with an optional default.
+fun first<T>(items: List<T>, fallback: T? = none) -> T? {
+    items.get(0) ?? fallback
+}
+
+// A default that can fail passes the failure up from the caller's call.
+fun pick(items: List<Int>, value: Int = items[0]?) -> Int ! IndexError {
+    value + 1
+}
+
+class Request {
+    url: String
+    method: String = "GET"
+    retries: Int = if method == "GET" { 3 } else { 0 }
+
+    // A method's default can use `self`.
+    fun describe(label: String = self.method) -> String {
+        "{label} {self.url} x{self.retries}"
+    }
+
+    fun to(url: String, method: String = "GET") -> Request {
+        Request(url, method)
+    }
+}
+
+class Box<T> {
+    item: T
+    label: String = "box"
+}
+
+enum Shape {
+    Circle { radius: Float = 1.0 }
+    Square { side: Float }
+
+    fun scaled(factor: Float = 2.0) -> Shape {
+        match self {
+            Shape.Circle { radius } => Shape.Circle(radius * factor)
+            Shape.Square { side } => Shape.Square(side * factor)
+        }
+    }
+
+    fun to_string() -> String {
+        match self {
+            Shape.Circle { radius } => "circle {radius}"
+            Shape.Square { side } => "square {side}"
+        }
+    }
+
+    fun unit(side: Float = 1.0) -> Shape {
+        Shape.Square(side)
+    }
+}
+
+print(greet("Max"))
+print(greet("Max", "Bye"))
+print(greet("Max", mark = "?"))
+print(span(3))
+print(span(3, 1))
+numbers: List<Int> = []
+print(first(numbers) ?? 0)
+print(first(numbers, 7) ?? 0)
+print(first([5]) ?? 0)
+print(pick([41])?)
+print(pick([], value = 9)?)
+print(Request("a.example").describe())
+print(Request("b.example", "POST").describe(label = "send"))
+print(Request("c.example", retries = 5).describe())
+print(Request.to("d.example").describe())
+print(Box(1).label)
+print(Box("x", label = "crate").label)
+print(Shape.Circle().scaled())
+print(Shape.Circle(2.0).scaled(factor = 0.5))
+print(Shape.unit())
+match pick([]) {
+    Failure(error) => print("no item {error.index}")
+    value => print(value)
+}

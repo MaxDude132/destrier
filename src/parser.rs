@@ -435,7 +435,10 @@ impl Parser {
     /// implicitly; one that does not is called on the class (`Counter.zero()`).
     fn method(&mut self) -> Result<Function> {
         let mut function = self.function()?;
-        if function.body.mentions_self() {
+        let default_mentions_self = function.parameters.iter().any(|parameter| {
+            matches!(parameter, Parameter::Named { default: Some(default), .. } if default.mentions_self())
+        });
+        if function.body.mentions_self() || default_mentions_self {
             function
                 .parameters
                 .insert(0, Parameter::SelfParameter(function.name.span));
@@ -473,9 +476,37 @@ impl Parser {
                     )));
                 }
                 let type_expression = self.type_expression()?;
+                let default = if self.eat(&TokenKind::Equal) {
+                    self.skip_newlines();
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                if default.is_none()
+                    && let Some(previous) =
+                        parameters.iter().find_map(|parameter| match parameter {
+                            Parameter::Named {
+                                name,
+                                default: Some(_),
+                                ..
+                            } => Some(name.span),
+                            _ => None,
+                        })
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!("parameter `{}` needs a default value", name.name),
+                            name.span,
+                        )
+                        .with_label("no default")
+                        .with_related(previous, "this parameter before it has one")
+                        .with_help("parameters with default values come after all the others"),
+                    );
+                }
                 parameters.push(Parameter::Named {
                     name,
                     type_expression,
+                    default,
                 });
             }
             if !self.eat(&TokenKind::Comma) {
@@ -693,6 +724,7 @@ impl Parser {
                             span,
                             ..enum_type.clone()
                         },
+                        default: None,
                     };
                 }
             }
@@ -734,9 +766,10 @@ impl Parser {
     fn field(&mut self) -> Result<Field> {
         let name = self.identifier("a field name")?;
         if self.at(&TokenKind::Equal) {
-            return Err(self
-                .expected("`:` and a type")
-                .with_help("fields have no default values in V1: write `name: Type`"));
+            return Err(self.expected("`:` and a type").with_help(format!(
+                "a field with a default value still needs a type: `{}: Type = value`",
+                name.name
+            )));
         }
         if !self.eat(&TokenKind::Colon) {
             return Err(self
@@ -744,10 +777,17 @@ impl Parser {
                 .with_help(format!("declare a field as `{}: Type`", name.name)));
         }
         let type_expression = self.type_expression()?;
+        let default = if self.eat(&TokenKind::Equal) {
+            self.skip_newlines();
+            Some(self.expression()?)
+        } else {
+            None
+        };
         Ok(Field {
             name,
             type_expression,
             exposed: false,
+            default,
         })
     }
 
@@ -926,7 +966,16 @@ impl Parser {
             if self.at(&TokenKind::Fun) {
                 members.push(ShapeMember::Method(self.method_signature()?));
             } else if let TokenKind::Identifier(_) = self.peek_kind() {
-                members.push(ShapeMember::Field(self.field()?));
+                let field = self.field()?;
+                if let Some(default) = &field.default {
+                    self.diagnostics.push(Diagnostic::error(
+                        "a shape's fields have no default values",
+                        default.span,
+                    )
+                    .with_label("remove this")
+                    .with_help("a shape only says what a value must have: give defaults in a class"));
+                }
+                members.push(ShapeMember::Field(field));
             } else {
                 return Err(self.expected("a field (`name: Type`) or a method signature (`fun`)"));
             }
@@ -947,6 +996,21 @@ impl Parser {
         let name = self.identifier("a method name")?;
         // Every method of a shape is called on an object.
         let mut parameters = self.parameters()?;
+        for parameter in &parameters {
+            if let Parameter::Named {
+                default: Some(default),
+                ..
+            } = parameter
+            {
+                self.diagnostics.push(
+                    Diagnostic::error("a shape's methods have no default values", default.span)
+                        .with_label("remove this")
+                        .with_help(
+                            "a shape only says what a value must have: give defaults in a class",
+                        ),
+                );
+            }
+        }
         parameters.insert(0, Parameter::SelfParameter(name.span));
         let return_type = self.return_type()?;
         if self.at(&TokenKind::LeftBrace) {

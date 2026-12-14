@@ -662,9 +662,11 @@ impl Formatter<'_> {
                 Parameter::Named {
                     name,
                     type_expression,
+                    default,
                 } => Some(concat(vec![
                     text(format!("{}: ", name.name)),
                     self.type_expression(type_expression),
+                    self.default_value(default),
                 ])),
             })
             .collect();
@@ -723,7 +725,16 @@ impl Formatter<'_> {
             text(if field.exposed { "expose " } else { "" }),
             text(format!("{}: ", field.name.name)),
             self.type_expression(&field.type_expression),
+            self.default_value(&field.default),
         ])
+    }
+
+    /// ` = value` after a parameter or a field, or nothing.
+    fn default_value(&self, default: &Option<Expression>) -> Doc {
+        match default {
+            Some(default) => concat(vec![text(" = "), self.expression(default)]),
+            None => concat(Vec::new()),
+        }
     }
 
     fn enumeration(&self, enumeration: &Enum, members: &[&Item]) -> Doc {

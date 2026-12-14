@@ -168,6 +168,7 @@ impl Lifter<'_> {
                     kind: TypeKind::Unit,
                     span,
                 },
+                default: None,
             })
             .collect();
         parameters.append(&mut function.parameters);
@@ -176,6 +177,7 @@ impl Lifter<'_> {
         let mut signature_parameters = info.captures.clone();
         signature_parameters.extend(info.signature.parameters.iter().cloned());
         self.checked.functions.push(Rc::new(Signature {
+            defaults: None,
             name,
             parameters: signature_parameters,
             return_type: info.signature.return_type.clone(),

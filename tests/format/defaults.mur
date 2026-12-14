@@ -1,0 +1,7 @@
+fun greet(name: String, greeting: String="Hello", mark: String = if greeting == "Hello" { "!" } else { "." }) -> String {
+    "{greeting}, {name}{mark}"
+}
+class Request {
+    url: String
+    retries: Int=3
+}
