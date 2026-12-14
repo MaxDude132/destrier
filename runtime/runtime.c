@@ -5027,7 +5027,31 @@ static void *script_main(void *argument) {
     return NULL;
 }
 
-int32_t murmur_main(void (*script)(void)) {
+// ----- The program's arguments and environment ---------------------------------
+
+static int program_argument_count;
+static char **program_arguments;
+
+// The arguments given after the program's name, as a list of strings.
+List *murmur_arguments(const TypeInfo *info) {
+    int64_t count = program_argument_count > 1 ? program_argument_count - 1 : 0;
+    List *list = murmur_list_new(info, count);
+    String **items = (String **)list->data;
+    for (int64_t index = 0; index < count; index++) {
+        items[index] = string_from_c(program_arguments[index + 1]);
+    }
+    return list;
+}
+
+// The value of an environment variable, or NULL when it is not set.
+String *murmur_environment(String *name) {
+    const char *value = getenv(name->bytes);
+    return value == NULL ? NULL : string_from_c(value);
+}
+
+int32_t murmur_main(void (*script)(void), int32_t argument_count, char **arguments) {
+    program_argument_count = argument_count;
+    program_arguments = arguments;
     script_function = script;
     track_peak = getenv("MURMUR_STATS") != NULL;
     atexit(remove_temporaries);

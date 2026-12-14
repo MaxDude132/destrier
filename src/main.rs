@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: mur <command> <file.mur>
+       mur run <file.mur> [arguments for the program]...
        mur format [--check] <file.mur or folder>...
        mur lsp
 
@@ -46,6 +47,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [command, path] => (command.as_str(), path.as_str()),
+        // `mur run file.mur a b` passes `a b` to the program.
+        [command, path, ..] if command == "run" => (command.as_str(), path.as_str()),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -128,7 +131,10 @@ fn main() -> ExitCode {
             if let Err(error) = driver::build(&program, &checked, &executable) {
                 return report(error);
             }
-            match std::process::Command::new(&executable).status() {
+            match std::process::Command::new(&executable)
+                .args(&arguments[2..])
+                .status()
+            {
                 Ok(status) => match status.code() {
                     Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
                     None => {

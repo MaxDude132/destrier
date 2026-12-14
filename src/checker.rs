@@ -4102,6 +4102,11 @@ impl Checker {
             "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
+            "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
+            "environment" => (
+                vec![("name".to_string(), Type::String)],
+                Type::optional(Type::String),
+            ),
             "local_zone" => (Vec::new(), Type::String),
             "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
             "to_json" => {

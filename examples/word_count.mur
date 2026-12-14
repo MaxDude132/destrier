@@ -1,10 +1,10 @@
 // Counts the words of a text file and prints the most common ones.
 //
-//     mur run examples/word_count.mur < path-to-file
+//     mur run examples/word_count.mur path/to/file.txt [how-many]
 //
-// The first line of standard input names the file (there is no way to read
-// command-line arguments yet).
+// With no arguments it counts examples/data/poem.txt and shows the top 5.
 from files import read_file
+from system import arguments
 
 fun words_of(text: String) -> List<String> {
     fun clean(word: String) -> String {
@@ -28,10 +28,12 @@ fun row(entry: Pair<String, Int>) -> String {
     "{entry.second.to_string().pad_start(3)}  {entry.first}"
 }
 
-path = read_line() ?? "examples/data/poem.txt"
+given = arguments()
+path = given.get(0) ?? "examples/data/poem.txt"
+top = (given.get(1) ?? "5").to_int() ?? 5
 text = read_file(path)?
 words = words_of(text)
 empty: Map<String, Int> = Map()
 counts = words.fold(empty, count)
 print("{words.length()} words, {counts.length()} different")
-print(counts.entries().sorted_by_descending(by_count).take(5).map(row).join("\n"))
+print(counts.entries().sorted_by_descending(by_count).take(top).map(row).join("\n"))

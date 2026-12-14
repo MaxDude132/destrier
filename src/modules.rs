@@ -48,11 +48,12 @@ const LIBRARY: [(&str, &str); 5] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 7] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 8] = [
     ("http", &["http_read", "http_write"], true),
     ("json", &["to_json"], false),
     ("json", &["code_of", "character_of"], true),
     ("files", &FILE_FUNCTIONS, false),
+    ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
@@ -87,6 +88,14 @@ pub const FILE_FUNCTIONS: [&str; 7] = [
     "list_folder",
     "create_folder",
 ];
+
+/// The functions of the built-in `system` module: the program's
+/// command-line arguments and its environment variables.
+pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
+
+/// Library modules made only of functions the compiler provides, with no
+/// Murmur source.
+const VIRTUAL_MODULES: [&str; 2] = ["files", "system"];
 
 /// The built-in function a name in the merged program stands for, by its
 /// short name: `print`, `read_line` and `panic` are always there; the file
@@ -196,7 +205,7 @@ pub fn load_with(
             } else {
                 None
             };
-            let library = if import.level == 0 && name == "files" {
+            let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
                 Some("")
             } else {
                 library

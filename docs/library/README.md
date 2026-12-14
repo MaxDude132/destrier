@@ -13,6 +13,7 @@ Murmur's standard library comes in two parts.
 - [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
+- [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 
 A file of your project with the same name as a library module (`json.mur`, `path.mur`) makes the import an error until one of them is renamed.
 
