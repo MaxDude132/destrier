@@ -273,7 +273,7 @@ request = Request.get("https://example.com/").with_header("Accept", "text/html")
 print(send(request)?.header("content-type") ?? "unknown")
 ```
 
-Times are values as well. `now()` reads the clock, an effect ordered only with other clock reads, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See item 68.
+Times are values as well. `now()` reads the clock once every statement above it in its block is done, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See items 68 and 78.
 
 ```murmur
 from time import now, Instant, Date, Zone

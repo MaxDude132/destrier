@@ -1,26 +1,26 @@
 fun busy
   effects: none
-  6: n * n
+  7: n * n
 
 top level
   effects: console, clock, pause, file <computed> (read)
-  9: start = now()
-     effects: clock
-  10: work = busy(10)
-  11: finish = now()
+  10: start = now()
       effects: clock
-      after: 9 (clock)
-  12: paris = Zone.named("Europe/Paris")?
+  11: work = busy(10)
+  12: finish = now()
+      effects: clock
+      after: 10 (clock), 11 (clock)
+  13: paris = Zone.named("Europe/Paris")?
       effects: file <computed> (read)
       may leave early
-  13: print(finish.since(start))
+  14: print(finish.since(start))
       effects: console
-      after: 9 (start), 11 (finish)
-  14: sleep(Duration.of_seconds(1))
+      after: 10 (start), 12 (finish)
+  15: sleep(Duration.of_seconds(1))
       effects: pause
-      after: 9 (pause), 10 (pause), 11 (pause), 12 (pause), 13 (pause)
-  15: after = busy(20)
-      after: 14 (pause)
-  16: print(work + after)
+      after: 10 (pause), 11 (pause), 12 (pause), 13 (pause), 14 (pause)
+  16: after = busy(20)
+      after: 15 (pause)
+  17: print(work + after)
       effects: console
-      after: 10 (work), 13 (console), 14 (pause), 15 (after)
+      after: 11 (work), 14 (console), 15 (pause), 16 (after)
