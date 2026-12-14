@@ -1,0 +1,103 @@
+// Paths of fields narrow like names (spec-questions item 75): nothing can
+// change, so every read of `item.supplier` gives the same value.
+
+class Address {
+    city: String?
+}
+
+class Person {
+    name: String
+    nickname: String?
+    address: Address
+
+    fun label() -> String {
+        self.nickname ? "{self.name} ({self.nickname})" : self.name
+    }
+
+    fun city() -> String {
+        if self.address.city is none {
+            return "nowhere"
+        }
+        self.address.city.uppercase()
+    }
+}
+
+fun describe(person: Person) -> String {
+    person.nickname? {
+        "{person.nickname.length()} letters: {person.nickname}"
+    } else {
+        "no nickname"
+    }
+}
+
+fun shout(person: Person) -> String ! String {
+    person.address.city? {} else { fail "no city for {person.name}" }
+    person.address.city.uppercase()
+}
+
+ada = Person("Ada", "Countess", Address("London"))
+bob = Person("Bob", none, Address(none))
+print(ada.label())
+print(bob.label())
+print(ada.city())
+print(bob.city())
+print(describe(ada))
+print(describe(bob))
+print(shout(ada)?)
+print(match shout(bob) {
+    Failure(message) => message
+    city => city
+})
+print(ada.nickname ? ada.nickname.length() : 0)
+
+class Reading {
+    value: Int ! String
+    note: String?
+}
+
+type Noted = {
+    note: String?
+}
+
+fun parse_value(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun value_of(reading: Reading) -> Int {
+    if reading.value is Failure(message) {
+        return -1
+    }
+    reading.value * 2
+}
+
+fun note_of(thing: Noted) -> String {
+    thing.note ? thing.note.uppercase() : "-"
+}
+
+fun maybe(reading: Reading?) -> String {
+    reading? {
+        reading.note ? "{reading.note}!" : "silent"
+    } else {
+        "nothing"
+    }
+}
+
+fun later(reading: Reading) -> () -> String {
+    fun show() -> String {
+        reading.note ? reading.note : "?"
+    }
+    show
+}
+
+good = Reading(parse_value("21"), "fine")
+bad = Reading(parse_value("x"), none)
+print(value_of(good))
+print(value_of(bad))
+print(note_of(good))
+print(note_of(bad))
+print(maybe(good))
+print(maybe(bad))
+print(maybe(none))
+print(later(good)())
+print(good.value? { good.value + 1 } else { 0 })
+print(bad.value? { bad.value + 1 } else { 0 })
