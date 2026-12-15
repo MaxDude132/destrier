@@ -1431,9 +1431,270 @@ static char *web_save_upload(const char *bytes, size_t length) {
     return path;
 }
 
+// ----- What an uploaded file holds -----------------------------------------------------
+//
+// An upload's kind is read from its first bytes, never from the client's file
+// name or media type: "png", "jpeg", "gif", "webp", "avif" (the images an
+// `Image` takes, with their width and height), and "heic", "bmp", "svg",
+// "pdf", "zip", "gz", "mp4", "mov", "m4a", "webm", "mkv", "mp3", "wav",
+// "ogg", "flac", "txt"; "" for anything else.
+
+typedef struct WebSniffed {
+    const char *kind;
+    const char *media_type;
+    uint64_t width;
+    uint64_t height;
+} WebSniffed;
+
+static uint32_t web_big32(const unsigned char *at) {
+    return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+}
+
+static uint32_t web_little16(const unsigned char *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8;
+}
+
+static uint32_t web_little24(const unsigned char *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16;
+}
+
+// A JPEG's size, from its first start-of-frame segment.
+static void web_jpeg_size(const unsigned char *bytes, size_t length, WebSniffed *found) {
+    size_t at = 2;
+    while (at + 4 <= length) {
+        if (bytes[at] != 0xFF) {
+            return;
+        }
+        unsigned char marker = bytes[at + 1];
+        if (marker == 0xFF) {
+            at++;  // fill byte
+            continue;
+        }
+        if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            at += 2;
+            continue;
+        }
+        if (marker == 0xD9 || marker == 0xDA) {
+            return;  // no frame before the image data
+        }
+        size_t segment = (size_t)bytes[at + 2] << 8 | bytes[at + 3];
+        if (segment < 2) {
+            return;
+        }
+        bool frame = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 &&
+                     marker != 0xCC;
+        if (frame && at + 9 <= length) {
+            found->height = (uint64_t)bytes[at + 5] << 8 | bytes[at + 6];
+            found->width = (uint64_t)bytes[at + 7] << 8 | bytes[at + 8];
+            return;
+        }
+        at += 2 + segment;
+    }
+}
+
+// The largest `ispe` (image spatial extent) box of an AVIF or HEIF file.
+static void web_heif_size(const unsigned char *bytes, size_t length, WebSniffed *found) {
+    size_t limit = length < 1048576 ? length : 1048576;
+    for (size_t at = 4; at + 16 <= limit; at++) {
+        if (memcmp(bytes + at, "ispe", 4) == 0) {
+            uint64_t width = web_big32(bytes + at + 8);
+            uint64_t height = web_big32(bytes + at + 12);
+            if (width * height > found->width * found->height) {
+                found->width = width;
+                found->height = height;
+            }
+        }
+    }
+}
+
+// Whether the bytes are UTF-8 text with no control characters but tabs,
+// line breaks and form feeds.
+static bool web_is_text(const unsigned char *bytes, size_t length) {
+    size_t at = 0;
+    while (at < length) {
+        unsigned char byte = bytes[at];
+        if (byte < 0x80) {
+            if ((byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r' && byte != '\f') ||
+                byte == 0x7F) {
+                return false;
+            }
+            at++;
+            continue;
+        }
+        size_t extra = (byte & 0xE0) == 0xC0 ? 1 : (byte & 0xF0) == 0xE0 ? 2 : (byte & 0xF8) == 0xF0 ? 3 : 0;
+        if (extra == 0 || byte == 0xC0 || byte == 0xC1 || byte > 0xF4) {
+            return false;
+        }
+        if (at + extra >= length) {
+            // A character cut by the end of a long file's sample is fine.
+            return length >= 4096;
+        }
+        for (size_t index = 1; index <= extra; index++) {
+            if ((bytes[at + index] & 0xC0) != 0x80) {
+                return false;
+            }
+        }
+        at += extra + 1;
+    }
+    return true;
+}
+
+// Whether a text file is an SVG picture: its first element is `<svg`, after
+// an XML declaration, comments or a doctype.
+static bool web_is_svg(const unsigned char *bytes, size_t length) {
+    const char *text = (const char *)bytes;
+    size_t at = 0;
+    if (length >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) {
+        at = 3;
+    }
+    for (int steps = 0; steps < 64 && at < length; steps++) {
+        while (at < length && isspace((unsigned char)text[at])) {
+            at++;
+        }
+        if (at >= length || text[at] != '<') {
+            return false;
+        }
+        if (length - at >= 4 && strncasecmp(text + at, "<svg", 4) == 0) {
+            return length - at == 4 || isspace((unsigned char)text[at + 4]) || text[at + 4] == '>' ||
+                   text[at + 4] == '/';
+        }
+        const char *close = NULL;
+        if (length - at >= 4 && memcmp(text + at, "<!--", 4) == 0) {
+            close = memmem(text + at, length - at, "-->", 3);
+            if (close != NULL) {
+                close += 2;
+            }
+        } else if (length - at >= 2 && (text[at + 1] == '?' || text[at + 1] == '!')) {
+            close = memchr(text + at, '>', length - at);
+        }
+        if (close == NULL) {
+            return false;
+        }
+        at = (size_t)(close - text) + 1;
+    }
+    return false;
+}
+
+static WebSniffed web_sniff(const unsigned char *bytes, size_t length) {
+    WebSniffed found = {"", "application/octet-stream", 0, 0};
+#define WEB_IS(offset, text) \
+    (length >= (offset) + sizeof(text) - 1 && memcmp(bytes + (offset), text, sizeof(text) - 1) == 0)
+    if (length == 0) {
+        return found;
+    }
+    if (WEB_IS(0, "\x89PNG\r\n\x1A\n")) {
+        found = (WebSniffed){"png", "image/png", 0, 0};
+        if (WEB_IS(12, "IHDR") && length >= 24) {
+            found.width = web_big32(bytes + 16);
+            found.height = web_big32(bytes + 20);
+        }
+    } else if (WEB_IS(0, "\xFF\xD8\xFF")) {
+        found = (WebSniffed){"jpeg", "image/jpeg", 0, 0};
+        web_jpeg_size(bytes, length, &found);
+    } else if (WEB_IS(0, "GIF87a") || WEB_IS(0, "GIF89a")) {
+        found = (WebSniffed){"gif", "image/gif", 0, 0};
+        if (length >= 10) {
+            found.width = web_little16(bytes + 6);
+            found.height = web_little16(bytes + 8);
+        }
+    } else if (WEB_IS(0, "RIFF") && WEB_IS(8, "WEBP")) {
+        found = (WebSniffed){"webp", "image/webp", 0, 0};
+        if (WEB_IS(12, "VP8 ") && length >= 30) {
+            found.width = web_little16(bytes + 26) & 0x3FFF;
+            found.height = web_little16(bytes + 28) & 0x3FFF;
+        } else if (WEB_IS(12, "VP8L") && length >= 25) {
+            uint32_t bits = (uint32_t)bytes[21] | (uint32_t)bytes[22] << 8 |
+                            (uint32_t)bytes[23] << 16 | (uint32_t)bytes[24] << 24;
+            found.width = (bits & 0x3FFF) + 1;
+            found.height = ((bits >> 14) & 0x3FFF) + 1;
+        } else if (WEB_IS(12, "VP8X") && length >= 30) {
+            found.width = (uint64_t)web_little24(bytes + 24) + 1;
+            found.height = (uint64_t)web_little24(bytes + 27) + 1;
+        }
+    } else if (WEB_IS(0, "RIFF") && WEB_IS(8, "WAVE")) {
+        found = (WebSniffed){"wav", "audio/wav", 0, 0};
+    } else if (WEB_IS(4, "ftyp") && length >= 12) {
+        // An ISO media file: its brands say what it is.
+        size_t box = web_big32(bytes);
+        if (box < 16 || box > length) {
+            box = length < 64 ? length : 64;
+        }
+        bool avif = false;
+        bool heic = false;
+        bool quicktime = false;
+        bool audio = false;
+        for (size_t at = 8; at + 4 <= box; at += 4) {
+            if (at == 12) {
+                continue;  // the minor version
+            }
+            const unsigned char *brand = bytes + at;
+            if (memcmp(brand, "avif", 4) == 0 || memcmp(brand, "avis", 4) == 0) {
+                avif = true;
+            } else if (memcmp(brand, "heic", 4) == 0 || memcmp(brand, "heix", 4) == 0 ||
+                       memcmp(brand, "mif1", 4) == 0 || memcmp(brand, "msf1", 4) == 0) {
+                heic = true;
+            } else if (at == 8 && memcmp(brand, "qt  ", 4) == 0) {
+                quicktime = true;
+            } else if (at == 8 && memcmp(brand, "M4A ", 4) == 0) {
+                audio = true;
+            }
+        }
+        if (avif) {
+            found = (WebSniffed){"avif", "image/avif", 0, 0};
+            web_heif_size(bytes, length, &found);
+        } else if (heic) {
+            found = (WebSniffed){"heic", "image/heic", 0, 0};
+            web_heif_size(bytes, length, &found);
+        } else if (quicktime) {
+            found = (WebSniffed){"mov", "video/quicktime", 0, 0};
+        } else if (audio) {
+            found = (WebSniffed){"m4a", "audio/mp4", 0, 0};
+        } else {
+            found = (WebSniffed){"mp4", "video/mp4", 0, 0};
+        }
+    } else if (WEB_IS(0, "BM") && length >= 26 && web_big32(bytes + 6) == 0) {
+        found = (WebSniffed){"bmp", "image/bmp", 0, 0};
+        found.width = (uint64_t)(bytes[18] | bytes[19] << 8 | bytes[20] << 16 | (uint32_t)bytes[21] << 24);
+        int32_t height = (int32_t)((uint32_t)bytes[22] | (uint32_t)bytes[23] << 8 |
+                                   (uint32_t)bytes[24] << 16 | (uint32_t)bytes[25] << 24);
+        found.height = (uint64_t)(height < 0 ? -(int64_t)height : height);
+    } else if (WEB_IS(0, "%PDF-")) {
+        found = (WebSniffed){"pdf", "application/pdf", 0, 0};
+    } else if (WEB_IS(0, "PK\x03\x04") || WEB_IS(0, "PK\x05\x06")) {
+        found = (WebSniffed){"zip", "application/zip", 0, 0};
+    } else if (WEB_IS(0, "\x1F\x8B")) {
+        found = (WebSniffed){"gz", "application/gzip", 0, 0};
+    } else if (WEB_IS(0, "\x1A\x45\xDF\xA3")) {
+        size_t head = length < 64 ? length : 64;
+        if (memmem(bytes, head, "webm", 4) != NULL) {
+            found = (WebSniffed){"webm", "video/webm", 0, 0};
+        } else {
+            found = (WebSniffed){"mkv", "video/x-matroska", 0, 0};
+        }
+    } else if (WEB_IS(0, "ID3") || (length >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE6) == 0xE2)) {
+        found = (WebSniffed){"mp3", "audio/mpeg", 0, 0};
+    } else if (WEB_IS(0, "OggS")) {
+        found = (WebSniffed){"ogg", "audio/ogg", 0, 0};
+    } else if (WEB_IS(0, "fLaC")) {
+        found = (WebSniffed){"flac", "audio/flac", 0, 0};
+    } else {
+        size_t sample = length < 65536 ? length : 65536;
+        if (web_is_text(bytes, sample)) {
+            if (web_is_svg(bytes, sample)) {
+                found = (WebSniffed){"svg", "image/svg+xml", 0, 0};
+            } else {
+                found = (WebSniffed){"txt", "text/plain", 0, 0};
+            }
+        }
+    }
+#undef WEB_IS
+    return found;
+}
+
 // Reads a multipart/form-data body into fields: for each part its name,
-// "text" or "file", and its text, or for a file its name, media type, size
-// and the temporary file holding it (added to `files`). False when the body
+// "text" or "file", and its text, or for a file its name, media type, size,
+// the temporary file holding it (added to `files`), and what its bytes say:
+// kind, media type, width and height. False when the body
 // is not one.
 static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
                           char ***files, size_t *file_count) {
@@ -1527,6 +1788,15 @@ static bool web_multipart(const char *type, const char *body, size_t length, Web
                 snprintf(size, sizeof size, "%zu", content_length);
                 web_field_c(&upload, size);
                 web_field_c(&upload, path);
+                WebSniffed sniffed = web_sniff((const unsigned char *)content, content_length);
+                web_field_c(&upload, sniffed.kind);
+                web_field_c(&upload, sniffed.media_type);
+                char width[32];
+                char height[32];
+                snprintf(width, sizeof width, "%llu", (unsigned long long)sniffed.width);
+                snprintf(height, sizeof height, "%llu", (unsigned long long)sniffed.height);
+                web_field_c(&upload, width);
+                web_field_c(&upload, height);
                 web_field_c(parts, name);
                 web_field_c(parts, "file");
                 web_field(parts, upload.bytes, upload.length);
@@ -1866,6 +2136,13 @@ static const char *web_media_type(const char *path) {
         {".wav", "audio/wav"},
         {".mp4", "video/mp4"},
         {".webm", "video/webm"},
+        {".heic", "image/heic"},
+        {".bmp", "image/bmp"},
+        {".mov", "video/quicktime"},
+        {".mkv", "video/x-matroska"},
+        {".m4a", "audio/mp4"},
+        {".ogg", "audio/ogg"},
+        {".flac", "audio/flac"},
     };
     const char *dot = strrchr(path, '.');
     const char *slash = strrchr(path, '/');
@@ -2332,6 +2609,13 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
     gmtime_r(&information.st_mtime, &parts);
     strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &parts);
     web_add_format(&head, "last-modified: %s\r\n", modified);
+    // A browser takes a served file for what its name says, and an SVG
+    // picture (an upload `only` allowed, say) runs no script.
+    web_add_c(&head, "x-content-type-options: nosniff\r\n");
+    if (strcmp(web_media_type(file.bytes), "image/svg+xml") == 0) {
+        web_add_c(&head, "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; "
+                         "img-src data:; sandbox\r\n");
+    }
     web_add_common_headers(&head, keep_alive);
     web_add(&head, "\r\n", 2);
     bool sent = web_send_text(connection, &head);
