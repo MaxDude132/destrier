@@ -41,6 +41,7 @@
 - [The mur command](tools/commands.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
+- [Profiling a program](tools/profiling.md)
 
 # Design rationale
 
