@@ -118,5 +118,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Many-to-many relations: `List<Table>` fields with optional `through` and `back`, read as a query that adds and removes links, conditions through them about one related row per `filter` | 2026-12-15 | [item 102](spec-questions.md#item-102) |
 | Translated columns: `Translated<T>` with `languages [...]` on the database, a translation table, `in(lang)` falling back to the default language, `.language(lang)` queries, JSON by fetch, migrations keeping text as the default language's | 2026-12-15 | [item 103](spec-questions.md#item-103) |
 | The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 104](spec-questions.md#item-104) |
+| Profiling: frame pointers kept by default (`MURMUR_FRAME_POINTERS=0` to leave them out), every compiler-written function named after its function and line | 2026-12-15 | [item 109](spec-questions.md#item-109) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
