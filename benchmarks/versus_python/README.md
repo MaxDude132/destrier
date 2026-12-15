@@ -37,76 +37,74 @@ workers.
 
 ## Results
 
-4-vCPU cloud container (Intel Xeon 2.1 GHz), Linux 6.18, main at fe75166,
+4-vCPU cloud container (Intel Xeon 2.3 GHz), Linux, main at d462c23,
 CPython 3.13.18, median of 10 runs, seconds of wall time. All numbers are in
-`results.json`. Python's own times move by up to 15% between runs on this
-shared machine.
+`results.json`. Runs vary by 5 to 10% on this shared machine.
 
 | Benchmark | Python | Murmur 1 thread | Murmur 4 threads | Murmur vs Python (4 threads) |
 | --- | ---: | ---: | ---: | ---: |
-| `parallel` | 1.749 | 0.131 | 0.038 | 46x faster (Python with 4 processes: 0.684) |
-| `objects` | 3.932 | 0.230 | 0.119 | 33x faster |
-| `floats` | 1.437 | 0.055 | 0.058 | 25x faster |
-| `recursion` | 1.222 | 0.099 | 0.091 | 13x faster |
-| `startup` | 0.016 | 0.002 | 0.002 | 8.6x faster |
-| `loops` | 3.025 | 0.364 | 0.368 | 8.2x faster |
-| `lists` | 0.309 | 0.148 | 0.158 | 2.0x faster |
-| `json_data` | 0.816 | 0.716 | 0.734 | 1.1x faster |
-| `strings` | 0.216 | 0.278 | 0.214 | 1.0x faster |
-| `maps` | 0.306 | 0.400 | 0.454 | 1.5x slower |
-| `sqlite` | 0.316 | 0.630 | 1.020 | 3.2x slower |
+| `parallel` | 1.120 | 0.080 | 0.025 | 44x faster (Python with 4 processes: 0.379) |
+| `objects` | 2.646 | 0.115 | 0.063 | 42x faster |
+| `recursion` | 0.791 | 0.059 | 0.019 | 41x faster |
+| `loops` | 1.974 | 0.066 | 0.067 | 29x faster |
+| `floats` | 0.911 | 0.033 | 0.033 | 28x faster |
+| `startup` | 0.011 | 0.002 | 0.001 | 7.7x faster |
+| `lists` | 0.232 | 0.104 | 0.087 | 2.6x faster |
+| `json_data` | 0.689 | 0.286 | 0.292 | 2.4x faster |
+| `sqlite` | 0.196 | 0.201 | 0.161 | 1.2x faster |
+| `strings` | 0.155 | 0.162 | 0.130 | 1.2x faster |
+| `maps` | 0.160 | 0.176 | 0.180 | 1.1x slower |
 
-Web server, requests (or websocket messages) per second, median of 3 runs of
-5 s, load client on 2 of the 4 cores:
+### Over 15 December
 
-| Scenario | Murmur | FastAPI, 1 worker | FastAPI, 2 workers |
-| --- | ---: | ---: | ---: |
-| `json` | 89,993 | 10,451 | 18,169 |
-| `database` | 56,822 | 2,162 | 3,302 |
-| `connections` | 78,301 | 8,753 | 16,727 |
-| `websocket` | 111,293 | 49,078 | 95,839 |
-| `body_text` | 915 | 523 | 969 |
-| `body_json` | 357 | 238 | 226 |
+Three versions built and run one after the other on the same machine: the
+morning (d264941, when this folder was written), the afternoon (fe75166,
+after PRs 69, 70 and 72) and the evening (d462c23, after PRs 74 to 85).
+Murmur seconds on one thread, and the speed-up over Python on 4 threads at
+the start and the end of the day (against the same Python timings):
 
-### Since the first run (d264941, before PRs 69, 70 and 72)
+| Benchmark | Morning | Afternoon | Evening | Day gain | vs Python, morning | vs Python, evening |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json_data` | 1.561 | 0.484 | 0.286 | 5.46x | 2.0x slower | 2.4x faster |
+| `maps` | 0.773 | 0.257 | 0.176 | 4.40x | 4.5x slower | 1.1x slower |
+| `sqlite` | 0.674 | 0.332 | 0.201 | 3.34x | 5.4x slower | 1.2x faster |
+| `loops` | 0.208 | 0.215 | 0.066 | 3.13x | 9.5x faster | 29x faster |
+| `strings` | 0.247 | 0.174 | 0.162 | 1.53x | 1.0x slower | 1.2x faster |
+| `objects` | 0.153 | 0.149 | 0.115 | 1.33x | 24x faster | 42x faster |
+| `floats` | 0.035 | 0.035 | 0.033 | 1.05x | 24x faster | 28x faster |
+| `lists` | 0.108 | 0.109 | 0.104 | 1.04x | 2.3x faster | 2.6x faster |
+| `recursion` | 0.056 | 0.056 | 0.059 | 0.94x | 14x faster | 41x faster |
+| `parallel` | 0.068 | 0.068 | 0.080 | 0.85x | 50x faster | 44x faster |
 
-Murmur on one thread: `json_data` 2.33 to 0.72 s, `maps` 1.16 to 0.40 s,
-`sqlite` 0.98 to 0.63 s, `strings` 0.39 to 0.28 s; `body_json` 48 to 357
-requests a second (the first run's 48 was low by noise: a build of PR 44
-gives 78 on this machine).
+`parallel` and `recursion` got slower on one thread (0.068 to 0.080 s and
+0.056 to 0.059 s; the run-to-run ranges do not overlap). 98% of
+`parallel`'s time is in the generated `fibonacci`, so it is a code
+generation change, not yet pinned down. `recursion` on 4 threads went from
+0.055 to 0.019 s: its two calls now run in parallel.
 
-### Since PR 73 (string key prefixes in map nodes, mimalloc for objects)
+### Web server
 
-Main at f2c8dd2 against this change, built and run back to back on the same
-4-vCPU machine (faster than the one above), 7 runs each, median wall time
-in seconds:
+Requests (or websocket messages) per second, median of 3 runs of 5 s, load
+client on 2 of the 4 cores. Morning and afternoon used their own copy of
+`../server/`; `idle` (64 busy connections while 10,000 more stay open) is
+new since then.
 
-| Benchmark | Python | Before, 1 thread | After, 1 thread | Before, 4 threads | After, 4 threads |
+| Scenario | Murmur morning | afternoon | evening | FastAPI, 1 worker | FastAPI, 2 workers |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `maps` | 0.17-0.18 | 0.292 | 0.216 | 0.253 | 0.229 |
-| `strings` | 0.17-0.19 | 0.190 | 0.155 | 0.205 | 0.133 |
-| `json_data` | 0.61-0.76 | 0.593 | 0.412 | 0.486 | 0.436 |
-| `objects` | 3.01 | 0.158 | 0.146 | 0.115 | 0.091 |
-| `sqlite` | 0.21-0.22 | 0.413 | 0.360 | 0.770 | 0.663 |
-
-Peak memory is up to 8 MB higher with mimalloc (`lists` 25 to 33 MB,
-`json_data` 54 to 61 MB). The benchmarks that hardly allocate (`recursion`,
-`loops`, `floats`, `parallel`) move by up to 25% either way between builds
-for another reason: where the linker puts the program's functions. With the
-same code and the same runtime, padding `fibonacci` by 16, 32 or 48 bytes
-gives 0.069, 0.081, 0.085 and 0.073 s for `parallel` on one thread; linking
-mimalloc moves it, from 0.070 to 0.090 s here. Aligning hot functions (or
-LLVM's `-x86-branches-within-32B-boundaries`) would make these numbers
-stable; not done yet.
+| `json` | 100,695 | 119,521 | 159,356 | 14,669 | 30,076 |
+| `database` | 71,763 | 75,628 | 100,135 | 2,943 | 3,742 |
+| `connections` | 81,308 | 96,530 | 183,503 | 13,284 | 27,114 |
+| `websocket` | 121,562 | 143,507 | 177,149 | 67,825 | 138,833 |
+| `idle` | | | 133,370 | 15,740 | 30,061 |
+| `body_text` | 1,058 | 1,032 | 1,480 | 765 | 1,511 |
+| `body_json` | 76 | 547 | 679 | 445 | 458 |
 
 ### What is still slower than Python (perf, 1 thread)
 
-- `sqlite`: fixed since (spec item 113): statements are kept prepared and
-  `:memory:` reads run on a pool of connections; 0.33 s on 1 thread, 0.21 s
-  on 4 (Python 0.26 s) on the same machine. Before: each statement's SQL was
-  parsed again, and the reads queued on one connection.
-- `maps`: since the change above, lookups compare numbers kept in the
-  nodes, but still walk about 15 nodes scattered in memory where a Python
-  dict hashes once (`murmur_map_find` 35%, `map_insert_owned` 18%). A B-tree,
-  several keys per node, would keep key order with fewer cache misses.
-- `strings`: now even with Python on one thread and faster on four.
+- `maps` (1.1x slower): `murmur_map_find` is 39% of the time, comparing
+  keys down a sorted tree where a Python dict hashes once.
+- `sqlite` and `strings` tie with Python on one thread (both win on 4).
+  Over 40% of `sqlite` is inside SQLite itself (`sqlite3VdbeExec`, btree);
+  `strings` is allocation and release of every line and word.
+- `lists` peaks at 33 MB against 25 MB in the morning, after the allocator
+  change (Python: 81 MB).
