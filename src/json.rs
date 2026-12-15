@@ -189,7 +189,7 @@ impl Generator<'_> {
         let write = self.writer(ty);
         let _ = writeln!(
             self.source,
-            "fun {entry}(value: {text}) -> String {{\n    {write}(value).to_string()\n}}\n"
+            "fun {entry}(value: {text}) -> String {{\n    {write}(value)\n}}\n"
         );
         entry
     }
@@ -344,8 +344,26 @@ impl Generator<'_> {
                         checks.push(format!("check{index}"));
                     }
                 }
+                // The problems are gathered only when there are some.
                 if !checks.is_empty() {
-                    let _ = writeln!(body, "    {failed}([{}])!", checks.join(", "));
+                    let is_failure = self.helper("is_failure");
+                    let tests: Vec<String> = checks
+                        .iter()
+                        .enumerate()
+                        .map(|(index, check)| {
+                            if index < required {
+                                format!("{is_failure}(read{index})")
+                            } else {
+                                format!("!{check}.is_empty()")
+                            }
+                        })
+                        .collect();
+                    let _ = writeln!(
+                        body,
+                        "    if {} {{\n        {failed}([{}])!\n    }}",
+                        tests.join(" || "),
+                        checks.join(", ")
+                    );
                 }
                 let mut arguments = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
@@ -378,7 +396,9 @@ impl Generator<'_> {
         name
     }
 
-    /// A function `(value: T) -> Json`.
+    /// A function `(value: T) -> String` giving the value's compact JSON
+    /// text: the text `Json.to_string` gives for the `Json` value the type
+    /// stands for, written directly, without making that value first.
     fn writer(&mut self, ty: &Type) -> String {
         let primitive = match ty {
             Type::Int => Some("write_int"),
@@ -397,43 +417,38 @@ impl Generator<'_> {
         }
         let name = self.function("write");
         self.writers.insert(key, name.clone());
-        let json = self.helper("Json");
         let text = self.type_text(ty);
-        let header = format!("fun {name}(value: {text}) -> {json} {{");
+        let header = format!("fun {name}(value: {text}) -> String {{");
         let body = match ty {
             Type::Optional(inner) => {
                 let write = self.writer(inner);
-                let null = self.helper("write_null");
                 format!(
-                    "    match value {{\n        none => {null}()\n        present => {write}(present)\n    }}"
+                    "    match value {{\n        none => \"null\"\n        present => {write}(present)\n    }}"
                 )
             }
             Type::List(item) | Type::Set(item) => {
                 let write = self.writer(item);
-                let array = self.helper("write_array");
                 let list = if matches!(ty, Type::Set(_)) {
                     ".to_list()"
                 } else {
                     ""
                 };
-                format!("    {array}(value{list}.map({write}))")
+                format!("    \"[\" + value{list}.map({write}).join(\",\") + \"]\"")
             }
             Type::Map(_, item) => {
                 let write = self.writer(item);
-                let object = self.helper("write_object");
+                let quoted = self.helper("quoted");
                 let each = self.function("entry");
                 let item_text = self.type_text(item);
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(entry: Pair<String, {item_text}>) -> Pair<String, {json}> {{\n    entry.first -> {write}(entry.second)\n}}\n"
+                    "fun {each}(entry: Pair<String, {item_text}>) -> String {{\n    {quoted}(entry.first) + \":\" + {write}(entry.second)\n}}\n"
                 );
-                format!("    {object}(value.entries().map({each}))")
+                format!("    \"\\{{\" + value.entries().map({each}).join(\",\") + \"}}\"")
             }
             Type::Enum(id) => {
                 let enum_name = self.types.enums[*id].name.clone();
                 let enum_text = self.name(&enum_name);
-                let text = self.helper("write_text");
-                let object = self.helper("write_object");
                 let variants = self.types.enums[*id].variants.clone();
                 // An enum whose variants all lack fields is written as names;
                 // otherwise every variant is an object, so that readers find
@@ -447,32 +462,30 @@ impl Generator<'_> {
                     let fields = self.types.classes[variant].fields.clone();
                     if fields.is_empty() && names_only {
                         arms.push(format!(
-                            "        {enum_text}.{short} => {text}(\"{short}\")"
+                            "        {enum_text}.{short} => {}",
+                            literal(&quoted(&short))
                         ));
                         continue;
                     }
-                    let mut entries = vec![format!("\"type\" -> {text}(\"{short}\")")];
+                    let mut entries = vec![(String::from("type"), literal_part(&quoted(&short)))];
                     let mut bound = Vec::new();
                     for (index, (field, field_type)) in fields.iter().enumerate() {
                         let write = self.writer(field_type);
                         bound.push(format!("{field}: field{index}"));
-                        entries.push(format!("\"{field}\" -> {write}(field{index})"));
+                        entries.push((field.clone(), format!("{{{write}(field{index})}}")));
                     }
                     let pattern = if fields.is_empty() {
                         format!("{enum_text}.{short}")
                     } else {
                         format!("{enum_text}.{short} {{ {} }}", bound.join(", "))
                     };
-                    arms.push(format!(
-                        "        {pattern} => {{\n            fields: List<Pair<String, {json}>> = [{}]\n            {object}(fields)\n        }}",
-                        entries.join(", ")
-                    ));
+                    arms.push(format!("        {pattern} => {}", object_text(&entries)));
                 }
                 format!("    match value {{\n{}\n    }}", arms.join("\n"))
             }
             Type::Class(id) if is_time_text(&self.types.classes[*id].name) => {
-                let text = self.helper("write_text");
-                format!("    {text}(value.to_string())")
+                let quoted = self.helper("quoted");
+                format!("    {quoted}(value.to_string())")
             }
             // A translated value: the language a query read, or every
             // language by its code.
@@ -490,35 +503,55 @@ impl Generator<'_> {
                 format!("    {write}(value)")
             }
             Type::Class(id) => {
-                let object = self.helper("write_object");
                 let class_fields = self.types.classes[*id].fields.clone();
                 let mut entries = Vec::new();
                 for (field, field_type) in &class_fields {
                     let write = self.writer(field_type);
-                    entries.push(format!("\"{field}\" -> {write}(value.{field})"));
+                    entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
                 }
-                format!(
-                    "    fields: List<Pair<String, {json}>> = [{}]\n    {object}(fields)",
-                    entries.join(", ")
-                )
+                format!("    {}", object_text(&entries))
             }
             Type::Shape(shape) => {
-                let object = self.helper("write_object");
                 let mut entries = Vec::new();
                 for (field, field_type) in &shape.fields {
                     let write = self.writer(field_type);
-                    entries.push(format!("\"{field}\" -> {write}(value.{field})"));
+                    entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
                 }
-                format!(
-                    "    fields: List<Pair<String, {json}>> = [{}]\n    {object}(fields)",
-                    entries.join(", ")
-                )
+                format!("    {}", object_text(&entries))
             }
             other => unreachable!("the checker refuses JSON for {other:?}"),
         };
         let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
         name
     }
+}
+
+/// `text` in JSON quotes. Only for names (fields, variants), which have no
+/// character JSON escapes.
+fn quoted(text: &str) -> String {
+    format!("\"{text}\"")
+}
+
+/// Text as it is written inside a Murmur string literal.
+fn literal_part(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('{', "\\{")
+}
+
+/// A Murmur string literal for `text`.
+fn literal(text: &str) -> String {
+    format!("\"{}\"", literal_part(text))
+}
+
+/// A Murmur string giving an object's JSON text: each entry is a key and
+/// the part of the literal giving its value (an interpolation).
+fn object_text(entries: &[(String, String)]) -> String {
+    let fields: Vec<String> = entries
+        .iter()
+        .map(|(key, value)| format!("{}:{value}", literal_part(&quoted(key))))
+        .collect();
+    format!("\"\\{{{}}}\"", fields.join(","))
 }
 
 impl Generator<'_> {

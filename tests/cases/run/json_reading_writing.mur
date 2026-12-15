@@ -1,0 +1,255 @@
+// Reading JSON: valid texts and many broken ones (hand-picked, then a
+// document with random characters added, removed or changed), each read
+// as a Json value and printed with its error. The messages name the place
+// and the character found there. Then writing: text that needs escapes,
+// numbers, and values of many types, written straight to text by to_json.
+from json import parse, to_json, Json
+from time import Date
+
+fun show(text: String) -> String {
+    match parse(text) {
+        Failure(error) => "error {error}"
+        value => "ok {value} | {value.pretty(1)}"
+    }
+}
+
+fun control(hex: String) -> String {
+    match parse("\"\\u00{hex}\"") {
+        Failure(_) => "?"
+        value => value.as_text() ?? "?"
+    }
+}
+
+print(show(""))
+print(show(" "))
+print(show("\{"))
+print(show("}"))
+print(show("["))
+print(show("]"))
+print(show("[]"))
+print(show("\{}"))
+print(show(" [ ] "))
+print(show("[1,]"))
+print(show("[,1]"))
+print(show("[1 2]"))
+print(show("\{\"a\"}"))
+print(show("\{\"a\":}"))
+print(show("\{\"a\":1,}"))
+print(show("\{a:1}"))
+print(show("\{\"a\" 1}"))
+print(show("\{\"a\":1 \"b\":2}"))
+print(show("\{\"a\":1}}"))
+print(show("[1]]"))
+print(show("1 2"))
+print(show("\"abc"))
+print(show("\"a\\"))
+print(show("\"\\q\""))
+print(show("\"\\u12\""))
+print(show("\"\\u12G4\""))
+print(show("\"\\ud83d\""))
+print(show("\"\\ud83d\\u0041\""))
+print(show("\"\\ud83d\\ude00\""))
+print(show("\"\\ud83d\\uZZZZ\""))
+print(show("\"\\udc00\""))
+print(show("\"\\ud83d\\\""))
+print(show("\"\\ud83d\\"))
+print(show("\"\\u0000\""))
+print(show("\"tab\there\""))
+print(show("\"line\nbreak\""))
+print(show("\"{control("0d")}\""))
+print(show("tru"))
+print(show("true"))
+print(show("truex"))
+print(show("nul"))
+print(show("null"))
+print(show("false"))
+print(show("fals"))
+print(show("f"))
+print(show("t"))
+print(show("n"))
+print(show("01"))
+print(show("-01"))
+print(show("-"))
+print(show("+1"))
+print(show("1."))
+print(show(".5"))
+print(show("1e"))
+print(show("1e+"))
+print(show("1E5"))
+print(show("1e-5"))
+print(show("-0"))
+print(show("0"))
+print(show("1.5e3"))
+print(show("1e999"))
+print(show("1e-999"))
+print(show("12345678901234567890"))
+print(show("9007199254740993"))
+print(show("1.2.3"))
+print(show("1e5e5"))
+print(show("--1"))
+print(show("[1-2]"))
+print(show("[tr]"))
+print(show("\{\"é\":\"ü\"}"))
+print(show("\"café\""))
+print(show("é"))
+print(show("[é]"))
+print(show("\{\"a\":é}"))
+print(show("[1,é]"))
+print(show("[1 é]"))
+print(show("\{\"a\":1 é}"))
+print(show("\{é:1}"))
+print(show("\"\\é\""))
+print(show("\"\\uabcd\""))
+print(show("\"\\uABCD\""))
+print(show("\"\\/\\b\\f\\n\\r\\t\\\"\\\\\""))
+print(show("[[[[[]]]]]"))
+print(show("[\{},\{}]"))
+print(show("\{\"a\":[1,\{\"b\":null}],\"c\":\"d\"}"))
+print(show("\t[1,{control("0d")}\n2]"))
+print(show("[1,{control("0b")}2]"))
+print(show("[1 , 2 ]"))
+print(show("[ \"a\" , \"b\" ]"))
+print(show("\{ \"k\" : \"v\" }"))
+print(show("\{\"\":\"\"}"))
+print(show("\"{control("01")}\""))
+print(show("\"{control("1f")}\""))
+print(show("\"{control("7f")}\""))
+print(show("[true,false,null]"))
+print(show("[truefalse]"))
+print(show("\{\"a\":\"b\""))
+print(show("[1,2"))
+print(show("\{\"a\":"))
+print(show("\{\"a\""))
+print(show("\{\""))
+print(show("[\""))
+print(show("x"))
+print(show("?"))
+print(show("!"))
+print(show("\"!\""))
+print(show("[\"\\\"]"))
+print(show("[\":\"]"))
+print(show("\{\"a\":1,\"a\":2}"))
+print(show("[-1.5e-3, 0.0, -0.0, 1e2]"))
+print(show("\"ab\"cd"))
+print(show("\"\\u00e9\\u00E9\""))
+print(show("\"😀\""))
+print(show("[😀]"))
+print(show("\"\\uD800\\uDC00\""))
+print(show("\{\"name\": Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, }false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"nae\": \"Ad \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000000[0000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\":[], \"f\": \{}}"))
+print(show("\{\"nam\"e \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 300}0000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 300000:00000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada\\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null,false], \"o\": \{\"k\": \"v\\n\"}, \"e\":.[], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\t00e9\", \"n\": [1, -2.5, 30000000000.0, true, nul,false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000000b000.0, tue, null, f0alse], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\",, \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"\\, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [2, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, fal[se], \"o\": \{\"k\": 0\"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 300000,0000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, rue, null, false], \"o\":\{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, teue, null, false], \"o\": \{t\"k\": \"v\\n\"}, be\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0é, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [, \"f\": \{}}"))
+print(show("\{\"name\" \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1,+-2.5, 30000000000.0, true, null, false], \"o\": \{0k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"0name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30.00000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\"\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, fals], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 300100000000.0, true, null, false], \"o\": \{\"k\": \"\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"ku\": \"v\\n\"}, \"e\": [], 9\"f\":: \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\"\\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\"n \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9, \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, rue, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\":\{ [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, tnull, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1,:-2.5, 30000000000.0, true, null, false], \".\": \{\"k\": \"v\\n\"}, \"e\": [],2\"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 300]n00000000, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\":\"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000}000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name]: \"Ada \"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\"9\\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, fals\{e], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, fals], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", tn\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0]1, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [, \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\ \\\\ \\u00e9\", \"n\": [1, -2.\n, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": é[], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5,:30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [+, -2.5, 30000000000.0, true, null, false], \"o\": \{\"\": \"v\\n\"}, \"e\": [], \"f\": \{}\{"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, n2ll, false], \"o\": \{\"k\": \"v\\n\"\\}, \"e\": [], \"f\": \{,}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e-\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e: [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true null, false], \"o\": \{\"k\": \"v\\n\"}, \"\\\": [], \"f\": \{}}"))
+print(show("\{\"n\{me\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0 , true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, falte], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e\", \"n\": [1, -2.t, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\ub00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false-], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{+}}"))
+print(show("\{\"name\": \".da \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}"))
+print(show("\{\"name\": \"A\nda \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0,true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"+e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000\n0000000.0, true, null, false], \"o\": \{\"k\" \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"nme\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, fals], \"o\"t: \{\"k\": \"v\\n\"}, \"e+\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, nu:l, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"\": [], \"f\": \{}}"))
+print(show("\{\"nme\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 3000000000.0, true,null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, tr\\ue, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"9n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\":: [], \"f\":\{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000020000.0, true, null, false], \"oe\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+print(show("\{\"name\": \"Ada \\\"x\\\" \\\\ \\u00e9\", \"n\": [1, -2.5, 30000000000.0, true, null, false], \"o\": \{\"k\": \"v\\n\"}, \"e\": [], \"f\": \{}}"))
+
+// ----- Writing
+
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float, label: String? }
+    Empty
+}
+
+enum Color {
+    Red
+    Green
+}
+
+class Everything {
+    name: String
+    count: Int
+    big: Int
+    ratio: Float
+    flags: List<Bool>
+    nothing: String?
+    something: Int?
+    scores: Map<String, Float>
+    labels: Set<String>
+    shapes: List<Shape>
+    color: Color
+    raw: Json
+    day: Date
+    nested: List<List<Int>>
+    empty: List<String>
+}
+
+print(to_json("quote \" backslash \\ newline \n tab \t {control("01")}{control("1f")}{control("0d")} é 😀 /"))
+print(to_json([0.1, -0.0, 1e21, 1.5e-7, 2.0, 9007199254740993.0, 1.0 / 0.0, 0.0 / 0.0]))
+print(to_json([0, -1, 4611686018427387904, -12345678901234567890]))
+everything = Everything(
+    name = "Ada \"the\" first",
+    count = 3,
+    big = -9007199254740991,
+    ratio = 0.75,
+    flags = [true, false],
+    nothing = none,
+    something = 7,
+    scores = Map("a\"b" -> 1.5, "line\nbreak" -> 2.0),
+    labels = Set("x", "y"),
+    shapes = [Shape.Circle(1.5), Shape.Square(2.0, none), Shape.Square(3.0, "big"), Shape.Empty],
+    color = Color.Green,
+    raw = parse("\{\"k\": [1, \"two\", null, \{}]}")!,
+    day = Date.of(2026, 12, 15)!,
+    nested = [[1, 2], [], [3]],
+    empty = [],
+)
+text = to_json(everything)
+print(text)
+back = parse<Everything>(text)!
+print(to_json(back) == text)
+print(to_json(parse(text)!) == text)

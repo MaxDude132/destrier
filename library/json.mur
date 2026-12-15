@@ -107,20 +107,25 @@ class JsonError {
 // The JSON value in `text`, which must hold exactly one value (white space
 // around it is fine).
 fun parse(text: String) -> Json ! JsonError {
-    characters = text.characters()
-    start = skip_space(characters, 0)
-    parsed = value_at(characters, start)!
-    end = skip_space(characters, parsed.next)
-    if end < characters.length() {
+    tokens = json_tokens(text)
+    parsed = value_at(text, tokens, 0)!
+    if parsed.next < tokens.length() {
+        position = json_token_position(text, parsed.next)
         fail JsonError(
             path = "$",
-            message = "unexpected `{characters.get(end) ?? ""}` after the value, at character {end + 1}",
+            message = "unexpected `{text.characters().get(position) ?? ""}` after the value, at character {position + 1}",
         )
     }
     parsed.value
 }
 
 // ----- Reading ----------------------------------------------------------------
+//
+// The text is first split into tokens (natively, by `json_tokens`): `{`,
+// `}`, `[`, `]`, `:`, `,`, `true`, `false`, `null`, a number's text, or `"`
+// followed by a string's text as a token of its own. Where the text stops
+// being JSON the tokens end with `!` followed by the message for a string
+// that cannot be read, or with `?`. The reader goes through them by index.
 
 private class Parsed<T> {
     value: T
@@ -131,8 +136,11 @@ private fun parsed(value: Json, next: Int) -> Parsed<Json> {
     Parsed(value = value, next = next)
 }
 
-private fun failure(characters: List<String>, position: Int, expected: String) -> JsonError {
-    found = match characters.get(position) {
+// The failure at the token at `index`, which is not what was expected.
+// Failures are rare: only then is the character position looked for.
+private fun failure(text: String, index: Int, expected: String) -> JsonError {
+    position = json_token_position(text, index)
+    found = match text.characters().get(position) {
         none => "the end of the text"
         character => "`{character}`"
     }
@@ -142,214 +150,71 @@ private fun failure(characters: List<String>, position: Int, expected: String) -
     )
 }
 
-// Where the white space from `position` ends. `run_end` is the compiler's:
-// one native pass over the characters instead of a call per character.
-private fun skip_space(characters: List<String>, position: Int) -> Int {
-    run_end(characters, position, 0)
-}
-
-private fun value_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
-    character = characters.get(position) ?? fail failure(characters, position, "a value")
-    match character {
-        "\{" => object_at(characters, skip_space(characters, position + 1), [])
-        "[" => array_at(characters, skip_space(characters, position + 1), [])
-        "\"" => {
-            text = text_at(characters, position + 1, [])!
-            parsed(Json.Text(text.value), text.next)
-        }
-        "t" => word_at(characters, position, "true", Json.Boolean(true))
-        "f" => word_at(characters, position, "false", Json.Boolean(false))
-        "n" => word_at(characters, position, "null", Json.Null)
-        _ => number_at(characters, position)
-    }
-}
-
-private fun word_at(
-    characters: List<String>,
-    position: Int,
-    word: String,
-    value: Json,
-) -> Parsed<Json> ! JsonError {
-    found = characters.slice(position, position + word.length()).join("")
-    if found != word {
-        fail failure(characters, position, "a value")
-    }
-    Parsed(value = value, next = position + word.length())
-}
-
-// Where the characters that can be part of a number (`0123456789+-.eE`) end.
-private fun number_end(characters: List<String>, position: Int) -> Int {
-    run_end(characters, position, 2)
-}
-
-private fun number_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
-    end = number_end(characters, position)
-    text = run_text(characters, position, end)
-    if !is_json_number(text) {
-        fail failure(characters, position, "a value")
-    }
-    number = text.to_float() ?? fail failure(characters, position, "a value")
-    parsed(Json.Number(number), end)
-}
-
-// JSON's number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-private fun is_json_number(text: String) -> Bool {
-    unsigned = if text.starts_with("-") { text.slice(1, text.length()) } else { text }
-    exponent_at = unsigned.replace("E", "e").index_of("e")
-    mantissa = match exponent_at {
-        none => unsigned
-        at => unsigned.slice(0, at)
-    }
-    exponent = match exponent_at {
-        none => "0"
-        at => unsigned.slice(at + 1, unsigned.length())
-    }
-    pieces = mantissa.split(".")
-    integer = pieces.get(0) ?? ""
-    fraction = pieces.get(1) ?? "0"
-    digits = if exponent.starts_with("+") || exponent.starts_with("-") {
-        exponent.slice(1, exponent.length())
-    } else {
-        exponent
-    }
-    pieces.length() <= 2 &&
-        all_digits(integer) &&
-        (integer == "0" || !integer.starts_with("0")) &&
-        all_digits(fraction) &&
-        all_digits(digits)
-}
-
-private fun is_digit(character: String) -> Bool {
-    "0123456789".contains(character)
-}
-
-private fun all_digits(text: String) -> Bool {
-    !text.is_empty() && text.characters().all(is_digit)
-}
-
-// Where the characters that stand for themselves in a string end, from
-// `position`: at a quote, a backslash, a control character or the end.
-private fun plain_end(characters: List<String>, position: Int) -> Int {
-    run_end(characters, position, 1)
-}
-
-// The text of a string whose opening quote is just before `start`. Each run
-// of plain characters is added as one piece.
-private fun text_at(
-    characters: List<String>,
-    start: Int,
-    so_far: List<String>,
-) -> Parsed<String> ! JsonError {
-    position = plain_end(characters, start)
-    pieces = if position > start {
-        so_far.append(run_text(characters, start, position))
-    } else {
-        so_far
-    }
-    character = characters.get(position) ?? fail failure(characters, position, "a closing `\"`")
-    if character == "\"" {
-        return Parsed(value = pieces.join(""), next = position + 1)
-    }
-    if code_of(character) < 32 {
-        fail JsonError(
-            path = "$",
-            message = "a line break or control character inside a string, at character {position + 1}",
-        )
-    }
-    escaped = characters.get(position + 1) ?? fail failure(characters, position + 1, "an escape")
-    simple = match escaped {
-        "\"" => "\""
-        "\\" => "\\"
-        "/" => "/"
-        "n" => "\n"
-        "t" => "\t"
-        "b" => character_of(8)
-        "f" => character_of(12)
-        "r" => character_of(13)
-        _ => ""
-    }
-    if !simple.is_empty() {
-        return text_at(characters, position + 2, pieces.append(simple))
-    }
-    if escaped != "u" {
-        fail failure(characters, position + 1, "an escape like \\n or \\u00e9")
-    }
-    code = hexadecimal(characters, position + 2)!
-    if code >= 55296 &&
-        code < 56320 &&
-        characters.get(position + 6) ?? "" == "\\" &&
-        characters.get(position + 7) ?? "" == "u" {
-        // A surrogate pair: two escapes for one character.
-        low = hexadecimal(characters, position + 8)!
-        if low >= 56320 && low < 57344 {
-            joined = 65536 + (code - 55296) * 1024 + (low - 56320)
-            return text_at(characters, position + 12, pieces.append(character_of(joined)))
+private fun value_at(text: String, tokens: List<String>, index: Int) -> Parsed<Json> ! JsonError {
+    token = tokens.get(index) ?? fail failure(text, index, "a value")
+    match token {
+        "\{" => object_at(text, tokens, index + 1, [])
+        "[" => array_at(text, tokens, index + 1, [])
+        "\"" => parsed(Json.Text(tokens.get(index + 1) ?? ""), index + 2)
+        "true" => parsed(Json.Boolean(true), index + 1)
+        "false" => parsed(Json.Boolean(false), index + 1)
+        "null" => parsed(Json.Null, index + 1)
+        "!" => fail JsonError(path = "$", message = tokens.get(index + 1) ?? "")
+        // A number, already checked against JSON's grammar; any other
+        // token is not a value and reads as no number.
+        _ => {
+            number = token.to_float() ?? fail failure(text, index, "a value")
+            parsed(Json.Number(number), index + 1)
         }
     }
-    text_at(characters, position + 6, pieces.append(character_of(code)))
-}
-
-private fun hexadecimal(characters: List<String>, position: Int) -> Int ! JsonError {
-    digits = characters.slice(position, position + 4)
-    values = digits.map(hexadecimal_digit)
-    if digits.length() < 4 || values.any(is_negative) {
-        fail failure(characters, position, "four hexadecimal digits")
-    }
-    values.fold(0, add_digit)
-}
-
-private fun hexadecimal_digit(character: String) -> Int {
-    "0123456789abcdef".index_of(character.lowercase()) ?? -1
-}
-
-private fun is_negative(number: Int) -> Bool {
-    number < 0
-}
-
-private fun add_digit(total: Int, digit: Int) -> Int {
-    total * 16 + digit
 }
 
 private fun array_at(
-    characters: List<String>,
-    position: Int,
+    text: String,
+    tokens: List<String>,
+    index: Int,
     items: List<Json>,
 ) -> Parsed<Json> ! JsonError {
-    if characters.get(position) ?? "" == "]" && items.is_empty() {
-        return parsed(Json.Array(items), position + 1)
+    if tokens.get(index) ?? "" == "]" && items.is_empty() {
+        return parsed(Json.Array(items), index + 1)
     }
-    item = value_at(characters, position)!
-    after = skip_space(characters, item.next)
-    match characters.get(after) ?? "" {
-        "," => array_at(characters, skip_space(characters, after + 1), items.append(item.value))
+    item = value_at(text, tokens, index)!
+    after = item.next
+    match tokens.get(after) ?? "" {
+        "," => array_at(text, tokens, after + 1, items.append(item.value))
         "]" => parsed(Json.Array(items.append(item.value)), after + 1)
-        _ => fail failure(characters, after, "`,` or `]`")
+        _ => fail failure(text, after, "`,` or `]`")
     }
 }
 
 private fun object_at(
-    characters: List<String>,
-    position: Int,
+    text: String,
+    tokens: List<String>,
+    index: Int,
     fields: List<Pair<String, Json>>,
 ) -> Parsed<Json> ! JsonError {
-    if characters.get(position) ?? "" == "}" && fields.is_empty() {
-        return parsed(Json.Object(fields), position + 1)
+    token = tokens.get(index) ?? ""
+    if token == "}" && fields.is_empty() {
+        return parsed(Json.Object(fields), index + 1)
     }
-    if characters.get(position) ?? "" != "\"" {
-        fail failure(characters, position, "a key in quotes")
+    if token == "!" {
+        fail JsonError(path = "$", message = tokens.get(index + 1) ?? "")
     }
-    key = text_at(characters, position + 1, [])!
-    colon = skip_space(characters, key.next)
-    if characters.get(colon) ?? "" != ":" {
-        fail failure(characters, colon, "`:`")
+    if token != "\"" {
+        fail failure(text, index, "a key in quotes")
     }
-    value = value_at(characters, skip_space(characters, colon + 1))!
-    after = skip_space(characters, value.next)
-    entry = key.value -> value.value
-    match characters.get(after) ?? "" {
-        "," => object_at(characters, skip_space(characters, after + 1), fields.append(entry))
+    key = tokens.get(index + 1) ?? ""
+    colon = index + 2
+    if tokens.get(colon) ?? "" != ":" {
+        fail failure(text, colon, "`:`")
+    }
+    value = value_at(text, tokens, colon + 1)!
+    after = value.next
+    entry = key -> value.value
+    match tokens.get(after) ?? "" {
+        "," => object_at(text, tokens, after + 1, fields.append(entry))
         "}" => parsed(Json.Object(fields.append(entry)), after + 1)
-        _ => fail failure(characters, after, "`,` or `}`")
+        _ => fail failure(text, after, "`,` or `}`")
     }
 }
 
@@ -416,25 +281,10 @@ private fun whole(value: Float) -> Int? {
     }
 }
 
+// The text in quotes, with `"`, `\\`, line breaks, tabs and other control
+// characters escaped (natively).
 private fun quoted(text: String) -> String {
-    "\"" + text.characters().map(escaped).join("") + "\""
-}
-
-private fun escaped(character: String) -> String {
-    code = code_of(character)
-    match character {
-        "\"" => "\\\""
-        "\\" => "\\\\"
-        "\n" => "\\n"
-        "\t" => "\\t"
-        _ => if code < 32 {
-            "\\u00" +
-                (if code < 16 { "0" } else { "1" }) +
-                "0123456789abcdef".slice(code % 16, code % 16 + 1)
-        } else {
-            character
-        }
-    }
+    json_quoted(text)
 }
 
 private fun value_of(fields: List<Pair<String, Json>>, key: String, index: Int) -> Json? {
@@ -524,6 +374,14 @@ private fun errors_of<T>(value: T ! JsonError) -> List<JsonError> {
     }
 }
 
+// Whether a field could not be read.
+private fun is_failure<T>(value: T ! JsonError) -> Bool {
+    match value {
+        Failure(_) => true
+        _ => false
+    }
+}
+
 // Every problem of an object's fields as one failure, the first carrying
 // the others; none when every field was read.
 private fun failed_fields(lists: List<List<JsonError>>) -> Bool ! JsonError {
@@ -536,34 +394,24 @@ private fun failed_fields(lists: List<List<JsonError>>) -> Bool ! JsonError {
     fail JsonError(first.path, first.message, also = errors.skip(1))
 }
 
-private fun write_int(value: Int) -> Json {
-    Json.Number(value.to_float())
+// The compact JSON text of a field's value, as `Json.to_string` writes the
+// value's `Json`.
+private fun write_int(value: Int) -> String {
+    number_text(value.to_float())
 }
 
-private fun write_float(value: Float) -> Json {
-    Json.Number(value)
+private fun write_float(value: Float) -> String {
+    number_text(value)
 }
 
-private fun write_bool(value: Bool) -> Json {
-    Json.Boolean(value)
+private fun write_bool(value: Bool) -> String {
+    if value { "true" } else { "false" }
 }
 
-private fun write_text(value: String) -> Json {
-    Json.Text(value)
+private fun write_text(value: String) -> String {
+    quoted(value)
 }
 
-private fun write_json(value: Json) -> Json {
-    value
-}
-
-private fun write_array(items: List<Json>) -> Json {
-    Json.Array(items)
-}
-
-private fun write_object(fields: List<Pair<String, Json>>) -> Json {
-    Json.Object(fields)
-}
-
-private fun write_null() -> Json {
-    Json.Null
+private fun write_json(value: Json) -> String {
+    write(value)
 }

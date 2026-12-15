@@ -673,6 +673,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- Strings -----------------------------------------------------------
 
     fn lower_string(&mut self, parts: &[StringPart]) -> Result<Value<'ctx>> {
+        if parts.len() > 2 {
+            return self.lower_string_at_once(parts);
+        }
         let mut result: Option<PointerValue<'ctx>> = None;
         for part in parts {
             let piece = match part {
@@ -703,6 +706,56 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let value = result.unwrap_or_else(|| self.string_literal(""));
         Ok(Value {
             value: value.into(),
+            ty: CType::String,
+        })
+    }
+
+    /// A string of three parts or more: the pieces are joined by one call,
+    /// which sizes the result once, instead of two by two.
+    fn lower_string_at_once(&mut self, parts: &[StringPart]) -> Result<Value<'ctx>> {
+        let mut pieces = Vec::with_capacity(parts.len());
+        for part in parts {
+            pieces.push(match part {
+                StringPart::Text(text) => self.string_literal(text),
+                StringPart::Interpolation(inner) => {
+                    let value = self.lower(inner)?;
+                    if value.ty == CType::Never {
+                        return Ok(value);
+                    }
+                    self.text_of(value, inner.span)?.value.into_pointer_value()
+                }
+            });
+        }
+        let array_type = self.pointer_type().array_type(pieces.len() as u32);
+        let function = self.current_function();
+        let entry = function.get_first_basic_block().expect("entry block");
+        let saved = self.current_block();
+        match entry.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(entry),
+        }
+        let array = self.builder.build_alloca(array_type, "pieces")?;
+        self.builder.position_at_end(saved);
+        let i64_type = self.context.i64_type();
+        for (index, piece) in pieces.iter().enumerate() {
+            let slot = unsafe {
+                self.builder.build_in_bounds_gep(
+                    array_type,
+                    array,
+                    &[
+                        i64_type.const_zero(),
+                        i64_type.const_int(index as u64, false),
+                    ],
+                    "piece",
+                )?
+            };
+            self.builder.build_store(slot, *piece)?;
+        }
+        let count = i64_type.const_int(pieces.len() as u64, false);
+        let joined =
+            self.call_runtime_value("murmur_string_concat_all", &[array.into(), count.into()])?;
+        Ok(Value {
+            value: joined,
             ty: CType::String,
         })
     }

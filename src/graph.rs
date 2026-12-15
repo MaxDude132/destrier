@@ -1704,8 +1704,14 @@ impl<'a> Analyzer<'a> {
                 }
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
-                "code_of" | "character_of" | "run_end" | "run_text" | "arguments"
-                | "environment" | "server_fields" => {
+                "code_of"
+                | "character_of"
+                | "json_quoted"
+                | "json_tokens"
+                | "json_token_position"
+                | "arguments"
+                | "environment"
+                | "server_fields" => {
                     return value;
                 }
                 "sql_run" => {

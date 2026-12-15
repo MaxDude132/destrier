@@ -1,8 +1,7 @@
-// The JSON reader finds runs of white space, plain string characters and
-// number characters in one native pass (`run_end`, `run_text`); these are
-// the edges of those runs: carriage returns, tabs, characters of several
-// bytes, escapes next to plain text, a control character inside a string,
-// and numbers cut short by other characters.
+// The JSON reader's native tokens (spec items 106 and 108) at their edges:
+// carriage returns, tabs, characters of several bytes, escapes next to
+// plain text, a control character inside a string, and numbers cut short
+// by other characters.
 from json import parse, Json
 
 fun shown(text: String) -> String {

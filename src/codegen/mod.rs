@@ -1180,6 +1180,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_key_error_text" => pointer_return.fn_type(&[pointer], false),
             "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
             "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
             "murmur_string_compare" => self.context.i64_type().fn_type(&[pointer, pointer], false),
             "murmur_string_length" => self.context.i64_type().fn_type(&[pointer], false),
@@ -1245,13 +1246,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_system_seed" | "murmur_now" => self.context.i64_type().fn_type(&[], false),
             "murmur_local_zone" => pointer_return.fn_type(&[], false),
             "murmur_string_code" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_json_run_text" => {
-                let i64_type = self.context.i64_type();
-                pointer_return.fn_type(&[pointer, i64_type.into(), i64_type.into()], false)
-            }
-            "murmur_json_run_end" => {
-                let i64_type = self.context.i64_type();
-                i64_type.fn_type(&[pointer, i64_type.into(), i64_type.into()], false)
+            "murmur_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "murmur_json_tokens" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_json_token_position" => {
+                self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
             "murmur_string_of_code" => {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
