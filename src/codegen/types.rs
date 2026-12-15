@@ -95,6 +95,19 @@ impl CType {
         }
     }
 
+    /// True for values a borrowed parameter is worth lending (borrow.rs):
+    /// counted values that live on the heap. An `Int` is counted only when
+    /// it is big; checking that costs as much as counting it, so it is
+    /// passed owned.
+    pub fn is_lendable(&self) -> bool {
+        match self {
+            CType::Int => false,
+            CType::Optional(inner) => inner.is_lendable(),
+            CType::Fallible(success, error) => success.is_lendable() || error.is_lendable(),
+            other => other.is_counted(),
+        }
+    }
+
     /// The type of the good case: `User` for `User? ! Error` once both
     /// absence and failure are ruled out.
     pub fn without(&self, none: bool, failure: bool) -> CType {

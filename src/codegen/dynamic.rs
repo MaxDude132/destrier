@@ -409,7 +409,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         key.extend(parameters.iter().cloned());
         let target = return_type.clone();
         self.with_function(function, Returns::Known(target.clone()), |this| {
-            let copy = this.function_instance(callable, key, span)?;
+            let copy = this.function_instance(callable, key.clone(), span)?;
             let object = function.get_nth_param(0).expect("object");
             let (inner, _) = this.reach_member(
                 Value {
@@ -434,6 +434,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let call = this.builder.build_call(copy.function, &arguments, "")?;
             call.set_call_convention(FAST_CALL);
             let result = call.try_as_basic_value().basic().expect("a value");
+            // The adapter got its arguments owned: those the method borrows
+            // are its own to release.
+            let borrowed = this.borrowed_parameters(callable);
+            for ((argument, ty), lent) in arguments.iter().zip(&key).zip(&borrowed) {
+                if *lent && ty.is_lendable() {
+                    let value: BasicValueEnum<'ctx> = (*argument)
+                        .try_into()
+                        .expect("arguments are values");
+                    this.release(value, ty)?;
+                }
+            }
             let converted = this.convert(
                 Value {
                     value: result,
