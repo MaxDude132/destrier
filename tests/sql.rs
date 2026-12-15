@@ -146,6 +146,7 @@ fn sqlite_pool_and_threads() {
         "sql_query_functions",
         "sql_update_order",
         "sql_dates",
+        "sql_relations",
     ] {
         let (source, expected) = case(name);
         let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));
@@ -197,6 +198,7 @@ fn postgres() {
         "sql_raw",
         "sql_query_functions",
         "sql_update_order",
+        "sql_relations",
     ] {
         let (source, expected) = case(name);
         let source = source
@@ -383,5 +385,56 @@ run()!
             "sql Shop: BEGIN IMMEDIATE",
         ]
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Relations the compiler refuses.
+#[test]
+fn relations_are_checked() {
+    let work = work("relations");
+    let check = |columns: &str| -> String {
+        let source = format!(
+            "from sql import sqlite, SqlError\n\ndatabase Shop on sqlite(\"shop.db\") {{\n    table Tag {{\n        name: String\n    }}\n    table Item {{\n        name: String\n{columns}    }}\n    table Link {{\n        item: Item\n        note: String\n    }}\n}}\n"
+        );
+        let file = work.join("check.mur");
+        std::fs::write(&file, source).expect("the program is written");
+        let output = Command::new(env!("CARGO_BIN_EXE_mur"))
+            .arg("check")
+            .arg(&file)
+            .current_dir(&work)
+            .output()
+            .expect("the mur binary runs");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert_eq!(check("        tags: List<Tag> back items\n"), "");
+    for (columns, message) in [
+        (
+            "        tags: List<Tag> unique\n",
+            "a relation cannot be `unique`",
+        ),
+        (
+            "        tags: List<Missing>\n",
+            "the database has no table `Missing`",
+        ),
+        (
+            "        tags: List<Tag> through Link\n",
+            "table `Link` must refer once to `Item` and once to `Tag` to link them",
+        ),
+        (
+            "        tags: List<Tag> back name\n",
+            "table `Tag` already has a column or relation named `name`",
+        ),
+        (
+            "        tags: List<Tag> back filter\n",
+            "a relation cannot be named `filter`",
+        ),
+        (
+            "        name2: String back other\n",
+            "only a many-to-many relation has `back`",
+        ),
+    ] {
+        let errors = check(columns);
+        assert!(errors.contains(message), "{columns}: {errors}");
+    }
     let _ = std::fs::remove_dir_all(&work);
 }

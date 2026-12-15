@@ -101,8 +101,13 @@ print(page.send(Msg.Typed("Ada")).html())
 
 | Function | Gives |
 | --- | --- |
-| `div`, `span`, `p`, `h1`, `h2`, `h3`, `button`, `label`, `form`, `ul`, `ol`, `li`, `a` | `(attributes, children)`: that element |
-| `input(attributes)` | An `input` (it has no children) |
+| `div`, `span`, `p`, `a`, `button`, `ul`, `ol`, `li` | `(attributes, children)`: that element |
+| `main`, `header`, `footer`, `nav`, `section`, `article`, `aside` | Page structure |
+| `h1` to `h6`, `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `figure`, `figcaption`, `dl`, `dt`, `dd` | Text |
+| `picture`, `video`, `audio`, `iframe` | Media |
+| `form`, `label`, `fieldset`, `legend`, `textarea`, `select`, `option`, `optgroup` | Forms |
+| `table`, `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` | Tables |
+| `input`, `img`, `source`, `br`, `hr` | `(attributes)`: elements without children |
 | `element(tag, attributes, children)` | Any other element |
 | `text(value)` | Text |
 | `unsafe_html(tag, attributes, markup)` | An element whose content is `markup`, HTML put in as it is (see below) |
@@ -110,22 +115,88 @@ print(page.send(Msg.Typed("Ada")).html())
 | Attribute | |
 | --- | --- |
 | `classes("card selected")` | The `class` attribute |
-| `id`, `style`, `href`, `placeholder` | That attribute |
-| `value(text)` | An input's value, kept in step with the state |
-| `kind("checkbox")` | An input's `type` |
-| `checked(on)`, `disabled(on)` | On or off |
+| `id`, `style`, `href`, `src`, `alt`, `name`, `placeholder`, `target`, `rel`, `role`, `srcset`, `loading`, `autocomplete`, `pattern`, `min`, `max`, `step`, `action`, `method`, `scope`, `poster`, `sandbox`, `allow` | That attribute, from text |
+| `value(text)` | An input's or textarea's text, or the option a select shows, kept in step with the state |
+| `kind("checkbox")` | An input's `type` (`type` is a keyword) |
+| `label_for("email")` | A label's `for` (`for` is a keyword) |
+| `tooltip(text)` | The `title` attribute (`title` is the command that sets the page's title) |
+| `rows(3)`, `cols(40)`, `max_length(80)`, `colspan(2)`, `rowspan(2)`, `tab_index(0)` | Those attributes, from numbers |
+| `checked`, `disabled`, `selected`, `multiple`, `required`, `readonly`, `autofocus`, `hidden`, `controls`, `autoplay`, `muted`, `loop` | `(on)`: on or off |
+| `aria("label", "Close")`, `data("id", "7")` | `aria-label`, `data-id` |
 | `attribute(name, value)` | Any other attribute |
 
 | Event | Sends |
 | --- | --- |
 | `on_click(message)` | `message` |
 | `on_submit(message)` | `message` when a form is sent (Enter in one of its inputs, or a button in it); the page does not reload |
-| `on_input(make)` | `make(text)` on each change of an input's text |
+| `on_submit_form(make, invalid = ...)` | `make(value)` when a form is sent, its fields read into a class (see below) |
+| `on_input(make)` | `make(text)` on each change of an input's or textarea's text |
 | `on_change(make)` | `make(text)` when a change is committed (a select, an input losing focus) |
 | `on_check(make)` | `make(checked)` when a checkbox changes |
 | `on(name, message)` | `message` on any other DOM event (`"dblclick"`) |
 
 `html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
+
+### Forms
+
+A short form can keep each field in the state with `on_input`, as above. A longer one is easier read all at once when it is sent: `on_submit_form` reads the form's named fields into a class, the way a server's `Form<T>` reads a posted form. The message names the class: a variant holding one value of it, or a function taking one.
+
+```murmur
+from browser import Page, Html, Step, FormProblem, form, input, select, option, button, text
+from browser import on_submit_form, name, kind, value
+
+class Signup {
+    email: String
+    age: Int
+    plan: String
+    news: Bool
+    bio: String? = none
+}
+
+enum Msg {
+    Sent { signup: Signup }
+    Invalid { problems: List<FormProblem> }
+}
+
+fun view(shown: String) -> Html<Msg> {
+    form([on_submit_form(Msg.Sent, invalid = Msg.Invalid)], [
+        input([name("email"), kind("email")]),
+        input([name("age"), kind("number")]),
+        select([name("plan"), value("pro")], [
+            option([value("free")], [text("Free")]),
+            option([value("pro")], [text("Pro")]),
+        ]),
+        input([name("news"), kind("checkbox")]),
+        input([name("bio")]),
+        button([], [text("Sign up")]),
+    ])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    fun problem(each: FormProblem) -> String {
+        "{each.field}: {each.message}"
+    }
+    match message {
+        Msg.Sent { signup } => Step("{signup.email}, {signup.age}, {signup.plan}, {signup.news}, {signup.bio ?? "no bio"}")
+        Msg.Invalid { problems } => Step(problems.map(problem).join("; "))
+    }
+}
+
+page = Page("", view, update).test()
+print(page.submit(["email" -> "ada@example.com", "age" -> "36", "plan" -> "pro", "news" -> "on", "bio" -> ""]).state)
+print(page.submit(["email" -> "ada@example.com", "age" -> "old", "plan" -> "free"]).state)
+```
+
+```text output
+ada@example.com, 36, pro, true, no bio
+age: expected a whole number, found text
+```
+
+The class's fields may be texts, numbers, `Bool` (a checkbox: false when it is not ticked), dates, enums without fields (by variant name), and lists of them (a `multiple` select, checkboxes sharing a name). An empty field leaves an optional or defaulted field out. Fields the form sends that the class does not have are ignored. When a field the class needs is missing or does not fit its type, `invalid` gets the problems, each with its field's name; without `invalid`, the page stops and shows them, as for a panic. The browser's own checks (`required`, `pattern`, `min`, `max`) run first: a form that fails them is not sent.
+
+A message or class that does not fit is found when the program is built: a variant with more than one value, a field a form cannot give (a `Map`, another class), a function that does not take a class.
+
+`page.test().submit(fields)` sends the first such form of the view with `fields`, given as the page would send them, in tests.
 
 ### HTML you trust
 
@@ -424,7 +495,7 @@ Map("name" -> "murmur")
 
 ## Testing a page
 
-`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
+`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
 
 ## With a Murmur server
 

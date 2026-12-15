@@ -354,3 +354,72 @@ fun select(base: String, where_sql: String, order: String, limit: Int?, skip: In
     offset = if skip > 0 { " OFFSET {skip}" } else { "" }
     base + condition + sorting + most + offset
 }
+
+// A list of encoded values given to a condition as one value (`ids.contains(
+// User.id)`): `L` and each value as its length, `:` and itself. The `?` it
+// fills becomes one `?` per value when the condition is added to a query.
+fun encode_list(values: List<String>) -> String {
+    "L" + values.map(list_item).join("")
+}
+
+fun list_item(value: String) -> String {
+    "{value.length()}:{value}"
+}
+
+fun list_items(text: String, done: List<String>) -> List<String> {
+    if text.is_empty() {
+        return done
+    }
+    colon = text.index_of(":") ?? return done
+    size = text.slice(0, colon).to_int() ?? return done
+    start = colon + 1
+    list_items(
+        text.slice(start + size, text.length()),
+        done.append(text.slice(start, start + size)),
+    )
+}
+
+fun is_list(value: String) -> Bool {
+    value.starts_with("L")
+}
+
+fun list_place(value: String) -> String {
+    "?"
+}
+
+// A condition with its values, once each list among them is given its own
+// `?` per value (`NULL` for an empty list).
+class Expanded {
+    text: String
+    values: List<String>
+}
+
+fun expand_lists(text: String, values: List<String>) -> Expanded {
+    if !values.any(is_list) {
+        return Expanded(text, values)
+    }
+    pieces = text.split("?")
+    expand_from(pieces, values, 0, pieces.get(0) ?? "", [])
+}
+
+fun expand_from(
+    pieces: List<String>,
+    values: List<String>,
+    index: Int,
+    text: String,
+    done: List<String>,
+) -> Expanded {
+    value = values.get(index) ?? return Expanded(text, done)
+    piece = pieces.get(index + 1) ?? ""
+    if is_list(value) {
+        items = list_items(value.slice(1, value.length()), [])
+        places = if items.is_empty() { "NULL" } else { items.map(list_place).join(", ") }
+        return expand_from(pieces, values, index + 1, text + places + piece, done.append_all(items))
+    }
+    expand_from(pieces, values, index + 1, text + "?" + piece, done.append(value))
+}
+
+// `$start, $start + 1, ...` for `count` values.
+fun parameters_from(start: Int, count: Int) -> String {
+    (start..(start + count)).map(number_place).to_list().join(", ")
+}

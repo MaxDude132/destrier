@@ -146,16 +146,71 @@ function create(node, send, svg) {
   if (Array.isArray(children)) {
     const inside = element.namespaceURI === SVG && tag !== "foreignObject";
     for (const child of children) element.appendChild(create(child, send, inside));
-    // A select's value picks one of its options, so it is set once they
-    // are there.
-    if (tag === "select" && typeof attributes.value === "string") element.value = attributes.value;
+    chooseValue(element, attributes);
   } else {
     element.innerHTML = children.html;
   }
   return element;
 }
 
-const PROPERTIES = new Set(["value", "checked", "disabled", "selected"]);
+const PROPERTIES = new Set(["value", "checked", "disabled", "selected", "muted"]);
+
+// The named fields of a form as `[name, value]` pairs, in order, as the
+// browser would send them: a checkbox or radio button only when ticked, each
+// chosen option of a select, no disabled fields, buttons or files.
+function formFields(form) {
+  const pairs = [];
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType !== undefined && child.nodeType !== 1) continue;
+      if (!child.localName) continue;
+      const tag = child.localName;
+      const name = child.getAttribute("name");
+      if (name && !child.disabled && (tag === "input" || tag === "textarea" || tag === "select")) {
+        const type = (child.getAttribute("type") || "").toLowerCase();
+        if (tag === "select") {
+          for (const option of options(child)) {
+            if (option.selected && !option.disabled) pairs.push([name, optionValue(option)]);
+          }
+        } else if (type === "checkbox" || type === "radio") {
+          if (child.checked) pairs.push([name, child.getAttribute("value") ?? "on"]);
+        } else if (!["submit", "button", "reset", "image", "file"].includes(type)) {
+          pairs.push([name, String(child.value)]);
+        }
+        if (tag === "select") continue;
+      }
+      walk(child);
+    }
+  };
+  walk(form);
+  return pairs;
+}
+
+// A select's options, inside optgroups too.
+function options(select) {
+  const found = [];
+  const walk = (node) => {
+    for (const child of node.childNodes) {
+      if (child.localName === "option") found.push(child);
+      else if (child.localName === "optgroup") walk(child);
+    }
+  };
+  walk(select);
+  return found;
+}
+
+function optionValue(option) {
+  if (option.hasAttribute("value")) return option.getAttribute("value");
+  return option.value ? String(option.value) : option.textContent;
+}
+
+// A select's value picks among its options, so it is set again once they
+// are there.
+function chooseValue(element, attributes) {
+  if (element.localName === "select" && "value" in attributes && element.value !== attributes.value) {
+    element.value = attributes.value;
+  }
+}
 
 // A key as the program gets it: `Enter`, `k`, `Mod+k` (Control, or ⌘ on a
 // Mac), `Alt+ArrowUp`, `Shift+Tab`.
@@ -203,7 +258,9 @@ function setAttributes(element, old, attributes, send) {
             return;
           }
           const given =
-            target && target.type === "checkbox"
+            event === "submit"
+              ? JSON.stringify(formFields(element))
+              : target && target.type === "checkbox"
               ? String(target.checked)
               : target && "value" in target
                 ? String(target.value)
@@ -257,9 +314,7 @@ function patch(parent, element, old, node, send) {
   for (let i = elements.length - 1; i >= children.length; i--) {
     element.removeChild(elements[i]);
   }
-  if (node[0] === "select" && typeof node[1].value === "string" && element.value !== node[1].value) {
-    element.value = node[1].value;
-  }
+  chooseValue(element, node[1]);
 }
 
 // ----- URLs --------------------------------------------------------------------------
