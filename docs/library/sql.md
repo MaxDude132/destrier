@@ -132,11 +132,11 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 }
 ```
 
-- `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs. Files use write-ahead logging, so readers and a writer can work at once.
+- `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs (one database for the whole program, which every connection of the pool opens). Files use write-ahead logging, so readers and a writer can work at once; in memory, reads run at once with each other, and a write waits for the reads running to end (new reads wait for it).
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `mur`.
 
-Each database keeps a pool of connections, shared by the statements that run at the same time.
+Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64), so a statement that runs again is not parsed again.
 
 ### The schema is checked
 
