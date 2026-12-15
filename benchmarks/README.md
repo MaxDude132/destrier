@@ -161,7 +161,7 @@ Same machine, `main` (d32d905) against this change, median of 3 runs of 5 s:
 scenarios did not change beyond run-to-run noise (`body_text` moves between
 about 850 and 1,500 from one run to the next on this container).
 
-### An event loop (item 109)
+### An event loop (item 111)
 
 Connections now wait in epoll (kqueue on macOS) instead of holding a thread
 each; a request is answered on one of a thread per core, and a handler that
