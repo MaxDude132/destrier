@@ -229,6 +229,89 @@ Page(0, view, update).start()
 }
 
 #[test]
+fn unsafe_html_puts_markup_in_as_it_is_and_follows_the_state() {
+    if !tools() {
+        return;
+    }
+    let work = work("unsafe-html");
+    std::fs::write(
+        work.join("post.mur"),
+        r#"from browser import Page, Html, Step, div, button, text, unsafe_html, classes, on_click
+
+enum Msg {
+    Next
+    Plain
+    Picked
+}
+
+class Blog {
+    post: Int = 0
+    plain: Bool = false
+    picked: Int = 0
+}
+
+fun view(blog: Blog) -> Html<Msg> {
+    bodies = ["<p>First <em>post</em></p>", "<h2>Second</h2><p>a <a href=\"/x\">link</a></p>"]
+    body: Html<Msg> = if blog.plain {
+        div([classes("post")], [text("<p>escaped</p>")])
+    } else {
+        unsafe_html("div", [classes("post")], bodies.get(blog.post) ?? "")
+    }
+    div([], [
+        body,
+        unsafe_html("button", [on_click(Msg.Picked)], "<b>Pick</b>"),
+        button([on_click(Msg.Next)], [text("Next")]),
+        button([on_click(Msg.Plain)], [text("Plain")]),
+        text("picked {blog.picked}"),
+    ])
+}
+
+fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
+    match message {
+        Msg.Next => Step(blog.with(post = (blog.post + 1) % 2))
+        Msg.Plain => Step(blog.with(plain = !blog.plain))
+        Msg.Picked => Step(blog.with(picked = blog.picked + 1))
+    }
+}
+
+Page(Blog(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "post.mur",
+        r#"[{"click":"Next"},{"click":"Pick"},{"click":"Plain"},{"click":"Plain"}]"#,
+    );
+    let post = |html: &str| {
+        html.split("<div class=\"post\">")
+            .nth(1)
+            .and_then(|rest| rest.split("</div>").next())
+            .unwrap_or(html)
+            .to_string()
+    };
+    assert_eq!(post(&shown[0]), "<p>First <em>post</em></p>");
+    // A new markup replaces the old one.
+    assert_eq!(
+        post(&shown[1]),
+        "<h2>Second</h2><p>a <a href=\"/x\">link</a></p>"
+    );
+    // The element's own event works, and the handlers after it keep their numbers.
+    assert!(
+        shown[2].contains("<button><b>Pick</b></button>"),
+        "{}",
+        shown[2]
+    );
+    assert!(shown[2].ends_with("picked 1</div>"), "{}", shown[2]);
+    // Markup and children swap both ways.
+    assert_eq!(post(&shown[3]), "&lt;p&gt;escaped&lt;/p&gt;");
+    assert_eq!(
+        post(&shown[4]),
+        "<h2>Second</h2><p>a <a href=\"/x\">link</a></p>"
+    );
+}
+
+#[test]
 fn svg_elements_are_made_in_the_svg_namespace() {
     if !tools() {
         return;

@@ -427,6 +427,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
     ) -> Result<Value<'ctx>> {
         let tail = std::mem::replace(&mut self.state().tail, false);
+        if tail
+            && self.result_hint.is_none()
+            && matches!(expression.kind, ExpressionKind::Call { .. })
+            && let Some(hint @ CType::Dynamic(_)) = self.exit_value_type()
+        {
+            // A generic call whose value the function gives back takes its
+            // type parameters from the return type, like one bound to a
+            // declared type: `unsafe_html("p", [], text)` in a function
+            // giving `Html<Msg>` makes an `Html<Msg>`, not an `Html<Never>`.
+            self.result_hint = Some(hint);
+            self.state().tail = true;
+            let value = self.lower_expression(expression, used);
+            self.result_hint = None;
+            return value;
+        }
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(value) => Ok(Value {

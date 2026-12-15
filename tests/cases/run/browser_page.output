@@ -6,3 +6,4 @@ true
 1
 201
 <div>a &amp; b</div>
+<div><article class="post"><p>a &amp; <em>b</em></p></article></div>
