@@ -108,6 +108,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 93](spec-questions.md#item-93) |
 | `Date` and `Instant` database columns (DATE/TIMESTAMPTZ in Postgres, text in SQLite); dates as ISO text in JSON | 2026-12-14 | [item 94](spec-questions.md#item-94) |
 | Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 95](spec-questions.md#item-95) |
-| Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 96](spec-questions.md#item-96) |
+| Pages rendered ahead for search engines: at build time and per request on the server, one native renderer, fetch answers replayed | 2026-12-14 | [item 96](spec-questions.md#item-96) |
+| Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 97](spec-questions.md#item-97) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

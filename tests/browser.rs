@@ -76,11 +76,27 @@ fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
 /// Builds `file` (in `folder`) for the web and runs the steps on its page;
 /// the page's HTML after the start and after each step.
 fn page(folder: &Path, file: &str, steps: &str) -> Vec<String> {
-    page_at(folder, file, steps, "/")
+    let mut shown = page_with(folder, file, steps, None, "/");
+    shown.retain(|line| !line.starts_with("network: "));
+    shown
 }
 
 /// Like [`page`], with the page opened at `url`.
 fn page_at(folder: &Path, file: &str, steps: &str, url: &str) -> Vec<String> {
+    let mut shown = page_with(folder, file, steps, None, url);
+    shown.retain(|line| !line.starts_with("network: "));
+    shown
+}
+
+/// Like [`page`], the page holding `replay` as a rendered page does, and
+/// opened at `url`.
+fn page_with(
+    folder: &Path,
+    file: &str,
+    steps: &str,
+    replay: Option<&str>,
+    url: &str,
+) -> Vec<String> {
     let built = mur(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
@@ -95,7 +111,8 @@ fn page_at(folder: &Path, file: &str, steps: &str, url: &str) -> Vec<String> {
         .arg(&output)
         .arg(&stem)
         .arg(steps)
-        .arg(url)
+        .args(replay)
+        .env("PAGE_URL", url)
         .output()
         .expect("node runs");
     assert!(
@@ -230,6 +247,164 @@ Page(0, view, update).start()
     );
     assert!(
         shown.iter().any(|line| line == "problem: panic: no more"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_page_built_for_the_web_has_its_html_ready() {
+    if !tools() {
+        return;
+    }
+    let work = work("ready");
+    std::fs::write(
+        work.join("site.mur"),
+        r#"from browser import Page, Html, Step, Head, div, h1, p, text, title, set_meta, meta
+
+enum Msg {
+    Nothing
+}
+
+fun view(name: String) -> Html<Msg> {
+    div([], [h1([], [text("Hello, {name} & co")]), p([], [text("A small site.")])])
+}
+
+fun update(name: String, message: Msg) -> Step<String, Msg> {
+    Step(name)
+}
+
+print("starting")
+head = Head(title = "Site", tags = [meta("description", "static"), meta("author", "Max")])
+start = [title("Max's <site>"), set_meta("description", "rendered"), set_meta("og:title", "Max")]
+Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/blog/first"]).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "site.mur"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let folder = work.join("site-web");
+    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    assert!(
+        index.contains(
+            "<div id=\"app\"><div><h1>Hello, Max &amp; co</h1><p>A small site.</p></div></div>"
+        ),
+        "{index}"
+    );
+    assert!(
+        index.contains("<title>Max's &lt;site&gt;</title>"),
+        "{index}"
+    );
+    assert!(!index.contains("<title>Site</title>"), "{index}");
+    // The head's tags, with the ones the first commands set.
+    assert!(
+        index.contains(r#"<meta name="description" content="rendered">"#)
+            && !index.contains("static"),
+        "{index}"
+    );
+    assert!(
+        index.contains(r#"<meta name="author" content="Max">"#),
+        "{index}"
+    );
+    assert!(
+        index.contains(r#"<meta property="og:title" content="Max">"#),
+        "{index}"
+    );
+    assert!(index.contains("from \"./murmur.js\""), "{index}");
+    let about = std::fs::read_to_string(folder.join("about/index.html")).unwrap();
+    assert!(
+        about.contains("from \"../murmur.js\"") && about.contains("run(\"../site.wasm\""),
+        "{about}"
+    );
+    let post = std::fs::read_to_string(folder.join("blog/first/index.html")).unwrap();
+    assert!(
+        post.contains("from \"../../murmur.js\"") && post.contains("Hello, Max"),
+        "{post}"
+    );
+    // The program's prints are not part of the page.
+    assert!(!index.contains("starting"), "{index}");
+
+    // The browser's first view replaces the ready-made one.
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(&folder)
+        .arg("site")
+        .arg("[]")
+        .output()
+        .expect("node runs");
+    let shown = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.starts_with("<div><h1>Hello, Max &amp; co</h1>")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_page_path_must_be_one_a_folder_can_hold() {
+    if !tools() {
+        return;
+    }
+    let work = work("bad-path");
+    std::fs::write(
+        work.join("bad.mur"),
+        r#"from browser import Page, Html, Step, text
+
+fun view(count: Int) -> Html<Int> {
+    text("{count}")
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+Page(0, view, update, paths = ["/", "/../etc"]).start()
+"#,
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "--target", "web", "bad.mur"]);
+    assert!(!built.status.success());
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        errors.contains("`/../etc` in the page's `paths` is not a path to render"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn a_rendered_page_replays_its_first_fetches() {
+    if !tools() {
+        return;
+    }
+    let work = work("replay");
+    copy(&root().join("examples/notes"), &work);
+    // What the server gave when it rendered the page.
+    let replay = r#"[{"method":"GET","url":"/api/notes","body":"","status":200,"text":"[{\"id\":7,\"text\":\"from the server \u003c3\"}]"}]"#;
+    let shown = page_with(
+        &work,
+        "web/app.mur",
+        r#"[{"type":[0,"milk"]},{"submit":0,"wait":60}]"#,
+        Some(replay),
+        "/",
+    );
+    assert!(
+        shown[0].contains("Notes (1)") && shown[0].contains("<span>from the server &lt;3</span>"),
+        "the first state is the rendered one: {}",
+        shown[0]
+    );
+    // Later fetches go to the network: the fake server has only "milk".
+    assert!(
+        shown[2].contains("<span>milk</span>") && !shown[2].contains("from the server"),
+        "{}",
+        shown[2]
+    );
+    assert_eq!(
+        shown.last().map(String::as_str),
+        Some("network: 2"),
         "{shown:?}"
     );
 }
@@ -422,6 +597,23 @@ fn get(port: u16, path: &str) -> (String, String, Vec<u8>) {
     (status, head, answer[split + 4..].to_vec())
 }
 
+/// Sends a POST with a JSON body; gives the status line.
+fn post(port: u16, path: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer.lines().next().unwrap_or("").to_string()
+}
+
 #[test]
 fn a_server_serves_the_page_it_was_built_with() {
     if !tools() {
@@ -434,6 +626,11 @@ fn a_server_serves_the_page_it_was_built_with() {
         .unwrap()
         .replace("app.serve(port = 8000)?", "app.serve(port = 0)?");
     std::fs::write(work.join("notes.mur"), program).unwrap();
+    std::fs::write(
+        work.join("notes.json"),
+        r#"{"items": [{"id": 1, "text": "from disk"}]}"#,
+    )
+    .unwrap();
     let built = mur(&work, &["build", "notes.mur"]);
     assert!(
         built.status.success(),
@@ -459,7 +656,22 @@ fn a_server_serves_the_page_it_was_built_with() {
     let (status, head, body) = get(port, "/");
     assert!(status.contains("200"), "{status}");
     assert!(head.contains("text/html"), "{head}");
-    assert!(String::from_utf8_lossy(&body).contains("run(\"app.wasm\""));
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(page.contains("run(\"/app.wasm\""), "{page}");
+    // Rendered for this request, after the page's first fetch to this
+    // server, which the page holds for the browser.
+    assert!(page.contains("<span>from disk</span>"), "{page}");
+    assert!(page.contains("<h1>Notes (1)</h1>"), "{page}");
+    assert!(page.contains("id=\"murmur-replay\""), "{page}");
+    assert!(page.contains(r#""url":"/api/notes""#), "{page}");
+    // A note added since shows on the next request.
+    post(port, "/api/notes", r#"{"text": "added later"}"#);
+    let (_, _, body) = get(port, "/");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(
+        page.contains("<span>added later</span>") && page.contains("Notes (2)"),
+        "{page}"
+    );
     let (status, head, body) = get(port, "/app.wasm");
     assert!(
         status.contains("200") && head.contains("application/wasm"),
@@ -473,7 +685,7 @@ fn a_server_serves_the_page_it_was_built_with() {
     );
     let (status, _, body) = get(port, "/api/notes");
     assert!(status.contains("200"), "{status}");
-    assert_eq!(body, b"[]");
+    assert!(String::from_utf8_lossy(&body).contains("added later"));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -658,16 +870,19 @@ fn links_and_back_change_the_page_without_loading_it() {
         "{}",
         shown[2]
     );
-    // The built folder loads its files from the root, and has a 404.html.
+    // The built folder has a 404.html for deep links on static hosts, which
+    // loads its files from the root.
     let folder = work.join("routes-web");
+    let missing = std::fs::read_to_string(folder.join("404.html")).unwrap();
+    assert!(
+        missing.contains("from \"/murmur.js\"") && missing.contains("run(\"/routes.wasm\""),
+        "{missing}"
+    );
+    // `/` is rendered ahead from its route, after `opened`.
     let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
     assert!(
-        index.contains("from \"/murmur.js\"") && index.contains("run(\"/routes.wasm\""),
+        index.contains("<h1>Home</h1><p>visits 1 at /</p>"),
         "{index}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(folder.join("404.html")).unwrap(),
-        index
     );
 }
 
@@ -774,7 +989,7 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     let (status, _, body) = get(port, "/blog/hello");
     assert!(status.contains("404"), "{status}");
     assert!(String::from_utf8_lossy(&body).contains("detail"));
-    let (status, _, _) = get(port, "/#routes");
+    let (status, _, _) = get(port, "/!routes");
     assert!(status.contains("404"), "{status}");
     let _ = child.kill();
     let _ = child.wait();

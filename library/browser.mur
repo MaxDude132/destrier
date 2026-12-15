@@ -438,6 +438,10 @@ class Page<S, M> {
     // index.html, so it must be written out in the program: strings, lists,
     // and the head functions below, or a top-level name bound to them.
     head: Head = Head()
+    // The paths `mur build --target web` writes ready-made HTML for, so
+    // that search engines and link previews see the page's content. The
+    // paths of its routes without `{name}` parts are added.
+    paths: List<String> = ["/"]
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -851,6 +855,19 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             }
         }
     }
+    if kind == "render" {
+        return Reacted(running, ready_made(running.page, rest.get(0) ?? "/", rest.get(1) ?? ""))
+    }
+    if kind == "paths" {
+        // Its `paths`, and the paths of its routes that have no `{name}`.
+        fun fixed(route: PageRoute<S, M>) -> Bool {
+            !route.path.contains("\{") && !running.page.paths.contains(route.path)
+        }
+        fun route_path(route: PageRoute<S, M>) -> String {
+            route.path
+        }
+        return Reacted(running, (running.page.paths + running.page.routes.filter(fixed).map(route_path)).join("\n"))
+    }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
             Handler.Message { message } => message
@@ -1066,4 +1083,145 @@ private fun array_json(items: List<Json>) -> Json {
 
 private fun bool_json(value: Bool) -> Json {
     Json.Boolean(value)
+}
+
+// ----- Ready-made HTML ---------------------------------------------------------
+//
+// Built natively, a page program renders itself for search engines and link
+// previews (the runtime sends `render\n<path>\n<base>`): its first view as
+// HTML, after the fetches it starts with when `base` names a server to ask.
+// The answer is the number of the head's lines, those lines (the page's
+// `head`, with the title and `<meta>` tags its commands set), then the
+// view's HTML. The
+// view carries what those fetches gave, as JSON, so that the page in the
+// browser gets the same answers without asking again, and comes to the
+// same state.
+
+// A page's state while it is rendered ahead.
+private class Settled<S> {
+    state: S
+    // The last title a command set; empty when none did.
+    title: String
+    // The `<meta>` tags commands set, by name, in order.
+    metas: List<Pair<String, String>>
+    // What the fetches gave, in order.
+    replay: List<Json>
+}
+
+// At most this many fetches are made for one rendering.
+private fun fetch_limit() -> Int {
+    20
+}
+
+private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> String {
+    empty: List<Json> = []
+    no_metas: List<Pair<String, String>> = []
+    // As in the browser: the page at `path`, after its `opened` message.
+    at = locate(page.routes, path)
+    first = match page.opened {
+        none => Step(page.state, page.run)
+        make => {
+            step = page.update(page.state, make(at))
+            Step(step.state, page.run.append_all(step.run))
+        }
+    }
+    settled = settle(page, Settled(first.state, "", no_metas, empty), first.run, base)
+    title = if settled.title.is_empty() { page.head.title } else { settled.title.replace("\n", " ") }
+    tags = settled.metas.fold(page.head.tags, with_meta)
+    head = head_text(page.head.with(title = title, tags = tags))
+    // `head_text` ends each tag with a line break.
+    head_lines = head.split("\n").length() - 1
+    replay = if settled.replay.is_empty() {
+        ""
+    } else {
+        json = array_json(settled.replay).to_string().replace("<", "\\u003c")
+        "<script type=\"application/json\" id=\"murmur-replay\">{json}</script>"
+    }
+    "{head_lines}\n{head}{html_text(page_view(page, settled.state, at))}{replay}"
+}
+
+// `tags` with the `<meta>` tag named `meta.first` (a name, or a property
+// such as `og:title`) holding `meta.second`, as the page's script does it.
+private fun with_meta(tags: List<HeadTag>, meta: Pair<String, String>) -> List<HeadTag> {
+    fun names(attribute: Pair<String, String>) -> Bool {
+        (attribute.first == "name" || attribute.first == "property") && attribute.second == meta.first
+    }
+    fun same(tag: HeadTag) -> Bool {
+        tag.tag == "meta" && !attribute_matches(tag.attributes, names).is_empty()
+    }
+    fun replaced(tag: HeadTag) -> HeadTag {
+        if same(tag) {
+            fun content(attribute: Pair<String, String>) -> Pair<String, String> {
+                if attribute.first == "content" { "content" -> meta.second } else { attribute }
+            }
+            tag.with(attributes = tag.attributes.map(content))
+        } else {
+            tag
+        }
+    }
+    if tags.filter(same).is_empty() {
+        kind = if meta.first.starts_with("og:") { "property" } else { "name" }
+        tags.append(HeadTag("meta", [kind -> meta.first, "content" -> meta.second]))
+    } else {
+        tags.map(replaced)
+    }
+}
+
+private fun attribute_matches(attributes: List<Pair<String, String>>, wanted: (Pair<String, String>) -> Bool) -> List<Pair<String, String>> {
+    attributes.filter(wanted)
+}
+
+// Runs `run` ahead of time: its titles, and its fetches (each one's message
+// updating the state, whose own commands run in turn).
+private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Command<M>>, base: String) -> Settled<S> {
+    fun each(found: Settled<S>, command: Command<M>) -> Settled<S> {
+        match command {
+            Command.Title { text } => found.with(title = text)
+            Command.Meta { name, content } => found.with(metas = found.metas.append(name -> content))
+            Command.Fetch { method, url, body, headers, done } => {
+                if base.is_empty() || found.replay.length() >= fetch_limit() {
+                    found
+                } else {
+                    fetched = fetch_ahead(method, url, body, headers, base)
+                    step = page.update(found.state, done(fetched))
+                    shown = if fetched.status == 0 { fetched.problem } else { fetched.body }
+                    entry = object([
+                        "method" -> text_json(method),
+                        "url" -> text_json(url),
+                        "body" -> text_json(body),
+                        "status" -> number_json(fetched.status.to_float()),
+                        "text" -> text_json(shown),
+                    ])
+                    settle(page, found.with(state = step.state, replay = found.replay.append(entry)), step.run, base)
+                }
+            }
+            _ => found
+        }
+    }
+    run.fold(settled, each)
+}
+
+// A fetch made by the renderer: a path (`/api/posts`) goes to `base`.
+private fun fetch_ahead(method: String, url: String, body: String, headers: Map<String, String>, base: String) -> Fetched {
+    full = if url.starts_with("/") { base + url } else { url }
+    fun typed(found: Bool, each: Pair<String, String>) -> Bool {
+        found || each.first.lowercase() == "content-type"
+    }
+    given = if body.is_empty() || headers.entries().fold(false, typed) {
+        headers
+    } else {
+        headers.with("content-type", "application/json")
+    }
+    fun line(each: Pair<String, String>) -> String {
+        "{each.first}: {each.second}"
+    }
+    answer = browser_fetch(method, full, given.entries().map(line).join("\n"), body, 5000)
+    match answer {
+        Failure(error) => Fetched(0, "", problem = error.message)
+        text => {
+            split = text.index_of("\n\n") ?? text.length()
+            status = (text.slice(0, split).lines().first() ?? "").to_int() ?? 0
+            Fetched(status, text.slice(split + 2, text.length()))
+        }
+    }
 }

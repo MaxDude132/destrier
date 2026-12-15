@@ -1036,7 +1036,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "statement".into(),
                 "parameters".into(),
             ],
-            "http_read" | "http_write" => vec![
+            "http_read" | "http_write" | "browser_fetch" => vec![
                 "method".into(),
                 "url".into(),
                 "headers".into(),
@@ -1318,7 +1318,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
             }
-            "http_read" | "http_write" => {
+            "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
                     <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
                 let slot = self.entry_alloca(&CType::String)?;
