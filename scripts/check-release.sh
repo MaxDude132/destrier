@@ -62,12 +62,12 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    User.create("Ana", 31)?
-    User.create("Ben", 17)?
-    print("{User.filter(User.age >= 18).count()?} adult")
+    User.create("Ana", 31)!
+    User.create("Ben", 17)!
+    print("{User.filter(User.age >= 18).count()!} adult")
 }
 
-run()?
+run()!
 MUR
 "$mur" build hello.mur
 "$mur" build shop.mur
