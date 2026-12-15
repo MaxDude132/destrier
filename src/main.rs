@@ -438,7 +438,13 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Err(code) => return code,
             };
             let output = std::env::var_os("MURMUR_DEV_OUTPUT").unwrap_or(stem);
-            match driver::build_with(&program, &checked, std::path::Path::new(&output), &files) {
+            match driver::build_with(
+                &program,
+                &checked,
+                Some(&source),
+                std::path::Path::new(&output),
+                &files,
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => report(error),
             }
@@ -458,7 +464,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                     Err(code) => return code,
                 }
             };
-            if let Err(error) = driver::build_with(&program, &checked, &executable, &files) {
+            if let Err(error) =
+                driver::build_with(&program, &checked, Some(&source), &executable, &files)
+            {
                 return report(error);
             }
             match std::process::Command::new(&executable)

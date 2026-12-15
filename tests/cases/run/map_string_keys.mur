@@ -1,0 +1,70 @@
+// String keys are compared by an 8-byte prefix and the length kept in each
+// tree node before the strings themselves (runtime.c, compare_to_node). The
+// keys here sit on every edge of that shortcut: empty, shorter than 8 bytes,
+// exactly 8, longer with the same first 8 bytes, a key that starts another,
+// and multi-byte characters. The map's key order must stay the strings' own
+// order, the one `sorted()` gives.
+fun add(map: Map<String, Int>, key: String) -> Map<String, Int> {
+    map.with(key, key.length())
+}
+
+fun drop(map: Map<String, Int>, key: String) -> Map<String, Int> {
+    map.without(key)
+}
+
+// Whether each key is found with its own length as value.
+fun found(map: Map<String, Int>, keys: List<String>) -> List<Bool> {
+    fun check(key: String) -> Bool {
+        map.get(key) == key.length()
+    }
+    keys.map(check)
+}
+
+// Whether each key is absent.
+fun missing(map: Map<String, Int>, keys: List<String>) -> List<Bool> {
+    fun check(key: String) -> Bool {
+        map.get(key) is none
+    }
+    keys.map(check)
+}
+
+fun without_all(keys: List<String>, gone: List<String>) -> List<String> {
+    fun kept(key: String) -> Bool {
+        !gone.contains(key)
+    }
+    keys.filter(kept)
+}
+
+keys = [
+    "abcdefgh", "", "abcdefghi", "abcdefg", "abcdefgh1", "abcdefgh0", "b", "a",
+    "abcdefgha", "abcdefgg", "abcdefgi", "abcdefghij-long-tail-1",
+    "abcdefghij-long-tail-2", "abcdefghij-long-tail-10", "é", "e", "éa", "z",
+    "zzzzzzzz", "zzzzzzzzz", "zzzzzzz", "ab", "abc", "Abcdefgh", "abcdefgh ",
+]
+empty: Map<String, Int> = Map()
+map = keys.fold(empty, add)
+print(map.length())
+print(map.keys().join("|"))
+print(map.keys().join("|") == keys.sorted().join("|"))
+print(found(map, keys))
+
+// Near misses: none of these are keys.
+print(missing(map, ["abcdefgh2", "abcdefg ", "abcdefghij-long-tail-3", "abcdefghij", "é ", "zz", "c"]))
+
+// Removing a key with two children moves the smallest key of its right
+// subtree into its node (map_remove_smallest_owned), which must take that
+// key's prefix and length too.
+gone = ["abcdefgh", "a", "abcdefghij-long-tail-2", "zzzzzzzz", "", "éa"]
+smaller = gone.fold(map, drop)
+left = without_all(keys, gone)
+print(smaller.keys().join("|"))
+print(smaller.keys().join("|") == left.sorted().join("|"))
+print(found(smaller, left))
+print(missing(smaller, gone))
+print(map.length())
+
+// A set of strings takes the same path.
+letters = Set("abcdefgh2", "abcdefgh10", "abcdefgh1", "abc", "abcdefgh")
+print(letters)
+print(letters.contains("abcdefgh1"))
+print(letters.contains("abcdefgh3"))
