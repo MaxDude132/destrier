@@ -15,12 +15,8 @@ fun row(y: Int) -> Int {
     (0..600).fold(0, point)
 }
 
-fun add(total: Int, item: Int) -> Int {
-    total + item
-}
-
-print((0..400).fold(0, add_row))
-
 fun add_row(total: Int, y: Int) -> Int {
     total + row(y)
 }
+
+print((0..400).fold(0, add_row))

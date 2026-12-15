@@ -1,7 +1,7 @@
 // Maps: count 500,000 words drawn from 20,000 distinct ones, one key at a
 // time, then read every count back.
 fun word(n: Int) -> String {
-    "w{(n * 7919) % 20000}"
+    "w{n * 7919 % 20000}"
 }
 
 fun count(counts: Map<String, Int>, n: Int) -> Map<String, Int> {

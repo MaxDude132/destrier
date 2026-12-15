@@ -1,6 +1,6 @@
 // Lists: build a million numbers, map, filter, sort and sum them.
 fun scramble(n: Int) -> Int {
-    (n * 7919) % 1000003
+    n * 7919 % 1000003
 }
 
 fun is_odd(n: Int) -> Bool {
