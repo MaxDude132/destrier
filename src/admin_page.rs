@@ -329,11 +329,16 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                 .reference
                 .map(|index| spec.tables[index].slug.clone())
                 .unwrap_or_default();
-            let variants = column
-                .enumeration
-                .as_ref()
-                .map(|(_, variants)| variants.clone())
-                .unwrap_or_default();
+            // A translated column's languages, the default first.
+            let variants = if column.kind == "translated" {
+                spec.languages.clone()
+            } else {
+                column
+                    .enumeration
+                    .as_ref()
+                    .map(|(_, variants)| variants.clone())
+                    .unwrap_or_default()
+            };
             format!(
                 "        Column({field}, {label}, {kind}, {optional}, {has_default}, {widget}, {read_only}, {hidden}, reference = {reference}, variants = {variants}, custom = {custom})",
                 field = quoted(&column.field),

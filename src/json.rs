@@ -299,7 +299,7 @@ impl Generator<'_> {
                 let template = self.name(crate::checker::TRANSLATED_CLASS);
                 let _ = class;
                 format!(
-                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)!), \"\", none)\n        }}\n        _ => {template}({values}(value, path)?, \"\", none)\n    }}"
+                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)!), \"\", none)\n        }}\n        _ => {template}({values}(value, path)!, \"\", none)\n    }}"
                 )
             }
             // The `time` module's values are text, as their `parse` reads.

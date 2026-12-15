@@ -603,3 +603,56 @@ kept = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"
 print("{kept.status} {kept.body}")
 print(app.test(Request.get("/admin/api/project").with(headers = headers)).body)
 "#;
+
+#[test]
+fn translated_columns_take_a_value_per_language() {
+    let work = work("translated");
+    std::fs::write(work.join("site.mur"), TRANSLATED).unwrap();
+    let ran = mur(&work, &["run", "site.mur"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = [
+        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"400 {"message":"a post needs its title in en","field":"","code":400}"#,
+        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"[{"id":2,"label":"news"}]"#,
+    ];
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines, expected, "{output}");
+}
+
+/// A table with translated columns, changed through the admin's API: the
+/// search and the order read the default language.
+const TRANSLATED: &str = r#"from sql import sqlite, Translated
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin
+
+database Site on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Post {
+        slug: String unique
+        title: Translated<String>
+        summary: Translated<String?>
+    }
+}
+
+admin = Admin(Site)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+Post.create("hello", Translated(Map("en" -> "Hello", "fr" -> "Bonjour")))!
+AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+made = app.test(Request.post("/admin/api/post", "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Nouvelles\"}}").with(headers = headers))
+print("{made.status} {made.body}")
+changed = app.test(Request("PUT", "/admin/api/post/2", headers, "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Infos\"}, \"summary\": \{\"en\": \"All of it\"}}"))
+print("{changed.status} {changed.body}")
+missing = app.test(Request.post("/admin/api/post", "\{\"slug\": \"x\", \"title\": \{\"fr\": \"Seul\"}}").with(headers = headers))
+print("{missing.status} {missing.body}")
+print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).body)
+print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).body)
+"#;

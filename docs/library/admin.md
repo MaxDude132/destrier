@@ -139,6 +139,8 @@ The settings, all optional:
 
 A [many-to-many relation](sql.md#many-to-many-relations) (`technologies: List<Technology>`) is a field of the form: the linked rows, each with a button taking it out, and a search box offering the rows that can be added. Saving the row sets its links. A relation declared `through` a table of the database is edited through that table instead, which the admin lists like any other; the tables made for relations are not listed.
 
+A [translated column](sql.md#translated-columns) (`title: Translated<String>`) has a box for each of the database's languages, the default first; it is shown, searched and sorted in the default language, and its `widgets` setting may make the boxes `textarea` or `markdown`. Creating or changing a row takes it as an object of languages (`"title": {"en": "Hello", "fr": "Bonjour"}`): the languages left out keep their values, and the default language is needed.
+
 A `file` or `image` column holds a path in the server's media folder ([storing files](server.md#storing-files)). Its form uploads the chosen file at once, through `POST /admin/api/<table>/files/<column>`, which stores it under the table's name (`media/author/k3Zq...Xw.png`) and fills in the path; the row keeps it once saved. An `image` column takes only PNG, JPEG, GIF, WebP and AVIF pictures, checked from their bytes with the server's `upload_limit` and `image_pixels` limits, and shows the picture in the list and the form. Files no row uses any more are not deleted.
 
 A reference column is named either way, `author` or `author_id`. A setting that names no column, or a column that cannot be searched or filtered, is an error when the program is built.

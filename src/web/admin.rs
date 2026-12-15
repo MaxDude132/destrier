@@ -46,6 +46,9 @@ pub struct AdminSpec {
     pub title: String,
     pub per_page: i64,
     pub tables: Vec<TableSpec>,
+    /// The database's languages, the default first (for `Translated<T>`
+    /// columns).
+    pub languages: Vec<String>,
     pub span: Span,
 }
 
@@ -129,6 +132,12 @@ pub struct MethodSpec {
 impl ColumnSpec {
     pub fn is_key(&self) -> bool {
         self.field == "id"
+    }
+
+    /// Text, or text in each language (`Translated<String>`).
+    pub fn is_text(&self) -> bool {
+        self.kind == "string"
+            || self.kind == "translated" && self.type_text.trim_end_matches('?') == "String"
     }
 }
 
@@ -499,7 +508,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .tables
         .iter()
         .enumerate()
-        .filter(|(_, table)| table.class != accounts && table.made_for.is_none())
+        .filter(|(_, table)| {
+            table.class != accounts && table.made_for.is_none() && table.translation_of.is_none()
+        })
         .map(|(index, _)| index)
         .collect();
     let position_of: HashMap<usize, usize> = shown
@@ -589,6 +600,28 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 default: column.default.clone(),
             });
         }
+        // `Translated<T>` columns: a value per language.
+        for column in &table.translated {
+            columns.push(ColumnSpec {
+                field: column.name.clone(),
+                label: words(&column.name),
+                kind: "translated",
+                optional: column.optional,
+                has_default: false,
+                unique: false,
+                enumeration: None,
+                reference: None,
+                type_text: format!(
+                    "{}{}",
+                    column.kind.murmur(),
+                    if column.optional { "?" } else { "" }
+                ),
+                widget: "text".to_string(),
+                read_only: false,
+                hidden: false,
+                default: None,
+            });
+        }
         let short = table.short.clone();
         let slug = schema::snake_case(&short);
         let mut spec = TableSpec {
@@ -629,7 +662,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         spec.search = spec
             .columns
             .iter()
-            .filter(|column| column.kind == "string" && !column.optional)
+            .filter(|column| column.is_text() && !column.optional)
             .map(|column| column.field.clone())
             .collect();
         spec.filters = spec
@@ -673,6 +706,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         title,
         per_page,
         tables,
+        languages: schema.languages.clone(),
         span: app.span,
     }))
 }
@@ -769,7 +803,7 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                 spec.search = names_in(value, name, problems);
                 for field in &spec.search {
                     let column = spec.columns.iter().find(|column| column.field == *field);
-                    if column.is_some_and(|column| column.kind != "string") {
+                    if column.is_some_and(|column| !column.is_text()) {
                         problems.push(
                             Diagnostic::error(format!("`{field}` is not text, so it cannot be searched"), value.span)
                                 .with_label("searched columns hold `String`s"),
@@ -848,7 +882,7 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                             column.label = text;
                         } else {
                             if matches!(text.as_str(), "file" | "image" | "textarea" | "markdown" | "password" | "email" | "url" | "color")
-                                && column.kind != "string"
+                                && !column.is_text()
                             {
                                 problems.push(
                                     Diagnostic::error(format!("`{text}` is a widget for text columns"), span)
@@ -1241,12 +1275,23 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         if let Some(call) = self.hook(table, "label", "row") {
             return call;
         }
-        match table.columns.iter().find(|column| {
-            column.kind == "string" && !column.optional && column.widget != "password"
-        }) {
+        match table
+            .columns
+            .iter()
+            .find(|column| column.is_text() && !column.optional && column.widget != "password")
+        {
+            Some(column) if column.kind == "translated" => {
+                format!("row.{}.in(\"{}\")", column.field, self.default_language())
+            }
             Some(column) => format!("row.{}", column.field),
             None => format!("\"{} {{row.id}}\"", table.short),
         }
+    }
+
+    /// The database's first language: translated columns are searched,
+    /// sorted and named in it.
+    fn default_language(&self) -> String {
+        self.spec.languages.first().cloned().unwrap_or_default()
     }
 
     fn table(&mut self, table: &TableSpec) {
@@ -1273,10 +1318,21 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .iter()
             .filter(|column| !column.is_key())
             .collect();
-        inputs.sort_by_key(|column| column.default.is_some() || column.optional);
+        // A translated column is given as an object of languages, maybe
+        // empty: `{"en": "Hello"}`.
+        inputs.sort_by_key(|column| {
+            column.kind != "translated" && (column.default.is_some() || column.optional)
+        });
         for column in inputs {
-            let type_text = self.type_of(&column.type_text);
-            match (&column.default, column.optional) {
+            let type_text = if column.kind == "translated" {
+                format!("{}<{}>", self.n("sql.Translated"), column.type_text)
+            } else {
+                self.type_of(&column.type_text)
+            };
+            match (
+                &column.default,
+                column.optional && column.kind != "translated",
+            ) {
                 (Some(default), _) => {
                     let function = format!("{p}#default#{}", column.field);
                     self.defaults
@@ -1685,6 +1741,27 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
                 out,
                 "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)!\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()!\n{run}    admin#Done(message)\n}}\n\n"
             );
+        }
+        // Conditions and order name a translated column's language.
+        let class = self.n(&table.class);
+        let language = self.default_language();
+        for column in table
+            .columns
+            .iter()
+            .filter(|column| column.kind == "translated")
+        {
+            let plain = format!("{class}.{}", column.field);
+            let named = format!("{plain}.in(\"{language}\")");
+            for (from, to) in [
+                (format!("{plain}.contains("), format!("{named}.contains(")),
+                (
+                    format!("{plain}.descending()"),
+                    format!("{named}.descending()"),
+                ),
+                (format!("order_by({plain})"), format!("order_by({named})")),
+            ] {
+                out = out.replace(&from, &to);
+            }
         }
         self.source.push_str(&out);
     }

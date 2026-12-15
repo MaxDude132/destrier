@@ -98,7 +98,8 @@ class Column {
     // For a reference, or a many-to-many relation (`many`): the slug of the
     // table it refers to.
     reference: String = ""
-    // For an enum: its variants.
+    // For an enum: its variants. For a translated column (`translated`):
+    // the languages, the default first.
     variants: List<String> = []
     // A `view_<field>` method shows it.
     custom: Bool = false
@@ -955,6 +956,13 @@ fun values_of(table: Table, row: Row) -> Map<String, String> {
         if column.kind == "many" {
             return found.with(column.field, links_text(row.many.get(column.field) ?? []))
         }
+        if column.kind == "translated" {
+            values = row.values.get(column.field)
+            fun language(kept: Map<String, String>, code: String) -> Map<String, String> {
+                kept.with("{column.field}:{code}", text_of(values.get(code)))
+            }
+            return column.variants.fold(found, language)
+        }
         found.with(column.field, form_text(column, text_of(row.values.get(column.field))))
     }
     empty: Map<String, String> = Map()
@@ -986,6 +994,19 @@ fun body_of(table: Table, panel: Panel) -> String {
     fun field(column: Column) -> Pair<String, Json>? {
         if column.field == "id" {
             return none
+        }
+        if column.kind == "translated" {
+            fun language(code: String) -> Pair<String, Json>? {
+                written = panel.values.get("{column.field}:{code}") ?? ""
+                if !written.is_empty() {
+                    return code -> Json.Text(written)
+                }
+                if column.optional {
+                    return code -> Json.Null
+                }
+                none
+            }
+            return column.field -> Json.Object(column.variants.map(language).present())
         }
         if column.kind == "many" {
             fun id_of(each: Choice) -> Json {
@@ -1555,7 +1576,9 @@ fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Mess
             return custom
         }
     }
-    json = row.values.get(column.field)
+    whole = row.values.get(column.field)
+    // A translated column shows its default language.
+    json = if column.kind == "translated" { whole.get(column.variants.first() ?? "") } else { whole }
     if json.is_null() {
         return box("span", "text-zinc-300 dark:text-zinc-600", [text("—")])
     }
@@ -1873,6 +1896,7 @@ fun field_input(
             }
             "reference" => reference_input(panel, column, names, current_text)
             "many" => many_input(panel, column, names, current_text)
+            "translated" => translated_input(panel, column, names)
             "date" => element(
                 "input",
                 [classes(names), kind("date"), value(current_text), on_input(edited)],
@@ -2268,4 +2292,27 @@ fun many_input(panel: Panel, column: Column, names: String, current_text: String
         element("input", [classes(names), kind("search"), placeholder("Find {column.label.lowercase()}…"), value(panel.searching.get(field) ?? ""), on_input(searched)], []),
         box("div", "flex flex-wrap gap-1.5", offered.map(addable)),
     ])
+}
+
+// A translated column: a box per language, the default first.
+fun translated_input(panel: Panel, column: Column, names: String) -> Html<Message> {
+    field = column.field
+    long = column.widget == "textarea" || column.widget == "markdown"
+    fun language(code: String) -> Html<Message> {
+        key = "{field}:{code}"
+        fun edited(text: String) -> Message {
+            Message.Edit(key, text)
+        }
+        written = panel.values.get(key) ?? ""
+        box_input = if long {
+            element("textarea", [classes(names + " min-h-24 pl-12"), value(written), on_input(edited)], [])
+        } else {
+            element("input", [classes(names + " pl-12"), value(written), on_input(edited)], [])
+        }
+        box("div", "relative", [
+            box("span", "pointer-events-none absolute left-3 top-2 text-xs font-semibold uppercase text-zinc-400", [text(code)]),
+            box_input,
+        ])
+    }
+    box("div", "space-y-1.5", column.variants.map(language))
 }
