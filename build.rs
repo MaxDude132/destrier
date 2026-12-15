@@ -3,9 +3,23 @@
 //! `sql` module: SQLite (`runtime/sqlite`), and Mbed TLS (`runtime/mbedtls`)
 //! with the runtime's TLS part (`runtime/tls.c`) for Postgres. They take long
 //! to compile, so this happens once, when `mur` is built, not for every
-//! program.
+//! program. mimalloc (`runtime/mimalloc`), the allocator for the runtime's
+//! objects, goes into an archive of its own that every native program links.
 
 fn main() {
+    println!("cargo:rerun-if-changed=runtime/mimalloc");
+    cc::Build::new()
+        .file("runtime/mimalloc/src/static.c")
+        .include("runtime/mimalloc/include")
+        .opt_level(3)
+        .debug(false)
+        .force_frame_pointer(true)
+        .warnings(false)
+        .cargo_metadata(false)
+        .define("MI_DEBUG", "0")
+        .define("MI_BUILD_RELEASE", None)
+        .define("NDEBUG", None)
+        .compile("murmur_alloc");
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
     println!("cargo:rerun-if-changed=runtime/tls.c");

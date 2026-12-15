@@ -21,7 +21,7 @@ Every error points at the exact place, shows the line, and adds a `help:` when a
 - Four platforms: Linux x86_64 and arm64, macOS Apple Silicon and Intel. No native Windows build, since the runtime uses POSIX threads and files; WSL runs the Linux build.
 - Tagged releases (`vX.Y.Z`) plus a rolling `nightly` rebuilt on every push to `main`.
 - An install script that checks SHA-256 sums; a Homebrew tap may come later.
-- `mur` carries everything it needs: release builds use an LLVM compiled without extra dependencies, and SQLite and Mbed TLS are built in, so it runs anywhere with the C library.
+- `mur` carries everything it needs: release builds use an LLVM compiled without extra dependencies, and SQLite, Mbed TLS and mimalloc are built in, so it runs anywhere with the C library.
 
 ## Documentation that is tested
 
