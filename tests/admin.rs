@@ -1,0 +1,536 @@
+//! The admin of a database (`Admin(Blog)`, docs/library/admin.md): its API,
+//! the mistakes its settings can have, the accounts added from the command
+//! line, the page's own logic, and the page served at /admin.
+//!
+//! Serving the page needs the browser build's tools (clang with the
+//! WebAssembly target, wasm-ld, wasi-libc); without them that test prints
+//! why and passes.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// The blog every test uses; `{rest}` is replaced by each test's own lines.
+const BLOG: &str = r#"from sql import sqlite, SqlError
+from time import Date, Instant, now
+from server import Server, sessions, Invalid
+from http import Request
+from security import hash_password
+from admin import Admin, Administrator, Message
+from browser import Html, text
+
+database Blog on sqlite("{database}") {
+    table Author {
+        name: String
+    }
+    table Post {
+        title: String
+        body: String = ""
+        published: Bool = false
+        day: Date?
+        status: Status = Status.Draft
+        author: Author on delete cascade
+        editor: Author?
+    }
+}
+
+enum Status {
+    Draft
+    Live
+}
+
+admin = Admin(Blog, title = "Blog admin", per_page = 2)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Post)
+class PostAdmin {
+    columns: List<String> = ["title", "published", "author"]
+    search: List<String> = ["title", "body"]
+    labels: Map<String, String> = Map("day" -> "Published on")
+
+    fun label(post: Post) -> String {
+        "«{post.title}»"
+    }
+
+    fun validate(post: Post) -> Post ! Invalid {
+        if post.title.is_empty() {
+            fail Invalid("a title is needed", field = "title")
+        }
+        post
+    }
+
+    fun can_delete(by: Administrator, post: Post) -> Bool {
+        !post.published
+    }
+
+    fun view_title(post: Post) -> Html<Message> {
+        text(post.title.uppercase())
+    }
+
+    fun action_publish(posts: List<Post>) -> String ! Invalid {
+        if posts.is_empty() {
+            fail Invalid("pick some posts")
+        }
+        "{posts.length()} published"
+    }
+}
+
+{rest}"#;
+
+const API: &str = r#"atomic {
+    ann = Author.create(name = "Ann")?
+    Post.create(title = "Hello", author_id = ann.id)?
+    Post.create(title = "World", published = true, author_id = ann.id)?
+    Post.create(title = "Third", author_id = ann.id, day = Date.parse("2026-12-01")?, status = Status.Live)?
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())?
+}
+
+fun line(name: String, answer: http.Response) -> () {
+    print("{name} {answer.status} {answer.body}")
+}
+
+line("anonymous", app.test(Request.get("/admin/api/post")))
+wrong = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"nope\"}"))
+line("wrong", wrong)
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+print("signed {signed.status}")
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+line("me", app.test(Request.get("/admin/api/me").with(headers = headers)))
+line("page1", app.test(Request.get("/admin/api/post?sort=title").with(headers = headers)))
+line("page2", app.test(Request.get("/admin/api/post?sort=title&page=2").with(headers = headers)))
+line("search", app.test(Request.get("/admin/api/post?search=orl").with(headers = headers)))
+line("published", app.test(Request.get("/admin/api/post?where_published=true").with(headers = headers)))
+line("status", app.test(Request.get("/admin/api/post?where_status=Live").with(headers = headers)))
+line("days", app.test(Request.get("/admin/api/post?where_day_from=2026-11-01&where_day_to=2026-12-31").with(headers = headers)))
+line("author", app.test(Request.get("/admin/api/post?where_author_id=1&sort=-id").with(headers = headers)))
+line("one", app.test(Request.get("/admin/api/post/2").with(headers = headers)))
+line("missing", app.test(Request.get("/admin/api/post/99").with(headers = headers)))
+line("invalid", app.test(Request.post("/admin/api/post", "\{\"title\": \"\", \"author_id\": 1}").with(headers = headers)))
+line("unreadable", app.test(Request.post("/admin/api/post", "\{\"title\": \"x\"}").with(headers = headers)))
+line("created", app.test(Request.post("/admin/api/post", "\{\"title\": \"New\", \"author_id\": 1, \"editor_id\": 1}").with(headers = headers)))
+line("changed", app.test(Request("PUT", "/admin/api/post/1", headers, "\{\"title\": \"Changed\", \"author_id\": 1, \"published\": true}")))
+line("refused", app.test(Request("DELETE", "/admin/api/post/1", headers, "")))
+line("deleted", app.test(Request("DELETE", "/admin/api/post/3", headers, "")))
+line("action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": [1, 2]}").with(headers = headers)))
+line("no action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": []}").with(headers = headers)))
+line("choices", app.test(Request.get("/admin/api/author/choices?search=A").with(headers = headers)))
+line("jump", app.test(Request.get("/admin/api/search?q=Ne").with(headers = headers)))
+line("docs", app.test(Request.get("/openapi.json")))
+out = app.test(Request.post("/admin/api/sign-out", "").with(headers = headers))
+print("out {out.status} {out.headers.get("set-cookie") ?? ""}")
+"#;
+
+fn work(name: &str) -> PathBuf {
+    let work = std::env::temp_dir().join(format!("murmur-admin-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    work
+}
+
+fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(arguments)
+        .current_dir(folder)
+        .output()
+        .expect("mur runs")
+}
+
+fn blog(database: &str, rest: &str) -> String {
+    BLOG.replace("{database}", database).replace("{rest}", rest)
+}
+
+fn text(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn the_api_lists_searches_filters_and_changes_rows() {
+    let work = work("api");
+    std::fs::write(work.join("blog.mur"), blog(":memory:", API)).unwrap();
+    let ran = mur(&work, &["run", "blog.mur"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = [
+        r#"anonymous 401 "#,
+        r#"wrong 401 {"message":"wrong name or password","field":"","code":401}"#,
+        "signed 204",
+        r#"me 200 {"id":1,"name":"max"}"#,
+        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true}],"total":3,"page":1,"pages":2}"#,
+        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false}],"total":3,"page":2,"pages":2}"#,
+        r#"search 200 {"rows":[{"row":{"id":2,"#,
+        r#"published 200 {"rows":[{"row":{"id":2,"#,
+        r#"status 200 {"rows":[{"row":{"id":3,"#,
+        r#"days 200 {"rows":[{"row":{"id":3,"#,
+        r#"author 200 {"rows":[{"row":{"id":3,"#,
+        r#"one 200 {"row":{"id":2,"title":"World","#,
+        r#"missing 404 {"message":"no Post 99","field":"","code":404}"#,
+        r#"invalid 422 {"message":"a title is needed","field":"title","code":422}"#,
+        r#"unreadable 422 "#,
+        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true}"#,
+        r#"changed 200 {"row":{"id":1,"title":"Changed","body":"","published":true,"#,
+        r#"refused 403 {"message":"you may not delete this","field":"","code":403}"#,
+        r#"deleted 200 {"deleted":1}"#,
+        r#"action 200 {"message":"2 published"}"#,
+        r#"no action 422 {"message":"pick some posts","field":"","code":422}"#,
+        r#"choices 200 [{"id":1,"label":"Ann"}]"#,
+        r#"jump 200 [{"table":"post","id":4,"label":"«New»"}]"#,
+        r#"docs 200 {"info":{"title":"Murmur API","version":"0.1.0"},"openapi":"3.1.0","paths":{}}"#,
+        "out 204 session=;",
+    ];
+    let lines: Vec<&str> = output.lines().collect();
+    for wanted in expected {
+        assert!(
+            lines.iter().any(|line| line.starts_with(wanted)),
+            "no line starting with {wanted}\n---\n{output}"
+        );
+    }
+    // Only the rows the search, filters and pages ask for.
+    let count = |name: &str| {
+        let line = lines.iter().find(|line| line.starts_with(name)).unwrap();
+        line.matches("\"row\":").count()
+    };
+    assert_eq!(count("search "), 1, "{output}");
+    assert_eq!(count("published "), 1, "{output}");
+    assert_eq!(count("status "), 1, "{output}");
+    assert_eq!(count("days "), 1, "{output}");
+    assert_eq!(count("author "), 2, "{output}");
+    // The admin's routes are not in the API's documents.
+    let docs = lines.iter().find(|line| line.starts_with("docs ")).unwrap();
+    assert!(!docs.contains("/admin"), "{docs}");
+}
+
+#[test]
+fn mistakes_in_the_settings_are_reported() {
+    let cases = [
+        (
+            blog(":memory:", "").replace(
+                r#"app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])"#,
+                "app = Server(admin = admin)",
+            ),
+            "the admin signs people in with the server's sessions",
+        ),
+        (
+            blog(":memory:", "").replace("app = Server(admin = admin, ", "app = Server("),
+            "the admin `admin` is served by no server",
+        ),
+        (
+            blog(":memory:", "").replace(r#"["title", "published", "author"]"#, r#"["title", "colour"]"#),
+            "`Post` has no column `colour`",
+        ),
+        (
+            blog(":memory:", "").replace(r#"["title", "body"]"#, r#"["published"]"#),
+            "`published` is not text, so it cannot be searched",
+        ),
+        (
+            blog(":memory:", "").replace(r#"title = "Blog admin""#, r#"theme = "dark""#),
+            "an admin has no setting `theme`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"labels: Map<String, String> = Map("day" -> "Published on")"#,
+                r#"widgets: Map<String, String> = Map("body" -> "slider")"#,
+            ),
+            "no widget `slider`",
+        ),
+        (
+            blog(":memory:", "").replace("@admin.table(Post)", "@admin.table(Comment)"),
+            "`Comment` is not a table of `Blog`",
+        ),
+        (
+            blog(":memory:", "").replace("fun view_title(", "fun view_colour("),
+            "`Post` has no column `colour` to view",
+        ),
+        (
+            blog(":memory:", "").replace("    table Author {", "    table AdminUser {\n        name: String\n    }\n    table Author {"),
+            "the admin adds a table `AdminUser` itself",
+        ),
+    ];
+    let work = work("mistakes");
+    for (index, (program, message)) in cases.iter().enumerate() {
+        let file = format!("case{index}.mur");
+        std::fs::write(work.join(&file), program).unwrap();
+        let checked = mur(&work, &["check", &file]);
+        let output = text(&checked);
+        assert!(!checked.status.success(), "case {index} passed:\n{output}");
+        assert!(
+            output.contains(message),
+            "case {index}: no `{message}` in\n{output}"
+        );
+    }
+}
+
+#[test]
+fn a_view_may_not_use_the_database() {
+    let work = work("view");
+    let program = blog(":memory:", "app.serve()?\n").replace(
+        "        text(post.title.uppercase())",
+        "        found = Author.all() ?? []\n        text(\"{found.length()}\")",
+    );
+    std::fs::write(work.join("blog.mur"), program).unwrap();
+    let built = mur(&work, &["build", "blog.mur"]);
+    let output = text(&built);
+    assert!(!built.status.success(), "{output}");
+    assert!(
+        output.contains("view") || output.contains("not available"),
+        "{output}"
+    );
+}
+
+#[test]
+fn accounts_are_added_from_the_command_line() {
+    let work = work("accounts");
+    let rest = r#"found = AdminUser.filter(AdminUser.name == "ana").first()?
+found? {
+    print("found {found.name} {found.password.starts_with("$argon2id$")}")
+} else {
+    print("nobody")
+}
+"#;
+    std::fs::write(work.join("blog.mur"), blog("blog.db", rest)).unwrap();
+    let short = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(["admin", "user", "add", "blog.mur", "ana"])
+        .current_dir(&work)
+        .env("MURMUR_ADMIN_PASSWORD", "short")
+        .output()
+        .unwrap();
+    assert!(!short.status.success());
+    assert!(
+        text(&short).contains("at least 8 characters"),
+        "{}",
+        text(&short)
+    );
+    let added = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(["admin", "user", "add", "blog.mur", "ana"])
+        .current_dir(&work)
+        .env("MURMUR_ADMIN_PASSWORD", "a good password")
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", text(&added));
+    assert!(
+        text(&added).contains("added the admin account `ana`"),
+        "{}",
+        text(&added)
+    );
+    // The password may come on standard input too; the name is taken now.
+    let mut again = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .args(["admin", "user", "add", "blog.mur", "ana"])
+        .current_dir(&work)
+        .env_remove("MURMUR_ADMIN_PASSWORD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    again
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"another password\n")
+        .unwrap();
+    let again = again.wait_with_output().unwrap();
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(text(&again).contains("UNIQUE"), "{}", text(&again));
+    let ran = mur(&work, &["run", "blog.mur"]);
+    assert_eq!(text(&ran).trim(), "found ana true", "{}", text(&ran));
+}
+
+/// The page's logic, run as plain Murmur: messages in, state and HTML out.
+#[test]
+fn the_page_signs_in_lists_and_edits() {
+    let work = work("page");
+    let program = r#"from admin import Schema, Table, Column, Views, Message, State, admin_state, admin_view, admin_update
+from browser import Html, Fetched, Command, Location, location_of, html_text
+from json import Json
+
+fun no_cell(table: String, field: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun no_panel(table: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun commands(run: List<Command<Message>>) -> String {
+    fun shown(command: Command<Message>) -> String {
+        match command {
+            Command.Fetch { method, url, body, headers, done } => "{method} {url} {body}"
+            Command.Replace { url } => "replace {url}"
+            Command.After { milliseconds, message } => "after {milliseconds}"
+            Command.Title { text } => "title {text}"
+            _ => "other"
+        }
+    }
+    run.map(shown).join(" | ")
+}
+
+posts = Table("post", "Posts", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("title", "Title", "string", false, false, "text", false, false),
+    Column("published", "Published", "bool", false, true, "text", false, false),
+    Column("author_id", "Author", "reference", false, false, "text", false, false, reference = "author"),
+], ["title", "published", "author_id"], ["published", "author_id"], true, ["publish"])
+authors = Table("author", "Authors", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("name", "Name", "string", false, false, "text", false, false),
+], ["name"], [], true, [])
+first = admin_state(Schema("Blog admin", [posts, authors]), Views(no_cell, no_panel))
+opened = admin_update(first, Message.Opened(location_of("/admin?table=post&search=hel&where_published=true&id=7")))
+print("opened {opened.state.table} {opened.state.search} {opened.state.filters.get("published") ?? ""} {opened.state.opening}")
+print(commands(opened.run))
+anonymous = admin_update(opened.state, Message.Me(Fetched(401, "")))
+print("signed in: {anonymous.state.who}")
+print(html_text(admin_view(anonymous.state)).contains("Sign in"))
+named = admin_update(admin_update(anonymous.state, Message.TypedName("max")).state, Message.TypedPassword("secret"))
+sent = admin_update(named.state, Message.SignIn)
+print(commands(sent.run))
+refused = admin_update(sent.state, Message.SignedIn(Fetched(401, "\{\"message\": \"wrong name or password\", \"field\": \"\"}")))
+print("problem: {refused.state.problem}")
+me = admin_update(refused.state, Message.Me(Fetched(200, "\{\"id\": 1, \"name\": \"max\"}")))
+print("who: {me.state.who}")
+print(commands(me.run))
+rows = "\{\"rows\": [\{\"row\": \{\"id\": 7, \"title\": \"Hello\", \"published\": true, \"author_id\": 1}, \"label\": \"Hello\", \"labels\": \{\"author_id\": \"Ann\"}, \"can_edit\": true, \"can_delete\": false}], \"total\": 1, \"page\": 1, \"pages\": 1}"
+listed = admin_update(me.state, Message.Listed(Fetched(200, rows), "/admin/api/post?search=hel&sort=&page=1&where_published=true"))
+html = html_text(admin_view(listed.state))
+print("listed {html.contains("Hello")} {html.contains("Ann")} {html.contains("Published: all")}")
+stale = admin_update(me.state, Message.Listed(Fetched(200, rows), "/admin/api/post?page=9"))
+print("stale ignored {stale.state.listing is none}")
+typed = admin_update(listed.state, Message.Search("wor"))
+print(commands(typed.run))
+late = admin_update(typed.state, Message.SearchNow("w"))
+print("late search: {commands(late.run)}")
+now = admin_update(typed.state, Message.SearchNow("wor"))
+print(commands(now.run))
+sorted = admin_update(listed.state, Message.Sort("title"))
+print("sort {sorted.state.sort}")
+reversed = admin_update(sorted.state, Message.Sort("title"))
+print("sort {reversed.state.sort}")
+open = admin_update(listed.state, Message.Open(7))
+print(commands(open.run))
+loaded = admin_update(open.state, Message.Loaded(Fetched(200, "\{\"row\": \{\"id\": 7, \"title\": \"Hello\", \"published\": true, \"author_id\": 1}, \"label\": \"Hello\", \"labels\": \{\"author_id\": \"Ann\"}, \"can_edit\": true, \"can_delete\": false}")))
+edited = admin_update(loaded.state, Message.Edit("title", "Hello again"))
+saving = admin_update(edited.state, Message.Save)
+print(commands(saving.run))
+wrong = admin_update(saving.state, Message.Saved(Fetched(422, "[\{\"where\": \"body\", \"field\": \"title\", \"why\": \"is too long\"}]")))
+print("field {wrong.state.panel ? wrong.state.panel.field : ""}: {wrong.state.panel ? wrong.state.panel.problem : ""}")
+new = admin_update(listed.state, Message.New)
+picked = admin_update(admin_update(new.state, Message.Edit("title", "Fresh")).state, Message.Edit("author_id", "1"))
+print(commands(admin_update(picked.state, Message.Save).run))
+jump = admin_update(listed.state, Message.Key("Mod+k"))
+print("jump open {!(jump.state.palette is none)}")
+down = admin_update(jump.state, Message.Key("ArrowDown"))
+went = admin_update(down.state, Message.Key("Enter"))
+print("went to {went.state.table}")
+closed = admin_update(open.state, Message.Key("Escape"))
+print("panel closed {closed.state.panel is none}")
+ticked = admin_update(listed.state, Message.Toggle(7, true))
+print(commands(admin_update(ticked.state, Message.Act("publish")).run))
+"#;
+    std::fs::write(work.join("page.mur"), program).unwrap();
+    let ran = mur(&work, &["run", "page.mur"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = "\
+opened post hel true 7
+GET /admin/api/me  | title Blog admin
+signed in:
+true
+POST /admin/api/sign-in {\"name\":\"max\",\"password\":\"secret\"}
+problem: wrong name or password
+who: max
+GET /admin/api/post?search=hel&sort=&page=1&where_published=true  | replace /admin?table=post&search=hel&where_published=true | GET /admin/api/author/choices  | GET /admin/api/post/7  | replace /admin?table=post&search=hel&where_published=true&id=7 | GET /admin/api/author/choices
+listed true true true
+stale ignored true
+after 200
+late search:
+GET /admin/api/post?search=wor&sort=&page=1&where_published=true  | replace /admin?table=post&search=wor&where_published=true
+sort title
+sort -title
+GET /admin/api/post/7  | replace /admin?table=post&search=hel&where_published=true&id=7 | GET /admin/api/author/choices
+PUT /admin/api/post/7 {\"title\":\"Hello again\",\"published\":true,\"author_id\":1}
+field title: title: is too long
+POST /admin/api/post {\"title\":\"Fresh\",\"published\":false,\"author_id\":1}
+jump open true
+went to author
+panel closed true
+POST /admin/api/post/actions/publish {\"ids\":[7]}
+";
+    let output: String = output
+        .lines()
+        .map(|line| format!("{}\n", line.trim_end()))
+        .collect();
+    assert_eq!(output, expected);
+}
+
+/// Builds the blog as a server and asks it for the admin's page.
+#[test]
+fn the_page_is_served_at_admin() {
+    let work = work("served");
+    let built = mur(&work, &["build", "--target", "web", "probe.mur"]);
+    let _ = built;
+    std::fs::write(work.join("hello.mur"), "print(\"hi\")\n").unwrap();
+    let probe = mur(&work, &["build", "--target", "web", "hello.mur"]);
+    if !probe.status.success() {
+        eprintln!(
+            "skipped: the browser build does not work here:\n{}",
+            text(&probe)
+        );
+        return;
+    }
+    let port = 18000 + (std::process::id() % 2000) as u16;
+    std::fs::write(
+        work.join("blog.mur"),
+        blog(":memory:", &format!("app.serve(port = {port})?\n")),
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "blog.mur"]);
+    assert!(built.status.success(), "{}", text(&built));
+    let mut child = Command::new(work.join("blog"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let get = |path: &str| -> String {
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut answer = Vec::new();
+                let _ = stream.read_to_end(&mut answer);
+                return String::from_utf8_lossy(&answer).into_owned();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        String::new()
+    };
+    let page = get("/admin");
+    let script = get("/admin/murmur.js");
+    let program = get("/admin/admin.wasm");
+    let api = get("/admin/api/post");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("<title>Blog admin</title>"), "{page}");
+    assert!(page.contains("@tailwindcss/browser"), "{page}");
+    assert!(page.contains("/admin/admin.wasm"), "{page}");
+    assert!(script.starts_with("HTTP/1.1 200"), "{script}");
+    assert!(
+        program.starts_with("HTTP/1.1 200"),
+        "{}",
+        &program[..program.len().min(200)]
+    );
+    assert!(api.starts_with("HTTP/1.1 401"), "{api}");
+}

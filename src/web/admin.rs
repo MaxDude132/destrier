@@ -1594,7 +1594,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             };
             let _ = write!(
                 out,
-                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)?\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()?\n{run}    admin#Done(message)\n}}\n\n"
+                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)?\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()?\n{run}    admin#Done(message)\n}}\n\n"
             );
         }
         self.source.push_str(&out);

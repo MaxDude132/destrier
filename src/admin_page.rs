@@ -80,6 +80,11 @@ fn build(
     reload: Option<u16>,
 ) -> Result<head::PageHead, String> {
     let mut copier = Copier::new(server);
+    copier.tables = spec
+        .tables
+        .iter()
+        .map(|table| table.class.clone())
+        .collect();
     let mut problems = Vec::new();
     for table in &spec.tables {
         if let Some(class) = &table.admin_class {
@@ -349,6 +354,8 @@ struct Copier<'a> {
     copied: HashSet<String>,
     /// `(module, short name)` of each library name used.
     library: BTreeSet<(String, String)>,
+    /// The tables' row classes' full names: the page has plain copies.
+    tables: HashSet<String>,
 }
 
 impl<'a> Copier<'a> {
@@ -385,6 +392,7 @@ impl<'a> Copier<'a> {
             items: Vec::new(),
             copied: HashSet::new(),
             library: BTreeSet::new(),
+            tables: HashSet::new(),
         }
     }
 
@@ -434,6 +442,22 @@ impl<'a> Copier<'a> {
             }
             return;
         }
+        // `Post.filter(...)`: the database stays on the server.
+        if let Some((owner, _)) = name.rsplit_once('.')
+            && self.tables.contains(owner)
+        {
+            problems.push(
+                Diagnostic::error("the database is not available in the admin's page", span)
+                    .with_label("used by a view")
+                    .with_help(
+                        "`view_...` methods run in the browser: they get the row and may use its fields only",
+                    ),
+            );
+            return;
+        }
+        if self.tables.contains(name) {
+            return;
+        }
         // The item itself, or the enum a variant (`Status.Draft`) belongs to.
         let owner = if self.by_name.contains_key(name) {
             name.to_string()
@@ -449,13 +473,6 @@ impl<'a> Copier<'a> {
         let Some(found) = self.by_name.get(&owner).copied() else {
             return;
         };
-        // The tables' row classes are written for the page.
-        if let Item::Class(class) = found
-            && class.name.name == owner
-            && self.is_generated(&owner)
-        {
-            return;
-        }
         self.copied.insert(owner.clone());
         let mut item = found.clone();
         self.follow(&mut item, problems);
@@ -473,12 +490,6 @@ impl<'a> Copier<'a> {
             self.items.push(member);
         }
     }
-
-    /// Whether a name is a table's (not in the program's items before the
-    /// `sql` pass: tables are written then).
-    fn is_generated(&self, _name: &str) -> bool {
-        false
-    }
 }
 
 /// The names an item uses.
@@ -491,6 +502,12 @@ impl Visitor for Names {
     fn expression(&mut self, expression: &mut Expression) {
         if let ExpressionKind::Name(name) = &expression.kind {
             self.found.push((name.clone(), expression.span));
+        }
+        if let ExpressionKind::Field { object, field } = &expression.kind
+            && let ExpressionKind::Name(name) = &object.kind
+        {
+            self.found
+                .push((format!("{name}.{}", field.name), expression.span));
         }
         if let ExpressionKind::TypeApplied { name, .. } = &expression.kind {
             self.found.push((name.name.clone(), name.span));
