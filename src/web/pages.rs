@@ -98,7 +98,12 @@ pub fn expand(
         .routes
         .iter()
         .map(|route| (&route.app, route.span))
-        .chain(collected.middleware.iter().map(|each| (&each.app, each.span)))
+        .chain(
+            collected
+                .middleware
+                .iter()
+                .map(|each| (&each.app, each.span)),
+        )
         .chain(collected.sockets.iter().map(|each| (&each.app, each.span)))
     {
         if pages.contains(app) {
@@ -117,13 +122,18 @@ pub fn expand(
     let mut routes_of: HashMap<String, Vec<Written>> = HashMap::new();
     let mut urls: HashMap<String, RouteUrl> = HashMap::new();
     let mut seen: HashMap<(String, String), Span> = HashMap::new();
-    for route in page_routes.iter().filter(|route| pages.contains(&route.app)) {
+    for route in page_routes
+        .iter()
+        .filter(|route| pages.contains(&route.app))
+    {
         let Some((written, url)) = generator.route(route) else {
             continue;
         };
         let path = written.path.clone();
-        if let Some(earlier) = seen.insert((route.app.clone(), path.clone()), route.span) {
-            let _ = earlier;
+        if seen
+            .insert((route.app.clone(), path.clone()), route.span)
+            .is_some()
+        {
             generator.error(
                 Diagnostic::error(format!("two views for the path `{path}`"), route.span)
                     .with_label("a second route with this path")
@@ -160,14 +170,19 @@ pub fn expand(
         let mut arguments = app.arguments.clone();
         let routes = routes_of.remove(&app.name.name).unwrap_or_default();
         if !routes.is_empty() {
-            if let Some(given) = arguments
-                .iter()
-                .find(|argument| argument.name.as_ref().is_some_and(|name| name.name == "routes"))
-            {
+            if let Some(given) = arguments.iter().find(|argument| {
+                argument
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.name == "routes")
+            }) {
                 generator.diagnostics.push(
-                    Diagnostic::error("a page's routes come from its `@app.route` views", given.value.span)
-                        .with_label("given by hand")
-                        .with_help("leave `routes` out: the compiler fills it in"),
+                    Diagnostic::error(
+                        "a page's routes come from its `@app.route` views",
+                        given.value.span,
+                    )
+                    .with_label("given by hand")
+                    .with_help("leave `routes` out: the compiler fills it in"),
                 );
             }
             // Not the span of the app's call: calls are told apart by span.
@@ -207,14 +222,6 @@ pub fn expand(
     if !diagnostics.is_empty() || generator.source.is_empty() {
         return diagnostics;
     }
-    if std::env::var("MURMUR_DEBUG_PAGES").is_ok() {
-        eprintln!("{}\n{:?}", generator.source, generator.names);
-        for item in &program.items {
-            if let Item::Statement(Statement::Binding { name, value, .. }) = item {
-                eprintln!("BINDING {} = {:?}", name.name, value.kind);
-            }
-        }
-    }
     let base = sources.end() + 1;
     let (mut generated, errors) = parser::parse_program_at(&generator.source, base);
     sources
@@ -224,7 +231,11 @@ pub fn expand(
         diagnostics.extend(errors);
         return diagnostics;
     }
-    crate::modules::rename_items(&mut generated.items, generator.names.clone(), HashMap::new());
+    crate::modules::rename_items(
+        &mut generated.items,
+        generator.names.clone(),
+        HashMap::new(),
+    );
     program.items.extend(generated.items);
     for function in generator.defaults.drain(..) {
         program.items.push(Item::Function(function));
@@ -287,7 +298,11 @@ impl Generator {
         let mut items = String::new();
         for route in routes {
             let function = self.name(&route.function);
-            let _ = writeln!(items, "        {route_class}(\"{}\", {function}),", escape(&route.path));
+            let _ = writeln!(
+                items,
+                "        {route_class}(\"{}\", {function}),",
+                escape(&route.path)
+            );
         }
         let _ = write!(
             self.source,
@@ -355,11 +370,19 @@ impl Generator {
             return None;
         };
         for name in &names {
-            if !rest.iter().any(|(parameter, _, _)| short(&parameter.name) == name) {
+            if !rest
+                .iter()
+                .any(|(parameter, _, _)| short(&parameter.name) == name)
+            {
                 self.error(
-                    Diagnostic::error(format!("the path's `{{{name}}}` is no parameter of the view"), path_argument.value.span)
-                        .with_label("not a parameter")
-                        .with_help(format!("add `{name}: String` (or `Int`, `Float`, `Bool`) to the view's parameters")),
+                    Diagnostic::error(
+                        format!("the path's `{{{name}}}` is no parameter of the view"),
+                        path_argument.value.span,
+                    )
+                    .with_label("not a parameter")
+                    .with_help(format!(
+                        "add `{name}: String` (or `Int`, `Float`, `Bool`) to the view's parameters"
+                    )),
                 );
                 return None;
             }
@@ -429,7 +452,10 @@ impl Generator {
                     let mut value_type = (*type_expression).clone();
                     value_type.span = default.span;
                     self.defaults.push(Function {
-                        name: Identifier { name: full, span: default.span },
+                        name: Identifier {
+                            name: full,
+                            span: default.span,
+                        },
                         type_parameters: Vec::new(),
                         parameters: Vec::new(),
                         return_type: Some(value_type),
@@ -548,9 +574,15 @@ impl Generator {
 /// not one.
 fn convert(kind: &str, given: &str) -> String {
     match kind {
-        "int" => format!("match {given}.to_int() {{\n        none => return none\n        found => found\n    }}"),
-        "float" => format!("match {given}.to_float() {{\n        none => return none\n        found => found\n    }}"),
-        "bool" => format!("match {given} {{\n        \"true\" => true\n        \"false\" => false\n        _ => return none\n    }}"),
+        "int" => format!(
+            "match {given}.to_int() {{\n        none => return none\n        found => found\n    }}"
+        ),
+        "float" => format!(
+            "match {given}.to_float() {{\n        none => return none\n        found => found\n    }}"
+        ),
+        "bool" => format!(
+            "match {given} {{\n        \"true\" => true\n        \"false\" => false\n        _ => return none\n    }}"
+        ),
         _ => given.to_string(),
     }
 }
@@ -595,9 +627,12 @@ impl Visitor for UrlFor {
         };
         let Some(route) = self.routes.get(&target) else {
             self.diagnostics.push(
-                Diagnostic::error(format!("`{}` is not a page route", short(&target)), first.value.span)
-                    .with_label("no `@app.route` on it")
-                    .with_help("`url_for` gives the URL of a function annotated `@app.route(path)`"),
+                Diagnostic::error(
+                    format!("`{}` is not a page route", short(&target)),
+                    first.value.span,
+                )
+                .with_label("no `@app.route` on it")
+                .with_help("`url_for` gives the URL of a function annotated `@app.route(path)`"),
             );
             return;
         };
@@ -606,11 +641,38 @@ impl Visitor for UrlFor {
             match &argument.name {
                 None => {
                     self.diagnostics.push(
-                        Diagnostic::error("`url_for` takes the route's values by name", argument.value.span)
-                            .with_label("no name")
+                        Diagnostic::error(
+                            "`url_for` takes the route's values by name",
+                            argument.value.span,
+                        )
+                        .with_label("no name")
+                        .with_help(format!(
+                            "write them as `name = value`; `{}` takes {}",
+                            route.path,
+                            if route.parameters.is_empty() {
+                                "none".to_string()
+                            } else {
+                                route
+                                    .parameters
+                                    .iter()
+                                    .map(|name| format!("`{name}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            }
+                        )),
+                    );
+                    return;
+                }
+                Some(name) => {
+                    if !route.parameters.contains(&name.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("the route `{}` has no value `{}`", route.path, name.name),
+                                name.span,
+                            )
+                            .with_label("not one of the view's parameters")
                             .with_help(format!(
-                                "write them as `name = value`; `{}` takes {}",
-                                route.path,
+                                "its values are {}",
                                 if route.parameters.is_empty() {
                                     "none".to_string()
                                 } else {
@@ -622,27 +684,6 @@ impl Visitor for UrlFor {
                                         .join(", ")
                                 }
                             )),
-                    );
-                    return;
-                }
-                Some(name) => {
-                    if !route.parameters.contains(&name.name) {
-                        self.diagnostics.push(
-                            Diagnostic::error(format!("the route `{}` has no value `{}`", route.path, name.name), name.span)
-                                .with_label("not one of the view's parameters")
-                                .with_help(format!(
-                                    "its values are {}",
-                                    if route.parameters.is_empty() {
-                                        "none".to_string()
-                                    } else {
-                                        route
-                                            .parameters
-                                            .iter()
-                                            .map(|name| format!("`{name}`"))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    }
-                                )),
                         );
                         return;
                     }

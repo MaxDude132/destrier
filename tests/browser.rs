@@ -603,7 +603,10 @@ fn links_and_back_change_the_page_without_loading_it() {
         return;
     }
     let work = work("routes");
-    copy(&root().join("tests/browser/routes.mur"), &work.join("routes.mur"));
+    copy(
+        &root().join("tests/browser/routes.mur"),
+        &work.join("routes.mur"),
+    );
     let shown = page(
         &work,
         "routes.mur",
@@ -650,12 +653,22 @@ fn links_and_back_change_the_page_without_loading_it() {
     );
     // `opened` ran at the start and for each change of URL.
     assert!(shown[0].contains("visits 1 at /<"), "{}", shown[0]);
-    assert!(shown[2].contains("visits 2 at /blog/{slug}"), "{}", shown[2]);
+    assert!(
+        shown[2].contains("visits 2 at /blog/{slug}"),
+        "{}",
+        shown[2]
+    );
     // The built folder loads its files from the root, and has a 404.html.
     let folder = work.join("routes-web");
     let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
-    assert!(index.contains("from \"/murmur.js\"") && index.contains("run(\"/routes.wasm\""), "{index}");
-    assert_eq!(std::fs::read_to_string(folder.join("404.html")).unwrap(), index);
+    assert!(
+        index.contains("from \"/murmur.js\"") && index.contains("run(\"/routes.wasm\""),
+        "{index}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("404.html")).unwrap(),
+        index
+    );
 }
 
 #[test]
@@ -664,8 +677,16 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
         return;
     }
     let work = work("deep-link");
-    copy(&root().join("tests/browser/routes.mur"), &work.join("routes.mur"));
-    let shown = page_at(&work, "routes.mur", r#"[{"link":"Home"}]"#, "/blog/a%2Fb?x=1");
+    copy(
+        &root().join("tests/browser/routes.mur"),
+        &work.join("routes.mur"),
+    );
+    let shown = page_at(
+        &work,
+        "routes.mur",
+        r#"[{"link":"Home"}]"#,
+        "/blog/a%2Fb?x=1",
+    );
     assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
     assert_eq!(shown[1], "at /");
     let shown = page_at(&work, "routes.mur", "[]", "/archive/abc");
@@ -690,7 +711,10 @@ fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
         .position(|window| window == b"\r\n\r\n")
         .expect("a head");
     let head = String::from_utf8_lossy(&answer[..split]).into_owned();
-    (head.lines().next().unwrap_or("").to_string(), answer[split + 4..].to_vec())
+    (
+        head.lines().next().unwrap_or("").to_string(),
+        answer[split + 4..].to_vec(),
+    )
 }
 
 #[test]
@@ -700,7 +724,10 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     }
     let work = work("routes-server");
     std::fs::create_dir_all(work.join("web")).unwrap();
-    copy(&root().join("tests/browser/routes.mur"), &work.join("web/routes.mur"));
+    copy(
+        &root().join("tests/browser/routes.mur"),
+        &work.join("web/routes.mur"),
+    );
     std::fs::write(
         work.join("site.mur"),
         "from server import Server\n\napp = Server(frontend = \"web/routes.mur\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)?\n",
