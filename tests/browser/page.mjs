@@ -81,6 +81,20 @@ class Text extends Node {
   }
 }
 
+// Markup put in with innerHTML, kept as it is.
+class Markup extends Node {
+  constructor(value) {
+    super("#markup");
+    this.markup = value;
+  }
+  get textContent() {
+    return this.markup.replace(/<[^>]*>/g, "");
+  }
+  get html() {
+    return this.markup;
+  }
+}
+
 const HTML = "http://www.w3.org/1999/xhtml";
 
 class Element extends Node {
@@ -98,6 +112,10 @@ class Element extends Node {
   }
   get type() {
     return this.attributes.get("type") ?? "";
+  }
+  set innerHTML(value) {
+    this.childNodes = [];
+    if (value !== "") this.appendChild(new Markup(value));
   }
   setAttribute(name, value) {
     this.attributes.set(name, String(value));

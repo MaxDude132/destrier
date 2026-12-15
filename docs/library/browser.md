@@ -105,6 +105,7 @@ print(page.send(Msg.Typed("Ada")).html())
 | `input(attributes)` | An `input` (it has no children) |
 | `element(tag, attributes, children)` | Any other element |
 | `text(value)` | Text |
+| `unsafe_html(tag, attributes, markup)` | An element whose content is `markup`, HTML put in as it is (see below) |
 
 | Attribute | |
 | --- | --- |
@@ -125,6 +126,39 @@ print(page.send(Msg.Typed("Ada")).html())
 | `on(name, message)` | `message` on any other DOM event (`"dblclick"`) |
 
 `html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
+
+### HTML you trust
+
+`text` always escapes, so formatted content written as HTML, such as a blog post's body, would show its tags. `unsafe_html` puts markup in the page as it is:
+
+```murmur
+from browser import Html, div, h1, text, unsafe_html, classes, html_text
+
+class Post {
+    title: String
+    // Written by the site's author, as HTML.
+    body: String
+}
+
+fun view(post: Post) -> Html<String> {
+    div([], [
+        h1([], [text(post.title)]),
+        unsafe_html("article", [classes("prose")], post.body),
+    ])
+}
+
+print(html_text(view(Post("Hello <world>", "<p>My <em>first</em> post.</p>"))))
+```
+
+```text output
+<div><h1>Hello &lt;world&gt;</h1><article class="prose"><p>My <em>first</em> post.</p></article></div>
+```
+
+The element (`article` here) is made like any other, with its attributes and events; its content is the markup, set with the browser's `innerHTML`. When the markup changes, the content is replaced; when it does not, the page leaves it alone.
+
+> **Warning:** the markup is not escaped or checked. Give `unsafe_html` only HTML that you or your site's authors wrote, never text a visitor typed, a query parameter, or anything fetched from another site. Markup such as `<img src=x onerror="...">` runs script in your page, with your visitors' sessions (cross-site scripting). For everything else use `text`. `<script>` elements in the markup do not run, but that does not make other markup safe.
+
+Events inside the markup (a link's click, say) do not send messages: links and forms in it behave as plain HTML. `html_text` includes the markup unescaped, as the page shows it.
 
 ## Drawings and icons (SVG)
 

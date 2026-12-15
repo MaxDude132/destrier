@@ -1,0 +1,27 @@
+// A generic call whose value a function gives back takes its type
+// arguments from the function's return type, even when an argument is an
+// empty list that tells nothing: `Node<String>`, not `Node<Never>`, so a
+// `match` finds the right variant.
+enum Node<M> {
+    Leaf { text: String }
+    Raw { tags: List<M>, markup: String }
+    Branch { tags: List<M>, children: List<Node<M>> }
+}
+
+fun raw<M>(tags: List<M>, markup: String) -> Node<M> {
+    Node.Raw(tags, markup)
+}
+
+fun made() -> Node<String> {
+    raw([], "<b>x</b>")
+}
+
+fun shown<M>(node: Node<M>) -> String {
+    match node {
+        Node.Leaf { text } => "leaf {text}"
+        Node.Raw { tags, markup } => "raw {markup} ({tags.length()})"
+        Node.Branch { tags, children } => "branch of {children.length()}"
+    }
+}
+
+print(shown(made()))

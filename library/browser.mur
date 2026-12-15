@@ -36,6 +36,9 @@ from json import Json, parse
 enum Html<M> {
     Element { tag: String, attributes: List<Attribute<M>>, children: List<Html<M>> }
     Text { text: String }
+    // An element whose content is HTML markup put in as it is, not escaped
+    // (see `unsafe_html`).
+    UnsafeHtml { tag: String, attributes: List<Attribute<M>>, markup: String }
 }
 
 // What an event gives the program.
@@ -64,6 +67,18 @@ fun element<M>(tag: String, attributes: List<Attribute<M>>, children: List<Html<
 // Text, escaped: `<` shows as `<`.
 fun text<M>(value: String) -> Html<M> {
     Html.Text(value)
+}
+
+// An element whose content is `markup`, HTML put in the page AS IT IS: not
+// escaped, not checked. For HTML the program trusts, such as a blog post
+// written by the site's owner or made from markdown at build time.
+//
+// Never give it text a visitor typed or anything fetched from elsewhere: a
+// `<img src=x onerror=...>` in it runs script in the page (cross-site
+// scripting). Use `text` for those. Events inside the markup send nothing;
+// the element's own attributes and events work as usual.
+fun unsafe_html<M>(tag: String, attributes: List<Attribute<M>>, markup: String) -> Html<M> {
+    Html.UnsafeHtml(tag, attributes, markup)
 }
 
 fun div<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
@@ -433,15 +448,9 @@ class PageTest<S, M> {
 fun html_text<M>(html: Html<M>) -> String {
     match html {
         Html.Text { text } => escape(text)
+        Html.UnsafeHtml { tag, attributes, markup } => "<{tag}{attributes_text(attributes)}>{markup}</{tag}>"
         Html.Element { tag, attributes, children } => {
-            fun shown(found: String, each: Attribute<M>) -> String {
-                found + match each {
-                    Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
-                    Attribute.Flag { name, on } => if on { " {name}" } else { "" }
-                    Attribute.Event { name, handler } => ""
-                }
-            }
-            opened = "<{tag}{attributes.fold("", shown)}>"
+            opened = "<{tag}{attributes_text(attributes)}>"
             // Void elements have no end tag.
             if ["input", "br", "hr", "img", "meta", "link"].contains(tag) {
                 opened
@@ -450,6 +459,17 @@ fun html_text<M>(html: Html<M>) -> String {
             }
         }
     }
+}
+
+private fun attributes_text<M>(attributes: List<Attribute<M>>) -> String {
+    fun shown(found: String, each: Attribute<M>) -> String {
+        found + match each {
+            Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
+            Attribute.Flag { name, on } => if on { " {name}" } else { "" }
+            Attribute.Event { name, handler } => ""
+        }
+    }
+    attributes.fold("", shown)
 }
 
 // ----- The page's head --------------------------------------------------------
@@ -558,7 +578,8 @@ private fun escape(text: String) -> String {
 // as lines: `start`, `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`,
 // `timer <id>`, `loaded <id>\n<0 or 1>\n<value>`. The program answers with
 // JSON: `{"view": <node>, "run": [<command>...]}` where a node is a string
-// (text) or `[tag, {attributes}, [children]]`, and an event attribute
+// (text), `[tag, {attributes}, [children]]` or, for `unsafe_html`,
+// `[tag, {attributes}, {"html": markup}]`, and an event attribute
 // `"on:click": 3` names handler 3 of this view.
 
 // A page between two events.
@@ -678,19 +699,12 @@ private class Node {
 private fun node<M>(html: Html<M>, first: Int) -> Node {
     match html {
         Html.Text { text } => Node(text_json(text), 0)
+        Html.UnsafeHtml { tag, attributes, markup } => {
+            own = attributes_json(attributes, first)
+            Node(array_json([text_json(tag), own.json, object(["html" -> text_json(markup)])]), own.count)
+        }
         Html.Element { tag, attributes, children } => {
-            fun attribute_json(found: Node, each: Attribute<M>) -> Node {
-                fields = found.json.as_object() ?? []
-                match each {
-                    Attribute.Property { name, value } => Node(object(fields.append(name -> text_json(value))), found.count)
-                    Attribute.Flag { name, on } => Node(object(fields.append(name -> bool_json(on))), found.count)
-                    Attribute.Event { name, handler } => {
-                        id = first + found.count
-                        Node(object(fields.append("on:{name}" -> number_json(id.to_float()))), found.count + 1)
-                    }
-                }
-            }
-            own = attributes.fold(Node(object([]), 0), attribute_json)
+            own = attributes_json(attributes, first)
             fun child_json(found: Pair<List<Json>, Int>, each: Html<M>) -> Pair<List<Json>, Int> {
                 inner = node(each, first + found.second)
                 found.first.append(inner.json) -> found.second + inner.count
@@ -702,23 +716,45 @@ private fun node<M>(html: Html<M>, first: Int) -> Node {
     }
 }
 
+// The attributes of an element as a JSON object, its handlers numbered from
+// `first`.
+private fun attributes_json<M>(attributes: List<Attribute<M>>, first: Int) -> Node {
+    fun attribute_json(found: Node, each: Attribute<M>) -> Node {
+        fields = found.json.as_object() ?? []
+        match each {
+            Attribute.Property { name, value } => Node(object(fields.append(name -> text_json(value))), found.count)
+            Attribute.Flag { name, on } => Node(object(fields.append(name -> bool_json(on))), found.count)
+            Attribute.Event { name, handler } => {
+                id = first + found.count
+                Node(object(fields.append("on:{name}" -> number_json(id.to_float()))), found.count + 1)
+            }
+        }
+    }
+    attributes.fold(Node(object([]), 0), attribute_json)
+}
+
 // The handlers of a view, in the order `node` numbers them.
 private fun handlers_of<M>(html: Html<M>) -> List<Handler<M>> {
     match html {
         Html.Text { text } => []
+        Html.UnsafeHtml { tag, attributes, markup } => handlers_in(attributes)
         Html.Element { tag, attributes, children } => {
-            fun own(each: Attribute<M>) -> Handler<M>? {
-                match each {
-                    Attribute.Event { name, handler } => handler
-                    _ => none
-                }
-            }
             fun join(found: List<Handler<M>>, each: Html<M>) -> List<Handler<M>> {
                 found.append_all(handlers_of(each))
             }
-            children.fold(attributes.map(own).present(), join)
+            children.fold(handlers_in(attributes), join)
         }
     }
+}
+
+private fun handlers_in<M>(attributes: List<Attribute<M>>) -> List<Handler<M>> {
+    fun own(each: Attribute<M>) -> Handler<M>? {
+        match each {
+            Attribute.Event { name, handler } => handler
+            _ => none
+        }
+    }
+    attributes.map(own).present()
 }
 
 private fun command_json<M>(id: Int, command: Command<M>) -> Json {
