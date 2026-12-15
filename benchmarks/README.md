@@ -66,6 +66,23 @@ docs/spec-questions.md), `library_json` went from 4.23 to 3.43 s on one
 thread and from 3.67 to 3.17 s on four; the other benchmarks did not change
 beyond noise.
 
+### Many small tasks (item 111)
+
+Every block read its profile to choose between the pool and running in
+order, and every thread wrote it back each time it timed a run, so a
+recursion made that cache line bounce between cores. Profiles are now
+written only when a decision changes, in-order blocks are timed one run in
+256, and `map` batches are measured by the work of their calls. Same
+machine, median of 9, `main` (6f6bca2) against this change:
+
+| Benchmark | 4 threads before | after | CPU before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `small_tasks` | 0.089 | 0.067 | 0.210 | 0.130 |
+| `tree(24)` alone | 0.147 | 0.087 | 0.563 | 0.327 |
+
+The other benchmarks here and in `versus_python/` did not change beyond
+noise, on one thread or four.
+
 ## Web server
 
 `server/app.mur` is an app with one route per kind of load, and
