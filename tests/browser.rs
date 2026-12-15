@@ -551,6 +551,82 @@ Page(false, view, update).start()
 }
 
 #[test]
+fn a_form_is_read_into_a_class_when_sent() {
+    if !tools() {
+        return;
+    }
+    let work = work("form");
+    std::fs::write(
+        work.join("signup.mur"),
+        r#"from browser import Page, Html, Step, FormProblem, text, form, input, textarea, select, option, button, aside
+from browser import on_submit_form, name, kind, value, multiple
+
+class Signup {
+    email: String
+    age: Int
+    plan: String
+    news: Bool
+    bio: String? = none
+    tags: List<String> = []
+}
+
+enum Msg {
+    Sent { signup: Signup }
+    Invalid { problems: List<FormProblem> }
+}
+
+fun problem_text(each: FormProblem) -> String {
+    "{each.field}: {each.message}"
+}
+
+fun view(shown: String) -> Html<Msg> {
+    form([on_submit_form(Msg.Sent, invalid = Msg.Invalid)], [
+        input([name("email")]),
+        input([name("age"), kind("number")]),
+        textarea([name("bio")], []),
+        select([name("plan"), value("Pro")], [option([value("Free")], [text("Free")]), option([value("Pro")], [text("Pro")])]),
+        select([name("tags"), multiple(true)], [option([], [text("a")]), option([], [text("b")])]),
+        input([name("news"), kind("checkbox")]),
+        button([], [text("Send")]),
+        aside([], [text(shown)]),
+    ])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Sent { signup } => Step("{signup.email} {signup.age} {signup.bio ?? "-"} {signup.plan} {signup.tags.join("+")} {signup.news}")
+        Msg.Invalid { problems } => Step(problems.map(problem_text).join("; "))
+    }
+}
+
+Page("", view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "signup.mur",
+        r#"[{"fill":["email","a@b.c"]},{"fill":["age","41"]},{"fill":["tags",["a","b"]]},{"tick":"news"},{"submit":0},
+            {"fill":["plan","Free"]},{"fill":["bio","hi"]},{"tick":"news"},{"fill":["tags",[]]},{"submit":0},
+            {"fill":["age","old"]},{"submit":0}]"#,
+    );
+    let aside = |at: usize| {
+        let text = &shown[at];
+        let start = text.find("<aside>").unwrap() + "<aside>".len();
+        text[start..text.find("</aside>").unwrap()].to_string()
+    };
+    // The select's `value` chose its option once the options were there.
+    assert!(
+        shown[0].contains(r#"<option value="Pro" selected>"#),
+        "{}",
+        shown[0]
+    );
+    assert_eq!(aside(5), "a@b.c 41 - Pro a+b true");
+    assert_eq!(aside(10), "a@b.c 41 hi Free  false");
+    assert_eq!(aside(12), "age: expected a whole number, found text");
+}
+
+#[test]
 fn a_page_cannot_import_files() {
     let work = work("refused");
     std::fs::write(

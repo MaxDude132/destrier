@@ -1,0 +1,26 @@
+// `on_submit_form` needs a message naming the class the form fills, and
+// fields a form can give.
+from browser import Html, form, on_submit_form, text
+
+class Photo {
+    title: String
+    taken: Map<String, String>
+}
+
+enum Msg {
+    Saved { photo: Photo }
+    Two { a: String, b: String }
+    Plain { text: String }
+}
+
+fun make(text: String) -> Msg {
+    Msg.Plain(text)
+}
+
+fun views() -> List<Html<Msg>> {
+    [
+        form([on_submit_form(Msg.Saved)], []),
+        form([on_submit_form(Msg.Two)], []),
+        form([on_submit_form(make)], []),
+    ]
+}
