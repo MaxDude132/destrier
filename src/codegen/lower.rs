@@ -547,17 +547,37 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.done_with(&list, owned)?;
                 Ok(result)
             }
-            ExpressionKind::PassUp(inner) => self.lower_pass_up(inner, span),
+            ExpressionKind::PassUp(inner, _) => self.lower_pass_up(inner, span),
             ExpressionKind::Presence {
                 subject,
+                test,
                 then_block,
                 else_block,
-            } => self.lower_presence(subject, then_block, else_block.as_ref(), span, used, tail),
+                ..
+            } => self.lower_presence(
+                subject,
+                *test == ValueTest::Both,
+                then_block,
+                else_block.as_ref(),
+                span,
+                used,
+                tail,
+            ),
             ExpressionKind::Choose {
                 subject,
+                test,
                 when_present,
                 when_absent,
-            } => self.lower_choose(subject, when_present, when_absent, span, used, tail),
+                ..
+            } => self.lower_choose(
+                subject,
+                *test == ValueTest::Both,
+                when_present,
+                when_absent,
+                span,
+                used,
+                tail,
+            ),
             ExpressionKind::Is { value, pattern } => {
                 let (subject, owned) = self.lower_operand(value)?;
                 let matched = self.append_block("is.match");
@@ -1416,6 +1436,37 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// Whether a presence block or choice takes its first branch: like
+    /// [`Self::is_present`], and with `both` (`!?`), a `T? ! E` must also
+    /// hold a value.
+    fn has_value(
+        &self,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        both: bool,
+    ) -> Result<IntValue<'ctx>> {
+        let succeeded = self.is_present(value, ty)?;
+        let CType::Fallible(success, _) = ty else {
+            return Ok(succeeded);
+        };
+        if !both || !matches!(success.as_ref(), CType::Optional(_)) {
+            return Ok(succeeded);
+        }
+        // The payload is only meaningful on success: `select` never reads
+        // it otherwise.
+        let payload = self.extract(value, 1)?;
+        let present = self.is_present(payload, success)?;
+        Ok(self
+            .builder
+            .build_select(
+                succeeded,
+                present,
+                self.context.bool_type().const_zero(),
+                "",
+            )?
+            .into_int_value())
+    }
+
     /// The value with absence or failure removed, assuming they cannot
     /// happen. The result shares ownership with the input.
     pub(super) fn strip(
@@ -1891,9 +1942,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `value? { ... } else { ... }`
+    #[allow(clippy::too_many_arguments)]
     fn lower_presence(
         &mut self,
         subject: &Expression,
+        both: bool,
         then_block: &Block,
         else_block: Option<&Block>,
         span: Span,
@@ -1902,7 +1955,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Value<'ctx>> {
         self.push_scope();
         let (value, name) = self.subject(subject)?;
-        let present = self.is_present(value.value, &value.ty)?;
+        let present = self.has_value(value.value, &value.ty, both)?;
         let then_start = self.append_block("presence.then");
         let else_start = self.append_block("presence.else");
         self.builder
@@ -1911,7 +1964,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(then_start);
         self.push_scope();
         if let Some(name) = &name {
-            let narrowed = self.present_part(value.value, &value.ty)?;
+            let narrowed = if both {
+                self.strip(value.value, &value.ty, true, true)?
+            } else {
+                self.present_part(value.value, &value.ty)?
+            };
             self.bind(name, narrowed.value, narrowed.ty, false);
         }
         self.state().tail = tail;
@@ -1940,7 +1997,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             let (none, failure) = match &value.ty {
                 CType::Optional(_) => (true, false),
-                _ => (false, true),
+                _ => (both, true),
             };
             self.exit_narrowing = Some(super::lower::ExitNarrowing {
                 span,
@@ -1961,9 +2018,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `value ? a : b`
+    #[allow(clippy::too_many_arguments)]
     fn lower_choose(
         &mut self,
         subject: &Expression,
+        both: bool,
         when_present: &Expression,
         when_absent: &Expression,
         span: Span,
@@ -1972,7 +2031,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Value<'ctx>> {
         self.push_scope();
         let (value, name) = self.subject(subject)?;
-        let present = self.is_present(value.value, &value.ty)?;
+        let present = self.has_value(value.value, &value.ty, both)?;
         let then_start = self.append_block("choose.present");
         let else_start = self.append_block("choose.absent");
         self.builder
@@ -1981,7 +2040,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(then_start);
         self.push_scope();
         if let Some(name) = &name {
-            let narrowed = self.present_part(value.value, &value.ty)?;
+            let narrowed = if both {
+                self.strip(value.value, &value.ty, true, true)?
+            } else {
+                self.present_part(value.value, &value.ty)?
+            };
             self.bind(name, narrowed.value, narrowed.ty, false);
         }
         self.state().tail = tail;
@@ -2546,13 +2609,14 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             collect_names(object, names);
             collect_names(index, names);
         }
-        ExpressionKind::PassUp(inner)
+        ExpressionKind::PassUp(inner, _)
         | ExpressionKind::Fail(inner)
         | ExpressionKind::Spread(inner) => collect_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,
             else_block,
+            ..
         } => {
             collect_names(subject, names);
             collect_names_in_block(then_block, names);
@@ -2564,6 +2628,7 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
             subject,
             when_present,
             when_absent,
+            ..
         } => {
             collect_names(subject, names);
             collect_names(when_present, names);

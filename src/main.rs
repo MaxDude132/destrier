@@ -15,6 +15,7 @@ Usage: mur <command> <file.mur>
        mur build --target web <file.mur>
        mur dev [--port 8000] <file.mur>
        mur format [--check] <file.mur or folder>...
+       mur fix <file.mur, file.md or folder>...
        mur lsp
        mur --version
 
@@ -38,6 +39,9 @@ Commands:
   format   Rewrite files in the Murmur style; with --check, only list the
            files that would change (exit code 1 if any). A folder means
            every .mur file in it.
+  fix      Apply the fixes the compiler suggests, such as `?` to `!` on
+           a value that can fail. A folder means every .mur and .md file
+           in it; in a .md file, the code of each murmur block is fixed.
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
   --version
@@ -75,6 +79,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     }
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);
+    }
+    if arguments.first().is_some_and(|command| command == "fix") {
+        return fix_files(&arguments[1..]);
     }
     if arguments.first().is_some_and(|command| command == "build")
         && let Some(at) = arguments.iter().position(|argument| argument == "--target")
@@ -400,8 +407,66 @@ fn format_files(arguments: &[String]) -> ExitCode {
     }
 }
 
+/// `mur fix paths...`
+fn fix_files(paths: &[String]) -> ExitCode {
+    if paths.is_empty() {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for path in paths {
+        let path = std::path::Path::new(path);
+        if path.is_dir() {
+            collect_files(path, &["mur", "md"], &mut files);
+        } else {
+            files.push(path.to_path_buf());
+        }
+    }
+    let mut failed = false;
+    for file in files {
+        let shown = file.display().to_string();
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read `{shown}`: {error}");
+                failed = true;
+                continue;
+            }
+        };
+        let (fixed, count) = if file.extension().is_some_and(|extension| extension == "md") {
+            murmur::fix::fix_markdown(&file, &text)
+        } else {
+            murmur::fix::fix_murmur(&file, &text)
+        };
+        if count == 0 || fixed == text {
+            continue;
+        }
+        match std::fs::write(&file, fixed) {
+            Ok(()) => println!("{shown}: {count} fixed"),
+            Err(error) => {
+                eprintln!("error: cannot write `{shown}`: {error}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// Every `.mur` file under `directory`, in a stable order.
 fn collect_murmur_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    collect_files(directory, &[modules::EXTENSION], files);
+}
+
+/// Every file under `directory` with one of `extensions`, in a stable order.
+fn collect_files(
+    directory: &std::path::Path,
+    extensions: &[&str],
+    files: &mut Vec<std::path::PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -411,10 +476,10 @@ fn collect_murmur_files(directory: &std::path::Path, files: &mut Vec<std::path::
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            collect_murmur_files(&path, files);
+            collect_files(&path, extensions, files);
         } else if path
             .extension()
-            .is_some_and(|extension| extension == modules::EXTENSION)
+            .is_some_and(|extension| extensions.iter().any(|wanted| extension == *wanted))
         {
             files.push(path);
         }

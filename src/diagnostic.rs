@@ -14,8 +14,18 @@ pub struct Diagnostic {
     pub label: String,
     /// Extra lines, each printed as `= help: ...`.
     pub help: Vec<String>,
+    /// Related places and fixes, boxed since most diagnostics have none:
+    /// it keeps `Diagnostic` small enough to return in a `Result`.
+    extra: Option<Box<Extra>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Extra {
     /// Other places worth pointing at, such as an unclosed opening bracket.
-    pub related: Vec<(Span, String)>,
+    related: Vec<(Span, String)>,
+    /// Text replacements that fix the problem, which `mur fix` and the
+    /// language server can apply: the span to replace and its new text.
+    fixes: Vec<(Span, String)>,
 }
 
 impl Diagnostic {
@@ -25,7 +35,7 @@ impl Diagnostic {
             span,
             label: String::new(),
             help: Vec::new(),
-            related: Vec::new(),
+            extra: None,
         }
     }
 
@@ -42,14 +52,34 @@ impl Diagnostic {
     /// Moves every span `offset` bytes forward.
     pub fn shift(&mut self, offset: usize) {
         self.span = Span::new(self.span.start + offset, self.span.end + offset);
-        for (span, _) in &mut self.related {
-            *span = Span::new(span.start + offset, span.end + offset);
+        if let Some(extra) = &mut self.extra {
+            for (span, _) in extra.related.iter_mut().chain(&mut extra.fixes) {
+                *span = Span::new(span.start + offset, span.end + offset);
+            }
         }
     }
 
-    pub fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
-        self.related.push((span, label.into()));
+    /// A replacement of the text at `span` that fixes the problem.
+    pub fn with_fix(mut self, span: Span, replacement: impl Into<String>) -> Self {
+        let extra = self.extra.get_or_insert_with(Box::default);
+        extra.fixes.push((span, replacement.into()));
         self
+    }
+
+    /// The replacements that fix the problem (see `with_fix`).
+    pub fn fixes(&self) -> &[(Span, String)] {
+        self.extra.as_ref().map_or(&[], |extra| &extra.fixes)
+    }
+
+    pub fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
+        let extra = self.extra.get_or_insert_with(Box::default);
+        extra.related.push((span, label.into()));
+        self
+    }
+
+    /// Other places worth pointing at, such as an unclosed opening bracket.
+    pub fn related(&self) -> &[(Span, String)] {
+        self.extra.as_ref().map_or(&[], |extra| &extra.related)
     }
 
     /// Renders the diagnostic in the style of rustc:
@@ -68,7 +98,7 @@ impl Diagnostic {
         let source = sources.file(self.span.start);
         let (line, column) = source.line_column(self.span.start);
         let mut lines = vec![self.span.start];
-        lines.extend(self.related.iter().map(|(span, _)| span.start));
+        lines.extend(self.related().iter().map(|(span, _)| span.start));
         let width = lines
             .iter()
             .map(|&position| {
@@ -88,7 +118,7 @@ impl Diagnostic {
         writeln!(out, "{pad} |").unwrap();
         let mut previous = None;
         for (span, label) in std::iter::once((&self.span, &self.label))
-            .chain(self.related.iter().map(|(span, label)| (span, label)))
+            .chain(self.related().iter().map(|(span, label)| (span, label)))
         {
             let file = sources.file(span.start);
             let line = file.line_index(span.start);

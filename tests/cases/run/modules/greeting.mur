@@ -4,6 +4,6 @@ class Box<T> {
     fun get() -> T { self.value }
 }
 
-fun first<T>(items: List<T>, otherwise: T) -> T { items[0] ?? otherwise }
+fun first<T>(items: List<T>, otherwise: T) -> T { items.get(0) ?? otherwise }
 
 fun greet(name: String) -> String { "hello, {name}" }

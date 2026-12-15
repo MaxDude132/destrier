@@ -1,6 +1,6 @@
 fun save
   effects: console, file <path>
-  5: write_file(path, text)?
+  5: write_file(path, text)!
      effects: file <path>
      may leave early
   6: print("saved {path}")
@@ -8,75 +8,75 @@ fun save
 
 fun copy
   effects: file <from> (read), file <to>
-  10: text = read_file(from)?
+  10: text = read_file(from)!
       effects: file <from> (read)
       may leave early
-  11: write_file(to, text)?
+  11: write_file(to, text)!
       effects: file <to>
       after: 10 (text, maybe file <to>)
       may leave early
 
 fun log_twice
   effects: file <path>
-  15: write_file(path, "one")?
+  15: write_file(path, "one")!
       effects: file <path>
       may leave early
-  16: write_file(path, "two")?
+  16: write_file(path, "two")!
       effects: file <path>
       after: 15 (file <path>)
       may leave early
 
 fun log_both
   effects: file <first>, file <second>
-  20: write_file(first, "one")?
+  20: write_file(first, "one")!
       effects: file <first>
       may leave early
-  21: write_file(second, "two")?
+  21: write_file(second, "two")!
       effects: file <second>
       after: 20 (maybe file <second>)
       may leave early
 
 top level
   effects: console, file "/tmp/murmur-graph.txt", file "b.txt" (read), file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
-  24: save("out/a.txt", "a")?
+  24: save("out/a.txt", "a")!
       effects: console, file "out/a.txt"
       may leave early
-  25: save("./out/../out/a.txt", "again")?
+  25: save("./out/../out/a.txt", "again")!
       effects: console, file "out/a.txt"
       after: 24 (console, file "out/a.txt")
       may leave early
-  26: save("b.txt", "b")?
+  26: save("b.txt", "b")!
       effects: console, file "b.txt"
       after: 25 (console)
       may leave early
-  27: copy("b.txt", "c.txt")?
+  27: copy("b.txt", "c.txt")!
       effects: file "b.txt" (read), file "c.txt"
       after: 26 (file "b.txt" (read))
       may leave early
   28: name = "d.txt"
-  29: write_file(name, "d")?
+  29: write_file(name, "d")!
       effects: file "d.txt"
       after: 28 (name)
       may leave early
   30: computed = "{name}.bak"
       after: 28 (name)
-  31: write_file(computed, "e")?
+  31: write_file(computed, "e")!
       effects: file <computed>
       after: 24 (maybe file <computed>), 25 (maybe file <computed>), 26 (maybe file <computed>), 27 (maybe file <computed>), 29 (maybe file <computed>), 30 (computed)
       may leave early
-  32: write_file("out/a.txt", "f")?
+  32: write_file("out/a.txt", "f")!
       effects: file "out/a.txt"
       after: 25 (file "out/a.txt"), 31 (maybe file "out/a.txt")
       may leave early
-  33: write_file("/tmp/murmur-graph.txt", "g")?
+  33: write_file("/tmp/murmur-graph.txt", "g")!
       effects: file "/tmp/murmur-graph.txt"
       after: 24 (maybe file "/tmp/murmur-graph.txt"), 25 (maybe file "/tmp/murmur-graph.txt"), 26 (maybe file "/tmp/murmur-graph.txt"), 27 (maybe file "/tmp/murmur-graph.txt"), 29 (maybe file "/tmp/murmur-graph.txt"), 31 (maybe file "/tmp/murmur-graph.txt"), 32 (maybe file "/tmp/murmur-graph.txt")
       may leave early
-  34: log_twice("x.log")?
+  34: log_twice("x.log")!
       effects: file "x.log"
       after: 31 (maybe file "x.log"), 33 (maybe file "x.log")
       may leave early
-  35: log_both("y.log", "z.log")?
+  35: log_both("y.log", "z.log")!
       effects: file "y.log", file "z.log"
       after: 31 (maybe file "y.log", maybe file "z.log"), 33 (maybe file "y.log", maybe file "z.log")
       may leave early

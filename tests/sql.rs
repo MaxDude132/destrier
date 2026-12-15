@@ -65,11 +65,11 @@ database Shop on sqlite("shop.db") {
 COLUMNS}
 
 fun run() -> Unit ! SqlError {
-    User.create("ana")?
-    print(User.count()?)
+    User.create("ana")!
+    print(User.count()!)
 EXTRA}
 
-run()?
+run()!
 "#;
 
 fn shop(columns: &str, extra: &str) -> String {
@@ -115,7 +115,7 @@ fn sqlite_files_keep_their_schema() {
         "trigger",
         &shop(
             "",
-            "    Shop.execute(\"CREATE TRIGGER sneaky AFTER INSERT ON \\\"user\\\" BEGIN SELECT 1; END\", tables = [])?\n",
+            "    Shop.execute(\"CREATE TRIGGER sneaky AFTER INSERT ON \\\"user\\\" BEGIN SELECT 1; END\", tables = [])!\n",
         ),
     );
     let output = run(&work, &trigger, 1);
@@ -180,7 +180,7 @@ fn postgres() {
         "reset",
         &format!(
             "from sql import postgres, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])?\n}}\n\nrun()?\n"
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
         ),
     );
     let clear = || {
@@ -267,22 +267,22 @@ database Race on connect(environment("RACE_DATABASE") ?? "sqlite:race.db") {
 
 fun bump() -> Unit ! SqlError {
     atomic {
-        counter = Counter.get(Counter.name == "hits")?
-        counter.with(value = counter.value + 1).save()?
+        counter = Counter.get(Counter.name == "hits")!
+        counter.with(value = counter.value + 1).save()!
     }
 }
 
 fun run(times: Int) -> Unit ! SqlError {
     for _ in 0..times {
-        bump()?
+        bump()!
     }
 }
 
 if !(environment("RACE_SETUP") is none) {
-    Counter.create("hits", 0)?
+    Counter.create("hits", 0)!
 }
-run((environment("RACE_TIMES") ?? "0").to_int() ?? 0)?
-print(Counter.get(Counter.name == "hits")?.value)
+run((environment("RACE_TIMES") ?? "0").to_int() ?? 0)!
+print(Counter.get(Counter.name == "hits")!.value)
 "#;
 
 fn race(work: &Path, url: &str) {
@@ -344,17 +344,17 @@ fun apply(change: (String) -> Item ! SqlError) -> Item ! SqlError {
 }
 
 fun run() -> () ! SqlError {
-    atomic { add("a")? }
-    print(atomic { Item.count()? })
-    atomic { apply(add)? }
-    print(atomic { Item.filter(Item.name == "a").count()? })
+    atomic { add("a")! }
+    print(atomic { Item.count()! })
+    atomic { apply(add)! }
+    print(atomic { Item.filter(Item.name == "a").count()! })
     atomic {
-        count = Item.count()?
-        Item.create("item {count}")?
+        count = Item.count()!
+        Item.create("item {count}")!
     }
 }
 
-run()?
+run()!
 "#;
     let work = work("blocks");
     let program = build(&work, "blocks", BLOCKS);

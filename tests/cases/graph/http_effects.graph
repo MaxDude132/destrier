@@ -1,19 +1,19 @@
 top level
   effects: url "https://example.com/a" (read), url "https://example.com/a", url "https://example.com/b" (read), url <computed> (read), url <computed>
-  4: a = get("https://example.com/a")?
+  4: a = get("https://example.com/a")!
      effects: url "https://example.com/a" (read)
      may leave early
-  5: b = get("https://example.com/a")?
+  5: b = get("https://example.com/a")!
      effects: url "https://example.com/a" (read)
      may leave early
-  6: c = post("https://example.com/a", "x")?
+  6: c = post("https://example.com/a", "x")!
      effects: url "https://example.com/a"
      after: 4 (url "https://example.com/a"), 5 (url "https://example.com/a")
      may leave early
-  7: d = get("https://example.com/b")?
+  7: d = get("https://example.com/b")!
      effects: url "https://example.com/b" (read)
      may leave early
-  8: e = send(Request.get("https://example.com/c"))?
+  8: e = send(Request.get("https://example.com/c"))!
      effects: url <computed> (read), url <computed>
      after: 4 (maybe url <computed>), 5 (maybe url <computed>), 6 (maybe url <computed> (read), maybe url <computed>), 7 (maybe url <computed>)
      may leave early

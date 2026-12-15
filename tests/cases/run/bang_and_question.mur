@@ -1,0 +1,57 @@
+// `!` passes a failure up, `?` passes absence up, `!?` does both.
+fun find(id: Int) -> String? {
+    if id == 1 { "Max" }
+}
+
+fun load(id: Int) -> String? ! String {
+    if id < 0 {
+        fail "negative id {id}"
+    }
+    find(id)
+}
+
+fun shout(id: Int) -> String? ! String {
+    name = load(id)!?
+    name.uppercase()
+}
+
+fun describe(id: Int) -> String {
+    match shout(id) {
+        Failure(problem) => "failed: {problem}"
+        found => found ?? "nobody"
+    }
+}
+
+print(describe(1))
+print(describe(2))
+print(describe(-1))
+ready = true
+print(!ready != false)
+shouted = shout(1)
+print(shouted !? "found" : "missing")
+
+// Blocks and choices: `?` tests presence, `!` success, `!?` both.
+fun report(id: Int) -> String {
+    loaded = load(id)
+    succeeded = loaded! { "succeeded" } else { "failed" }
+    found = loaded!? { "found {loaded}" } else { "nothing" }
+    picked = loaded !? loaded.uppercase() : "-"
+    "{succeeded}, {found}, {picked}, {loaded ! "ok" : "not ok"}"
+}
+
+fun early(id: Int) -> String {
+    loaded = load(id)
+    loaded!? { } else {
+        return "left early"
+    }
+    "kept {loaded}"
+}
+
+print(report(1))
+print(report(2))
+print(report(-1))
+print(early(1))
+print(early(2))
+maybe = find(1)
+print(maybe? { "hi {maybe}" } else { "nobody" })
+print(maybe ? maybe : "nobody")

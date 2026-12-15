@@ -50,7 +50,10 @@ fun json() -> Greeting {
 // Database-backed: one row by its key.
 @app.get("/items/{id}")
 fun item(id: Int) -> Item ! Missing {
-    Item.get(Item.id == id) ?? fail Missing("no item {id}")
+    match Item.get(Item.id == id) {
+        Failure(_) => fail Missing("no item {id}")
+        succeeded => succeeded
+    }
 }
 
 // A large JSON body read into a class.
@@ -78,14 +81,14 @@ class Echo {
 }
 
 fun fill() -> () ! SqlError {
-    if Item.count()? == 0 {
+    if Item.count()! == 0 {
         for n in 1..=1000 {
-            Item.create("item {n}", n.to_float() / 4.0, n % 17)?
+            Item.create("item {n}", n.to_float() / 4.0, n % 17)!
         }
     }
     ()
 }
 
-fill()?
+fill()!
 port = (environment("PORT") ?? "8000").to_int() ?? 8000
-app.serve(port = port)?
+app.serve(port = port)!

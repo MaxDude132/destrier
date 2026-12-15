@@ -21,18 +21,18 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    ana = User.create("Ana", "ana@example.com", 31)?
-    User.create("Ben", "ben@example.com", 17, active = false)?
-    Order.create(ana.id, 12.5)?
-    Order.create(ana.id, 40.0)?
-    for user in User.filter(User.age >= 18).order_by(User.name).all()? {
+    ana = User.create("Ana", "ana@example.com", 31)!
+    User.create("Ben", "ben@example.com", 17, active = false)!
+    Order.create(ana.id, 12.5)!
+    Order.create(ana.id, 40.0)!
+    for user in User.filter(User.age >= 18).order_by(User.name).all()! {
         print("{user.name} is {user.age}")
     }
-    big = Order.filter(Order.total > 20.0 && Order.user.name == "Ana").count()?
+    big = Order.filter(Order.total > 20.0 && Order.user.name == "Ana").count()!
     print("{big} big order")
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -193,7 +193,7 @@ fun unpaid() -> Order.Query {
 }
 
 fun settle_small(limit: Float) -> Int ! SqlError {
-    unpaid().filter(Order.total < limit).update(paid = true)?
+    unpaid().filter(Order.total < limit).update(paid = true)!
 }
 ```
 
@@ -222,15 +222,15 @@ database School on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    Student.create("Alice", 90, nickname = "Al")?
-    Student.create("Bob", 72)?
-    Student.create("Carla", 85)?
+    Student.create("Alice", 90, nickname = "Al")!
+    Student.create("Bob", 72)!
+    Student.create("Carla", 85)!
     passing = 80
-    good = Student.filter(Student.grade >= passing).exclude(Student.nickname == none).all()?
+    good = Student.filter(Student.grade >= passing).exclude(Student.nickname == none).all()!
     print(good.map(name_of).join(", "))
-    raised = Student.filter(Student.name.starts_with("B")).update(grade = 75)?
+    raised = Student.filter(Student.name.starts_with("B")).update(grade = 75)!
     print("raised {raised}")
-    best = Student.order_by(Student.grade.descending()).first()?
+    best = Student.order_by(Student.grade.descending()).first()!
     print(best ? best.name : "nobody")
 }
 
@@ -238,7 +238,7 @@ fun name_of(student: Student) -> String {
     student.name
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -267,18 +267,18 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    ana = User.create("Ana")?
-    ben = User.create("Ben")?
-    Order.create(ana.id, 12.5)?
-    Order.create(ben.id, 8.0)?
-    Order.create(ana.id, 40.0)?
+    ana = User.create("Ana")!
+    ben = User.create("Ben")!
+    Order.create(ana.id, 12.5)!
+    Order.create(ben.id, 8.0)!
+    Order.create(ana.id, 40.0)!
     // Two queries in all: the orders, then their users.
-    for order in Order.order_by(Order.total).all()? {
-        print("{order.total} for {order.user?.name}")
+    for order in Order.order_by(Order.total).all()! {
+        print("{order.total} for {order.user!.name}")
     }
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -319,23 +319,23 @@ fun name_of(technology: Technology) -> String {
 }
 
 fun run() -> Unit ! SqlError {
-    rust = Technology.create("Rust")?
-    go = Technology.create("Go")?
-    site = Project.create("Site")?
-    tool = Project.create("Tool")?
-    site.technologies.add(rust)?
-    site.technologies.add(go)?
-    tool.technologies.set([rust])?
-    print(names(site.technologies.all()?))
-    print(rust.projects.count()?)
+    rust = Technology.create("Rust")!
+    go = Technology.create("Go")!
+    site = Project.create("Site")!
+    tool = Project.create("Tool")!
+    site.technologies.add(rust)!
+    site.technologies.add(go)!
+    tool.technologies.set([rust])!
+    print(names(site.technologies.all()!))
+    print(rust.projects.count()!)
     // Two queries in all: the projects, then their technologies.
-    for project in Project.order_by(Project.title).all()? {
-        print("{project.title}: {names(project.technologies.all()?)}")
+    for project in Project.order_by(Project.title).all()! {
+        print("{project.title}: {names(project.technologies.all()!)}")
     }
-    print(Project.filter(Project.technologies.name == "Go").count()?)
+    print(Project.filter(Project.technologies.name == "Go").count()!)
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -370,7 +370,7 @@ database Studio on sqlite(":memory:") {
 }
 
 fun staff(project: Project, ana: Person) -> Unit ! SqlError {
-    project.people.add(ana, "lead", hours = 12)?
+    project.people.add(ana, "lead", hours = 12)!
 }
 ```
 
@@ -425,19 +425,19 @@ database Library on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    tolkien = Author.create("Tolkien")?
-    Book.create(tolkien.id, "The Hobbit", 310)?
-    Book.create(tolkien.id, "Silmarillion", 365)?
+    tolkien = Author.create("Tolkien")!
+    Book.create(tolkien.id, "The Hobbit", 310)!
+    Book.create(tolkien.id, "Silmarillion", 365)!
     minimum = 300
-    rows = Library.query("SELECT a.name AS author, count(*) AS books, sum(b.pages) AS pages FROM book b JOIN author a ON a.id = b.author_id WHERE b.pages > {minimum} GROUP BY a.name")?
+    rows = Library.query("SELECT a.name AS author, count(*) AS books, sum(b.pages) AS pages FROM book b JOIN author a ON a.id = b.author_id WHERE b.pages > {minimum} GROUP BY a.name")!
     for row in rows {
         print("{row.author}: {row.books} books, {row.pages ?? 0} pages")
     }
-    changed = Library.execute("UPDATE book SET pages = pages + {10} WHERE title LIKE {"The %"}")?
+    changed = Library.execute("UPDATE book SET pages = pages + {10} WHERE title LIKE {"The %"}")!
     print("{changed} changed")
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -474,25 +474,25 @@ database Bank on sqlite(":memory:") {
 
 fun transfer(from: String, to: String, amount: Int) -> Unit ! SqlError {
     atomic {
-        source = Account.get(Account.owner == from)?
-        target = Account.get(Account.owner == to)?
-        source.with(balance = source.balance - amount).save()?
-        target.with(balance = target.balance + amount).save()?
+        source = Account.get(Account.owner == from)!
+        target = Account.get(Account.owner == to)!
+        source.with(balance = source.balance - amount).save()!
+        target.with(balance = target.balance + amount).save()!
     }
 }
 
 fun run() -> Unit ! SqlError {
-    Account.create("ana", 100)?
-    Account.create("ben", 20)?
-    transfer("ana", "ben", 30)?
+    Account.create("ana", 100)!
+    Account.create("ben", 20)!
+    transfer("ana", "ben", 30)!
     match transfer("ana", "nobody", 10) {
         Failure(problem) => print("refused: {problem}")
         _ => print("done")
     }
-    print(Account.get(Account.owner == "ana")?.balance)
+    print(Account.get(Account.owner == "ana")!.balance)
 }
 
-run()?
+run()!
 ```
 
 ```text output
@@ -576,7 +576,7 @@ migration Shop {
         // The rows that exist all get the same age, in one statement.
         // For a value of each row's own, compute it from its columns
         // (`age = User.other + 1`) or save the rows one by one.
-        User.filter(User.age == none).update(age = 18)?
+        User.filter(User.age == none).update(age = 18)!
     }
 }
 ```
@@ -608,8 +608,8 @@ database Shop on sqlite(":memory:") {
     }
 }
 
-User.create("Ana", "ana@example.com", 31)?
-print(User.count()?)
+User.create("Ana", "ana@example.com", 31)!
+print(User.count()!)
 ```
 
 ```text output

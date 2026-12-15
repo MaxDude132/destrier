@@ -20,6 +20,6 @@ top level
   20: has = tags.contains(Tag(name = "b"))
       effects: console
       after: 18 (console), 19 (tags)
-  21: write_file("out.txt", "x")?
+  21: write_file("out.txt", "x")!
       effects: file "out.txt"
       may leave early

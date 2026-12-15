@@ -91,16 +91,16 @@ database Shop on LOCATION {
 }
 
 fun run() -> Unit ! SqlError {
-    if User.count()? == 0 {
-        ana = User.create("Ana", "ana@example.com", 31)?
-        ben = User.create("Ben", "ben@example.com", 17)?
-        Order.create(ana.id, 12.5)?
-        Order.create(ben.id, 3.0)?
+    if User.count()! == 0 {
+        ana = User.create("Ana", "ana@example.com", 31)!
+        ben = User.create("Ben", "ben@example.com", 17)!
+        Order.create(ana.id, 12.5)!
+        Order.create(ben.id, 3.0)!
     }
-    print("{User.count()?} users, {Note.count()?} notes")
+    print("{User.count()!} users, {Note.count()!} notes")
 }
 
-run()?
+run()!
 "#;
 
 /// The second: the email renamed to mail, a required full name, the age as
@@ -124,17 +124,17 @@ database Shop on LOCATION {
 }
 
 fun run() -> Unit ! SqlError {
-    for user in User.order_by(User.name).all()? {
+    for user in User.order_by(User.name).all()! {
         print("{user.name} / {user.full_name} / {user.mail} / {user.age} / {user.nickname ?? "-"}")
     }
-    for row in Shop.query("SELECT * FROM \"user\" ORDER BY name")? {
+    for row in Shop.query("SELECT * FROM \"user\" ORDER BY name")! {
         print("raw {row.name} {row.full_name} {row.age}")
     }
-    big = Shop.query("SELECT * FROM big")?
-    print("{Purchase.count()?} purchases, {big.length()} big")
+    big = Shop.query("SELECT * FROM big")!
+    print("{Purchase.count()!} purchases, {big.length()} big")
 }
 
-run()?
+run()!
 "#;
 
 const SECOND_OUTPUT: &str = "\
@@ -222,11 +222,11 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let backfill = read(work, "migrations/Shop/0003_second_backfill.mur");
     assert!(
         backfill
-            .contains("User.filter(User.full_name == none).update(full_name = TODO_full_name)?"),
+            .contains("User.filter(User.full_name == none).update(full_name = TODO_full_name)!"),
         "{backfill}"
     );
     assert!(
-        backfill.contains("row.with(age_new = row.age.to_float()).save()?"),
+        backfill.contains("row.with(age_new = row.age.to_float()).save()!"),
         "{backfill}"
     );
     assert_eq!(
@@ -305,7 +305,7 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
             &format!(
                 "from sql import LOCATION_FUNCTION, SqlError\n\n\
                  database Shop on LOCATION {{\n    table User {{\n        name: String\n{columns}    }}\n}}\n\n\
-                 fun run() -> Unit ! SqlError {{\n    print(User.count()?)\n}}\n\nrun()?\n"
+                 fun run() -> Unit ! SqlError {{\n    print(User.count()!)\n}}\n\nrun()!\n"
             ),
             function,
             location,
@@ -317,7 +317,7 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
         work,
         "migrations/Shop/0001_initial.mur",
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
-         User.create(\"Ana\")?\n    }\n}\n",
+         User.create(\"Ana\")!\n    }\n}\n",
     );
     assert_eq!(
         succeeds(work, &["migrate", "app.mur"], ""),
@@ -328,7 +328,7 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
         work,
         "migrations/Shop/0002_age.mur",
         "migration Shop {\n    add User.age: Int?\n    data {\n        \
-         User.create(\"Ben\", age = 3)?\n        User.get(User.name == \"nobody\")?\n    }\n}\n",
+         User.create(\"Ben\", age = 3)!\n        User.get(User.name == \"nobody\")!\n    }\n}\n",
     );
     let errors = fails(work, &["migrate", "app.mur"]);
     assert!(errors.contains("Shop: no user matches"), "{errors}");
@@ -349,9 +349,9 @@ fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: 
         "from sql import LOCATION_FUNCTION, SqlError\n\n\
          database Shop on LOCATION {\n    migrate on open\n    table User {\n        name: String\n        \
          nickname: String?\n    }\n}\n\n\
-         fun run() -> Unit ! SqlError {\n    User.create(\"Cy\")?\n    \
-         for user in User.order_by(User.name).all()? {\n        print(\"{user.name} {user.nickname ?? \"-\"}\")\n    }\n}\n\n\
-         run()?\n",
+         fun run() -> Unit ! SqlError {\n    User.create(\"Cy\")!\n    \
+         for user in User.order_by(User.name).all()! {\n        print(\"{user.name} {user.nickname ?? \"-\"}\")\n    }\n}\n\n\
+         run()!\n",
         function,
         location,
     );
@@ -360,13 +360,13 @@ fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: 
         work,
         "migrations/Shop/0001_initial.mur",
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
-         User.create(\"Ana\")?\n    }\n}\n",
+         User.create(\"Ana\")!\n    }\n}\n",
     );
     write(
         work,
         "migrations/Shop/0002_nickname.mur",
         "migration Shop {\n    add User.nickname: String?\n    data {\n        \
-         for user in User.all()? {\n            user.with(nickname = \"little \" + user.name).save()?\n        }\n    }\n}\n",
+         for user in User.all()! {\n            user.with(nickname = \"little \" + user.name).save()!\n        }\n    }\n}\n",
     );
     assert_eq!(
         succeeds(work, &["run", "app.mur"], ""),
@@ -408,7 +408,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     };
     script(
         "app.mur",
-        "for sale in Sale.order_by(Sale.name).all()? {\n    print(\"{sale.name} {sale.day}\")\n}\n",
+        "for sale in Sale.order_by(Sale.name).all()! {\n    print(\"{sale.name} {sale.day}\")\n}\n",
     );
     declare("        day: Date\n");
     succeeds(work, &["migrations", "make", "shop.mur"], "");
@@ -416,8 +416,8 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrate", "app.mur"], "");
     script(
         "seed.mur",
-        "Sale.create(\"Ana\", Date.of(2024, 2, 29) ?? panic(\"day\"))?\n\
-         Sale.create(\"Ben\", Date.of(1999, 12, 31) ?? panic(\"day\"))?\n",
+        "Sale.create(\"Ana\", Date.of(2024, 2, 29)!)!\n\
+         Sale.create(\"Ben\", Date.of(1999, 12, 31)!)!\n",
     );
     succeeds(work, &["run", "seed.mur"], "");
     assert_eq!(
@@ -442,7 +442,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrate", "app.mur"], "");
     script(
         "check.mur",
-        "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()? {\n    \
+        "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()! {\n    \
          print(\"seen {sale.seen}\")\n}\n",
     );
     assert_eq!(
@@ -492,15 +492,15 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
             ),
         );
     };
-    declare("Item", "", "print(Item.count()?)\n");
+    declare("Item", "", "print(Item.count()!)\n");
     succeeds(work, &["migrations", "make", "app.mur"], "");
     succeeds(work, &["migrate", "app.mur"], "");
 
     declare(
         "Item",
         "        tags: List<Tag> back items\n",
-        "item = Item.create(\"pen\")?\nblue = Tag.create(\"blue\")?\nitem.tags.add(blue)?\n\
-         item.tags.add(Tag.create(\"cheap\")?)?\nprint(item.tags.count()?)\nprint(blue.items.count()?)\n",
+        "item = Item.create(\"pen\")!\nblue = Tag.create(\"blue\")!\nitem.tags.add(blue)!\n\
+         item.tags.add(Tag.create(\"cheap\")!)!\nprint(item.tags.count()!)\nprint(blue.items.count()!)\n",
     );
     succeeds(work, &["migrations", "make", "app.mur"], "");
     let text = read(work, "migrations/Shop/0002_add_item_tags.mur");
@@ -515,16 +515,16 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     declare(
         "Product",
         "        tags: List<Tag> back items\n",
-        "for product in Product.all()? {\n    \
-         print(\"{product.name}: {product.tags.count()?}\")\n}\n\
-         print(Product.filter(Product.tags.name == \"cheap\").count()?)\n",
+        "for product in Product.all()! {\n    \
+         print(\"{product.name}: {product.tags.count()!}\")\n}\n\
+         print(Product.filter(Product.tags.name == \"cheap\").count()!)\n",
     );
     succeeds(work, &["migrations", "make", "app.mur"], "y\n");
     succeeds(work, &["migrate", "app.mur"], "");
     assert_eq!(succeeds(work, &["run", "app.mur"], ""), "pen: 2\n1\n");
 
     // Dropped, which throws the links away.
-    declare("Product", "", "print(Product.count()?)\n");
+    declare("Product", "", "print(Product.count()!)\n");
     succeeds(work, &["migrations", "make", "app.mur"], "");
     let text = read(work, "migrations/Shop/0004_drop_product_tags.mur");
     assert!(text.contains("destructive drop Product.tags"), "{text}");
@@ -625,7 +625,7 @@ fn postgres() {
         "reset.mur",
         &format!(
             "from sql import postgres, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])?\n}}\n\nrun()?\n"
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
         ),
     );
     let clear = || {

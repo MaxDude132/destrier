@@ -43,7 +43,7 @@ print(ada.city())
 print(bob.city())
 print(describe(ada))
 print(describe(bob))
-print(shout(ada)?)
+print(shout(ada)!)
 print(match shout(bob) {
     Failure(message) => message
     city => city
@@ -99,5 +99,5 @@ print(maybe(good))
 print(maybe(bad))
 print(maybe(none))
 print(later(good)())
-print(good.value? { good.value + 1 } else { 0 })
-print(bad.value? { bad.value + 1 } else { 0 })
+print(good.value! { good.value + 1 } else { 0 })
+print(bad.value! { bad.value + 1 } else { 0 })

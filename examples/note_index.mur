@@ -25,7 +25,7 @@ fun title_of(file: String, text: String) -> String {
 }
 
 fun read_note(folder: String, file: String) -> Note ! FileError {
-    text = read_file(join(folder, file))?
+    text = read_file(join(folder, file))!
     Note(file, title_of(file, text), text.lines().length())
 }
 
@@ -35,17 +35,17 @@ fun index_line(note: Note) -> String {
 
 source = "examples/data/notes"
 output = "/tmp/murmur-note-index"
-names = list_folder(source)?.filter(is_markdown)
+names = list_folder(source)!.filter(is_markdown)
 notes = (for name in names {
-    read_note(source, name)?
+    read_note(source, name)!
 }).to_list()
 index = "# Index\n\n{notes.map(index_line).join("\n")}\n"
 atomic {
-    create_folder(output)?
-    write_file(join(output, "index.md"), index)?
+    create_folder(output)!
+    write_file(join(output, "index.md"), index)!
     for note in notes {
-        write_file(join(output, note.file), read_file(join(source, note.file))?)?
+        write_file(join(output, note.file), read_file(join(source, note.file))!)!
     }
 }
-print(read_file(join(output, "index.md"))?)
-print(list_folder(output)?.join(", "))
+print(read_file(join(output, "index.md"))!)
+print(list_folder(output)!.join(", "))

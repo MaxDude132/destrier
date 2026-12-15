@@ -8,15 +8,15 @@ fun save_all
   11: b = fibonacci(36)
   12: print("computing...")
       effects: console
-  13: write_file("a.txt", "{a}")?
+  13: write_file("a.txt", "{a}")!
       effects: file "a.txt"
       after: 10 (a)
       may leave early
-  14: write_file("b.txt", "{b}")?
+  14: write_file("b.txt", "{b}")!
       effects: file "b.txt"
       after: 11 (b)
       may leave early
-  15: settings = read_file("settings.txt")?
+  15: settings = read_file("settings.txt")!
       effects: file "settings.txt" (read)
       may leave early
   16: print("settings: {settings}")
@@ -25,6 +25,6 @@ fun save_all
 
 top level
   effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
-  19: save_all()?
+  19: save_all()!
       effects: console, file "a.txt", file "b.txt", file "settings.txt" (read)
       may leave early

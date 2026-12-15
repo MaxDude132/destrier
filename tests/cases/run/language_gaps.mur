@@ -47,7 +47,10 @@ has = "murmur".contains
 print(["mur", "xyz", "rm"].filter(has))
 print([1, 3].map("ab".repeat))
 read = read_file
-print(read("no such file.txt") ?? "fallback")
+print(match read("no such file.txt") {
+    Failure(_) => "fallback"
+    succeeded => succeeded
+})
 
 // A class pattern inside `Failure(...)` covers every failure, so the next
 // arm gets the plain value.
@@ -97,9 +100,9 @@ for entry in shapes {
 }
 
 // Listing a folder waits for the subfolder made above it.
-create_folder("/tmp/murmur-language-gaps")?
-create_folder("/tmp/murmur-language-gaps/inner")?
-write_file("/tmp/murmur-language-gaps/a.txt", "x")?
-print(list_folder("/tmp/murmur-language-gaps")?)
-delete_file("/tmp/murmur-language-gaps/a.txt")?
+create_folder("/tmp/murmur-language-gaps")!
+create_folder("/tmp/murmur-language-gaps/inner")!
+write_file("/tmp/murmur-language-gaps/a.txt", "x")!
+print(list_folder("/tmp/murmur-language-gaps")!)
+delete_file("/tmp/murmur-language-gaps/a.txt")!
 print(file_exists("/tmp/murmur-language-gaps/a.txt"))

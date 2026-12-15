@@ -135,6 +135,10 @@ impl Parser {
         &self.peek().kind
     }
 
+    fn nth(&self, offset: usize) -> &Token {
+        &self.tokens[(self.position + offset).min(self.tokens.len() - 1)]
+    }
+
     fn nth_kind(&self, offset: usize) -> &TokenKind {
         &self.tokens[(self.position + offset).min(self.tokens.len() - 1)].kind
     }
@@ -1634,35 +1638,58 @@ impl Parser {
         self.choose()
     }
 
-    /// `value ? a : b`. The `?` must have a space before it; a `?` touching the
-    /// value is the postfix pass-up operator.
+    /// `value ? a : b` (by presence), `value ! a : b` (by success) and
+    /// `value !? a : b` (both). The operator must have a space before it;
+    /// one touching the value is the postfix pass-up operator.
     fn choose(&mut self) -> Result<Expression> {
         let subject = self.or()?;
-        if self.at(&TokenKind::Question) && self.peek().space_before {
-            self.advance();
-            self.skip_newlines();
-            let when_present = self.with_no_block(false, |parser| parser.expression())?;
-            if self.next_after_newlines_is(&TokenKind::Colon) {
-                self.skip_newlines();
+        let test = match self.peek_kind() {
+            TokenKind::Question if self.peek().space_before => ValueTest::Absence,
+            TokenKind::Bang
+                if self.peek().space_before
+                    && self.nth_kind(1) == &TokenKind::Question
+                    && !self.nth(1).space_before =>
+            {
+                ValueTest::Both
             }
-            if !self.eat(&TokenKind::Colon) {
-                return Err(self
-                    .expected("`:`")
-                    .with_help("`value ? a : b` needs both values; to pass absence or failure up, write `value?` with no space"));
-            }
-            self.skip_newlines();
-            let when_absent = self.expression()?;
-            let span = subject.span.to(when_absent.span);
-            return Ok(Expression {
-                kind: ExpressionKind::Choose {
-                    subject: Box::new(subject),
-                    when_present: Box::new(when_present),
-                    when_absent: Box::new(when_absent),
-                },
-                span,
-            });
+            TokenKind::Bang if self.peek().space_before => ValueTest::Failure,
+            _ => return Ok(subject),
+        };
+        let mut test_span = self.advance().span;
+        if test == ValueTest::Both {
+            test_span = test_span.to(self.advance().span);
         }
-        Ok(subject)
+        let symbol = test.symbol();
+        self.skip_newlines();
+        let when_present = self.with_no_block(false, |parser| parser.expression())?;
+        if self.next_after_newlines_is(&TokenKind::Colon) {
+            self.skip_newlines();
+        }
+        if !self.eat(&TokenKind::Colon) {
+            let pass_up = match test {
+                ValueTest::Absence => "to pass absence up, write `value?` with no space",
+                ValueTest::Failure => "to pass a failure up, write `value!` with no space",
+                ValueTest::Both => {
+                    "to pass a failure and then absence up, write `value!?` with no space"
+                }
+            };
+            return Err(self.expected("`:`").with_help(format!(
+                "`value {symbol} a : b` needs both values; {pass_up}"
+            )));
+        }
+        self.skip_newlines();
+        let when_absent = self.expression()?;
+        let span = subject.span.to(when_absent.span);
+        Ok(Expression {
+            kind: ExpressionKind::Choose {
+                subject: Box::new(subject),
+                test,
+                test_span,
+                when_present: Box::new(when_present),
+                when_absent: Box::new(when_absent),
+            },
+            span,
+        })
     }
 
     fn default(&mut self) -> Result<Expression> {
@@ -1866,28 +1893,62 @@ impl Parser {
                 }
                 TokenKind::Question if !self.peek().space_before => {
                     let question = self.advance().span;
-                    if matches!(
-                        self.peek_kind(),
-                        TokenKind::Identifier(_)
-                            | TokenKind::Integer(_)
-                            | TokenKind::Float(_)
-                            | TokenKind::String(_)
-                            | TokenKind::True
-                            | TokenKind::False
-                            | TokenKind::None
-                            | TokenKind::SelfValue
-                    ) {
-                        return Err(Diagnostic::error("unexpected value after `?`", self.peek().span)
-                            .with_label("expected a new line or an operator")
-                            .with_related(question, "this `?` touches the value before it, so it passes absence or failure up")
-                            .with_help("to choose between two values, put spaces around `?`: `value ? a : b`"));
+                    if self.at_value_start() {
+                        return Err(Diagnostic::error(
+                            "unexpected value after `?`",
+                            self.peek().span,
+                        )
+                        .with_label("expected a new line or an operator")
+                        .with_related(
+                            question,
+                            "this `?` touches the value before it, so it passes absence up",
+                        )
+                        .with_help(
+                            "to choose between two values, put spaces around `?`: `value ? a : b`",
+                        ));
                     }
                     if self.at(&TokenKind::LeftBrace) && !self.no_block {
-                        expression = self.presence_block(expression)?;
+                        expression =
+                            self.presence_block(expression, ValueTest::Absence, question)?;
                     } else {
                         let span = self.span_from(expression.span.start);
                         expression = Expression {
-                            kind: ExpressionKind::PassUp(Box::new(expression)),
+                            kind: ExpressionKind::PassUp(
+                                Box::new(expression),
+                                PassUpOperator::Absence,
+                            ),
+                            span,
+                        };
+                    }
+                }
+                TokenKind::Bang if !self.peek().space_before => {
+                    let bang = self.advance().span;
+                    // `value!? { }`: a block run on success with a value.
+                    if self.at(&TokenKind::Question)
+                        && !self.peek().space_before
+                        && self.nth_kind(1) == &TokenKind::LeftBrace
+                        && !self.no_block
+                    {
+                        let test_span = bang.to(self.advance().span);
+                        expression = self.presence_block(expression, ValueTest::Both, test_span)?;
+                        continue;
+                    }
+                    if self.at_value_start() {
+                        return Err(Diagnostic::error("unexpected value after `!`", self.peek().span)
+                            .with_label("expected a new line or an operator")
+                            .with_related(bang, "this `!` touches the value before it, so it passes a failure up")
+                            .with_help("to choose by success, put spaces around `!`: `value ! a : b`")
+                            .with_help("for \"not\", put the `!` before a value: `!ready`; for \"not equal\", write `!=`"));
+                    }
+                    if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                        expression = self.presence_block(expression, ValueTest::Failure, bang)?;
+                    } else {
+                        let span = self.span_from(expression.span.start);
+                        expression = Expression {
+                            kind: ExpressionKind::PassUp(
+                                Box::new(expression),
+                                PassUpOperator::Failure,
+                            ),
                             span,
                         };
                     }
@@ -1895,6 +1956,22 @@ impl Parser {
                 _ => return Ok(expression),
             }
         }
+    }
+
+    /// Whether the next token starts a value, which cannot follow a postfix
+    /// `?` or `!` directly.
+    fn at_value_start(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Identifier(_)
+                | TokenKind::Integer(_)
+                | TokenKind::Float(_)
+                | TokenKind::String(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::None
+                | TokenKind::SelfValue
+        )
     }
 
     /// `<Type, ...>` right before `(`: the type arguments of a call such as
@@ -1924,7 +2001,12 @@ impl Parser {
         found
     }
 
-    fn presence_block(&mut self, subject: Expression) -> Result<Expression> {
+    fn presence_block(
+        &mut self,
+        subject: Expression,
+        test: ValueTest,
+        test_span: Span,
+    ) -> Result<Expression> {
         let then_block = self.block()?;
         let else_block = if self.next_after_newlines_is(&TokenKind::Else) {
             self.skip_newlines();
@@ -1942,6 +2024,8 @@ impl Parser {
         Ok(Expression {
             kind: ExpressionKind::Presence {
                 subject: Box::new(subject),
+                test,
+                test_span,
                 then_block,
                 else_block,
             },

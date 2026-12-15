@@ -89,9 +89,9 @@ fun apply(action: (String) -> String, text: String) -> String {
 print("pair {pair_sum(3)}")
 print("tree {tree(10)}")
 c1 = check(10)
-print("c1 {c1 ?? 0}")
+print("c1 {c1 ! c1 : 0}")
 c2 = check(80)
-print("c2 {c2 ?? 0}")
+print("c2 {c2 ! c2 : 0}")
 w1 = maybe_word(2) ?? "none"
 w2 = maybe_word(-2) ?? "none"
 print("{w1} / {w2}")

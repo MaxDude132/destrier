@@ -3,7 +3,7 @@ error: unexpected value after `?`
   |
 1 | name = user?user.name : "nobody"
   |             ^^^^ expected a new line or an operator
-  |            ^ this `?` touches the value before it, so it passes absence or failure up
+  |            ^ this `?` touches the value before it, so it passes absence up
   = help: to choose between two values, put spaces around `?`: `value ? a : b`
 
 1 error found in errors/touching_question.mur

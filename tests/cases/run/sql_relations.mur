@@ -43,41 +43,41 @@ fun title_of(project: Project) -> String {
 }
 
 fun run() -> Unit ! SqlError {
-    rust = Technology.create("Rust")?
-    go = Technology.create("Go")?
-    beta = Technology.create("Beta", stable = false)?
-    site = Project.create("Site")?
-    tool = Project.create("Tool")?
-    Project.create("Empty")?
+    rust = Technology.create("Rust")!
+    go = Technology.create("Go")!
+    beta = Technology.create("Beta", stable = false)!
+    site = Project.create("Site")!
+    tool = Project.create("Tool")!
+    Project.create("Empty")!
 
     // Linked in order; adding a link twice keeps one.
-    site.technologies.add(go)?
-    site.technologies.add(rust)?
-    site.technologies.add(rust)?
-    tool.technologies.set([beta, rust])?
-    print(names(site.technologies.all()?))
-    print(site.technologies.count()?)
-    print(names(site.technologies.order_by(Technology.name).all()?))
-    print(names(site.technologies.filter(Technology.name.starts_with("R")).all()?))
-    print(site.technologies.get(Technology.name == "Go")?.name)
-    print(titles(rust.projects.order_by(Project.title).all()?))
+    site.technologies.add(go)!
+    site.technologies.add(rust)!
+    site.technologies.add(rust)!
+    tool.technologies.set([beta, rust])!
+    print(names(site.technologies.all()!))
+    print(site.technologies.count()!)
+    print(names(site.technologies.order_by(Technology.name).all()!))
+    print(names(site.technologies.filter(Technology.name.starts_with("R")).all()!))
+    print(site.technologies.get(Technology.name == "Go")!.name)
+    print(titles(rust.projects.order_by(Project.title).all()!))
 
     // One query for the loop's relations.
-    for project in Project.order_by(Project.title).all()? {
+    for project in Project.order_by(Project.title).all()! {
         print(
-            "{project.title}: {names(project.technologies.all()?)} ({project.technologies.count()?})",
+            "{project.title}: {names(project.technologies.all()!)} ({project.technologies.count()!})",
         )
     }
 
     // Through the relation: within one condition, the same technology.
     print(
-        titles(Project.filter(Project.technologies.name == "Rust").order_by(Project.title).all()?),
+        titles(Project.filter(Project.technologies.name == "Rust").order_by(Project.title).all()!),
     )
     print(
         titles(
             Project
                 .filter(Project.technologies.name == "Beta" && Project.technologies.stable)
-                .all()?,
+                .all()!,
         ),
     )
     print(
@@ -85,60 +85,60 @@ fun run() -> Unit ! SqlError {
             Project
                 .filter(Project.technologies.name == "Beta")
                 .filter(Project.technologies.stable)
-                .all()?,
+                .all()!,
         ),
     )
     print(
-        titles(Project.exclude(Project.technologies.name == "Beta").order_by(Project.title).all()?),
+        titles(Project.exclude(Project.technologies.name == "Beta").order_by(Project.title).all()!),
     )
-    print(titles(Project.filter(Project.technologies == none).all()?))
-    print(titles(Project.filter(Project.technologies == beta).all()?))
+    print(titles(Project.filter(Project.technologies == none).all()!))
+    print(titles(Project.filter(Project.technologies == beta).all()!))
     print(
         titles(
             Project
                 .filter(Project.technologies.name == "Go" || Project.title == "Empty")
                 .order_by(Project.title)
-                .all()?,
+                .all()!,
         ),
     )
-    print(Technology.filter(Technology.projects.title == "Tool").count()?)
+    print(Technology.filter(Technology.projects.title == "Tool").count()!)
 
     // Values a column may hold.
     wanted = [rust.name, "Cobol"]
-    print(names(Technology.filter(wanted.contains(Technology.name)).all()?))
+    print(names(Technology.filter(wanted.contains(Technology.name)).all()!))
     none_wanted: List<Int> = []
-    print(Technology.filter(none_wanted.contains(Technology.id)).count()?)
-    print(Technology.exclude(none_wanted.contains(Technology.id)).count()?)
+    print(Technology.filter(none_wanted.contains(Technology.id)).count()!)
+    print(Technology.exclude(none_wanted.contains(Technology.id)).count()!)
 
     // Changing the links.
-    tool.technologies.remove(beta)?
-    print(names(tool.technologies.all()?))
-    tool.technologies.set([go])?
-    print(names(tool.technologies.all()?))
-    site.technologies.clear()?
-    print(site.technologies.exists()?)
+    tool.technologies.remove(beta)!
+    print(names(tool.technologies.all()!))
+    tool.technologies.set([go])!
+    print(names(tool.technologies.all()!))
+    site.technologies.clear()!
+    print(site.technologies.exists()!)
 
     // A table with itself, and a link table with columns of its own.
-    ana = Person.create("Ana")?
-    ben = Person.create("Ben")?
-    ana.friends.add(ben)?
-    friend = ben.friend_of.first()?
+    ana = Person.create("Ana")!
+    ben = Person.create("Ben")!
+    ana.friends.add(ben)!
+    friend = ben.friend_of.first()!
     print(friend ? friend.name : "nobody")
-    print(ana.friend_of.count()?)
-    site.people.add(ana, "lead", hours = 3)?
-    site.people.add(ana, "again")?
-    site.people.add(ben, "help")?
-    print(site.people.count()?)
-    for role in Role.order_by(Role.title).all()? {
-        print("{role.title} {role.hours} {role.person?.name}")
+    print(ana.friend_of.count()!)
+    site.people.add(ana, "lead", hours = 3)!
+    site.people.add(ana, "again")!
+    site.people.add(ben, "help")!
+    print(site.people.count()!)
+    for role in Role.order_by(Role.title).all()! {
+        print("{role.title} {role.hours} {role.person!.name}")
     }
-    print(titles(Project.filter(Project.people.name == "Ana").all()?))
+    print(titles(Project.filter(Project.people.name == "Ana").all()!))
 
     // Deleting a row removes its links.
-    site.delete()?
-    print(Role.count()?)
-    go.delete()?
-    print(names(tool.technologies.all()?))
+    site.delete()!
+    print(Role.count()!)
+    go.delete()!
+    print(names(tool.technologies.all()!))
 }
 
-run()?
+run()!

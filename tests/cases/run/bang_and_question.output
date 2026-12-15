@@ -1,0 +1,12 @@
+MAX
+nobody
+failed: negative id -1
+false
+found
+succeeded, found Max, MAX, ok
+succeeded, nothing, -, ok
+failed, nothing, -, not ok
+kept Max
+left early
+hi Max
+Max

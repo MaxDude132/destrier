@@ -1,6 +1,6 @@
 // Listing a folder waits for every change inside it, not only the last one.
 from files import create_folder, list_folder, write_file
 
-create_folder("out/sub")?
-write_file("out/a.txt", "x")?
-print(list_folder("out")?)
+create_folder("out/sub")!
+write_file("out/a.txt", "x")!
+print(list_folder("out")!)

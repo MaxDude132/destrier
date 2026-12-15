@@ -14,7 +14,7 @@ database Logs on sqlite("logs.db") {
 
 fun both() -> Unit ! SqlError {
     atomic {
-        User.create("x")?
-        Entry.create("y")?
+        User.create("x")!
+        Entry.create("y")!
     }
 }

@@ -451,6 +451,48 @@ pub struct Expression {
     pub span: Span,
 }
 
+/// Which postfix operator passes a value up: `?` for absence, `!` for
+/// failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassUpOperator {
+    /// `value?`: a `T?` gives `T`, `none` leaves the function.
+    Absence,
+    /// `value!`: a `T ! E` gives `T`, a failure leaves the function.
+    Failure,
+}
+
+/// What a presence block or a choice tests: `?` presence, `!` success,
+/// `!?` both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueTest {
+    /// `value? { }`, `value ? a : b`: a `T?` that is not `none`.
+    Absence,
+    /// `value! { }`, `value ! a : b`: a `T ! E` that did not fail.
+    Failure,
+    /// `value!? { }`, `value !? a : b`: a `T? ! E` that did not fail and
+    /// is not `none`.
+    Both,
+}
+
+impl ValueTest {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ValueTest::Absence => "?",
+            ValueTest::Failure => "!",
+            ValueTest::Both => "!?",
+        }
+    }
+}
+
+impl PassUpOperator {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            PassUpOperator::Absence => "?",
+            PassUpOperator::Failure => "!",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExpressionKind {
     Integer(i64),
@@ -496,17 +538,27 @@ pub enum ExpressionKind {
         object: Box<Expression>,
         index: Box<Expression>,
     },
-    /// `value?`: passes absence or failure up to the caller.
-    PassUp(Box<Expression>),
+    /// `value?` passes absence up to the caller, `value!` a failure.
+    /// `value!?` is `!` then `?`.
+    PassUp(Box<Expression>, PassUpOperator),
     /// `value? { ... } else { ... }`: runs the block when the value is present.
+    /// `value! { }` runs it on success, `value!? { }` on success with a
+    /// value.
     Presence {
         subject: Box<Expression>,
+        test: ValueTest,
+        /// The `?`, `!` or `!?`.
+        test_span: Span,
         then_block: Block,
         else_block: Option<Block>,
     },
-    /// `value ? a : b`: picks a value by presence or success.
+    /// `value ? a : b`: picks a value by presence; `value ! a : b` by
+    /// success, `value !? a : b` by both.
     Choose {
         subject: Box<Expression>,
+        test: ValueTest,
+        /// The `?`, `!` or `!?`.
+        test_span: Span,
         when_present: Box<Expression>,
         when_absent: Box<Expression>,
     },
@@ -594,11 +646,12 @@ impl Expression {
             ExpressionKind::Index { object, index } => {
                 object.mentions_self() || index.mentions_self()
             }
-            ExpressionKind::PassUp(inner) => inner.mentions_self(),
+            ExpressionKind::PassUp(inner, _) => inner.mentions_self(),
             ExpressionKind::Presence {
                 subject,
                 then_block,
                 else_block,
+                ..
             } => {
                 subject.mentions_self()
                     || then_block.mentions_self()
@@ -608,6 +661,7 @@ impl Expression {
                 subject,
                 when_present,
                 when_absent,
+                ..
             } => {
                 subject.mentions_self()
                     || when_present.mentions_self()

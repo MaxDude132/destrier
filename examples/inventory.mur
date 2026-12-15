@@ -57,8 +57,8 @@ fun line(item: Item) -> String {
     "{item.name}: {item.quantity} at {item.price.to_string_with(2)}{supplier}"
 }
 
-text = read_file("examples/data/inventory.json")?
-inventory = parse<Inventory>(text)?
+text = read_file("examples/data/inventory.json")!
+inventory = parse<Inventory>(text)!
 print("{inventory.store}, {inventory.items.length()} items")
 print(inventory.items.map(line).join("\n"))
 
@@ -70,11 +70,11 @@ summary = Summary(
     tags = inventory.items.fold(no_tags, count_tags),
 )
 output = to_json(summary)
-write_file("/tmp/murmur-inventory-summary.json", output)?
-print(parse(output)?.pretty(2))
+write_file("/tmp/murmur-inventory-summary.json", output)!
+print(parse(output)!.pretty(2))
 
 // The same file read without classes, through the Json enum.
-raw = parse(text)?
+raw = parse(text)!
 cheapest = raw.get("items").at(0).get("name").as_text() ?? "?"
 print("first item: {cheapest}")
 print("missing key: {raw.get("owner").get("name").is_null()}")

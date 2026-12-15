@@ -16,7 +16,7 @@ Binding user
     Name find_user
     Argument
       Integer 1
-Presence
+Presence ?
   Name user
   Then
     Call
@@ -30,7 +30,7 @@ Presence
       Argument
         String "nobody"
 Binding name
-  Choose
+  Choose ?
     Name user
     Present
       Field .name
@@ -56,13 +56,13 @@ Function parse_age(text: String) -> (Int ! String)
           Name text
 Function total_age() -> (Int ! String)
   Binding first
-    PassUp ?
+    PassUp !
       Call
         Name parse_age
         Argument
           String "42"
   Binding second
-    PassUp ?
+    PassUp !
       Call
         Name parse_age
         Argument
@@ -76,7 +76,7 @@ Binding age
     Argument
       Name input
 Binding shown
-  Choose
+  Choose !
     Name age
     Present
       Call
