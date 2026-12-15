@@ -31,6 +31,7 @@
 - [Web servers](library/server.md)
 - [Pages in the browser](library/browser.md)
 - [Security](library/security.md)
+- [Sending email](library/mail.md)
 - [Deploying a web app](deployment.md)
 
 # Tools

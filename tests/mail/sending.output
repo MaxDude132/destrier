@@ -1,0 +1,16 @@
+first: sent
+second: sent
+third: sent
+unknown recipient: failed (550) giving the recipient nobody@example.com: the mail server answered 550 5.1.1 No such user here
+wrong user: failed (535) signing in to the mail server: the mail server answered 535 5.7.8 Authentication credentials invalid
+bad address: failed (0) the to address "not an address" is not an email address
+subject with a line break: failed (0) the subject has a line break
+address with a line break: failed (0) the address "me@example.com
+spam@example.com" has a line break
+header with a line break: failed (0) the header "X-Note" has a line break
+no recipients: failed (0) a message needs at least one address in to, cc or bcc
+dropped: the block fails
+held unknown: failed (550) giving the recipient nobody@example.com: the mail server answered 550 5.1.1 No such user here
+held: sent
+refused late: sent
+refused: failed (554) sending the message: the mail server answered 554 5.7.1 Message refused

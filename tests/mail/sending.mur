@@ -1,0 +1,207 @@
+// Run by tests/mail.rs against its fake SMTP server, whose port and kind
+// come in MAIL_PORT and MAIL_SECURITY.
+from mail import Mailer, Message, MailError, Security
+from system import environment
+
+port = (environment("MAIL_PORT") ?? "").to_int() ?? 0
+security = match environment("MAIL_SECURITY") ?? "" {
+    "tls" => Security.Tls
+    "plain" => Security.Plain
+    _ => Security.StartTls
+}
+mailer = Mailer(
+    "localhost",
+    port = port,
+    security = security,
+    user = "site",
+    password = "secret",
+    trusted_certificates = "cert.pem",
+)
+
+fun report(what: String, sent: Unit ! MailError) {
+    match sent {
+        Failure(error) => print("{what}: failed ({error.code ?? 0}) {error.message}")
+        _ => print("{what}: sent")
+    }
+}
+
+report(
+    "first",
+    mailer.send(
+        Message(
+            sender = "Site <site@example.com>",
+            to = ["me@example.com"],
+            subject = "1",
+            text = "one",
+        ),
+    ),
+)
+report(
+    "second",
+    mailer.send(
+        Message(
+            sender = "Site <site@example.com>",
+            to = ["me@example.com", "Max, Jr. <max@example.com>"],
+            cc = ["copy@example.com"],
+            bcc = ["hidden@example.com"],
+            reply_to = "Visitor <visitor@example.org>",
+            subject = "2 café",
+            text = "Line one\n.starts with a dot\nCafé",
+            html = "<p>Café</p>",
+            headers = Map("X-Origin" -> "contact form"),
+        ),
+    ),
+)
+report(
+    "third",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["me@example.com"],
+            subject = "3",
+            text = "three",
+        ),
+    ),
+)
+report(
+    "unknown recipient",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["nobody@example.com"],
+            subject = "x",
+            text = "x",
+        ),
+    ),
+)
+report(
+    "wrong user",
+    mailer
+        .with(user = "wrong")
+        .send(
+            Message(
+                sender = "site@example.com",
+                to = ["me@example.com"],
+                subject = "x",
+                text = "x",
+            ),
+        ),
+)
+report(
+    "bad address",
+    mailer.send(
+        Message(sender = "site@example.com", to = ["not an address"], subject = "x", text = "x"),
+    ),
+)
+report(
+    "subject with a line break",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["me@example.com"],
+            subject = "x\nBcc: victim@example.com",
+            text = "x",
+        ),
+    ),
+)
+report(
+    "address with a line break",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["me@example.com\nspam@example.com"],
+            subject = "x",
+            text = "x",
+        ),
+    ),
+)
+report(
+    "header with a line break",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["me@example.com"],
+            subject = "x",
+            text = "x",
+            headers = Map("X-Note" -> "a\nBcc: spam@example.com"),
+        ),
+    ),
+)
+report(
+    "no recipients",
+    mailer.send(Message(sender = "site@example.com", to = [], subject = "x", text = "x")),
+)
+
+// Inside a failing atomic block: given to the server, never delivered.
+fun dropped(mailer: Mailer) -> Unit ! String {
+    atomic {
+        mailer.send(
+            Message(
+                sender = "site@example.com",
+                to = ["dropped@example.com"],
+                subject = "dropped",
+                text = "x",
+            ),
+        ) ??
+            fail "not given to the server"
+        fail "the block fails"
+    }
+}
+
+// Inside a successful one: delivered when it ends. A refused address still
+// comes back inside the block.
+fun held(mailer: Mailer) -> Unit ! MailError {
+    atomic {
+        mailer.send(
+            Message(
+                sender = "site@example.com",
+                to = ["held@example.com"],
+                subject = "held",
+                text = "x",
+            ),
+        )?
+        report(
+            "held unknown",
+            mailer.send(
+                Message(
+                    sender = "site@example.com",
+                    to = ["nobody@example.com"],
+                    subject = "x",
+                    text = "x",
+                ),
+            ),
+        )
+    }
+}
+
+// Refused only at the end of its data: after the block, on stderr.
+fun refused_late(mailer: Mailer) -> Unit ! MailError {
+    atomic {
+        mailer.send(
+            Message(
+                sender = "site@example.com",
+                to = ["late@example.com"],
+                subject = "late",
+                text = "REFUSE-AT-END",
+            ),
+        )?
+    }
+}
+
+match dropped(mailer) {
+    Failure(why) => print("dropped: {why}")
+    _ => print("dropped: succeeded?")
+}
+report("held", held(mailer))
+report("refused late", refused_late(mailer))
+report(
+    "refused",
+    mailer.send(
+        Message(
+            sender = "site@example.com",
+            to = ["late@example.com"],
+            subject = "late",
+            text = "REFUSE-AT-END",
+        ),
+    ),
+)
