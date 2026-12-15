@@ -113,6 +113,8 @@ function wasi(memory, out) {
 //
 // A node is a string (text) or [tag, attributes, children]. An attribute
 // `on:<event>` holds the number of the program's handler for that event.
+// Children given as {html: markup} (from `unsafe_html`) are markup the
+// program trusts, put in with innerHTML as it is.
 //
 // `<svg>` and everything in it are SVG elements: made in the SVG namespace,
 // or the browser does not draw them. A `<foreignObject>`'s children are HTML
@@ -139,9 +141,11 @@ function create(node, send, svg) {
       : document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
-  const inside = element.namespaceURI === SVG && tag !== "foreignObject";
-  for (const child of children) {
-    element.appendChild(create(child, send, inside));
+  if (Array.isArray(children)) {
+    const inside = element.namespaceURI === SVG && tag !== "foreignObject";
+    for (const child of children) element.appendChild(create(child, send, inside));
+  } else {
+    element.innerHTML = children.html;
   }
   return element;
 }
@@ -195,9 +199,12 @@ function patch(parent, element, old, node, send) {
     parent.appendChild(create(node, send, svg));
     return;
   }
+  // An element whose children are markup and one whose children are nodes
+  // are different kinds: the markup's DOM nodes are not the program's.
   const sameKind =
     typeof old === typeof node &&
-    (typeof node === "string" || (old[0] === node[0]));
+    (typeof node === "string" ||
+      (old[0] === node[0] && Array.isArray(old[2]) === Array.isArray(node[2])));
   if (!sameKind) {
     parent.replaceChild(create(node, send, svg), element);
     return;
@@ -207,6 +214,10 @@ function patch(parent, element, old, node, send) {
     return;
   }
   setAttributes(element, old[1], node[1], send);
+  if (!Array.isArray(node[2])) {
+    if (old[2].html !== node[2].html) element.innerHTML = node[2].html;
+    return;
+  }
   const oldChildren = old[2];
   const children = node[2];
   const elements = Array.from(element.childNodes);
