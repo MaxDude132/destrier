@@ -29,4 +29,4 @@ Since every binding is immutable, a keyword would only say what is always true. 
 
 ## The cost, and how it is paid back
 
-Copying on every change would be slow. The compiler avoids it where nobody can tell: when the only reference to a list is being replaced, `items.append(item)` grows it in place instead of copying, so building a list one item at a time takes linear time. Maps and sets are persistent trees, so `with` copies only one path of the tree. More in-place reuse is planned ([Memory](memory.md)).
+Copying on every change would be slow. The compiler avoids it where nobody can tell: when the only reference to a list is being replaced, `items.append(item)` grows it in place instead of copying, so building a list one item at a time takes linear time. Maps and sets are persistent trees, so `with` copies only one path of the tree, and when nothing else holds the map it changes that path in place instead. More in-place reuse is planned ([Memory](memory.md)).

@@ -18,14 +18,14 @@ Because nothing can be mutated, a value can only point to values that existed be
 - `Int` (when small), `Float`, `Bool` and `Unit` are plain machine values, never counted. Strings, lists, objects and function values live on the heap with a count in their header. Optional values and failures are small structs, never heap allocations.
 - **Drop after last use.** The dependency graph tells the compiler exactly which statements read a value, so it is released right after the last one, not at the end of a scope.
 - **Iterative freeing.** Freeing a list of a million items cannot overflow the stack.
-- **Reuse when unique.** `items.append(item)` grows the list in place when nothing else holds it, so code stays immutable while running at mutable speed.
+- **Reuse when unique.** `items.append(item)` grows the list in place when nothing else holds it, and `map.with(key, value)`, `map.without(key)` and the same on sets change the tree in place, so code stays immutable while running at mutable speed.
 
 ## Staging
 
 The spec planned this in stages, and the compiler follows it:
 
-- **V1 (done):** atomic reference counting on every heap value, drop after last use, iterative freeing, in-place reuse for `List.append`.
+- **V1 (done):** atomic reference counting on every heap value, drop after last use, iterative freeing, in-place reuse for `List.append` and for `with`/`without` on maps and sets.
 - **Next:** removing counting operations at compile time (as in Koka's Perceus and Lean 4), and non-atomic counts for values never shared between tasks. Atomic counts were measured to cost little so far (see the repository's `benchmarks/`).
-- **Later:** more in-place reuse (`with` copies, `map`), and stack allocation of values that never leave a function.
+- **Later:** more in-place reuse (`with` on classes, `List.map`, strings), and stack allocation of values that never leave a function.
 
 If a future feature lets a value point to a newer one (lazy values, recursive closures), cycles become possible, and the feature would need a cycle collector or a rule preventing them. That is a design constraint on those features.

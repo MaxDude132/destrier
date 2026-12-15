@@ -294,8 +294,11 @@ pub struct Generator<'ctx, 'program> {
     /// (see reuse.rs), for the function bodies lowered so far.
     last_uses: HashSet<Span>,
     /// Set while lowering a library method whose receiver is a binding read
-    /// for the last time: the method may take the binding's reference.
-    consumable_receiver: Option<String>,
+    /// for the last time, or a temporary: the method may take the reference.
+    consumable_receiver: Option<calls::Consumable>,
+    /// Set by a library method that took its temporary receiver's reference,
+    /// so that it is not released after the call.
+    receiver_moved: bool,
     /// The dependency graph of every block, by the block's span (the default
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
@@ -412,6 +415,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             states: Vec::new(),
             last_uses: HashSet::new(),
             consumable_receiver: None,
+            receiver_moved: false,
             plans,
             pure_functions,
             function_effects,
@@ -1372,10 +1376,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .fn_type(&[pointer, pointer, i64_type], false),
             "murmur_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "murmur_map_length" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_map_find" | "murmur_map_without" | "murmur_map_with_all" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
-            "murmur_map_with" | "murmur_map_from_list" => {
+            "murmur_map_find"
+            | "murmur_map_without"
+            | "murmur_map_without_owned"
+            | "murmur_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
+            "murmur_map_with" | "murmur_map_with_owned" | "murmur_map_from_list" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
             "murmur_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),

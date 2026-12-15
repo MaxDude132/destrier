@@ -296,13 +296,37 @@ bool murmur_string_equal(String *left, String *right) {
 }
 
 // Byte order, which for UTF-8 is the order of code points.
-int64_t murmur_string_compare(String *left, String *right) {
+// Byte order (memcmp's, so code point order for UTF-8), compared 8 bytes at
+// a time: map keys and sorted strings are mostly short, where a call to
+// memcmp costs more than the comparison.
+static inline int64_t string_order(const String *left, const String *right) {
+    if (left == right) {
+        return 0;
+    }
     int64_t shorter = left->length < right->length ? left->length : right->length;
-    int result = memcmp(left->bytes, right->bytes, (size_t)shorter);
-    if (result != 0) {
-        return result < 0 ? -1 : 1;
+    int64_t index = 0;
+    for (; index + 8 <= shorter; index += 8) {
+        uint64_t a, b;
+        memcpy(&a, left->bytes + index, 8);
+        memcpy(&b, right->bytes + index, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            return a < b ? -1 : 1;
+        }
+    }
+    for (; index < shorter; index++) {
+        unsigned char a = (unsigned char)left->bytes[index];
+        unsigned char b = (unsigned char)right->bytes[index];
+        if (a != b) {
+            return a < b ? -1 : 1;
+        }
     }
     return left->length < right->length ? -1 : (left->length > right->length ? 1 : 0);
+}
+
+int64_t murmur_string_compare(String *left, String *right) {
+    return string_order(left, right);
 }
 
 // The number of characters (Unicode code points), not bytes.
@@ -3466,6 +3490,21 @@ static inline int64_t node_height(const MapNode *node) {
     return node == NULL ? 0 : node->height;
 }
 
+// The map's key order, without a call for the usual key types.
+static inline int64_t compare_keys(const Map *map, const void *left, const void *right) {
+    if (map->compare == murmur_compare_string) {
+        return string_order(*(String *const *)left, *(String *const *)right);
+    }
+    if (map->compare == murmur_compare_int) {
+        int64_t a = *(const int64_t *)left;
+        int64_t b = *(const int64_t *)right;
+        if (is_small(a) && is_small(b)) {
+            return a < b ? -1 : (a > b ? 1 : 0);
+        }
+    }
+    return map->compare((void *)left, (void *)right);
+}
+
 static inline MapNode *share(MapNode *node) {
     if (node != NULL) {
         murmur_retain(node);
@@ -3535,7 +3574,7 @@ static MapNode *map_insert(const Map *map, MapNode *node, char *entry, bool *add
         *added = true;
         return build(map, NULL, NULL, entry, false);
     }
-    int64_t order = map->compare(entry, node->entry);
+    int64_t order = compare_keys(map, entry, node->entry);
     if (order < 0) {
         return balance(map, map_insert(map, node->left, entry, added), share(node->right),
                        node->entry, true);
@@ -3561,7 +3600,7 @@ static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out) {
 
 // The tree without the entry for `key`, which must be in it.
 static MapNode *map_remove(const Map *map, MapNode *node, void *key) {
-    int64_t order = map->compare(key, node->entry);
+    int64_t order = compare_keys(map, key, node->entry);
     if (order < 0) {
         return balance(map, map_remove(map, node->left, key), share(node->right), node->entry,
                        true);
@@ -3611,7 +3650,7 @@ int64_t murmur_map_length(Map *map) {
 void *murmur_map_find(Map *map, void *key) {
     MapNode *node = map->root;
     while (node != NULL) {
-        int64_t order = map->compare(key, node->entry);
+        int64_t order = compare_keys(map, key, node->entry);
         if (order == 0) {
             return node->entry + value_offset(map->key_type);
         }
@@ -3640,6 +3679,169 @@ Map *murmur_map_without(Map *map, void *key) {
         return map;
     }
     return map_with_root(map, map_remove(map, map->root, key), map->length - 1);
+}
+
+// ----- Maps changed in place --------------------------------------------------
+//
+// A map that nothing else holds (its count is 1) can be changed in place:
+// no other value can see it, so the program cannot tell (spec-questions item
+// 77, like `List.append` in item 74). Going down from the root, each node on
+// the path is used as it is when its count is 1 too, and copied otherwise
+// (`own_node`), so a tree that shares nodes with another map is never
+// changed under it. The compiler hands over the receiver's reference only
+// when a binding reads it for the last time (src/codegen/reuse.rs).
+
+static inline bool only_holder(const void *value) {
+    return atomic_load_explicit(&((const Object *)value)->count, memory_order_acquire) == 1;
+}
+
+// An owned node that only its parent holds: the node itself, or a copy that
+// takes over the reference.
+static MapNode *own_node(const Map *map, MapNode *node) {
+    if (only_holder(node)) {
+        return node;
+    }
+    MapNode *copy = build(map, share(node->left), share(node->right), node->entry, true);
+    murmur_release(node);
+    return copy;
+}
+
+static inline void set_height(MapNode *node) {
+    int64_t left = node_height(node->left);
+    int64_t right = node_height(node->right);
+    node->height = 1 + (left > right ? left : right);
+}
+
+// A node only its parent holds whose children changed, rotated in place when
+// one side is more than one level taller.
+static MapNode *rebalance_owned(const Map *map, MapNode *node) {
+    int64_t left_height = node_height(node->left);
+    int64_t right_height = node_height(node->right);
+    if (left_height > right_height + 1) {
+        MapNode *left = own_node(map, node->left);
+        if (node_height(left->left) < node_height(left->right)) {
+            MapNode *middle = own_node(map, left->right);
+            left->right = middle->left;
+            set_height(left);
+            middle->left = left;
+            left = middle;
+        }
+        node->left = left->right;
+        set_height(node);
+        left->right = node;
+        set_height(left);
+        return left;
+    }
+    if (right_height > left_height + 1) {
+        MapNode *right = own_node(map, node->right);
+        if (node_height(right->right) < node_height(right->left)) {
+            MapNode *middle = own_node(map, right->left);
+            right->left = middle->right;
+            set_height(right);
+            middle->right = right;
+            right = middle;
+        }
+        node->right = right->left;
+        set_height(node);
+        right->left = node;
+        set_height(right);
+        return right;
+    }
+    set_height(node);
+    return node;
+}
+
+// `map_insert` on an owned subtree that only its parent holds.
+static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, bool *added) {
+    if (node == NULL) {
+        *added = true;
+        return build(map, NULL, NULL, entry, false);
+    }
+    node = own_node(map, node);
+    int64_t order = compare_keys(map, entry, node->entry);
+    if (order < 0) {
+        node->left = map_insert_owned(map, node->left, entry, added);
+    } else if (order > 0) {
+        node->right = map_insert_owned(map, node->right, entry, added);
+    } else {
+        *added = false;
+        release_entry(map->key_type, map->value_type, node->entry);
+        memcpy(node->entry, entry, (size_t)entry_size(map->key_type, map->value_type));
+        return node;
+    }
+    return rebalance_owned(map, node);
+}
+
+// The smallest entry moved out to `out`, and the subtree without it.
+static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *out) {
+    node = own_node(map, node);
+    if (node->left == NULL) {
+        MapNode *right = node->right;
+        memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
+        node->right = NULL;
+        // The entry moved out: free the node without releasing it.
+        node->key_type = &no_value;
+        node->value_type = &no_value;
+        murmur_release(node);
+        return right;
+    }
+    node->left = map_remove_smallest_owned(map, node->left, out);
+    return rebalance_owned(map, node);
+}
+
+// `map_remove` on an owned subtree that only its parent holds.
+static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key) {
+    node = own_node(map, node);
+    int64_t order = compare_keys(map, key, node->entry);
+    if (order < 0) {
+        node->left = map_remove_owned(map, node->left, key);
+        return rebalance_owned(map, node);
+    }
+    if (order > 0) {
+        node->right = map_remove_owned(map, node->right, key);
+        return rebalance_owned(map, node);
+    }
+    if (node->left == NULL || node->right == NULL) {
+        MapNode *child = node->left == NULL ? node->right : node->left;
+        node->left = NULL;
+        node->right = NULL;
+        murmur_release(node);
+        return child;
+    }
+    release_entry(map->key_type, map->value_type, node->entry);
+    node->right = map_remove_smallest_owned(map, node->right, node->entry);
+    return rebalance_owned(map, node);
+}
+
+// `murmur_map_with` that takes over the reference to `map`, and changes it
+// in place when nothing else holds it.
+Map *murmur_map_with_owned(Map *map, void *key, void *value) {
+    if (!only_holder(map)) {
+        Map *copy = murmur_map_with(map, key, value);
+        murmur_release(map);
+        return copy;
+    }
+    char entry[entry_size(map->key_type, map->value_type)];
+    memcpy(entry, key, (size_t)map->key_type->size);
+    if (map->value_type->size > 0) {
+        memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
+    }
+    bool added = false;
+    map->root = map_insert_owned(map, map->root, entry, &added);
+    map->length += added ? 1 : 0;
+    return map;
+}
+
+// `murmur_map_without` that takes over the reference to `map`.
+Map *murmur_map_without_owned(Map *map, void *key) {
+    if (!only_holder(map) || murmur_map_find(map, key) == NULL) {
+        Map *result = murmur_map_without(map, key);
+        murmur_release(map);
+        return result;
+    }
+    map->root = map_remove_owned(map, map->root, key);
+    map->length--;
+    return map;
 }
 
 static void collect_entries(const Map *map, const MapNode *node, List *list, bool keys) {
@@ -3756,9 +3958,8 @@ static Map *insert_all(Map *map, const MapNode *node) {
     char entry[entry_size(map->key_type, map->value_type)];
     memcpy(entry, node->entry, sizeof entry);
     retain_entry(map->key_type, map->value_type, entry);
-    Map *next = murmur_map_with(map, entry, entry + value_offset(map->key_type));
-    murmur_release(map);
-    return insert_all(next, node->right);
+    map = murmur_map_with_owned(map, entry, entry + value_offset(map->key_type));
+    return insert_all(map, node->right);
 }
 
 // `map` with every entry of `other`, whose values win.
@@ -3777,9 +3978,7 @@ static Map *keep_entries(Map *map, const Map *source, const MapNode *node, Map *
         char entry[entry_size(source->key_type, source->value_type)];
         memcpy(entry, node->entry, sizeof entry);
         retain_entry(source->key_type, source->value_type, entry);
-        Map *next = murmur_map_with(map, entry, entry + value_offset(source->key_type));
-        murmur_release(map);
-        map = next;
+        map = murmur_map_with_owned(map, entry, entry + value_offset(source->key_type));
     }
     return keep_entries(map, source, node->right, other, in_other);
 }
@@ -3900,20 +4099,17 @@ List *murmur_list_present(List *list, const TypeInfo *value_type, ItemTaker take
 Map *murmur_map_from_list(Map *map, List *list, PairSplitter split) {
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = element_at(list, index);
-        Map *next;
         if (split != NULL) {
             char key[map->key_type->size];
             char value[map->value_type->size > 0 ? map->value_type->size : 1];
             split(slot, key, value);
-            next = murmur_map_with(map, key, value);
+            map = murmur_map_with_owned(map, key, value);
         } else {
             char item[map->key_type->size];
             memcpy(item, slot, (size_t)map->key_type->size);
             retain_element(map->key_type, item);
-            next = murmur_map_with(map, item, NULL);
+            map = murmur_map_with_owned(map, item, NULL);
         }
-        murmur_release(map);
-        map = next;
     }
     return map;
 }

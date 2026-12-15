@@ -115,6 +115,22 @@ fn expression(expression_: &Expression, after: &Live, found: &mut HashSet<Span>)
                 .collect();
             together(&children, after, found);
         }
+        // `items.method(arguments)`: the arguments are evaluated, owned,
+        // before the method runs, so the receiver's read is the last one
+        // even when they read the same name (`counts.with(key,
+        // counts.get(key) ?? 0)`). They never take it themselves.
+        ExpressionKind::Call { callee, arguments }
+            if matches!(&callee.kind, ExpressionKind::Field { object, .. }
+                if matches!(object.kind, ExpressionKind::Name(_))) =>
+        {
+            let receiver = names_in(callee);
+            let children: Vec<&Expression> =
+                arguments.iter().map(|argument| &argument.value).collect();
+            together(&children, &after.with(&receiver), found);
+            // A closure among them that captures the receiver holds a
+            // reference, which the runtime sees in the count.
+            expression(callee, after, found);
+        }
         ExpressionKind::Call { callee, arguments } => {
             let mut children: Vec<&Expression> = vec![callee];
             children.extend(arguments.iter().map(|argument| &argument.value));
