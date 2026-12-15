@@ -356,9 +356,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     "murmur_list_append"
                 };
                 let value = self.call_runtime_value(function, &[list, slot.into()])?;
-                if let Some(name) = consumed {
-                    self.consume_local(&name);
-                }
+                self.receiver_taken(consumed);
                 Value {
                     value,
                     ty: list_type,
@@ -949,10 +947,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.compare_function(ty, span)
     }
 
-    /// A copy of `map` (borrowed) with an owned key and value moved in.
+    /// A copy of `map` with an owned key and value moved in. The map is
+    /// borrowed, or, when `take`, its reference moves in too and the runtime
+    /// changes it in place if nothing else holds it.
     fn map_with(
         &mut self,
         map: BasicValueEnum<'ctx>,
+        take: bool,
         key: Value<'ctx>,
         key_type: &CType,
         value: Option<(Value<'ctx>, &CType)>,
@@ -970,10 +971,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             None => self.null(),
         };
-        self.call_runtime_value(
-            "murmur_map_with",
-            &[map, key_slot.into(), value_slot.into()],
-        )
+        let function = if take {
+            "murmur_map_with_owned"
+        } else {
+            "murmur_map_with"
+        };
+        self.call_runtime_value(function, &[map, key_slot.into(), value_slot.into()])
     }
 
     /// The value slot for an owned key (released here), or null.
@@ -1041,11 +1044,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         ));
                     };
                     let (first, second) = self.pair_fields(instance, item.value)?;
-                    self.map_with(map, first, &key_type, Some((second, value_type)), span)?
+                    self.map_with(
+                        map,
+                        true,
+                        first,
+                        &key_type,
+                        Some((second, value_type)),
+                        span,
+                    )?
                 }
-                None => self.map_with(map, item, &key_type, None, span)?,
+                None => self.map_with(map, true, item, &key_type, None, span)?,
             };
-            self.release(map, &ty)?;
             map = next;
         }
         Ok(Value { value: map, ty })
@@ -1157,6 +1166,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "with" => {
+                // Taken before the arguments, whose own calls set it again.
+                let consumed = self.consumable_receiver.take();
                 let Some(values) = self.arguments_of(
                     &["key", "value"],
                     &[key_type.clone(), value_type.clone()],
@@ -1168,23 +1179,36 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let result = self.map_with(
                     map,
+                    consumed.is_some(),
                     values[0].clone(),
                     key_type,
                     Some((values[1].clone(), value_type)),
                     span,
                 )?;
+                self.receiver_taken(consumed);
                 Value {
                     value: result,
                     ty: map_type,
                 }
             }
             "without" => {
+                let consumed = self.consumable_receiver.take();
                 let Some(values) =
                     self.arguments_of(&["key"], std::slice::from_ref(key_type), arguments, span)?
                 else {
                     return Ok(Some(self.never_value()));
                 };
-                self.collection_without(map, &map_type, values[0].clone(), key_type, span)?
+                let take = consumed.is_some();
+                let result = self.collection_without(
+                    map,
+                    take,
+                    &map_type,
+                    values[0].clone(),
+                    key_type,
+                    span,
+                )?;
+                self.receiver_taken(consumed);
+                result
             }
             "with_all" => {
                 let Some(values) = self.arguments_of(
@@ -1270,23 +1294,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "with" => {
+                let consumed = self.consumable_receiver.take();
                 let Some(values) =
                     self.arguments_of(&["item"], std::slice::from_ref(item_type), arguments, span)?
                 else {
                     return Ok(Some(self.never_value()));
                 };
+                let take = consumed.is_some();
+                let value = self.map_with(set, take, values[0].clone(), item_type, None, span)?;
+                self.receiver_taken(consumed);
                 Value {
-                    value: self.map_with(set, values[0].clone(), item_type, None, span)?,
+                    value,
                     ty: set_type,
                 }
             }
             "without" => {
+                let consumed = self.consumable_receiver.take();
                 let Some(values) =
                     self.arguments_of(&["item"], std::slice::from_ref(item_type), arguments, span)?
                 else {
                     return Ok(Some(self.never_value()));
                 };
-                self.collection_without(set, &set_type, values[0].clone(), item_type, span)?
+                let take = consumed.is_some();
+                let result = self.collection_without(
+                    set,
+                    take,
+                    &set_type,
+                    values[0].clone(),
+                    item_type,
+                    span,
+                )?;
+                self.receiver_taken(consumed);
+                result
             }
             "union" | "intersection" | "difference" => {
                 let Some(values) = self.arguments_of(
@@ -1342,6 +1381,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn collection_without(
         &mut self,
         map: BasicValueEnum<'ctx>,
+        take: bool,
         map_type: &CType,
         key: Value<'ctx>,
         key_type: &CType,
@@ -1350,7 +1390,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let key = self.convert(key, key_type, span)?;
         let slot = self.entry_alloca(key_type)?;
         self.builder.build_store(slot, key)?;
-        let result = self.call_runtime_value("murmur_map_without", &[map, slot.into()])?;
+        let function = if take {
+            "murmur_map_without_owned"
+        } else {
+            "murmur_map_without"
+        };
+        let result = self.call_runtime_value(function, &[map, slot.into()])?;
         self.release(key, key_type)?;
         Ok(Value {
             value: result,

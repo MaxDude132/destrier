@@ -34,6 +34,15 @@ fn order_arguments<'a>(
     Ok(ordered)
 }
 
+/// How a method call may take its receiver's reference.
+#[derive(Clone)]
+pub(super) enum Consumable {
+    /// A binding read for the last time.
+    Binding(String),
+    /// A value the call would release afterwards.
+    Temporary,
+}
+
 impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Evaluates arguments in the order written and returns them in
     /// parameter order.
@@ -1482,22 +1491,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Methods of built-in types, and `with` on classes. The receiver is as
     /// given by `lower_operand`.
-    /// The name of the binding `object` reads, when this is its last read
-    /// and the function owns its reference (see reuse.rs).
+    /// Whether a method may take the receiver's reference: a temporary the
+    /// call would release anyway, or a binding read for the last time whose
+    /// reference the function owns (see reuse.rs).
     fn consumable(
         &self,
         object: &Expression,
         receiver: &Value<'ctx>,
         owned: bool,
-    ) -> Option<String> {
+    ) -> Option<Consumable> {
+        if owned {
+            return Some(Consumable::Temporary);
+        }
         let ExpressionKind::Name(name) = &object.kind else {
             return None;
         };
-        if owned || !self.last_uses.contains(&object.span) {
+        if !self.last_uses.contains(&object.span) {
             return None;
         }
         let local = self.lookup(name)?;
-        (local.owned && local.value == receiver.value).then(|| name.clone())
+        (local.owned && local.value == receiver.value).then(|| Consumable::Binding(name.clone()))
+    }
+
+    /// After a runtime call that took the receiver's reference.
+    pub(super) fn receiver_taken(&mut self, consumed: Option<Consumable>) {
+        match consumed {
+            Some(Consumable::Binding(name)) => self.consume_local(&name),
+            Some(Consumable::Temporary) => self.receiver_moved = true,
+            None => {}
+        }
     }
 
     /// Gives up the function's reference to a binding, which a runtime call
@@ -1696,7 +1718,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 None => return Ok(None),
             },
         };
-        self.done_with(receiver, owned)?;
+        let moved = std::mem::take(&mut self.receiver_moved);
+        self.done_with(receiver, owned && !moved)?;
         Ok(Some(result))
     }
 
