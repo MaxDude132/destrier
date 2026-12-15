@@ -1,0 +1,22 @@
+// Lookups by literal keys in a map built from computed text: 2,006 keys
+// that share their first bytes, six of them read 3 million times each.
+fun build(keys: List<String>) -> Map<String, Int> {
+    fun add(map: Map<String, Int>, key: String) -> Map<String, Int> {
+        map.with(key, key.length())
+    }
+    empty: Map<String, Int> = Map()
+    keys.fold(empty, add)
+}
+
+fun run(m: Map<String, Int>) -> Int {
+    fun look(total: Int, n: Int) -> Int {
+        total + (m.get("customer_name") ?? 0) + (m.get("customer_email") ?? 0) + (m.get("customer_city") ?? 0) + (m.get("order_status") ?? 0) + (m.get("customer_phone") ?? 0) + (m.get("order_total") ?? n)
+    }
+    (0..3000000).fold(0, look)
+}
+
+fun key(n: Int) -> String {
+    "customer_field_{n}"
+}
+
+print(run(build((for n in 0..2000 { key(n) }).to_list() + ["customer_{"name"}", "customer_{"email"}", "customer_{"phone"}", "customer_{"city"}", "order_{"total"}", "order_{"status"}"])))
