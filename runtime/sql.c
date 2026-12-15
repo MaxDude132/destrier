@@ -58,6 +58,8 @@ int sqlite3_set_authorizer(sqlite3 *db,
                                             const char *, const char *),
                            void *argument);
 int sqlite3_get_autocommit(sqlite3 *db);
+int sqlite3_reset(sqlite3_stmt *statement);
+int sqlite3_stmt_readonly(sqlite3_stmt *statement);
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -122,6 +124,28 @@ static char *text_format(const char *format, ...) {
 
 // ----- Results --------------------------------------------------------------------
 
+// Formats `value` in decimal, as `%lld` does, into `out` (at least 21
+// bytes); gives the length.
+static size_t integer_text(long long value, char *out) {
+    char digits[24];
+    size_t count = 0;
+    unsigned long long magnitude =
+        value < 0 ? 0ULL - (unsigned long long)value : (unsigned long long)value;
+    do {
+        digits[count++] = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude != 0);
+    size_t length = 0;
+    if (value < 0) {
+        out[length++] = '-';
+    }
+    while (count > 0) {
+        out[length++] = digits[--count];
+    }
+    out[length] = '\0';
+    return length;
+}
+
 // The cells of a result, gathered before they become a Murmur list.
 typedef struct Cells {
     String **items;
@@ -168,7 +192,7 @@ static List *cells_list(Cells *cells, int64_t columns, int64_t changed, const Ty
     int64_t header[3] = {columns, changed, rows};
     for (int index = 0; index < 3; index++) {
         char number[32];
-        snprintf(number, sizeof number, "%" PRId64, header[index]);
+        integer_text(header[index], number);
         String *text = string_from_c(number);
         memcpy(list->data + (size_t)index * sizeof(String *), &text, sizeof(String *));
     }
@@ -192,10 +216,14 @@ typedef struct Expected {
     // The first table touched that was not expected, for the error.
     char *unexpected;
     bool unexpected_write;
+    // The text it was read from (borrowed), which with the statement names
+    // a prepared statement kept for the next run (see `sqlite_prepare`).
+    const char *text;
 } Expected;
 
 static Expected expected_parse(const char *tables) {
     Expected expected = {0};
+    expected.text = tables;
     const char *cursor = tables;
     while (*cursor != '\0') {
         while (*cursor == ' ') {
@@ -279,16 +307,27 @@ typedef struct Database {
     pthread_mutex_t lock;
     // Whether the schema was created or checked.
     bool ready;
-    // `:memory:` SQLite databases live in one connection, used in turn.
-    bool single;
-    bool single_busy;
-    pthread_cond_t single_free;
-    // SQLite: whether an atomic group of this program is in a writing
-    // transaction (`BEGIN IMMEDIATE` to its end). Others wait for it here,
+    // A `:memory:` SQLite database: one in-memory database of this
+    // program (SQLite's `memdb`), which every connection of the pool opens
+    // by name. Its readers and its writer exclude each other (it has no
+    // WAL), so they take turns here (see `reader_take`). `anchor` is a
+    // connection that is never used, which keeps the database alive even
+    // when every other one is closed.
+    bool memory;
+    void *anchor;
+    // SQLite: whether a statement or an atomic group of this program is
+    // writing (`BEGIN IMMEDIATE` to its end). Others wait for it here,
     // woken as soon as it ends, rather than in SQLite's busy handler, which
     // sleeps up to 100 ms between tries (see `writer_take`).
     bool writing;
     pthread_cond_t writer_free;
+    // `:memory:` only: the statements and transactions reading the
+    // database, and the writers waiting for them to end (new readers wait
+    // behind those).
+    int readers;
+    int writers_waiting;
+    pthread_cond_t readers_done;
+    pthread_cond_t reader_free;
     Connection *idle;
     // How many statements of this program wrote each table, so that rows
     // fetched ahead for a loop are fetched again once their table changed.
@@ -305,15 +344,26 @@ typedef struct Database {
     struct Database *next;
 } Database;
 
+// Databases are only ever added, at the front, so every statement finds its
+// own without the lock; adding one takes it.
 static pthread_mutex_t databases_lock = PTHREAD_MUTEX_INITIALIZER;
-static Database *databases = NULL;
+static Database *_Atomic databases = NULL;
 
-static Database *database_for(const char *name, const char *driver, const char *address) {
-    pthread_mutex_lock(&databases_lock);
-    Database *database = databases;
+static Database *database_find(const char *name) {
+    Database *database = atomic_load_explicit(&databases, memory_order_acquire);
     while (database != NULL && strcmp(database->name, name) != 0) {
         database = database->next;
     }
+    return database;
+}
+
+static Database *database_for(const char *name, const char *driver, const char *address) {
+    Database *database = database_find(name);
+    if (database != NULL) {
+        return database;
+    }
+    pthread_mutex_lock(&databases_lock);
+    database = database_find(name);
     if (database == NULL) {
         database = allocate_bytes(sizeof(Database));
         memset(database, 0, sizeof(Database));
@@ -322,14 +372,15 @@ static Database *database_for(const char *name, const char *driver, const char *
                            : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
                                                            : DRIVER_INVALID;
         database->address = copy_text(address);
-        database->single =
+        database->memory =
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
-        pthread_cond_init(&database->single_free, NULL);
         pthread_cond_init(&database->writer_free, NULL);
+        pthread_cond_init(&database->readers_done, NULL);
+        pthread_cond_init(&database->reader_free, NULL);
         pthread_mutex_init(&database->migration_lock, NULL);
-        database->next = databases;
-        databases = database;
+        database->next = atomic_load_explicit(&databases, memory_order_relaxed);
+        atomic_store_explicit(&databases, database, memory_order_release);
     }
     pthread_mutex_unlock(&databases_lock);
     return database;
@@ -337,6 +388,13 @@ static Database *database_for(const char *name, const char *driver, const char *
 
 // Counts a write to each table the statement may write.
 static void database_wrote(Database *database, Expected *expected) {
+    bool writes = false;
+    for (size_t index = 0; index < expected->count; index++) {
+        writes = writes || expected->writes[index];
+    }
+    if (!writes) {
+        return;
+    }
     pthread_mutex_lock(&database->lock);
     for (size_t index = 0; index < expected->count; index++) {
         if (!expected->writes[index]) {
@@ -389,6 +447,9 @@ static char *sqlite_compare(Connection *connection, const char *schema, const ch
                             bool *empty);
 static char *sqlite_create(Connection *connection, const char *schema, const char *name,
                            const char *also);
+static char *sqlite_execute_gated(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed, Database *gate);
 static char *postgres_connect(Database *database, Connection *connection);
 static void postgres_disconnect(Connection *connection);
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
@@ -434,12 +495,6 @@ static void connection_close(Connection *connection) {
 // up or checks the schema on first use.
 static char *connection_take(Database *database, const char *schema, Connection **out) {
     pthread_mutex_lock(&database->lock);
-    if (database->single) {
-        while (database->single_busy) {
-            pthread_cond_wait(&database->single_free, &database->lock);
-        }
-        database->single_busy = true;
-    }
     Connection *connection = database->idle;
     if (connection != NULL) {
         database->idle = connection->next;
@@ -481,12 +536,6 @@ static char *connection_take(Database *database, const char *schema, Connection 
         if (connection != NULL) {
             connection_close(connection);
         }
-        if (database->single) {
-            pthread_mutex_lock(&database->lock);
-            database->single_busy = false;
-            pthread_cond_signal(&database->single_free);
-            pthread_mutex_unlock(&database->lock);
-        }
         return error;
     }
     *out = connection;
@@ -494,41 +543,50 @@ static char *connection_take(Database *database, const char *schema, Connection 
 }
 
 static void connection_give_back(Database *database, Connection *connection, bool broken) {
-    pthread_mutex_lock(&database->lock);
-    if (broken && !database->single) {
-        pthread_mutex_unlock(&database->lock);
+    if (broken) {
         connection_close(connection);
         return;
     }
+    pthread_mutex_lock(&database->lock);
     connection->next = database->idle;
     database->idle = connection;
-    if (database->single) {
-        database->single_busy = false;
-        pthread_cond_signal(&database->single_free);
-    }
     pthread_mutex_unlock(&database->lock);
 }
 
 // ----- Transactions of atomic groups -----------------------------------------------
 
-// SQLite runs one writing transaction at a time. The atomic groups of this
-// program take turns here first: a group waits for the one before it to end
-// and starts at once after, where SQLite alone would have it sleep and try
-// again. As long as SQLite's busy timeout, then it goes on to SQLite, which
-// decides as before (another program may hold the database too).
+// SQLite runs one writer at a time. The writing statements and atomic
+// groups of this program take turns here first: each waits for the one
+// before it to end and starts at once after, where SQLite alone would have
+// it sleep and try again. As long as SQLite's busy timeout, then it goes on
+// to SQLite, which decides as before (another program may hold the database
+// too). A `:memory:` database has no WAL, so there a writer also waits for
+// the readers to end, and readers wait for the writer (`reader_take`).
 #define WRITER_PATIENCE_SECONDS 30
 
-static void writer_take(Database *database) {
+static struct timespec patience_limit(void) {
     struct timespec limit;
     clock_gettime(CLOCK_REALTIME, &limit);
     limit.tv_sec += WRITER_PATIENCE_SECONDS;
+    return limit;
+}
+
+static void writer_take(Database *database) {
+    struct timespec limit = patience_limit();
     pthread_mutex_lock(&database->lock);
+    database->writers_waiting++;
     while (database->writing) {
         if (pthread_cond_timedwait(&database->writer_free, &database->lock, &limit) != 0) {
             break;
         }
     }
     database->writing = true;
+    database->writers_waiting--;
+    while (database->memory && database->readers > 0) {
+        if (pthread_cond_timedwait(&database->readers_done, &database->lock, &limit) != 0) {
+            break;
+        }
+    }
     pthread_mutex_unlock(&database->lock);
 }
 
@@ -536,6 +594,33 @@ static void writer_give_back(Database *database) {
     pthread_mutex_lock(&database->lock);
     database->writing = false;
     pthread_cond_signal(&database->writer_free);
+    if (database->memory) {
+        pthread_cond_broadcast(&database->reader_free);
+    }
+    pthread_mutex_unlock(&database->lock);
+}
+
+// `:memory:` only: a statement or a transaction that reads waits for the
+// writer, and for those waiting to write, so that a stream of reads cannot
+// keep a writer out. Reads run together, each on its own connection.
+static void reader_take(Database *database) {
+    struct timespec limit = patience_limit();
+    pthread_mutex_lock(&database->lock);
+    while (database->writing || database->writers_waiting > 0) {
+        if (pthread_cond_timedwait(&database->reader_free, &database->lock, &limit) != 0) {
+            break;
+        }
+    }
+    database->readers++;
+    pthread_mutex_unlock(&database->lock);
+}
+
+static void reader_give_back(Database *database) {
+    pthread_mutex_lock(&database->lock);
+    database->readers--;
+    if (database->readers == 0) {
+        pthread_cond_broadcast(&database->readers_done);
+    }
     pthread_mutex_unlock(&database->lock);
 }
 
@@ -550,6 +635,8 @@ typedef struct Transaction {
     bool alone;
     // Holds the database's turn to write (SQLite, see `writer_take`).
     bool writer;
+    // Holds a turn to read (a `:memory:` SQLite database, `reader_take`).
+    bool reader;
 } Transaction;
 
 #define ATOMIC_LOCK "1836413549"
@@ -564,6 +651,10 @@ static void transaction_unlock(Transaction *transaction) {
     if (transaction->writer) {
         writer_give_back(transaction->database);
         transaction->writer = false;
+    }
+    if (transaction->reader) {
+        reader_give_back(transaction->database);
+        transaction->reader = false;
     }
 }
 
@@ -638,13 +729,18 @@ static char *group_connection(Database *database, const char *schema, Connection
         bool reads_only = database->driver == DRIVER_SQLITE &&
                           group_reads_only(chain[first], database->name);
         bool writer = database->driver == DRIVER_SQLITE && !reads_only;
+        bool reader = database->memory && reads_only;
         if (writer) {
             writer_take(database);
+        } else if (reader) {
+            reader_take(database);
         }
         char *error = connection_take(database, schema, &connection);
         if (error != NULL) {
             if (writer) {
                 writer_give_back(database);
+            } else if (reader) {
+                reader_give_back(database);
             }
             return error;
         }
@@ -675,13 +771,15 @@ static char *group_connection(Database *database, const char *schema, Connection
         if (error != NULL) {
             if (writer) {
                 writer_give_back(database);
+            } else if (reader) {
+                reader_give_back(database);
             }
             connection_give_back(database, connection, true);
             return error;
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
-        *transaction =
-            (Transaction){database, connection, 0, chain[first]->transactions, alone, writer};
+        *transaction = (Transaction){database, connection, 0, chain[first]->transactions,
+                                     alone, writer, reader};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -694,8 +792,13 @@ static char *group_connection(Database *database, const char *schema, Connection
             return error;
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
-        *transaction =
-            (Transaction){database, connection, number, chain[index]->transactions, false, false};
+        *transaction = (Transaction){database,
+                                     connection,
+                                     number,
+                                     chain[index]->transactions,
+                                     false,
+                                     false,
+                                     false};
         chain[index]->transactions = transaction;
     }
     *out = connection;
@@ -830,8 +933,11 @@ List *murmur_sql_run(String *name, String *driver, String *address, String *sche
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
-    failure = driver_execute(connection, statement->bytes, parameters, &expected, &cells,
-                             &columns, &changed);
+    failure = !grouped && database->driver == DRIVER_SQLITE
+                  ? sqlite_execute_gated(connection, statement->bytes, parameters, &expected,
+                                         &cells, &columns, &changed, database)
+                  : driver_execute(connection, statement->bytes, parameters, &expected, &cells,
+                                   &columns, &changed);
     database_wrote(database, &expected);
     expected_free(&expected);
     if (!grouped) {
@@ -852,17 +958,91 @@ static char *sqlite_failure(sqlite3 *db) {
     return copy_text(sqlite3_errmsg(db));
 }
 
-static char *sqlite_connect(Database *database, Connection *connection) {
+// Each connection keeps the statements it prepared, so that a statement
+// that runs again is only bound and stepped, not parsed and planned again.
+// The key is the statement with the tables the compiler expects it to touch
+// (the authorizer checks those as the statement is prepared). Up to
+// STATEMENT_CACHE are kept; past that, the oldest kept is dropped.
+#define STATEMENT_CACHE 64
+
+typedef struct Prepared {
+    uint64_t hash;
+    // The statement, \x1f, the expected tables.
+    char *key;
+    sqlite3_stmt *statement;
+} Prepared;
+
+typedef struct Sqlite {
+    sqlite3 *db;
+    Prepared prepared[STATEMENT_CACHE];
+    size_t count;
+    // The next to drop when all are taken.
+    size_t oldest;
+} Sqlite;
+
+static uint64_t statement_hash(const char *statement, const char *tables) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (const unsigned char *byte = (const unsigned char *)statement; *byte != '\0'; byte++) {
+        hash = (hash ^ *byte) * 1099511628211ULL;
+    }
+    hash = (hash ^ 0x1f) * 1099511628211ULL;
+    for (const unsigned char *byte = (const unsigned char *)tables; *byte != '\0'; byte++) {
+        hash = (hash ^ *byte) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+static bool statement_key_is(const char *key, const char *statement, const char *tables) {
+    size_t length = strlen(statement);
+    return strncmp(key, statement, length) == 0 && key[length] == '\x1f' &&
+           strcmp(key + length + 1, tables) == 0;
+}
+
+static sqlite3_stmt *prepared_find(Sqlite *sqlite, uint64_t hash, const char *statement,
+                                   const char *tables) {
+    for (size_t index = 0; index < sqlite->count; index++) {
+        Prepared *prepared = &sqlite->prepared[index];
+        if (prepared->hash == hash && statement_key_is(prepared->key, statement, tables)) {
+            return prepared->statement;
+        }
+    }
+    return NULL;
+}
+
+static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
+                          const char *tables, sqlite3_stmt *prepared) {
+    Prepared *slot;
+    if (sqlite->count < STATEMENT_CACHE) {
+        slot = &sqlite->prepared[sqlite->count++];
+    } else {
+        slot = &sqlite->prepared[sqlite->oldest];
+        sqlite->oldest = (sqlite->oldest + 1) % STATEMENT_CACHE;
+        sqlite3_finalize(slot->statement);
+        free(slot->key);
+    }
+    slot->hash = hash;
+    slot->key = text_format("%s\x1f%s", statement, tables);
+    slot->statement = prepared;
+}
+
+static char *sqlite_open(Database *database, sqlite3 **out) {
     sqlite3 *db = NULL;
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
-    if (sqlite3_open_v2(database->address, &db, flags, NULL) != SQLITE_OK) {
+    // `:memory:` is one database per program, which every connection
+    // opens by its name in SQLite's `memdb`.
+    char *memory = database->memory ? text_format("/murmur-%ld-%p", (long)getpid(), (void *)database)
+                                    : NULL;
+    int opened = memory != NULL ? sqlite3_open_v2(memory, &db, flags, "memdb")
+                                : sqlite3_open_v2(database->address, &db, flags, NULL);
+    free(memory);
+    if (opened != SQLITE_OK) {
         char *message = text_format("cannot open %s: %s", database->address,
                                     db != NULL ? sqlite3_errmsg(db) : "out of memory");
         sqlite3_close_v2(db);
         return message;
     }
     sqlite3_busy_timeout(db, 30000);
-    const char *setup = database->single ? "PRAGMA foreign_keys = ON"
+    const char *setup = database->memory ? "PRAGMA foreign_keys = ON"
                                          : "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON";
     char *error = NULL;
     if (sqlite3_exec(db, setup, NULL, NULL, &error) != SQLITE_OK) {
@@ -872,12 +1052,46 @@ static char *sqlite_connect(Database *database, Connection *connection) {
         sqlite3_close_v2(db);
         return message;
     }
-    connection->handle = db;
+    *out = db;
+    return NULL;
+}
+
+static char *sqlite_connect(Database *database, Connection *connection) {
+    if (database->memory) {
+        // The first connection opens the anchor too (`database->lock` is
+        // held while the schema is not ready, which is the case then).
+        pthread_mutex_lock(&databases_lock);
+        if (database->anchor == NULL) {
+            sqlite3 *anchor = NULL;
+            char *error = sqlite_open(database, &anchor);
+            if (error != NULL) {
+                pthread_mutex_unlock(&databases_lock);
+                return error;
+            }
+            database->anchor = anchor;
+        }
+        pthread_mutex_unlock(&databases_lock);
+    }
+    sqlite3 *db = NULL;
+    char *error = sqlite_open(database, &db);
+    if (error != NULL) {
+        return error;
+    }
+    Sqlite *sqlite = allocate_bytes(sizeof(Sqlite));
+    memset(sqlite, 0, sizeof(Sqlite));
+    sqlite->db = db;
+    connection->handle = sqlite;
     return NULL;
 }
 
 static void sqlite_disconnect(Connection *connection) {
-    sqlite3_close_v2(connection->handle);
+    Sqlite *sqlite = connection->handle;
+    for (size_t index = 0; index < sqlite->count; index++) {
+        sqlite3_finalize(sqlite->prepared[index].statement);
+        free(sqlite->prepared[index].key);
+    }
+    sqlite3_close_v2(sqlite->db);
+    free(sqlite);
 }
 
 static int sqlite_authorize(void *argument, int action, const char *first, const char *second,
@@ -947,66 +1161,122 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
     return NULL;
 }
 
+// Runs a statement. `gate`, for a statement outside any atomic group, is
+// its database: the statement then takes its turn to write if it writes
+// (`writer_take`), or to read on a `:memory:` database (`reader_take`),
+// for as long as it runs.
+static char *sqlite_execute_gated(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed, Database *gate) {
+    Sqlite *sqlite = connection->handle;
+    sqlite3 *db = sqlite->db;
+    sqlite3_stmt *prepared = NULL;
+    // Statements the compiler wrote are kept prepared; plain commands
+    // (`BEGIN`, `SAVEPOINT murmur_12`, migrations) are not.
+    bool keep = expected != NULL;
+    uint64_t hash = 0;
+    if (keep) {
+        hash = statement_hash(statement, expected->text);
+        prepared = prepared_find(sqlite, hash, statement, expected->text);
+    }
+    if (prepared == NULL) {
+        const char *tail = NULL;
+        if (expected != NULL) {
+            sqlite3_set_authorizer(db, sqlite_authorize, expected);
+        }
+        // Preparing reads the schema, which on `:memory:` waits for a
+        // writer like any read.
+        bool reading = gate != NULL && gate->memory;
+        if (reading) {
+            reader_take(gate);
+        }
+        int result = sqlite3_prepare_v2(db, statement, -1, &prepared, &tail);
+        if (reading) {
+            reader_give_back(gate);
+        }
+        if (expected != NULL) {
+            sqlite3_set_authorizer(db, NULL, NULL);
+        }
+        if (result != SQLITE_OK) {
+            if (expected != NULL && expected->unexpected != NULL) {
+                return unexpected_message(expected);
+            }
+            return sqlite_failure(db);
+        }
+        if (prepared == NULL) {
+            return NULL;  // nothing but space or comments
+        }
+        if (keep) {
+            prepared_keep(sqlite, hash, statement, expected->text, prepared);
+        }
+    }
+    bool writer = false;
+    bool reader = false;
+    if (gate != NULL) {
+        writer = !sqlite3_stmt_readonly(prepared);
+        reader = !writer && gate->memory;
+        if (writer) {
+            writer_take(gate);
+        } else if (reader) {
+            reader_take(gate);
+        }
+    }
+    char *error = sqlite_bind(db, prepared, parameters);
+    int result = SQLITE_DONE;
+    if (error == NULL) {
+        *columns = sqlite3_column_count(prepared);
+        char number[64];
+        while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
+            for (int column = 0; column < *columns; column++) {
+                switch (sqlite3_column_type(prepared, column)) {
+                case SQLITE_INTEGER: {
+                    size_t length = integer_text(sqlite3_column_int64(prepared, column), number);
+                    cells_add(cells, tagged('i', number, length));
+                    break;
+                }
+                case SQLITE_FLOAT:
+                    // The shortest text that reads back as the same number.
+                    float_text(sqlite3_column_double(prepared, column), number);
+                    cells_add(cells, tagged_c('r', number));
+                    break;
+                case SQLITE_NULL:
+                    cells_add(cells, tagged('n', "", 0));
+                    break;
+                default: {
+                    const unsigned char *bytes = sqlite3_column_text(prepared, column);
+                    int length = sqlite3_column_bytes(prepared, column);
+                    cells_add(cells, tagged('t', (const char *)bytes, (size_t)length));
+                    break;
+                }
+                }
+            }
+        }
+        if (result != SQLITE_DONE) {
+            error = sqlite_failure(db);
+        } else {
+            *changed = sqlite3_changes64(db);
+        }
+    }
+    // A kept statement is reset (which also ends the read it was doing);
+    // the others are done with.
+    if (keep) {
+        sqlite3_reset(prepared);
+    } else {
+        sqlite3_finalize(prepared);
+    }
+    if (writer) {
+        writer_give_back(gate);
+    } else if (reader) {
+        reader_give_back(gate);
+    }
+    return error;
+}
+
 static char *sqlite_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
                             int64_t *changed) {
-    sqlite3 *db = connection->handle;
-    sqlite3_stmt *prepared = NULL;
-    const char *tail = NULL;
-    if (expected != NULL) {
-        sqlite3_set_authorizer(db, sqlite_authorize, expected);
-    }
-    int result = sqlite3_prepare_v2(db, statement, -1, &prepared, &tail);
-    if (expected != NULL) {
-        sqlite3_set_authorizer(db, NULL, NULL);
-    }
-    if (result != SQLITE_OK) {
-        if (expected != NULL && expected->unexpected != NULL) {
-            return unexpected_message(expected);
-        }
-        return sqlite_failure(db);
-    }
-    if (prepared == NULL) {
-        return NULL;  // nothing but space or comments
-    }
-    char *error = sqlite_bind(db, prepared, parameters);
-    if (error != NULL) {
-        sqlite3_finalize(prepared);
-        return error;
-    }
-    *columns = sqlite3_column_count(prepared);
-    char number[64];
-    while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
-        for (int column = 0; column < *columns; column++) {
-            switch (sqlite3_column_type(prepared, column)) {
-            case SQLITE_INTEGER:
-                snprintf(number, sizeof number, "%lld", sqlite3_column_int64(prepared, column));
-                cells_add(cells, tagged_c('i', number));
-                break;
-            case SQLITE_FLOAT:
-                snprintf(number, sizeof number, "%.17g", sqlite3_column_double(prepared, column));
-                cells_add(cells, tagged_c('r', number));
-                break;
-            case SQLITE_NULL:
-                cells_add(cells, tagged('n', "", 0));
-                break;
-            default: {
-                const unsigned char *bytes = sqlite3_column_text(prepared, column);
-                int length = sqlite3_column_bytes(prepared, column);
-                cells_add(cells, tagged('t', (const char *)bytes, (size_t)length));
-                break;
-            }
-            }
-        }
-    }
-    if (result != SQLITE_DONE) {
-        error = sqlite_failure(db);
-        sqlite3_finalize(prepared);
-        return error;
-    }
-    *changed = sqlite3_changes64(db);
-    sqlite3_finalize(prepared);
-    return NULL;
+    return sqlite_execute_gated(connection, statement, parameters, expected, cells, columns,
+                                changed, NULL);
 }
 
 // The schema: one section per kind of database, separated by \x1e; in each,
@@ -1099,7 +1369,7 @@ static void master_free(Master *master) {
 // `also` (separated by \x1f) in the same transaction.
 static char *sqlite_create(Connection *connection, const char *schema, const char *name,
                            const char *also) {
-    sqlite3 *db = connection->handle;
+    sqlite3 *db = ((Sqlite *)connection->handle)->db;
     char *section = schema_section(schema, 0);
     char **statements = NULL;
     size_t count = split_in_place(section, '\x1f', &statements);
@@ -1131,7 +1401,7 @@ static char *sqlite_create(Connection *connection, const char *schema, const cha
 // nothing at all, which leaves it to be created.
 static char *sqlite_compare(Connection *connection, const char *schema, const char *name,
                             bool *empty) {
-    sqlite3 *db = connection->handle;
+    sqlite3 *db = ((Sqlite *)connection->handle)->db;
     Master master = {0};
     char *error = NULL;
     *empty = false;

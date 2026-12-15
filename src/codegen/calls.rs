@@ -53,8 +53,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         arguments: &[Argument],
         span: Span,
     ) -> Result<Option<Vec<Value<'ctx>>>> {
+        Ok(self
+            .evaluate_lent_arguments(names, hints, arguments, span, &[])?
+            .map(|values| values.into_iter().map(|(value, _)| value).collect()))
+    }
+
+    /// Like `evaluate_arguments`, but an argument for a slot marked in
+    /// `lent` that is a binding is not counted: it comes back with `false`
+    /// (borrowed) instead of `true` (owned).
+    pub(super) fn evaluate_lent_arguments(
+        &mut self,
+        names: &[String],
+        hints: &[Option<CType>],
+        arguments: &[Argument],
+        span: Span,
+        lent: &[bool],
+    ) -> Result<Option<Vec<(Value<'ctx>, bool)>>> {
         let ordered = order_arguments(names, arguments, span)?;
-        let mut values: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
+        let mut values: Vec<Option<(Value<'ctx>, bool)>> = vec![None; names.len()];
         let mut never = false;
         // The arguments already evaluated are held in a scope of their own
         // while the next ones are: an early exit inside a later argument
@@ -62,13 +78,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The call takes them over, so the scope ends without releasing.
         self.push_scope();
         for (slot, expression) in ordered {
-            let value =
-                self.lower_with_hint(expression, hints.get(slot).and_then(|hint| hint.as_ref()))?;
+            let (value, owned) = if lent.get(slot).copied().unwrap_or(false) {
+                self.lower_operand(expression)?
+            } else {
+                (
+                    self.lower_with_hint(
+                        expression,
+                        hints.get(slot).and_then(|hint| hint.as_ref()),
+                    )?,
+                    true,
+                )
+            };
             never |= value.ty == CType::Never;
-            if value.ty != CType::Never {
+            if value.ty != CType::Never && owned {
                 self.bind("", value.value, value.ty.clone(), true);
             }
-            values[slot] = Some(value);
+            values[slot] = Some((value, owned));
         }
         self.state().scopes.pop();
         if never {
@@ -154,15 +179,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(value);
             }
             if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
-                let receiver = self.own(receiver, owned)?;
-                return self.call_enum_method(function, receiver, arguments, span, tail);
+                return self.call_enum_method(function, (receiver, owned), arguments, span, tail);
             }
             match receiver.ty.clone() {
                 CType::Class(instance) => {
                     let class = self.class_of(instance);
                     if let Some(callable) = self.method(class, &field.name) {
-                        let receiver = self.own(receiver, owned)?;
-                        return self.call_function(callable, Some(receiver), arguments, span, tail);
+                        return self.call_function_lending(
+                            callable,
+                            Some((receiver, owned)),
+                            arguments,
+                            span,
+                            tail,
+                        );
                     }
                     if let Some(index) = self.field_index(instance, &field.name) {
                         // A field holding a function value.
@@ -305,15 +334,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Calls the function `Enum.method` with the value as `self`.
+    /// The receiver is owned (`true`) or borrowed.
     pub(super) fn call_enum_method(
         &mut self,
         function: usize,
-        receiver: Value<'ctx>,
+        receiver: (Value<'ctx>, bool),
         arguments: &[Argument],
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
-        let signature = self.callable_signature(Callable::Function(function));
+        let callable = Callable::Function(function);
+        let signature = self.callable_signature(callable);
         let names: Vec<String> = signature.parameters[1..]
             .iter()
             .map(|(name, _)| name.clone())
@@ -322,13 +353,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .iter()
             .map(|(_, ty)| self.concretize(ty))
             .collect();
-        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
-            self.release(receiver.value, &receiver.ty)?;
+        let mut lent = self.borrowed_parameters(callable);
+        if !lent.is_empty() {
+            lent.remove(0);
+        }
+        let Some(values) = self.evaluate_lent_arguments(&names, &hints, arguments, span, &lent)?
+        else {
+            self.done_with(&receiver.0, receiver.1)?;
             return Ok(self.never());
         };
         let mut all = vec![receiver];
         all.extend(values);
-        self.call_with_values(Callable::Function(function), None, all, span, tail)
+        self.call_with_arguments(callable, None, all, span, tail)
     }
 
     /// Calls the function `Enum.method` with arguments already evaluated.
@@ -429,6 +465,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        let receiver = receiver.map(|receiver| (receiver, true));
+        self.call_function_lending(callable, receiver, arguments, span, tail)
+    }
+
+    /// A direct call of a function or method, with a receiver that may be
+    /// borrowed (`false`).
+    pub(super) fn call_function_lending(
+        &mut self,
+        callable: Callable,
+        receiver: Option<(Value<'ctx>, bool)>,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
         let signature = self.callable_signature(callable);
         let names: Vec<String> = signature
             .parameters
@@ -457,15 +507,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if frame.is_some() {
             self.type_arguments.pop();
         }
-        let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
+        let lent = self.lent_slots(callable);
+        let Some(values) = self.evaluate_lent_arguments(&names, &hints, arguments, span, &lent)?
+        else {
+            if let Some((receiver, owned)) = receiver {
+                self.done_with(&receiver, owned)?;
+            }
             return Ok(self.never());
         };
         let Some(frame) = frame else {
-            return self.call_with_values(callable, receiver, values, span, tail);
+            return self.call_with_arguments(callable, receiver, values, span, tail);
         };
         // What the arguments do not tell becomes part of the copy's key.
         let mut told = Vec::new();
-        for (value, (_, declared)) in values.iter().zip(&signature.parameters) {
+        for ((value, _), (_, declared)) in values.iter().zip(&signature.parameters) {
             self.bind_concrete(declared, &value.ty, &mut told);
         }
         let fixed: Vec<(String, CType)> = self
@@ -475,7 +530,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .collect();
         self.type_arguments.push(frame);
         self.fixed_bindings = fixed;
-        let result = self.call_with_values(callable, receiver, values, span, tail);
+        let result = self.call_with_arguments(callable, receiver, values, span, tail);
         self.fixed_bindings.clear();
         self.type_arguments.pop();
         result
@@ -530,9 +585,45 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        let receiver = receiver.map(|receiver| (receiver, true));
+        let values = values.into_iter().map(|value| (value, true)).collect();
+        self.call_with_arguments(callable, receiver, values, span, tail)
+    }
+
+    /// Which parameters of a callable are borrowed, `self` first for a
+    /// method that has it (see borrow.rs).
+    pub(super) fn borrowed_parameters(&self, callable: Callable) -> Vec<bool> {
+        self.borrowing.get(&callable).cloned().unwrap_or_default()
+    }
+
+    /// The argument slots (parameters without `self`) a caller may lend.
+    fn lent_slots(&self, callable: Callable) -> Vec<bool> {
+        let mut borrowed = self.borrowed_parameters(callable);
+        if matches!(callable, Callable::Method { has_self: true, .. }) && !borrowed.is_empty() {
+            borrowed.remove(0);
+        }
+        borrowed
+    }
+
+    /// Calls a function with its arguments in parameter order, each owned
+    /// (`true`) or borrowed from the caller (`false`). Arguments for owned
+    /// parameters are counted first; those for borrowed parameters that the
+    /// caller owns are released after the call.
+    fn call_with_arguments(
+        &mut self,
+        callable: Callable,
+        receiver: Option<(Value<'ctx>, bool)>,
+        values: Vec<(Value<'ctx>, bool)>,
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
         let signature = self.callable_signature(callable);
+        let borrowed = self.borrowed_parameters(callable);
         let mut parameter_types = Vec::new();
         let mut converted: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        // Borrowed arguments: the value, its type, and whether the caller
+        // owns it (and so releases it after the call).
+        let mut lent: Vec<(BasicValueEnum<'ctx>, CType, bool)> = Vec::new();
         // A class function that does not use `self`, called on a value: the
         // value is not passed.
         let receiver = match (callable, receiver) {
@@ -540,26 +631,53 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Callable::Method {
                     has_self: false, ..
                 },
-                Some(receiver),
+                Some((receiver, owned)),
             ) => {
-                self.discard(receiver)?;
+                self.done_with(&receiver, owned)?;
                 None
             }
             (_, receiver) => receiver,
         };
-        if let Some(receiver) = &receiver {
-            parameter_types.push(receiver.ty.clone());
-            converted.push(receiver.value);
+        let mut arguments_in_order = Vec::new();
+        if let Some(receiver) = receiver {
+            arguments_in_order.push((receiver, None));
         }
         for (value, (_, declared)) in values.into_iter().zip(&signature.parameters) {
-            let ty = self.adapt(declared, &value.ty, span)?;
+            arguments_in_order.push((value, Some(declared)));
+        }
+        for (index, ((value, owned), declared)) in arguments_in_order.into_iter().enumerate() {
+            let ty = match declared {
+                Some(declared) => self.adapt(declared, &value.ty, span)?,
+                None => value.ty.clone(),
+            };
             parameter_types.push(ty.clone());
-            converted.push(self.convert(value, &ty, span)?);
+            if borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable() {
+                if ty == value.ty {
+                    lent.push((value.value, ty.clone(), owned));
+                    converted.push(value.value);
+                } else {
+                    // A converted value is a new one, which the caller owns.
+                    let value = self.own(value, owned)?;
+                    let value = self.convert(value, &ty, span)?;
+                    lent.push((value, ty.clone(), true));
+                    converted.push(value);
+                }
+            } else {
+                let value = self.own(value, owned)?;
+                converted.push(self.convert(value, &ty, span)?);
+            }
         }
         let instance = self.function_instance(callable, parameter_types, span)?;
         let arguments: Vec<BasicMetadataValueEnum<'ctx>> =
             converted.iter().map(|value| (*value).into()).collect();
+        // A tail call replaces the caller's frame, so nothing may be left to
+        // release after it, and what it lends must outlive the caller's
+        // bindings: a constant, or a value the caller borrows itself.
+        let lendable = lent.iter().all(|(value, _, owned)| {
+            is_constant(*value) || (!owned && self.state().lent.contains(value))
+        });
         let tail_call = tail
+            && lendable
             && matches!(&self.state().returns, Returns::Known(ty) if *ty == instance.return_type);
         if tail_call {
             // Everything the caller holds is released first, so the call can
@@ -577,6 +695,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.build_return(Some(&result))?;
             self.start_dead_block();
             return Ok(self.never());
+        }
+        for (value, ty, owned) in lent {
+            if owned && !is_constant(value) {
+                self.release(value, &ty)?;
+            }
         }
         Ok(Value {
             value: result,
@@ -1707,7 +1830,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .build_conditional_branch(inside, present_block, absent_block)?;
                 self.builder.position_at_end(present_block);
                 let item = self.load_element(list, &element, index)?;
-                self.retain(item, &element)?;
+                // A read the caller borrows from the list (lower.rs
+                // `borrowable_read`) is not counted.
+                if self.borrowed_read != Some(span) {
+                    self.retain(item, &element)?;
+                }
                 let present_value = self.convert(
                     Value {
                         value: item,
@@ -2029,4 +2156,16 @@ fn default_parameter_names(count: usize) -> Vec<String> {
         return vec!["value".to_string()];
     }
     (1..=count).map(|index| format!("value{index}")).collect()
+}
+
+/// Whether a value is a constant, which counting ignores: a literal number
+/// or a static string.
+pub(super) fn is_constant(value: BasicValueEnum<'_>) -> bool {
+    match value {
+        BasicValueEnum::IntValue(value) => value.is_const(),
+        BasicValueEnum::FloatValue(value) => value.is_const(),
+        BasicValueEnum::PointerValue(value) => value.is_const(),
+        BasicValueEnum::StructValue(value) => value.is_const(),
+        _ => false,
+    }
 }

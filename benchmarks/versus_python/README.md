@@ -101,9 +101,10 @@ stable; not done yet.
 
 ### What is still slower than Python (perf, 1 thread)
 
-- `sqlite`: each statement's SQL is parsed again (`sqlite3RunParser`,
-  `yy_reduce` in every profile; no prepared statement cache), and 4 threads
-  are 1.6x slower than one: the reads queue on one connection.
+- `sqlite`: fixed since (spec item 113): statements are kept prepared and
+  `:memory:` reads run on a pool of connections; 0.33 s on 1 thread, 0.21 s
+  on 4 (Python 0.26 s) on the same machine. Before: each statement's SQL was
+  parsed again, and the reads queued on one connection.
 - `maps`: since the change above, lookups compare numbers kept in the
   nodes, but still walk about 15 nodes scattered in memory where a Python
   dict hashes once (`murmur_map_find` 35%, `map_insert_owned` 18%). A B-tree,
