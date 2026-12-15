@@ -39,9 +39,6 @@ from json import Json, parse
 class Admin {
     // Shown in the page's title and header.
     title: String = "Admin"
-    // The folder files uploaded through the admin are saved in, from the
-    // folder the program runs in.
-    uploads: String = "uploads"
     // Rows on one page of a list.
     per_page: Int = 50
 }

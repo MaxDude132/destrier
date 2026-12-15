@@ -47,6 +47,7 @@ script
 | --- | --- |
 | `mur migrations make [--name label] app.mur` | Compares each database declared in the program with what its migrations lead to, and writes the next migration file under `migrations/<Database>/`. Asks about renames on the terminal |
 | `mur migrate app.mur` | Applies the pending migrations of the program's databases, each file in one transaction |
+| `mur admin user add app.mur name` | Adds an account to the program's [admin](../library/admin.md#accounts): asks for its password twice, or reads it from `MURMUR_ADMIN_PASSWORD` |
 | `mur openapi app.mur` | Prints the OpenAPI document of the program's web server, as served at `/openapi.json` |
 
 See [Databases and migrations](../library/sql.md#migrations) and [Web servers](../library/server.md#api-docs).

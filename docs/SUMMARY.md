@@ -31,6 +31,7 @@
 - [Databases and migrations](library/sql.md)
 - [Web servers](library/server.md)
 - [Pages in the browser](library/browser.md)
+- [The admin](library/admin.md)
 - [Security](library/security.md)
 - [Sending email](library/mail.md)
 - [Deploying a web app](deployment.md)

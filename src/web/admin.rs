@@ -44,7 +44,6 @@ pub struct AdminSpec {
     /// The server serving it, by full name.
     pub server: Option<String>,
     pub title: String,
-    pub uploads: String,
     pub per_page: i64,
     pub tables: Vec<TableSpec>,
     pub span: Span,
@@ -248,7 +247,6 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
     // `Admin(Blog, title = "...")`.
     let mut database_name = None;
     let mut title = "Admin".to_string();
-    let mut uploads = "uploads".to_string();
     let mut per_page = 50;
     for (index, argument) in app.arguments.iter().enumerate() {
         match (&argument.name, index) {
@@ -263,10 +261,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     .with_help("`Admin(Blog)`, where `database Blog on ... { ... }` is declared"),
                 ),
             },
-            (Some(name), _) if name.name == "title" || name.name == "uploads" => {
+            (Some(name), _) if name.name == "title" => {
                 match super::generate::string_literal(&argument.value) {
-                    Some(text) if name.name == "title" => title = text,
-                    Some(text) => uploads = text,
+                    Some(text) => title = text,
                     None => problems.push(
                         Diagnostic::error(
                             format!("`{}` is a plain string", name.name),
@@ -293,7 +290,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     name.span,
                 )
                 .with_label("unknown setting")
-                .with_help("the settings are `title`, `uploads` and `per_page`"),
+                .with_help("the settings are `title` and `per_page`"),
             ),
             (None, _) => problems.push(
                 Diagnostic::error(
@@ -649,7 +646,6 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         database: database_name,
         server,
         title,
-        uploads,
         per_page,
         tables,
         span: app.span,
@@ -826,7 +822,7 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                         if name == "labels" {
                             column.label = text;
                         } else {
-                            if matches!(text.as_str(), "file" | "image" | "textarea" | "markdown" | "password" | "email" | "url" | "color")
+                            if matches!(text.as_str(), "textarea" | "markdown" | "password" | "email" | "url" | "color")
                                 && column.kind != "string"
                             {
                                 problems.push(
@@ -891,8 +887,8 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
 }
 
 /// The widgets a column may use.
-pub const WIDGETS: [&str; 9] = [
-    "text", "textarea", "markdown", "password", "email", "url", "color", "file", "image",
+pub const WIDGETS: [&str; 7] = [
+    "text", "textarea", "markdown", "password", "email", "url", "color",
 ];
 
 /// `Map("title" -> "Headline", ...)`, as plain strings.

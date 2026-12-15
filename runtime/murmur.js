@@ -551,7 +551,7 @@ export async function run(url, root) {
   followLinks(root, send);
   // Keys pressed when nothing has the focus go to the view's outermost
   // element, when it listens for them (`on_key`).
-  document.addEventListener("keydown", (happened) => {
+  if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {
     if (happened.target !== document.body && happened.target !== document.documentElement) return;
     const first = root.firstElementChild;
     if (!first || !first.__murmur || first.__murmur.keydown === undefined) return;

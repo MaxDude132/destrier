@@ -15,6 +15,7 @@ Murmur's standard library comes in two parts.
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads, sessions and signing in, CORS, rate limits).
 - [Pages in the browser](browser.md): the `browser` module (Elm-style pages compiled to WebAssembly: HTML views, events as messages, commands for fetch, timers and local storage, `page.test()`).
+- [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `mur admin user add`; a class per table to change columns, checks, permissions, actions and views).
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Murmur, raw SQL the compiler reads, transactions).
