@@ -5,7 +5,8 @@ use super::{Callable, CodegenError, FAST_CALL, Generator, Result, Returns, Value
 use crate::source::Span;
 use crate::syntax::*;
 use crate::types::Type;
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
+use inkwell::IntPredicate;
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, IntValue, PointerValue};
 use std::rc::Rc;
 
 /// The arguments of a call in the order they are written, each with the
@@ -162,6 +163,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 return self.call_function(callable, None, arguments, span, tail);
+            }
+
+            // `(a..b).fold(...)`: a loop over the numbers, with no range.
+            if field.name == "fold"
+                && let ExpressionKind::Binary {
+                    operator:
+                        operator @ (BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive),
+                    left,
+                    right,
+                } = &object.kind
+            {
+                return self.fold_range(
+                    *operator == BinaryOperator::RangeInclusive,
+                    left,
+                    right,
+                    arguments,
+                    span,
+                );
             }
 
             let (receiver, owned) = self.lower_operand(object)?;
@@ -1896,72 +1915,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<Option<Value<'ctx>>> {
         if name == "fold" {
-            let names = vec!["initial".to_string(), "combine".to_string()];
-            let ordered = order_arguments(&names, arguments, span)?;
-            // The starting value comes first, so that its type can pick the
-            // function's copy.
-            let initial_expression = ordered
-                .iter()
-                .find(|(slot, _)| *slot == 0)
-                .map(|(_, e)| *e)
-                .expect("initial");
-            let function_expression = ordered
-                .iter()
-                .find(|(slot, _)| *slot == 1)
-                .map(|(_, e)| *e)
-                .expect("combine");
-            let initial = self.lower(initial_expression)?;
-            if initial.ty == CType::Never {
-                return Ok(None);
-            }
-            let function = self.lower_function_value(
-                function_expression,
-                Some(&[initial.ty.clone(), element.clone()]),
-            )?;
-            let CType::Function(function_type) = function.ty.clone() else {
-                return Err(CodegenError::new(
-                    "internal error: `fold` needs a function",
-                    span,
-                ));
-            };
-            let total_type = function_type.parameters[0].clone();
-            if function_type.return_type != total_type {
-                return Err(CodegenError::new(
-                    format!(
-                        "code generation needs the function given to `fold` to return the type it takes first, `{}`",
-                        self.describe(&total_type)
-                    ),
-                    function_expression.span,
-                ));
-            }
-            let initial = self.convert(initial, &total_type, span)?;
-            let slot = self.entry_alloca(&total_type)?;
-            self.builder.build_store(slot, initial)?;
-            let adapter = self.adapter(&function_type)?;
-            let info = self.type_info(&total_type)?;
-            let runtime = if lazy {
-                "murmur_generator_fold"
+            let source = if lazy {
+                FoldSource::Generator(sequence)
             } else {
-                "murmur_list_fold"
+                FoldSource::List(sequence.into_pointer_value())
             };
-            self.call_runtime(
-                runtime,
-                &[
-                    sequence,
-                    slot.into(),
-                    function.value,
-                    adapter.as_global_value().as_pointer_value().into(),
-                    info.into(),
-                ],
-            )?;
-            self.release(function.value, &function.ty)?;
-            let total = self
-                .builder
-                .build_load(self.llvm_type(&total_type), slot, "")?;
-            return Ok(Some(Value {
-                value: total,
-                ty: total_type,
-            }));
+            return self.fold(source, element, arguments, span);
         }
 
         let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
@@ -2054,6 +2013,214 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         self.release(function.value, &function.ty)?;
         Ok(Some(value))
+    }
+
+    /// `(start..end).fold(...)` or `(start..=end).fold(...)`. Folds the
+    /// numbers in a loop of its own, as `range_next` in the runtime would
+    /// give them, with no range object and no call through a pointer for
+    /// each number.
+    fn fold_range(
+        &mut self,
+        inclusive: bool,
+        left: &Expression,
+        right: &Expression,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let (start, start_owned) = self.lower_operand(left)?;
+        let (end, end_owned) = self.lower_operand(right)?;
+        if start.ty == CType::Never || end.ty == CType::Never {
+            return Ok(self.never());
+        }
+        let start = self.own(start, start_owned)?;
+        let source = FoldSource::Range {
+            start: start.value.into_int_value(),
+            end: end.value.into_int_value(),
+            inclusive,
+        };
+        let value = self.fold(source, &CType::Int, arguments, span)?;
+        self.done_with(&end, end_owned)?;
+        Ok(value.unwrap_or_else(|| self.never()))
+    }
+
+    /// `fold` on a list, a generator or a range. Lists and ranges fold in
+    /// a loop generated here, calling the function directly (its closure is
+    /// a constant for a named function, so LLVM sees the function and can
+    /// inline it); other generators fold in the runtime. The function is
+    /// called on the items in order either way, so nothing observable
+    /// changes.
+    fn fold(
+        &mut self,
+        source: FoldSource<'ctx>,
+        element: &CType,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let names = vec!["initial".to_string(), "combine".to_string()];
+        let ordered = order_arguments(&names, arguments, span)?;
+        // The starting value comes first, so that its type can pick the
+        // function's copy.
+        let initial_expression = ordered
+            .iter()
+            .find(|(slot, _)| *slot == 0)
+            .map(|(_, e)| *e)
+            .expect("initial");
+        let function_expression = ordered
+            .iter()
+            .find(|(slot, _)| *slot == 1)
+            .map(|(_, e)| *e)
+            .expect("combine");
+        let initial = self.lower(initial_expression)?;
+        if initial.ty == CType::Never {
+            if let FoldSource::Range { start, .. } = source {
+                self.release(start.into(), &CType::Int)?;
+            }
+            return Ok(None);
+        }
+        let function = self.lower_function_value(
+            function_expression,
+            Some(&[initial.ty.clone(), element.clone()]),
+        )?;
+        let CType::Function(function_type) = function.ty.clone() else {
+            return Err(CodegenError::new(
+                "internal error: `fold` needs a function",
+                span,
+            ));
+        };
+        let total_type = function_type.parameters[0].clone();
+        if function_type.return_type != total_type {
+            return Err(CodegenError::new(
+                format!(
+                    "code generation needs the function given to `fold` to return the type it takes first, `{}`",
+                    self.describe(&total_type)
+                ),
+                function_expression.span,
+            ));
+        }
+        let initial = self.convert(initial, &total_type, span)?;
+        let slot = self.entry_alloca(&total_type)?;
+        self.builder.build_store(slot, initial)?;
+        // The loops pass items as they are; a function taking another
+        // type for them (a shape the item fits) folds in the runtime.
+        let direct = function_type.parameters[1] == *element;
+        match source {
+            FoldSource::List(list) if direct => {
+                let closure = function.value.into_pointer_value();
+                let i64_type = self.context.i64_type();
+                let length = self.list_length(list)?;
+                let before = self.current_block();
+                let header = self.append_block("fold.header");
+                let body = self.append_block("fold.body");
+                let exit = self.append_block("fold.exit");
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(header);
+                let index = self.builder.build_phi(i64_type, "index")?;
+                index.add_incoming(&[(&i64_type.const_zero(), before)]);
+                let index_value = index.as_basic_value().into_int_value();
+                let more =
+                    self.builder
+                        .build_int_compare(IntPredicate::SLT, index_value, length, "")?;
+                self.builder.build_conditional_branch(more, body, exit)?;
+                self.builder.position_at_end(body);
+                let item = self.load_element(list, element, index_value)?;
+                self.retain(item, element)?;
+                let total = self
+                    .builder
+                    .build_load(self.llvm_type(&total_type), slot, "")?;
+                let next = self.call_closure(closure, &function_type, &[total, item])?;
+                self.builder.build_store(slot, next)?;
+                let following =
+                    self.builder
+                        .build_int_add(index_value, i64_type.const_int(1, false), "")?;
+                let end = self.current_block();
+                self.builder.build_unconditional_branch(header)?;
+                index.add_incoming(&[(&following, end)]);
+                self.builder.position_at_end(exit);
+            }
+            FoldSource::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let current = self.context.i64_type();
+                let current_slot = self.entry_alloca(&CType::Int)?;
+                self.builder.build_store(current_slot, start)?;
+                let header = self.append_block("fold.header");
+                let body = self.append_block("fold.body");
+                let exit = self.append_block("fold.exit");
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(header);
+                let word = self
+                    .builder
+                    .build_load(current, current_slot, "")?
+                    .into_int_value();
+                let predicate = if inclusive {
+                    IntPredicate::SLE
+                } else {
+                    IntPredicate::SLT
+                };
+                let more = self.int_compare(predicate, word, end)?;
+                self.builder.build_conditional_branch(more, body, exit)?;
+                self.builder.position_at_end(body);
+                // The number goes to the function, which owns it; the
+                // next one is new.
+                let one = self.small_int(1);
+                let following = self.int_arithmetic(BinaryOperator::Add, word, one)?;
+                self.builder.build_store(current_slot, following)?;
+                let item = if direct {
+                    word.into()
+                } else {
+                    self.convert(
+                        Value {
+                            value: word.into(),
+                            ty: CType::Int,
+                        },
+                        &function_type.parameters[1],
+                        span,
+                    )?
+                };
+                let total = self
+                    .builder
+                    .build_load(self.llvm_type(&total_type), slot, "")?;
+                let next = self.call_closure(
+                    function.value.into_pointer_value(),
+                    &function_type,
+                    &[total, item],
+                )?;
+                self.builder.build_store(slot, next)?;
+                self.builder.build_unconditional_branch(header)?;
+                self.builder.position_at_end(exit);
+                let last = self.builder.build_load(current, current_slot, "")?;
+                self.release(last, &CType::Int)?;
+            }
+            other => {
+                let (sequence, runtime) = match other {
+                    FoldSource::List(list) => (list.into(), "murmur_list_fold"),
+                    FoldSource::Generator(generator) => (generator, "murmur_generator_fold"),
+                    FoldSource::Range { .. } => unreachable!("folded above"),
+                };
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&total_type)?;
+                self.call_runtime(
+                    runtime,
+                    &[
+                        sequence,
+                        slot.into(),
+                        function.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                    ],
+                )?;
+            }
+        }
+        self.release(function.value, &function.ty)?;
+        let total = self
+            .builder
+            .build_load(self.llvm_type(&total_type), slot, "")?;
+        Ok(Some(Value {
+            value: total,
+            ty: total_type,
+        }))
     }
 
     /// `object.with(field = value, ...)`: a copy with some fields replaced.
@@ -2153,6 +2320,20 @@ fn default_parameter_names(count: usize) -> Vec<String> {
         return vec!["value".to_string()];
     }
     (1..=count).map(|index| format!("value{index}")).collect()
+}
+
+/// What `fold` goes over.
+enum FoldSource<'ctx> {
+    /// A list, borrowed.
+    List(PointerValue<'ctx>),
+    /// A generator, borrowed.
+    Generator(BasicValueEnum<'ctx>),
+    /// The numbers of a range: its start owned, its end borrowed.
+    Range {
+        start: IntValue<'ctx>,
+        end: IntValue<'ctx>,
+        inclusive: bool,
+    },
 }
 
 /// Whether a value is a constant, which counting ignores: a literal number

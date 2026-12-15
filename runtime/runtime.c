@@ -194,12 +194,19 @@ static void drop_stack_object(Object *object) {
     }
 }
 
+// For the release the compiler inlines into generated code (inline.rs).
+void murmur_drop_stack_object(void *value) {
+    drop_stack_object(value);
+}
+
 // Objects whose count reached zero, waiting for their drop to run. Dropping
 // one releases its children, which land here instead of recursing.
 static _Thread_local Object **pending;
 static _Thread_local size_t pending_count;
 static _Thread_local size_t pending_capacity;
 static _Thread_local bool draining;
+
+void murmur_release_last(void *value);
 
 void murmur_release(void *value) {
     Object *object = value;
@@ -213,6 +220,14 @@ void murmur_release(void *value) {
         }
         return;
     }
+    murmur_release_last(object);
+}
+
+// The end of a release that took the count to zero: drops the object. The
+// compiler inlines the start of `murmur_release` (the tests and the
+// decrement) into generated code and calls this only for the last one.
+void murmur_release_last(void *value) {
+    Object *object = value;
     if (pending_count == pending_capacity) {
         pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
         pending = realloc(pending, pending_capacity * sizeof(Object *));
@@ -4067,9 +4082,12 @@ static void sort_positions(int64_t *order, int64_t count, const char *keys, int6
 }
 
 // A stable merge sort of positions by their keys; `descending` puts the
-// largest first, still keeping equal keys in their order.
-static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
-                              CompareFunction compare, int64_t descending) {
+// largest first, still keeping equal keys in their order. Always inlined, so
+// that each caller passing a known comparison gets a copy that compares
+// directly instead of calling through the pointer for every pair.
+static inline __attribute__((always_inline)) void sort_positions_with(
+    int64_t *order, int64_t count, const char *keys, int64_t size, CompareFunction compare,
+    int64_t descending) {
     int64_t *scratch = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
     for (int64_t width = 1; width < count; width *= 2) {
         for (int64_t low = 0; low < count; low += 2 * width) {
@@ -4098,6 +4116,38 @@ static void sort_positions_in(int64_t *order, int64_t count, const char *keys, i
         memcpy(order, scratch, (size_t)count * sizeof(int64_t));
     }
     free(scratch);
+}
+
+int64_t murmur_compare_int(void *left, void *right);
+int64_t murmur_compare_float(void *left, void *right);
+int64_t murmur_compare_string(void *left, void *right);
+
+// Two Int words: small ones compare here, big ones in the runtime.
+static inline int64_t compare_int_words(void *left, void *right) {
+    int64_t a = *(int64_t *)left, b = *(int64_t *)right;
+    if (is_small(a) && is_small(b)) {
+        return a < b ? -1 : a > b ? 1 : 0;
+    }
+    return murmur_int_compare(a, b);
+}
+
+static inline int64_t compare_float_values(void *left, void *right) {
+    double a = *(double *)left;
+    double b = *(double *)right;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+// The sort, specialised for the element types the compiler passes a
+// comparison of the runtime for (spec-questions item 115).
+static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
+                              CompareFunction compare, int64_t descending) {
+    if (compare == murmur_compare_int) {
+        sort_positions_with(order, count, keys, size, compare_int_words, descending);
+    } else if (compare == murmur_compare_float) {
+        sort_positions_with(order, count, keys, size, compare_float_values, descending);
+    } else {
+        sort_positions_with(order, count, keys, size, compare, descending);
+    }
 }
 
 static List *list_in_order(List *list, const int64_t *order) {

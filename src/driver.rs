@@ -63,10 +63,18 @@ fn program_error(error: codegen::CodegenError) -> BuildError {
 /// LLVM options that must be set once per process, before any code is
 /// generated. `-tailcallopt` makes every call marked `tail` between
 /// `fastcc` functions a real tail call, which the spec guarantees.
+/// `-align-all-functions=6` starts every function on a 64-byte boundary (a
+/// cache line): a small hot function (a recursive `fibonacci`) otherwise ran
+/// up to 16% slower or faster depending on where unrelated code happened to
+/// push it (spec-questions item 115).
 fn configure_llvm() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let arguments = [c"mur".as_ptr(), c"-tailcallopt".as_ptr()];
+        let arguments = [
+            c"mur".as_ptr(),
+            c"-tailcallopt".as_ptr(),
+            c"-align-all-functions=6".as_ptr(),
+        ];
         unsafe {
             llvm_sys::support::LLVMParseCommandLineOptions(
                 arguments.len() as i32,
@@ -156,6 +164,16 @@ fn optimized_module<'ctx>(
                 .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
         }
     }
+    // Counting references inline, once escape.rs has read the calls.
+    codegen::inline::inline_counting(&module)
+        .map_err(|error| BuildError::Tool(format!("LLVM could not inline counting: {error}")))?;
+    module
+        .run_passes(
+            codegen::inline::INLINE,
+            machine,
+            PassBuilderOptions::create(),
+        )
+        .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
     // The optimized IR, for looking at what the compiler made.
     if let Ok(path) = std::env::var("MURMUR_DUMP_IR") {
         let _ = module.print_to_file(path);

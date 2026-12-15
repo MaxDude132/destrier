@@ -1,0 +1,107 @@
+// Code the compiler specialises (spec-questions item 115) gives what the
+// general code gave: `fold` over ranges and lists in a generated loop, the
+// counting and Int division inlined, sorts of numbers comparing directly.
+// The expected output was recorded with the compiler before the change.
+class Entry {
+    left: Int
+    right: String
+}
+
+fun add(total: Int, n: Int) -> Int {
+    total + n
+}
+
+fun digits(total: String, n: Int) -> String {
+    "{total}{n}"
+}
+
+fun longer(total: List<String>, word: String) -> List<String> {
+    total.append("{word}!")
+}
+
+fun pairs(total: List<Entry>, n: Int) -> List<Entry> {
+    total.append(Entry(n, "p{n}"))
+}
+
+fun weigh(total: Float, pair: Entry) -> Float {
+    total + pair.left.to_float() / 2.0
+}
+
+fun right_of(pair: Entry) -> String {
+    pair.right
+}
+
+fun left_of(pair: Entry) -> Int {
+    pair.left
+}
+
+fun itself(n: Int) -> Int {
+    n
+}
+
+// A closure: a local function holding `offset`.
+fun folded_with(numbers: List<Int>, offset: Int) -> Int {
+    fun step(total: Int, n: Int) -> Int {
+        total + n % 7 + offset
+    }
+    numbers.fold(0, step) + (0..offset).fold(0, step)
+}
+
+fun spread(total: Int, n: Int) -> Int {
+    total * 3 + n % 7 - n / 5
+}
+
+big = 4611686018427387900
+smallest = -4611686018427387904
+
+// Ranges: empty, backwards, inclusive, and across the small-number limit.
+print((0..10).fold(0, add))
+print((0..=10).fold(0, add))
+print((5..5).fold(0, add))
+print((5..=5).fold(0, add))
+print((9..3).fold(0, add))
+print((0..12).fold("", digits))
+print((big..big + 8).fold(0, add))
+print((big..=big + 8).fold("", digits))
+print((-3..4).fold(1, spread))
+print((smallest - 2..smallest + 2).fold("", digits))
+start = 2
+end = 6
+print((start..end).fold(100, add))
+print((start * 2..=end * 3).fold(0, spread))
+
+// Lists: of numbers, strings, objects; empty; a list folded twice.
+numbers = [5, -3, 12, 0, 7, big, smallest]
+print(numbers.fold(0, add))
+print(numbers.fold(0, spread))
+no_words: List<String> = []
+print(["a", "bc", ""].fold(no_words, longer))
+no_entries: List<Entry> = []
+made = (1..5).fold(no_entries, pairs)
+print(made.map(right_of))
+print(made.fold(0.5, weigh))
+print(made.fold(0.5, weigh))
+empty: List<Int> = []
+print(empty.fold(42, add))
+print(folded_with(numbers, 10))
+
+// Division of small numbers, at the edges, and of big ones.
+for pair in [[7, 2], [-7, 2], [7, -2], [-7, -2], [0, 5], [1, 1]] {
+    a = pair[0]!
+    b = pair[1]!
+    print("{a} / {b} = {(a / b)!}, {a} % {b} = {(a % b)!}")
+}
+print(smallest / -1)
+print(smallest % -1)
+print(smallest / 1)
+print((big * 4) / 3)
+print((big * 4) % 1000)
+print(-(big * 4) / 7)
+
+// Sorting numbers, with big ones among small ones, and keys.
+mixed = [3, big * 2, -1, smallest - 5, 0, 3, big, -1]
+print(mixed.sorted())
+print(mixed.sorted_by_descending(itself))
+print([2.5, -1.0, 0.0, 10.25, -1.0].sorted())
+print(["pear", "apple", "fig"].sorted())
+print(made.sorted_by_descending(left_of).map(right_of))

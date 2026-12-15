@@ -200,14 +200,57 @@ impl<'ctx> Generator<'ctx, '_> {
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
-        let name = if operator == BinaryOperator::Divide {
+        let divide = operator == BinaryOperator::Divide;
+        let name = if divide {
             "murmur_int_divide"
         } else {
             "murmur_int_remainder"
         };
-        Ok(self
+        // Two small numbers divide here, truncating like the runtime (and
+        // C). Their quotient always fits in 64 bits; it fits in a small
+        // word unless it is SMALL_MAX + 1 (SMALL_MIN / -1), which the
+        // runtime makes big. A remainder is always smaller than the divisor.
+        let i64_type = self.context.i64_type();
+        let one = i64_type.const_int(1, false);
+        let small = self.both_small(a, b)?;
+        let fast_block = self.block_here("int.divide.fast");
+        let slow_block = self.block_here("int.divide.slow");
+        let merge = self.block_here("int.divide.end");
+        self.builder
+            .build_conditional_branch(small, fast_block, slow_block)?;
+        self.builder.position_at_end(fast_block);
+        let x = self.builder.build_right_shift(a, one, true, "")?;
+        let y = self.builder.build_right_shift(b, one, true, "")?;
+        let raw = if divide {
+            self.builder.build_int_signed_div(x, y, "")?
+        } else {
+            self.builder.build_int_signed_rem(x, y, "")?
+        };
+        let shifted = self.builder.build_left_shift(raw, one, "")?;
+        let word = self.builder.build_or(shifted, one, "")?;
+        let fast_end = self.current_block();
+        if divide {
+            let too_big = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                raw,
+                i64_type.const_int((SMALL_MAX as u64) + 1, false),
+                "",
+            )?;
+            self.builder
+                .build_conditional_branch(too_big, slow_block, merge)?;
+        } else {
+            self.builder.build_unconditional_branch(merge)?;
+        }
+        self.builder.position_at_end(slow_block);
+        let slow = self
             .call_runtime_value(name, &[a.into(), b.into()])?
-            .into_int_value())
+            .into_int_value();
+        let slow_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(i64_type, "")?;
+        phi.add_incoming(&[(&word, fast_end), (&slow, slow_end)]);
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     /// Whether a word is the number zero.
@@ -289,7 +332,14 @@ impl<'ctx> Generator<'ctx, '_> {
         } else {
             "murmur_retain"
         });
-        self.builder.build_call(function, &[pointer.into()], "")?;
+        let call = self.builder.build_call(function, &[pointer.into()], "")?;
+        // Big numbers are rare: this count stays a call when the others
+        // are inlined (inline.rs), so the common path stays short.
+        let noinline = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        call.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context.create_enum_attribute(noinline, 0),
+        );
         self.builder.build_unconditional_branch(done)?;
         self.builder.position_at_end(done);
         Ok(())
