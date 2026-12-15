@@ -12,7 +12,8 @@ const USAGE: &str = "\
 Usage: mur <command> <file.mur>
        mur run <file.mur> [arguments for the program]...
        mur migrations make [--name label] <file.mur>
-       mur build --target web [--api <url> | --data <folder>] <file.mur>
+       mur build --target web [--api <url> | --data <folder> [--copy-data]]
+                [--site <url>] <file.mur>
        mur dev [--port 8000] <file.mur>
        mur admin user add <file.mur> <name>
        mur format [--check] <file.mur or folder>...
@@ -29,7 +30,9 @@ Commands:
            with --target web, to a page: a folder `<name>-web` holding
            index.html, <name>.wasm and murmur.js (see docs/library/browser.md);
            --api <url> or --data <folder> answers the pages' fetches while
-           they are rendered, so each path's HTML holds its content
+           they are rendered, so each path's HTML holds its content;
+           --copy-data copies the data folder into the site; --site gives
+           the site's address, for absolute canonical links on redirects
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved
   run      Compile the file and run it
@@ -128,10 +131,13 @@ fn ask_password() -> Option<String> {
 }
 
 /// `mur build --target web app.mur`: the page in `app-web/`.
-fn build_page(path: &str, source: Option<murmur::frontend::Source>) -> ExitCode {
+fn build_page(path: &str, options: murmur::frontend::StaticOptions) -> ExitCode {
     let folder = murmur::frontend::default_folder(path);
-    match murmur::frontend::build_static(path, &folder, source) {
-        Ok(_) => {
+    match murmur::frontend::build_static(path, &folder, options) {
+        Ok(built) => {
+            for note in &built.notes {
+                eprintln!("{note}");
+            }
             println!("built {}", folder.display());
             ExitCode::SUCCESS
         }
@@ -189,12 +195,30 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             });
             rest.drain(found..found + 2);
         }
-        if source.is_some() && target != Some("web") {
-            eprintln!("error: `--api` and `--data` are for `--target web`");
+        let mut site = None;
+        if let Some(found) = rest.iter().position(|argument| *argument == "--site") {
+            let Some(value) = rest.get(found + 1) else {
+                eprintln!("error: `--site` needs a value");
+                return ExitCode::from(2);
+            };
+            site = Some(value.to_string());
+            rest.drain(found..found + 2);
+        }
+        let copy_data = rest.iter().any(|argument| *argument == "--copy-data");
+        rest.retain(|argument| *argument != "--copy-data");
+        if (source.is_some() || site.is_some() || copy_data) && target != Some("web") {
+            eprintln!(
+                "error: `--api`, `--data`, `--copy-data` and `--site` are for `--target web`"
+            );
             return ExitCode::from(2);
         }
+        let options = murmur::frontend::StaticOptions {
+            source,
+            site,
+            copy_data,
+        };
         match (target, rest.as_slice()) {
-            (Some("web"), [path]) => return build_page(path, source),
+            (Some("web"), [path]) => return build_page(path, options),
             (Some("native"), [path]) => {
                 let forwarded = vec!["build".to_string(), path.to_string()];
                 return run_with(forwarded);

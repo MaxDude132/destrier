@@ -1101,6 +1101,13 @@ fn a_server_renders_a_deep_link_with_its_content() {
     let page = String::from_utf8_lossy(&body).into_owned();
     assert!(page.contains("<h1>Not found</h1>"), "{page}");
     assert!(page.contains("<title>Not found</title>"), "{page}");
+    // A page that forgets `status(404)`: its fetch's 404 makes the answer a
+    // 404 anyway, not a soft 404.
+    let (status, _, body) = get_html_head(port, "/plain/gone");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<h1>Not found</h1>"));
+    let (status, _, _) = get_html_head(port, "/plain/hello");
+    assert!(status.contains("200"), "{status}");
     // A post that moved: `status(301)` then `replace(url)` is a redirect.
     let (status, head, _) = get_html_head(port, "/blog/old");
     assert!(status.contains("301"), "{status}");
@@ -1160,9 +1167,12 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     std::fs::create_dir_all(&posts).unwrap();
     std::fs::write(
         work.join("content/api/paths.json"),
-        r#"["/blog/hello", "/blog/second"]"#,
+        r#"["/blog/hello", "/blog/second", "/blog/old", "/blog/older"]"#,
     )
     .unwrap();
+    // Moved posts: one to a post that is built, one to one that is not.
+    std::fs::write(posts.join("old.json"), "moved:/blog/hello").unwrap();
+    std::fs::write(posts.join("older.json"), "moved:/blog/lost").unwrap();
     std::fs::write(posts.join("hello.json"), "the text of hello").unwrap();
     // A file named as the path is, without `.json`.
     std::fs::write(posts.join("second"), "plain").unwrap();
@@ -1177,12 +1187,23 @@ fn a_static_build_renders_paths_from_a_data_folder() {
         &work,
         &["build", "--target", "web", "--data", "content", "blog.mur"],
     );
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{said}");
+    // A redirect to a path the build does not hold, and data the site
+    // will not have, are said.
     assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
+        said.contains("`/blog/older` redirects to `/blog/lost`") && !said.contains("`/blog/old` "),
+        "{said}"
     );
+    assert!(said.contains("--copy-data"), "{said}");
     let folder = work.join("blog-web");
+    let redirects = std::fs::read_to_string(folder.join("_redirects")).unwrap();
+    assert!(
+        redirects.contains("/blog/old /blog/hello 301\n")
+            && redirects.contains("/blog/older /blog/lost 301\n"),
+        "{redirects}"
+    );
+    assert!(!folder.join("api").exists());
     let post = std::fs::read_to_string(folder.join("blog/hello/index.html")).unwrap();
     assert!(
         post.contains("<h1>Post hello</h1><p>the text of hello</p>"),
@@ -1196,6 +1217,38 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     assert!(post.contains(r#""url":"/api/posts/hello""#), "{post}");
     let second = std::fs::read_to_string(folder.join("blog/second/index.html")).unwrap();
     assert!(second.contains("<p>plain</p>"), "{second}");
+    // With the site's address, and the data copied for later fetches:
+    // `hello.json` is also `hello`, the path a static host answers.
+    let built = mur(
+        &work,
+        &[
+            "build",
+            "--target",
+            "web",
+            "--data",
+            "content",
+            "--copy-data",
+            "--site",
+            "https://example.com",
+            "blog.mur",
+        ],
+    );
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        built.status.success() && !said.contains("--copy-data"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("api/posts/hello")).unwrap(),
+        "the text of hello"
+    );
+    assert!(folder.join("api/posts/hello.json").is_file());
+    assert!(folder.join("api/posts/second").is_file());
+    let moved = std::fs::read_to_string(folder.join("blog/old/index.html")).unwrap();
+    assert!(
+        moved.contains(r#"<link rel="canonical" href="https://example.com/blog/hello">"#),
+        "{moved}"
+    );
     // A listed post with no file is a build error that names it.
     std::fs::write(
         work.join("content/api/paths.json"),

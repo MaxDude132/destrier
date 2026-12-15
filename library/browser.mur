@@ -990,7 +990,8 @@ fun set_meta<M>(name: String, content: String) -> Command<M> {
 
 // The HTTP status of the page's HTML when a server renders it, or when
 // `mur build --target web` does: `status(404)` once a fetch says that a
-// post does not exist. In the browser it does nothing. A rendering that
+// post does not exist. Without it, a render in which a fetch answered 404
+// is a 404 too; `status(200)` keeps a 200. In the browser it does nothing. A rendering that
 // ends with `go` or `replace` to another URL answers with a redirect
 // there: 302, or the status given here when it is one of 301, 302, 303,
 // 307 or 308.
@@ -1875,6 +1876,8 @@ private class Settled<S> {
     status: Int = 0
     // Where the last `go` or `replace` went; empty when none did.
     location: String = ""
+    // Whether a fetch answered 404.
+    missing: Bool = false
 }
 
 // At most this many fetches are made for one rendering.
@@ -1918,6 +1921,11 @@ private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> St
         if redirects.contains(settled.status) { settled.status } else { 302 }
     } else if settled.status >= 200 && settled.status < 600 {
         settled.status
+    } else if settled.missing {
+        // A fetch answered 404 and the page said nothing: what it shows is
+        // most likely its not-found view, so the answer is a 404 too (no
+        // soft 404). `status(200)` keeps a 200.
+        404
     } else {
         0
     }
@@ -1997,7 +2005,11 @@ private fun settle<S, M>(
                     )
                     settle(
                         page,
-                        found.with(state = step.state, replay = found.replay.append(entry)),
+                        found.with(
+                            state = step.state,
+                            replay = found.replay.append(entry),
+                            missing = found.missing || fetched.status == 404,
+                        ),
                         step.run,
                         base,
                     )

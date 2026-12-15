@@ -27,6 +27,8 @@ pub struct Built {
     pub ready: Vec<ReadyPage>,
     /// The page's head, as written in the program.
     pub head: head::PageHead,
+    /// Warnings and notes for the person building, one per line.
+    pub notes: Vec<String>,
 }
 
 /// A path's HTML, rendered when the page was built.
@@ -40,6 +42,21 @@ pub struct ReadyPage {
     pub status: u16,
     /// Where a redirect goes (after a last `go` or `replace`).
     pub location: Option<String>,
+    /// The paths (`/api/posts/hello`) its fetches asked for.
+    pub fetched: Vec<String>,
+}
+
+/// How `mur build --target web` builds a site of static files.
+#[derive(Default)]
+pub struct StaticOptions {
+    /// Where the pages' fetches are answered while they are rendered.
+    pub source: Option<Source>,
+    /// The site's address (`https://example.com`), for absolute canonical
+    /// links on redirects.
+    pub site: Option<String>,
+    /// Copy the data folder into the built folder, so that the pages'
+    /// later fetches find its files on a static host.
+    pub copy_data: bool,
 }
 
 /// Where `mur build --target web` gets what the pages fetch while it
@@ -78,7 +95,23 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
 /// rendered with what they fetch from `source` when one is given. A
 /// fetch that fails, or a path whose page sets an error status, is then a
 /// build error naming that path.
-pub fn build_static(path: &str, folder: &Path, source: Option<Source>) -> Result<Built, String> {
+pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result<Built, String> {
+    let StaticOptions {
+        source,
+        site,
+        copy_data,
+    } = options;
+    let site = match site {
+        Some(site) if !(site.starts_with("http://") || site.starts_with("https://")) => {
+            return Err(format!(
+                "error: `--site {site}` is not an address: write `https://example.com`\n"
+            ));
+        }
+        site => site.map(|site| site.trim_end_matches('/').to_string()),
+    };
+    if copy_data && !matches!(source, Some(Source::Data(_))) {
+        return Err("error: `--copy-data` copies the folder given with `--data`\n".to_string());
+    }
     let base = match &source {
         None => None,
         Some(Source::Api(url)) => {
@@ -104,13 +137,117 @@ pub fn build_static(path: &str, folder: &Path, source: Option<Source>) -> Result
         Some(Source::Data(data)) => Some(data.as_path()),
         _ => None,
     };
-    build_from(
+    let mut built = build_from(
         path,
         folder,
         None,
         base.as_deref().map(|base| (base, data)),
         true,
-    )
+    )?;
+    // Redirects: a file for the hosts that read one (Netlify, Cloudflare
+    // Pages), and absolute canonical links when the site's address is known.
+    let redirects: Vec<&ReadyPage> = built
+        .ready
+        .iter()
+        .filter(|page| page.location.is_some())
+        .collect();
+    let mut notes = Vec::new();
+    if !redirects.is_empty() {
+        let mut lines = String::new();
+        for page in &redirects {
+            let location = page.location.as_deref().unwrap_or("");
+            lines.push_str(&format!("{} {location} {}\n", page.path, page.status));
+            if let Some(target) = location.strip_prefix('/').map(|_| location)
+                && let Some(target) = page_path(target.split(['?', '#']).next().unwrap_or(""))
+                && !built.ready.iter().any(|other| other.path == target)
+            {
+                notes.push(format!(
+                    "warning: `{}` redirects to `{target}`, which this build does not hold",
+                    page.path
+                ));
+            }
+            if let Some(site) = &site
+                && location.starts_with('/')
+            {
+                let place = folder.join(&page.path[1..]).join("index.html");
+                std::fs::write(&place, redirect_html(&format!("{site}{location}"))).map_err(
+                    |error| format!("error: cannot write `{}`: {error}\n", place.display()),
+                )?;
+            }
+        }
+        std::fs::write(folder.join("_redirects"), lines)
+            .map_err(|error| format!("error: cannot write `_redirects`: {error}\n"))?;
+    }
+    match (&source, copy_data) {
+        (Some(Source::Data(data)), true) => notes.extend(copy_folder(data, folder)?),
+        (Some(Source::Data(data)), false) => {
+            if let Some(asked) = built.ready.iter().flat_map(|page| &page.fetched).next() {
+                notes.push(format!(
+                    "note: the pages fetched `{asked}` from `{}`, which the built folder does \
+                     not hold: in the browser, fetches after the first render go to the host. \
+                     Build with `--copy-data`, or serve those files there.",
+                    data.display()
+                ));
+            }
+        }
+        _ => {}
+    }
+    built.notes.extend(notes);
+    Ok(built)
+}
+
+/// Copies the data folder into the built folder: each file at its path,
+/// and a `.json` file also without its extension, since a static host
+/// answers `/api/posts/hello` only with a file of that name. Gives notes
+/// for what a host cannot find.
+fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let mut waiting = vec![data.to_path_buf()];
+    let failed = |place: &Path, error: std::io::Error| {
+        format!("error: cannot copy `{}`: {error}\n", place.display())
+    };
+    while let Some(at) = waiting.pop() {
+        let entries = std::fs::read_dir(&at).map_err(|error| failed(&at, error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| failed(&at, error))?;
+            let from = entry.path();
+            if from.is_dir() {
+                waiting.push(from);
+                continue;
+            }
+            let relative = from.strip_prefix(data).unwrap_or(&from);
+            let mut places = vec![folder.join(relative)];
+            let name = relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name == "index.json" {
+                notes.push(format!(
+                    "note: `{}` is copied, but static hosts do not answer its folder's path with it",
+                    relative.display()
+                ));
+            } else if let Some(stem) = name.strip_suffix(".json") {
+                let bare = folder.join(relative).with_file_name(stem);
+                // A page's folder, or a file of the data folder, already there.
+                if !bare.exists() && !data.join(relative).with_file_name(stem).exists() {
+                    places.push(bare);
+                }
+            }
+            for place in places {
+                if place.is_dir() {
+                    return Err(format!(
+                        "error: `--copy-data`: `{}` is a page's folder in the build",
+                        relative.display()
+                    ));
+                }
+                if let Some(parent) = place.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| failed(parent, error))?;
+                }
+                std::fs::copy(&from, &place).map_err(|error| failed(&place, error))?;
+            }
+        }
+    }
+    Ok(notes)
 }
 
 /// The page build: `given` is the address the renderer's fetches go to
@@ -172,12 +309,14 @@ fn build_from(
             ready: Vec::new(),
             head,
             paths: program.page_paths.clone(),
+            notes: Vec::new(),
         });
     }
     let work = driver::WorkDirectory::new().map_err(shown)?;
     let renderer = work.path.join("renderer");
     driver::build(&program, &checked, &renderer).map_err(shown)?;
     let ready = render_paths(&renderer, given, alone)?;
+    let notes = Vec::new();
     for page in &ready {
         if page.status >= 400 {
             return Err(format!(
@@ -230,6 +369,7 @@ fn build_from(
         ready,
         head,
         paths: program.page_paths.clone(),
+        notes,
     })
 }
 
@@ -313,15 +453,17 @@ fn render_paths(
             head.push('\n');
             view = after;
         }
-        if let Some((_, data)) = given {
-            failed_fetches(&path, view, data)?;
-        }
+        let fetched = match given {
+            Some((_, data)) => failed_fetches(&path, view, data)?,
+            None => Vec::new(),
+        };
         ready.push(ReadyPage {
             path,
             head,
             view: view.to_string(),
             status,
             location,
+            fetched,
         });
     }
     Ok(ready)
@@ -330,20 +472,25 @@ fn render_paths(
 /// A build error for the first of the fetches made while rendering `path`
 /// that failed (no answer, or a status of 400 or more), as the page's
 /// replayed answers (`#murmur-replay`, at the end of `view`) record them.
-fn failed_fetches(path: &str, view: &str, data: Option<&Path>) -> Result<(), String> {
+/// Gives the paths those fetches asked for (`/api/posts/hello`).
+fn failed_fetches(path: &str, view: &str, data: Option<&Path>) -> Result<Vec<String>, String> {
     const MARK: &str = "<script type=\"application/json\" id=\"murmur-replay\">";
+    let mut fetched = Vec::new();
     let Some(start) = view.rfind(MARK) else {
-        return Ok(());
+        return Ok(fetched);
     };
     let json = view[start + MARK.len()..].trim_end_matches("</script>");
     let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(json)
     else {
-        return Ok(());
+        return Ok(fetched);
     };
     for entry in entries {
         let text = |name: &str| entry[name].as_str().unwrap_or("").to_string();
         let status = entry["status"].as_f64().unwrap_or(0.0) as u16;
         if status != 0 && status < 400 {
+            if text("url").starts_with('/') {
+                fetched.push(text("url"));
+            }
             continue;
         }
         let (method, url) = (text("method"), text("url"));
@@ -367,7 +514,7 @@ fn failed_fetches(path: &str, view: &str, data: Option<&Path>) -> Result<(), Str
             "error: while rendering `{path}`, the page's fetch `{method} {url}` {what}{looked}\n"
         ));
     }
-    Ok(())
+    Ok(fetched)
 }
 
 /// The file of a path built as a redirect: it sends the browser to

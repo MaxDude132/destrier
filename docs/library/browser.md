@@ -506,9 +506,14 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 ```
 
 - **On a server**, the request is answered with the last status the render set: `/blog/no-such-post` gets 404 and the page's not-found view. A path no route matches is a 404 already, without the command.
+- **A page that forgets `status`** is still safe from soft 404s: when one of the render's fetches answered 404 and no `status(...)` was set, the answer is a 404. A page whose content is optional (a fetch that may 404 while the page is fine) says `status(200)` to keep a 200.
 - **A render that ends with `go(url)` or `replace(url)`** to another URL becomes a redirect there, with a `location` header: 302 (found) by default, or the status given with `status(...)` when it is 301, 302, 303, 307 or 308. Use `status(301)` for a post whose address changed for good.
 - **In the browser**, `status` does nothing: the page is already open, and `go`/`replace` change the URL as usual.
-- **When building** (`mur build --target web`), a path whose render sets a status of 400 or more is a build error naming the path: every path written to the folder must exist. A redirect is written as a small page that sends the browser on at once (`<meta http-equiv="refresh">`) and names the new address as canonical, since static files cannot answer with a redirect status.
+- **When building** (`mur build --target web`), a path whose render sets a status of 400 or more is a build error naming the path: every path written to the folder must exist. Static files cannot answer with a redirect status, so a redirect is written two ways:
+    - a small page at the old path that sends the browser on at once (`<meta http-equiv="refresh">`) and names the new address as canonical. Search engines follow it, but take it as a weaker signal than a real 301 and can be slower to move the old address's ranking to the new one. The canonical link is the path (`/blog/new`) unless the build is given the site's address with `--site https://example.com`, which makes it absolute, as search engines prefer;
+    - a line in a `_redirects` file at the folder's root (`/blog/old /blog/new 301`), which Netlify and Cloudflare Pages read to answer a real redirect. GitHub Pages ignores it.
+
+  A redirect to a path the build does not hold (a post left out of `paths_from`) is reported as a warning.
 
 `page.test().open(url)` goes to a URL in a test, `opened` message included:
 
@@ -608,7 +613,9 @@ The paths of a route with values can come from the same source: `paths_from` lis
 
 Those paths are built along with `paths` and the routes without values. A server that builds the page in (`Server(frontend = ...)`) does not need them, since it renders every route per request; a static build with `paths_from` and no `--api` or `--data` is an error.
 
-Each path is then rendered as a server would render it: its `opened` message, its fetches and the messages they lead to (up to 20), the title and `<meta>` tags they set. The page holds those answers, so in the browser it starts in the same state without asking again; later fetches go to the network as usual (on a static host, a fetch of `/api/...` needs those files to be served too, or a full URL).
+Each path is then rendered as a server would render it: its `opened` message, its fetches and the messages they lead to (up to 20), the title and `<meta>` tags they set. The page holds those answers, so in the browser it starts in the same state without asking again; later fetches go to the network as usual.
+
+On a static host that matters: a link from the home page to a post fetches `/api/posts/...` from the host, which has only what the build wrote. With `--data`, add **`--copy-data`** to copy the data folder into the built folder, each file at its path, and each `.json` file also without its extension (`api/posts/hello.json` is also written as `api/posts/hello`), since a static host answers `/api/posts/hello` only with a file of exactly that name. An `index.json` is copied as it is, with a note: hosts do not answer its folder's path with it. Without `--copy-data`, the build notes that the pages fetched paths the built folder does not hold. With `--api`, those files must come from somewhere the pages can reach (or the pages fetch full URLs).
 
 With a source, the build is strict: a `paths_from` URL that fails or does not answer a JSON array of strings, a fetch that gets no answer, or answers with a status of 400 or more, is a build error that names the page's path and the fetch (`while rendering /blog/hello, the page's fetch GET /api/posts/hello answered 404 (no file content/api/posts/hello or content/api/posts/hello.json in the data folder)`), and so is a path whose page sets `status(404)`.
 

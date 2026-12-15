@@ -6,6 +6,8 @@ from browser import Page, Html, Step, Fetched, Location, div, h1, p, text, fetch
 enum Msg {
     Opened { at: Location }
     Loaded { reply: Fetched }
+    // For `/plain/{slug}`, which sets no status itself.
+    Plain { reply: Fetched }
 }
 
 class Blog {
@@ -30,6 +32,12 @@ fun post(blog: Blog, slug: String) -> Html<Msg> {
     }
 }
 
+// A post read without `status`: a fetch's 404 still makes the render a 404.
+@app.route("/plain/{slug}")
+fun plain(blog: Blog, slug: String) -> Html<Msg> {
+    if blog.found { p([], [text(blog.body)]) } else { missing(blog) }
+}
+
 fun missing(blog: Blog) -> Html<Msg> {
     h1([], [text("Not found")])
 }
@@ -38,8 +46,13 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
     match message {
         Msg.Opened { at } => match at.params.get("slug") {
             none => Step(blog.with(body = ""))
-            slug => Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Loaded)])
+            slug => if at.route.starts_with("/plain") {
+                Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Plain)])
+            } else {
+                Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Loaded)])
+            }
         }
+        Msg.Plain { reply } => Step(blog.with(body = reply.body, found = reply.ok()))
         Msg.Loaded { reply } => if reply.status == 404 {
             Step(blog.with(found = false), [status(404), title("Not found")])
         } else if reply.body.starts_with("moved:") {
