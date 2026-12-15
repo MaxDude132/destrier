@@ -7,6 +7,7 @@
 //! Murmur functions (see [`generate`]).
 
 pub mod annotations;
+pub mod forms;
 pub mod generate;
 pub mod openapi;
 pub mod pages;
@@ -28,6 +29,11 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         })
         .collect();
     let (mut collected, diagnostics) = annotations::expand(program, sources, &apps);
+    if !diagnostics.is_empty() {
+        return diagnostics;
+    }
+    // Forms read into a class (`on_submit_form`).
+    let diagnostics = forms::expand(program, sources);
     if !diagnostics.is_empty() {
         return diagnostics;
     }
