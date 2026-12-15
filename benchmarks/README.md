@@ -9,6 +9,10 @@ python3 benchmarks/run.py                 # every benchmark, 1 thread and all co
 python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 ```
 
+To see where a benchmark spends its time, build it and run it under perf
+(see [docs/tools/profiling.md](../docs/tools/profiling.md)):
+`mur build benchmarks/effects.mur && perf record -g ./effects && perf report`.
+
 | Benchmark | What it stresses |
 | --- | --- |
 | `fan_out` | independent slow calls, a parallel `map`, a loop whose pure line runs ahead |
@@ -19,6 +23,26 @@ python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.
+
+## Regression guard
+
+`regression.py` compares two compilers on every benchmark here and in
+`versus_python/` (the Murmur side only). CI runs it after each push to main
+against the commit before; see "Benchmark guard on main" in
+docs/contributing/tests.md.
+
+```sh
+python3 benchmarks/regression.py --before old/mur --after target/release/mur
+python3 benchmarks/regression.py --before old/mur --after new/mur --runs 20 json_data maps
+```
+
+It builds each benchmark with both, runs the two programs in turn (`--runs`
+times each, 10 by default, on 1 thread and on all cores), and compares median
+wall times. A benchmark more than `--tolerance` (0.15) and `--min-delta`
+(0.005 s) slower is timed again with twice the runs, and fails only if it is
+still slower. Comparing main with itself on a 4-core cloud container, single
+medians moved by up to 18% and the retry cleared them; comparing main with
+the build from before PR 72 flagged `json_data`, `library_json` and `strings`.
 
 ## Results
 
@@ -42,6 +66,23 @@ docs/spec-questions.md), `library_json` went from 4.23 to 3.43 s on one
 thread and from 3.67 to 3.17 s on four; the other benchmarks did not change
 beyond noise.
 
+### Many small tasks (item 111)
+
+Every block read its profile to choose between the pool and running in
+order, and every thread wrote it back each time it timed a run, so a
+recursion made that cache line bounce between cores. Profiles are now
+written only when a decision changes, in-order blocks are timed one run in
+256, and `map` batches are measured by the work of their calls. Same
+machine, median of 9, `main` (6f6bca2) against this change:
+
+| Benchmark | 4 threads before | after | CPU before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `small_tasks` | 0.089 | 0.067 | 0.210 | 0.130 |
+| `tree(24)` alone | 0.147 | 0.087 | 0.563 | 0.327 |
+
+The other benchmarks here and in `versus_python/` did not change beyond
+noise, on one thread or four.
+
 ## Web server
 
 `server/app.mur` is an app with one route per kind of load, and
@@ -60,13 +101,16 @@ python3 benchmarks/server/run.py --seconds 10 database json
 | `database` | `GET /items/{id}`: one SQLite row by key, ids 1 to 1000 in turn, 64 connections |
 | `connections` | `GET /json` on 1,000 keep-alive connections |
 | `websocket` | a websocket echoing 32-character messages, 64 sockets |
+| `idle` | `GET /json` on 64 connections while 10,000 more stay open and send nothing; prints the app's threads and memory |
 | `body_text` | `POST /echo`: a 1 MB text body, sent back, 16 connections |
 | `body_json` | `POST /upload`: a 1 MB JSON body read into a class, 16 connections |
 
 The client runs on half the cores (`LOAD_THREADS` to change it) and the app
 on the others, so the numbers are what one machine serves itself, not what
 the server could do alone. Each connection sends its next request as soon as
-the last answer is in.
+the last answer is in. The last column is the app's CPU time per request
+(from /proc), which does not depend on how the app and the client share the
+cores.
 
 ### Results
 
@@ -118,10 +162,8 @@ docs/spec-questions.md):
   when the handler printed; a keep-alive connection reads the next request
   without a `poll` first when it has already arrived.
 
-Not changed: each connection still has a thread of its own. With 1,000
-connections the server holds 1,000 threads, which works (`connections`
-above) but costs memory and scheduling; an event loop handing requests to
-the pool would be the next step if that matters.
+Not changed then: each connection still had a thread of its own (see
+"An event loop" below).
 
 ### Reading JSON bodies faster (item 106)
 
@@ -139,3 +181,71 @@ Same machine, `main` (d32d905) against this change, median of 3 runs of 5 s:
 `parse<T>` of the body alone went from 44 to 13 ms on one thread. The other
 scenarios did not change beyond run-to-run noise (`body_text` moves between
 about 850 and 1,500 from one run to the next on this container).
+
+### An event loop (item 112)
+
+Connections now wait in epoll (kqueue on macOS) instead of holding a thread
+each; a request is answered on one of a thread per core, and a handler that
+waits gets a thread standing in for it. Same machine, `main` (f2c8dd2)
+against this change, one run of the whole table each (median of 3 runs of
+5 s per scenario); "cpu" is the app's CPU time per request in microseconds:
+
+| Scenario | Per second before | after | p99 ms before | after | cpu before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json` | 99,075 | 127,974 | 3.45 | 4.43 | 28.6 | 18.6 |
+| `database` | 62,072 | 70,180 | 5.38 | 5.41 | 49.7 | 33.0 |
+| `connections` | 90,445 | 132,923 | 23.55 | 12.75 | 31.6 | 17.1 |
+| `websocket` | 118,042 | 157,624 | 2.83 | 4.32 | 23.1 | 15.1 |
+| `idle` | 95,298 | 133,043 | 3.65 | 4.45 | 29.8 | 17.7 |
+| `body_text` | 859 | 1,054 | 42.2 | 28.9 | 3,923 | 2,254 |
+| `body_json` | 360 | 355 | 79.8 | 63.3 | 9,689 | 7,465 |
+
+With the 10,000 quiet connections of `idle` open, the app had 10,005 threads
+and 199 MB resident before, 9 threads and 8 MB after. The 1 MB bodies come
+in at the same rate for less CPU: with 4 threads instead of 16 the app takes
+a smaller share of the 4 cores it shares with the load client. The p99 of
+the small requests is a little higher: an answer now and then waits for a
+thread that is answering another connection.
+
+## Build settings: optimization level, LTO, PGO
+
+How programs are built was measured on the benchmarks above and those in
+`versus_python/` (4-core container, median of 3 to 5 runs, each setting
+built and run side by side; single-function benchmarks such as `recursion`
+move by up to 10% from code layout alone). Ratios are against today's
+build, LLVM `default<O2>` for the program and `cc -O2` (gcc 13) for the
+runtime; below 1 is faster.
+
+| Setting | Geometric mean | Best | Worst |
+| --- | ---: | --- | --- |
+| `-O3` for both (and `mur build` 1.3x slower) | 1.01 | `strings` 0.90 | `maps` 1.27 |
+| runtime with clang instead of gcc | 1.01 to 1.02 | `loops` 0.95 | `parallel` 1.15 |
+| LTO (program bitcode + runtime, `clang -flto` and lld) | 0.94 to 0.99 | `loops` 0.54, `small_tasks` 0.68 | `lists` 1.31, `recursion` 1.28, `parallel` 1.13 |
+| LTO, LLVM's `lto<O2>` in `mur` itself (no lld) | 1.01 to 1.06 | `loops` 0.90 | `parallel` 1.33 |
+| PGO of the runtime (clang, trained on `benchmarks/` and `tests/cases/run`) | 0.96 | `loops` 0.82 | `parallel` 1.04 |
+| PGO + LTO | 0.92 | `loops` 0.41 | `lists` 1.16, `parallel` 1.14 |
+
+Nothing here is adopted: `-O3` gains nothing and builds slower, and the
+LTO and PGO gains need clang and lld on the machine that runs `mur` (or a
+runtime shipped as LLVM bitcode with a profile tied to one LLVM version),
+for a few percent overall and losses on the scheduler-bound benchmarks.
+The one large gain is in `loops`: with LTO the runtime's integer helpers
+(`murmur_int_remainder`, 37% of its time, and `murmur_int_compare`) are
+inlined into the program. Inlining those fast paths in the generated code
+gets that without LTO.
+
+What changed instead is the build time. Compiling the runtime took 1.6 of
+the 1.7 seconds of `mur build` for a small program, and it is the same
+for most programs, so `mur` now keeps the compiled runtime in a cache
+folder (`MURMUR_CACHE`, see `docs/tools/commands.md`), named after its
+source, flags and the C compiler's version. The runtime is compiled with
+the same compiler and flags as before, so programs run as before.
+
+| `mur build` | Before | First build | Next builds |
+| --- | ---: | ---: | ---: |
+| `loops` | 1.69 s | 1.76 s | 0.05 s |
+| `json_data` | 1.91 s | 1.95 s | 0.31 s |
+| `sqlite` (runtime with its SQL part, SQLite linked) | 2.67 s | 2.72 s | 0.43 s |
+
+`mur run` gains the same, and the test suite went from 4 min 43 s to
+3 min 39 s once the cache was warm.

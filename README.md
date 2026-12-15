@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.
 
 What a release needs on your machine:
 
-- **`mur` itself** needs nothing but the system's C library: LLVM, SQLite and Mbed TLS are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer.
+- **`mur` itself** needs nothing but the system's C library: LLVM, SQLite, Mbed TLS and mimalloc are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer.
 - **A C compiler**, which `mur` uses to compile the runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc` on Ubuntu or Debian). `CC` names another one.
 - **The programs `mur` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
 - **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).

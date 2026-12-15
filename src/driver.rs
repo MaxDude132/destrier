@@ -5,6 +5,7 @@
 use crate::checker::Checked;
 use crate::codegen;
 use crate::diagnostic::Diagnostic;
+use crate::source::SourceMap;
 use crate::syntax::Program;
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
@@ -37,6 +38,10 @@ const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
+
+/// mimalloc, compiled when `mur` was built: every native program allocates
+/// its objects with it (runtime/mimalloc/README.md).
+const ALLOCATOR_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_alloc.a"));
 
 /// Why a build failed.
 pub enum BuildError {
@@ -121,10 +126,12 @@ fn optimized_module<'ctx>(
     context: &'ctx Context,
     program: &Program,
     checked: &Checked,
+    source: Option<&SourceMap>,
     machine: &TargetMachine,
 ) -> Result<Module<'ctx>, BuildError> {
     configure_llvm();
-    let module = codegen::generate(context, program, checked).map_err(program_error)?;
+    let module =
+        codegen::generate_with_lines(context, program, checked, source).map_err(program_error)?;
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     module
@@ -141,9 +148,60 @@ pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildErro
     Ok(module.print_to_string().to_string())
 }
 
+/// Whether programs keep frame pointers: yes, unless `MURMUR_FRAME_POINTERS`
+/// is `0`.
+fn keep_frame_pointers() -> bool {
+    std::env::var("MURMUR_FRAME_POINTERS").map_or(true, |value| value != "0")
+}
+
+/// The C compiler's flags that keep the runtime's frame pointers, leaf
+/// functions included where GCC and Clang both know how (x86-64, ARM64).
+const C_FRAME_POINTER_FLAGS: &[&str] = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+{
+    &["-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer"]
+} else {
+    &["-fno-omit-frame-pointer"]
+};
+
+/// Makes every function of the program keep a frame pointer, so profilers
+/// such as perf can walk the stack (`perf record -g`) without debug
+/// information.
+fn keep_frames(context: &Context, module: &Module) {
+    use inkwell::attributes::AttributeLoc;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            function.add_attribute(
+                AttributeLoc::Function,
+                context.create_string_attribute("frame-pointer", "all"),
+            );
+        }
+    }
+}
+
+/// Gives every function of the program a symbol, so a profiler or debugger
+/// shows its name: the compiler's own helpers (loop bodies, the nodes of a
+/// block, retain and release) are private, and LLVM writes no symbol for a
+/// private function, so its time would show under the function before it.
+/// Internal functions are as private to the program, but named.
+fn name_every_function(module: &Module) {
+    use inkwell::module::Linkage;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 && function.get_linkage() == Linkage::Private {
+            function.set_linkage(Linkage::Internal);
+        }
+    }
+}
+
 /// Compiles a program to a native executable at `output`.
-pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), BuildError> {
-    build_with(program, checked, output, &[])
+/// `source`, the program's files, names the functions that run a block's
+/// statements after their lines, for profilers.
+pub fn build(
+    program: &Program,
+    checked: &Checked,
+    source: Option<&SourceMap>,
+    output: &Path,
+) -> Result<(), BuildError> {
+    build_with(program, checked, source, output, &[])
 }
 
 /// The C source of files a server keeps in the program and serves itself
@@ -187,12 +245,18 @@ fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
 pub fn build_with(
     program: &Program,
     checked: &Checked,
+    source: Option<&SourceMap>,
     output: &Path,
     embedded: &[(String, Vec<u8>)],
 ) -> Result<(), BuildError> {
     let machine = target_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, &machine)?;
+    let module = optimized_module(&context, program, checked, source, &machine)?;
+    let frames = keep_frame_pointers();
+    if frames {
+        keep_frames(&context, &module);
+    }
+    name_every_function(&module);
 
     let work = WorkDirectory::new()?;
     let object = work.path.join("program.o");
@@ -218,7 +282,8 @@ pub fn build_with(
     .any(|name| module.get_function(name).is_some());
     let uses_security = module.get_function("murmur_security_run").is_some();
     let uses_mail = module.get_function("murmur_mail_run").is_some();
-    let mut extra = Vec::new();
+    // Objects come from mimalloc (runtime/mimalloc), linked below.
+    let mut extra: Vec<std::ffi::OsString> = vec!["-DMURMUR_MIMALLOC".into()];
     let mut source = RUNTIME.to_string();
     if uses_sql {
         source.push_str("\n#include \"sql.c\"\n");
@@ -246,22 +311,37 @@ pub fn build_with(
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
         extra.push("-DMURMUR_MAIL".into());
     }
-    std::fs::write(&runtime, source).map_err(write_error)?;
+    std::fs::write(&runtime, &source).map_err(write_error)?;
+    let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
     if uses_sql || uses_server || uses_security || uses_mail {
         let library = work.path.join("libmurmur_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
+    let allocator = work.path.join("libmurmur_alloc.a");
+    std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
+    extra.push(allocator.into_os_string());
 
-    // The C compiler compiles the runtime and links everything.
+    // The C compiler compiles the runtime (or takes it from the cache) and
+    // links everything.
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let mut flags: Vec<std::ffi::OsString> =
+        vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
+    flags.extend(defines);
+    // Part of the cache's key, so a build without frame pointers has its own.
+    if frames {
+        flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
+    }
+    // The page kept in a server's program makes its runtime its own: that
+    // one is not cached.
+    let cached = embedded.is_empty() || !uses_server;
+    let runtime_object = compiled_runtime(&compiler, &flags, &source, &work, cached)?;
     let result = Command::new(&compiler)
         .arg("-O2")
-        .arg("-std=c11")
         .arg("-o")
         .arg(output)
         .arg(&object)
-        .arg(&runtime)
+        .arg(&runtime_object)
         .args(&extra)
         .arg("-lm")
         .arg("-pthread")
@@ -279,6 +359,161 @@ pub fn build_with(
         )));
     }
     Ok(())
+}
+
+/// The runtime compiled to an object file: `runtime.c` in `work` (`source`,
+/// with the parts it includes beside it), compiled by `compiler` with `flags`. Compiling it
+/// takes most of a build's time (about 1.5 seconds, against 0.1 for the
+/// program itself), and it is the same for most programs, so the object is
+/// kept in the cache folder ([`cache_folder`]) under a name made from
+/// everything that goes into it: the source, the flags, and the compiler's
+/// path and version. When `cached` is false, or the cache folder cannot be
+/// used, the runtime is compiled in `work`.
+fn compiled_runtime(
+    compiler: &str,
+    flags: &[std::ffi::OsString],
+    source: &str,
+    work: &WorkDirectory,
+    cached: bool,
+) -> Result<PathBuf, BuildError> {
+    let compile = |object: &Path| -> Result<(), BuildError> {
+        let result = Command::new(compiler)
+            .args(flags)
+            .arg("-c")
+            .arg("-o")
+            .arg(object)
+            .arg(work.path.join("runtime.c"))
+            .output()
+            .map_err(|error| {
+                BuildError::Tool(format!(
+                    "cannot run the C compiler `{compiler}` to compile the runtime: {error}"
+                ))
+            })?;
+        if !result.status.success() {
+            return Err(BuildError::Tool(format!(
+                "compiling the runtime with `{compiler}` failed:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            )));
+        }
+        Ok(())
+    };
+    let in_work = work.path.join("runtime.o");
+    let Some(folder) = cache_folder().filter(|_| cached) else {
+        compile(&in_work)?;
+        return Ok(in_work);
+    };
+    // The compiler's version: an update of it, or another compiler under
+    // the same name, makes another object.
+    let Ok(version) = Command::new(compiler).arg("--version").output() else {
+        compile(&in_work)?;
+        return Ok(in_work);
+    };
+    let mut key = Fnv::new();
+    key.add(env!("CARGO_PKG_VERSION").as_bytes());
+    key.add(compiler.as_bytes());
+    key.add(&version.stdout);
+    for flag in flags {
+        key.add(flag.as_encoded_bytes());
+    }
+    // `source` is runtime.c with the parts it includes named at its end.
+    for part in [
+        source,
+        WEB_HEADER,
+        SQL_RUNTIME,
+        SERVER_RUNTIME,
+        SECURITY_RUNTIME,
+        MAIL_RUNTIME,
+    ] {
+        key.add(part.as_bytes());
+    }
+    let cached_object = folder.join(format!("runtime-{:016x}.o", key.finish()));
+    if cached_object.is_file() {
+        // Used now: pruning (below) keeps it.
+        if let Ok(file) = std::fs::File::options().append(true).open(&cached_object) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        return Ok(cached_object);
+    }
+    compile(&in_work)?;
+    // Copied under a temporary name, then renamed: builds running at the
+    // same time never see half an object.
+    let partial = folder.join(format!(
+        "runtime-{:016x}.{}.partial",
+        key.finish(),
+        std::process::id()
+    ));
+    if std::fs::create_dir_all(&folder).is_ok()
+        && std::fs::copy(&in_work, &partial).is_ok()
+        && std::fs::rename(&partial, &cached_object).is_ok()
+    {
+        prune_cache(&folder);
+    } else {
+        let _ = std::fs::remove_file(&partial);
+    }
+    Ok(in_work)
+}
+
+/// Removes the runtime objects unused for 30 days (those of older `mur`
+/// versions and compilers).
+fn prune_cache(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > month));
+        let name = entry.file_name();
+        if stale && name.to_string_lossy().starts_with("runtime-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Where `mur` keeps what it reuses between builds: `MURMUR_CACHE`, or
+/// else `$XDG_CACHE_HOME/murmur`, `~/Library/Caches/murmur` on macOS, or
+/// `~/.cache/murmur`. `MURMUR_CACHE=off` (or an empty value) turns the
+/// cache off.
+fn cache_folder() -> Option<PathBuf> {
+    if let Some(folder) = std::env::var_os("MURMUR_CACHE") {
+        if folder.is_empty() || folder == "off" {
+            return None;
+        }
+        return Some(PathBuf::from(folder));
+    }
+    if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
+        return Some(PathBuf::from(folder).join("murmur"));
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Caches/murmur"))
+    } else {
+        Some(home.join(".cache/murmur"))
+    }
+}
+
+/// The 64-bit FNV-1a hash: the same on every machine and Rust version, so
+/// cache names stay stable.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        // Ends each part, so that "ab" + "c" and "a" + "bc" differ.
+        self.0 = (self.0 ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// A temporary directory, removed when dropped.
@@ -434,7 +669,7 @@ pub fn build_web(
 ) -> Result<(), BuildError> {
     let machine = web_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, &machine)?;
+    let module = optimized_module(&context, program, checked, None, &machine)?;
     // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
     if let Some(main) = module.get_function("main") {
         main.as_global_value().set_name("__main_argc_argv");
@@ -456,13 +691,21 @@ pub fn build_web(
     })?;
     let wasm = folder.join(format!("{name}.wasm"));
     let compiler = web_compiler()?;
+    let mut flags: Vec<std::ffi::OsString> = vec![
+        "--target=wasm32-wasi".into(),
+        "-O2".into(),
+        "-std=c11".into(),
+        "-DMURMUR_WEB".into(),
+    ];
+    if let Ok(sysroot) = std::env::var("MURMUR_WASI_SYSROOT") {
+        flags.push(format!("--sysroot={sysroot}").into());
+    }
+    let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work, true)?;
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")
         .arg("-mexec-model=reactor")
         .arg("-O2")
-        .arg("-std=c11")
-        .arg("-DMURMUR_WEB")
         .arg("-Wl,-z,stack-size=8388608")
         .arg("-Wl,--strip-debug");
     if let Ok(sysroot) = std::env::var("MURMUR_WASI_SYSROOT") {
@@ -472,7 +715,7 @@ pub fn build_web(
         .arg("-o")
         .arg(&wasm)
         .arg(&object)
-        .arg(&runtime)
+        .arg(&runtime_object)
         .arg("-lm")
         .output()
         .map_err(|error| {

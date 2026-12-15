@@ -440,3 +440,152 @@ fn relations_are_checked() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A `:memory:` database is one database that every connection of the pool
+/// opens: writes made on one are read on the others, reads run together
+/// and writes wait for them, with one thread and with several.
+#[test]
+fn sqlite_memory_pool_shares_one_database() {
+    const POOL: &str = r#"from sql import sqlite, SqlError
+
+database Store on sqlite(":memory:") {
+    table Item {
+        name: String unique
+        stock: Int
+    }
+}
+
+fun add(n: Int) -> Item ! SqlError {
+    Item.create("item {n}", n % 7)
+}
+
+fun stock_of(id: Int) -> Int ! SqlError {
+    Item.get(Item.id == id)!.stock
+}
+
+fun level(n: Int) -> Int ! SqlError {
+    Item.filter(Item.stock == n).count()
+}
+
+fun taken(n: Int) -> String {
+    match Item.create("item {n}", 0) {
+        Failure(_) => "taken"
+        _ => "added"
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    added = (1..=300).to_list().map(add).all_or_failure()!
+    print(added.length())
+    stocks = (1..=300).to_list().map(stock_of).all_or_failure()!
+    print(stocks.sum())
+    levels = (0..7).to_list().map(level).all_or_failure()!
+    print(levels.sum())
+    Item.filter(Item.stock == 0).delete()!
+    print(Item.count()!)
+    print(taken(1))
+    print(taken(2))
+    print(taken(1000))
+    print(atomic { Item.count()! })
+    atomic {
+        Item.create("item 2000", 3)!
+        Item.filter(Item.stock == 3).count()!
+    }
+    print(Item.filter(Item.stock == 3).count()!)
+}
+
+run()!
+"#;
+    let work = work("memory");
+    let program = build(&work, "pool", POOL);
+    for threads in [1, 4] {
+        for _ in 0..5 {
+            let output = run(&work, &program, threads);
+            assert!(
+                output.status.success(),
+                "{threads} threads: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "300\n903\n300\n258\ntaken\ntaken\nadded\n259\n44\n",
+                "{threads} threads"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Each connection keeps the statements it prepared, up to 64: more than
+/// that run in turn, each still gives its own result, and a statement that
+/// failed runs again as well.
+#[test]
+fn sqlite_prepared_statements_are_kept() {
+    let mut queries = String::new();
+    for k in 0..80 {
+        queries.push_str(&format!(
+            "        for row in Store.query(\"SELECT count(*) + {k} AS n FROM item\")! {{\n            print(row.n)\n        }}\n"
+        ));
+    }
+    let source = format!(
+        r#"from sql import sqlite, SqlError
+
+database Store on sqlite("kept.db") {{
+    table Item {{
+        name: String unique
+    }}
+}}
+
+fun print_all() -> Unit ! SqlError {{
+    for round in 0..3 {{
+{queries}    }}
+}}
+
+fun again() -> String {{
+    match Item.create("a") {{
+        Failure(_) => "taken"
+        _ => "added"
+    }}
+}}
+
+fun run() -> Unit ! SqlError {{
+    Item.create("a")!
+    Item.create("b")!
+    print_all()!
+    print(again())
+    print(again())
+    Item.create("c")!
+    print(Item.count()!)
+    print_all()!
+}}
+
+run()!
+"#
+    );
+    let work = work("kept");
+    let program = build(&work, "kept", &source);
+    // 80 statements, 3 rounds, each printing the rows plus its number.
+    let expected = |rows: i64| {
+        let mut lines = String::new();
+        for _ in 0..3 {
+            for k in 0..80 {
+                lines.push_str(&format!("{}\n", rows + k));
+            }
+        }
+        lines
+    };
+    for threads in [1, 4] {
+        let _ = std::fs::remove_file(work.join("kept.db"));
+        let output = run(&work, &program, threads);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{}taken\ntaken\n3\n{}", expected(2), expected(3))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}

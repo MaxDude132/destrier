@@ -21,12 +21,14 @@
 //! the tag (the runtime ignores null).
 //!
 //! Ownership: every expression produces an owned value. Functions take their
-//! arguments owned and return an owned value. Bindings own their value and
-//! release it when their scope ends; narrowed names borrow.
+//! arguments owned, except borrowed parameters (borrow.rs), and return an
+//! owned value. Bindings own their value and release it when their scope
+//! ends; narrowed names and borrowed parameters borrow.
 //!
 //! Each function is compiled once per combination of concrete argument
 //! types ([`types::CType`]), so field access and method calls are direct.
 
+mod borrow;
 mod calls;
 mod dynamic;
 mod inline;
@@ -111,7 +113,20 @@ pub fn generate<'ctx>(
     program: &Program,
     checked: &Checked,
 ) -> Result<Module<'ctx>> {
+    generate_with_lines(context, program, checked, None)
+}
+
+/// Like [`generate`], with the program's source files, so that the
+/// functions running a block's statements are named after their line
+/// (`murmur.script.line17`), as `mur graph` numbers them, for profilers.
+pub fn generate_with_lines<'ctx, 'program>(
+    context: &'ctx Context,
+    program: &'program Program,
+    checked: &'program Checked,
+    source: Option<&'program crate::source::SourceMap>,
+) -> Result<Module<'ctx>> {
     let mut generator = Generator::new(context, program, checked);
+    generator.source = source;
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
@@ -223,6 +238,9 @@ struct FunctionState<'ctx> {
     declared: Vec<(String, Type)>,
     /// Set in the function of a node of a parallel block.
     node: Option<parallel::NodeState<'ctx>>,
+    /// The parameters the function borrows from its caller (see borrow.rs),
+    /// which outlive everything the function holds.
+    lent: Vec<BasicValueEnum<'ctx>>,
     /// How many `atomic` blocks are open at this point of the function: an
     /// early exit cancels each of them.
     atomic_depth: usize,
@@ -242,6 +260,8 @@ pub struct Generator<'ctx, 'program> {
     builder: Builder<'ctx>,
     program: &'program Program,
     checked: &'program Checked,
+    /// The program's files, to name functions after source lines.
+    source: Option<&'program crate::source::SourceMap>,
 
     function_items: Vec<&'program Function>,
     function_names: HashMap<String, usize>,
@@ -294,6 +314,12 @@ pub struct Generator<'ctx, 'program> {
     /// Names read for the last time, by the span of the `Name` expression
     /// (see reuse.rs), for the function bodies lowered so far.
     last_uses: HashSet<Span>,
+    /// Which parameters of each function and method are borrowed (see
+    /// borrow.rs).
+    borrowing: borrow::Borrowing,
+    /// The span of a `list.get(index)` whose item is borrowed, not owned,
+    /// while it is being lowered (lower.rs `borrowable_read`).
+    borrowed_read: Option<Span>,
     /// Set while lowering a library method whose receiver is a binding read
     /// for the last time, or a temporary: the method may take the reference.
     consumable_receiver: Option<calls::Consumable>,
@@ -364,6 +390,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         class_names.insert("FloatError".to_string(), float_error);
         class_items.push(None);
 
+        let mut callables: Vec<(Callable, &Function)> = function_items
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (Callable::Function(index), *function))
+            .collect();
+        for (class, item) in class_items.iter().enumerate() {
+            for (index, method) in item.iter().flat_map(|item| item.methods.iter()).enumerate() {
+                let has_self = method
+                    .parameters
+                    .iter()
+                    .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)));
+                callables.push((
+                    Callable::Method {
+                        class,
+                        index,
+                        has_self,
+                    },
+                    method,
+                ));
+            }
+        }
+        let borrowing = borrow::infer(&callables, &function_names, &class_names);
+
         let module = context.create_module("program");
         let graph = crate::graph::build(program, checked);
         let plans = parallel::plans(&graph);
@@ -402,6 +451,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             instance_classes: HashMap::new(),
             function_instances: HashMap::new(),
             pending: Vec::new(),
+            source: None,
             type_arguments: Vec::new(),
             fixed_bindings: Vec::new(),
             result_hint: None,
@@ -415,6 +465,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             strings: HashMap::new(),
             states: Vec::new(),
             last_uses: HashSet::new(),
+            borrowing,
+            borrowed_read: None,
             consumable_receiver: None,
             receiver_moved: false,
             plans,
@@ -435,6 +487,48 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn fresh(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("{prefix}.{}", self.counter)
+    }
+
+    /// `line17` for a statement on line 17 of the entry file, `shapes.mur.line4`
+    /// in another file; `none` without the source files.
+    fn line_name(&self, span: Span) -> Option<String> {
+        let source = self.source?;
+        if span.is_empty() && span.start == 0 {
+            return None;
+        }
+        let file = source.file(span.start);
+        let (line, _) = file.line_column(span.start);
+        if std::ptr::eq(file, source.entry()) {
+            Some(format!("line{line}"))
+        } else {
+            let name = std::path::Path::new(&file.name)
+                .file_name()
+                .map_or(file.name.clone(), |name| {
+                    name.to_string_lossy().into_owned()
+                });
+            Some(format!("{name}.line{line}"))
+        }
+    }
+
+    /// The name of the function being lowered.
+    fn enclosing_name(&self) -> Option<String> {
+        self.builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .and_then(|function| function.get_name().to_str().ok().map(str::to_string))
+            .filter(|name| !name.is_empty())
+    }
+
+    /// A fresh name for a function that is part of the one being lowered
+    /// (a loop body, a node of a block), after it: `count.for.body.5`, so
+    /// a profiler shows whose work it is.
+    fn fresh_inside(&mut self, prefix: &str) -> String {
+        match self.enclosing_name() {
+            Some(enclosing) if !enclosing.is_empty() => {
+                self.fresh(&format!("{enclosing}.{prefix}"))
+            }
+            _ => self.fresh(prefix),
+        }
     }
 
     // ----- The program -------------------------------------------------------
@@ -506,6 +600,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             tail: false,
             declared: Vec::new(),
             node: None,
+            lent: Vec::new(),
             atomic_depth: 0,
             atomic_retry: None,
         });
@@ -2418,6 +2513,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.begin_function(instance.function, Returns::Known(return_type.clone()));
         self.state().declared = self.callable_signature(key.callable).parameters;
         reuse::last_uses(&item.body, &mut self.last_uses);
+        let borrowed = self.borrowed_parameters(key.callable);
         self.push_scope();
         for (index, (name, ty)) in parameter_names(item)
             .iter()
@@ -2428,7 +2524,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .function
                 .get_nth_param(index as u32)
                 .expect("parameter");
-            self.bind(name, value, ty.clone(), true);
+            let lent = borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable();
+            if lent {
+                self.state().lent.push(value);
+            }
+            self.bind(name, value, ty.clone(), !lent);
         }
         // A Unit function throws away the value of its last statement, unless
         // it is a failure the function passes on.
@@ -2464,6 +2564,41 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(())
     }
 
+    /// Ends an adapter that got `arguments` owned (each with its type in
+    /// `owned`, in parameter order) by calling `function` with them and
+    /// returning what it returns: the arguments for borrowed parameters
+    /// are released after the call. Entries of type `Unit` in `owned` are
+    /// not the adapter's to release. A tail call when nothing is left to
+    /// release.
+    fn call_owning(
+        &mut self,
+        callable: Callable,
+        function: FunctionValue<'ctx>,
+        arguments: &[BasicValueEnum<'ctx>],
+        owned: &[(BasicValueEnum<'ctx>, CType)],
+    ) -> Result<()> {
+        let borrowed = self.borrowed_parameters(callable);
+        let releases: Vec<(BasicValueEnum<'ctx>, CType)> = owned
+            .iter()
+            .zip(&borrowed)
+            .filter(|((_, ty), lent)| **lent && ty.is_lendable())
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        let arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
+            arguments.iter().map(|value| (*value).into()).collect();
+        let call = self.builder.build_call(function, &arguments, "")?;
+        call.set_call_convention(FAST_CALL);
+        let result = call.try_as_basic_value().basic().expect("value");
+        if releases.is_empty() {
+            call.set_tail_call(true);
+        }
+        for (value, ty) in releases {
+            self.release(value, &ty)?;
+        }
+        self.builder.build_return(Some(&result))?;
+        Ok(())
+    }
+
     /// A function value for a compiled function: a closure that is never
     /// freed and captures nothing.
     fn static_closure(
@@ -2495,24 +2630,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .module
             .add_function(&name, llvm_type, Some(Linkage::Private));
         code.set_call_conventions(FAST_CALL);
-        let saved = self.builder.get_insert_block();
-        let entry = self.context.append_basic_block(code, "entry");
-        self.builder.position_at_end(entry);
-        let arguments: Vec<inkwell::values::BasicMetadataValueEnum> = (0..parameters.len())
-            .map(|index| {
-                code.get_nth_param(index as u32 + 1)
-                    .expect("argument")
-                    .into()
-            })
-            .collect();
-        let call = self.builder.build_call(instance.function, &arguments, "")?;
-        call.set_call_convention(FAST_CALL);
-        call.set_tail_call(true);
-        let result = call.try_as_basic_value().basic().expect("value");
-        self.builder.build_return(Some(&result))?;
-        if let Some(block) = saved {
-            self.builder.position_at_end(block);
-        }
+        let returns = Returns::Known(instance.return_type.clone());
+        self.with_function(code, returns, |this| {
+            let arguments: Vec<BasicValueEnum<'ctx>> = (0..parameters.len())
+                .map(|index| code.get_nth_param(index as u32 + 1).expect("argument"))
+                .collect();
+            let lent: Vec<(BasicValueEnum<'ctx>, CType)> = arguments
+                .iter()
+                .copied()
+                .zip(parameters.iter().cloned())
+                .collect();
+            this.call_owning(callable, instance.function, &arguments, &lent)
+        })?;
         let i64_type = self.context.i64_type();
         let value = self.context.const_struct(
             &[
@@ -2586,29 +2715,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .module
                     .add_function(&name, llvm_type, Some(Linkage::Private));
                 code.set_call_conventions(FAST_CALL);
-                let saved = self.builder.get_insert_block();
-                let entry = self.context.append_basic_block(code, "entry");
-                self.builder.position_at_end(entry);
-                let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
-                let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
-                for (index, ty) in captured_types.iter().enumerate() {
-                    let value = self.load_field(layout, closure, index as u32 + 3)?;
-                    self.retain(value, ty)?;
-                    arguments.push(value.into());
-                }
-                arguments.extend((0..parameters.len()).map(|index| {
-                    inkwell::values::BasicMetadataValueEnum::from(
-                        code.get_nth_param(index as u32 + 1).expect("argument"),
-                    )
-                }));
-                let call = self.builder.build_call(instance.function, &arguments, "")?;
-                call.set_call_convention(FAST_CALL);
-                call.set_tail_call(true);
-                let result = call.try_as_basic_value().basic().expect("value");
-                self.builder.build_return(Some(&result))?;
-                if let Some(block) = saved {
-                    self.builder.position_at_end(block);
-                }
+                let returns = Returns::Known(instance.return_type.clone());
+                let borrowed = self.borrowed_parameters(callable);
+                self.with_function(code, returns, |this| {
+                    let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
+                    let mut arguments: Vec<BasicValueEnum<'ctx>> = Vec::new();
+                    let mut lent = Vec::new();
+                    for (index, ty) in captured_types.iter().enumerate() {
+                        let value = this.load_field(layout, closure, index as u32 + 3)?;
+                        // The closure holds what it captured for as long as
+                        // the call: a borrowed parameter takes it as it is.
+                        if !(borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable()) {
+                            this.retain(value, ty)?;
+                        }
+                        arguments.push(value);
+                        lent.push((this.null().into(), CType::Unit));
+                    }
+                    for (index, ty) in parameters.iter().enumerate() {
+                        let value = code.get_nth_param(index as u32 + 1).expect("argument");
+                        arguments.push(value);
+                        lent.push((value, ty.clone()));
+                    }
+                    this.call_owning(callable, instance.function, &arguments, &lent)
+                })?;
                 self.bound_methods.insert(key, code);
                 code
             }

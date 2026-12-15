@@ -231,6 +231,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Statement::Function(_) => {
                 unreachable!("local functions are lifted out before this phase")
             }
+            Statement::Binding {
+                name,
+                type_expression: None,
+                value,
+                ..
+            } if let Some(read) = self.borrowable_read(value) => {
+                // `token = tokens.get(index) ?? ""`: borrows the item.
+                let lowered = self.lower_borrowed_read(value, read)?;
+                let never = lowered.ty == CType::Never;
+                self.bind(&name.name, lowered.value, lowered.ty, false);
+                Ok(Value {
+                    value: self.unit_value(),
+                    ty: if never { CType::Never } else { CType::Unit },
+                })
+            }
             Statement::Binding { name, .. } => {
                 let lowered = self.lower_binding_value(statement)?;
                 let never = lowered.ty == CType::Never;
@@ -352,6 +367,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// it is a binding. Returns whether the caller owns the value (and must
     /// release it).
     pub(super) fn lower_operand(&mut self, expression: &Expression) -> Result<(Value<'ctx>, bool)> {
+        if let Some(read) = self.borrowable_read(expression) {
+            return Ok((self.lower_borrowed_read(expression, read)?, false));
+        }
         let name = match &expression.kind {
             ExpressionKind::Name(name) => Some(name.as_str()),
             ExpressionKind::SelfValue => Some("self"),
@@ -369,6 +387,68 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ));
         }
         Ok((self.lower(expression)?, true))
+    }
+
+    /// `items.get(index) ?? fallback` where `items` is a list the function
+    /// borrows from its caller and the fallback is a constant or leaves:
+    /// the item can be borrowed from the list, which outlives everything
+    /// the function holds (see borrow.rs). Returns the span of the `get`
+    /// call.
+    pub(super) fn borrowable_read(&mut self, expression: &Expression) -> Option<Span> {
+        let ExpressionKind::Binary {
+            operator: BinaryOperator::Default,
+            left,
+            right,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Call { callee, arguments } = &left.kind else {
+            return None;
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return None;
+        };
+        let ExpressionKind::Name(name) = &object.kind else {
+            return None;
+        };
+        if field.name != "get" || arguments.len() != 1 {
+            return None;
+        }
+        let local = self.lookup(name)?.clone();
+        let CType::List(element) = &local.ty else {
+            return None;
+        };
+        if !self.state().lent.contains(&local.value) {
+            return None;
+        }
+        let fits = match (&right.kind, &**element) {
+            (ExpressionKind::Return(_) | ExpressionKind::Fail(_), _) => true,
+            (ExpressionKind::String(parts), CType::String) => {
+                parts.iter().all(|part| matches!(part, StringPart::Text(_)))
+            }
+            (ExpressionKind::Integer(_), CType::Int) => true,
+            (ExpressionKind::Float(_), CType::Float) => true,
+            (ExpressionKind::Bool(_), CType::Bool) => true,
+            _ => false,
+        };
+        fits.then_some(left.span)
+    }
+
+    /// Lowers a read that `borrowable_read` accepted, without counting.
+    pub(super) fn lower_borrowed_read(
+        &mut self,
+        expression: &Expression,
+        read: Span,
+    ) -> Result<Value<'ctx>> {
+        self.borrowed_read = Some(read);
+        let value = self.lower(expression);
+        self.borrowed_read = None;
+        let value = value?;
+        // Like the list, the item outlives what the function holds: a tail
+        // call may lend it too.
+        self.state().lent.push(value.value);
+        Ok(value)
     }
 
     /// Makes an operand owned, taking a reference if it was borrowed.
@@ -2514,7 +2594,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .context
             .void_type()
             .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
-        let name = self.fresh("for.body");
+        let name = self.fresh_inside("for.body");
         let function =
             self.module
                 .add_function(&name, body_type, Some(inkwell::module::Linkage::Private));

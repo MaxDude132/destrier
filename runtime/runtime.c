@@ -61,6 +61,36 @@ static void out_of_memory(void) {
     exit(101);
 }
 
+// Murmur's objects (strings, lists, maps, class instances...) come from
+// mimalloc in native programs (runtime/mimalloc): programs make and drop
+// many small objects, often on other threads than the one that made them,
+// where mimalloc is faster than the C library's malloc (strings and
+// json_data in benchmarks/versus_python, 20% each). Only objects use it:
+// they are made by `murmur_allocate`, grown by `object_resize` and freed by
+// `murmur_release`, never by `free`. Other memory keeps `malloc`.
+#if defined(MURMUR_MIMALLOC)
+void *mi_malloc(size_t size);
+void *mi_realloc(void *memory, size_t size);
+void mi_free(void *memory);
+size_t mi_usable_size(const void *memory);
+#define object_malloc mi_malloc
+#define object_realloc mi_realloc
+#define object_free mi_free
+#else
+#define object_malloc malloc
+#define object_realloc realloc
+#define object_free free
+#endif
+
+// An object's memory, grown or shrunk.
+static void *object_resize(void *object, size_t size) {
+    void *memory = object_realloc(object, size);
+    if (memory == NULL) {
+        out_of_memory();
+    }
+    return memory;
+}
+
 static void *allocate_bytes(size_t size) {
     void *memory = malloc(size);
     if (memory == NULL) {
@@ -123,7 +153,10 @@ static _Atomic int64_t tracked_objects;
 static _Atomic int64_t peak_objects;
 
 void *murmur_allocate(int64_t size, void (*drop)(Object *)) {
-    Object *object = allocate_bytes((size_t)size);
+    Object *object = object_malloc((size_t)size);
+    if (object == NULL) {
+        out_of_memory();
+    }
     count_live(1);
     if (track_peak) {
         int64_t live = atomic_fetch_add_explicit(&tracked_objects, 1, memory_order_relaxed) + 1;
@@ -188,7 +221,7 @@ void murmur_release_last(void *value) {
         if (next->drop != NULL) {
             next->drop(next);
         }
-        free(next);
+        object_free(next);
         count_live(-1);
         if (track_peak) {
             atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
@@ -437,14 +470,87 @@ static int float_fewest_digits(double value) {
     return 0;
 }
 
-String *murmur_float_to_string(double value) {
-    char text[64];
+// The common case, without printf: a whole number below 10^15, or a value
+// with at most 15 significant digits, written as `m / 10^d` with whole numbers m and d, no exponent
+// (from 1e-4 up to 1e15) and not whole. Then m and 10^d are exact doubles,
+// and their quotient, rounded as IEEE division rounds, is the value exactly
+// when the decimal text reads back as the value; the fewest decimals d that
+// work give the text `%.*g` gives for the fewest digits (below 16 digits, a
+// unit in the last place is under a hundredth of the scaled value's unit,
+// so the nearest whole number is the only one that can read back).
+static bool float_exact_decimals(double value, char *text) {
+    double magnitude = fabs(value);
+    // A whole number shows all its digits, then `.0`: 40.0, -0.0.
+    if (magnitude < 1e15 && value == floor(value)) {
+        uint64_t whole = (uint64_t)magnitude;
+        char digits[24];
+        int count = 0;
+        do {
+            digits[count++] = (char)('0' + whole % 10);
+            whole /= 10;
+        } while (whole != 0);
+        size_t length = 0;
+        if (signbit(value)) {
+            text[length++] = '-';
+        }
+        while (count > 0) {
+            text[length++] = digits[--count];
+        }
+        memcpy(text + length, ".0", 3);
+        return true;
+    }
+    if (!isfinite(value) || magnitude < 1e-4 || magnitude >= 1e15 || value == floor(value)) {
+        return false;
+    }
+    double scale = 1.0;
+    for (int decimals = 1; decimals <= 15; decimals++) {
+        scale *= 10.0;
+        double scaled = round(magnitude * scale);
+        if (scaled >= 1e15) {
+            return false;
+        }
+        if (scaled / scale != magnitude) {
+            continue;
+        }
+        uint64_t whole = (uint64_t)scaled;
+        if (whole % 10 == 0) {
+            return false;
+        }
+        char digits[24];
+        int count = 0;
+        while (whole != 0 || count <= decimals) {
+            digits[count++] = (char)('0' + whole % 10);
+            whole /= 10;
+        }
+        size_t length = 0;
+        if (value < 0) {
+            text[length++] = '-';
+        }
+        while (count > decimals) {
+            text[length++] = digits[--count];
+        }
+        text[length++] = '.';
+        while (count > 0) {
+            text[length++] = digits[--count];
+        }
+        text[length] = '\0';
+        return true;
+    }
+    return false;
+}
+
+// Writes the shortest text that reads back as `value` into `text` (at least
+// 64 bytes), as `to_string` shows it.
+static void float_text(double value, char *text) {
+    if (float_exact_decimals(value, text)) {
+        return;
+    }
     int precision = float_fewest_digits(value);
     if (precision > 0) {
-        snprintf(text, sizeof text, "%.*g", precision, value);
+        snprintf(text, 64, "%.*g", precision, value);
     } else {
         for (precision = 1; precision <= 17; precision++) {
-            if (float_round_trips(value, precision, text, sizeof text)) {
+            if (float_round_trips(value, precision, text, 64)) {
                 break;
             }
         }
@@ -453,12 +559,17 @@ String *murmur_float_to_string(double value) {
     if (isfinite(value) && value != 0.0) {
         int exponent = (int)floor(log10(fabs(value)));
         if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
-            snprintf(text, sizeof text, "%.*g", exponent + 1, value);
+            snprintf(text, 64, "%.*g", exponent + 1, value);
         }
     }
     if (strpbrk(text, ".enai") == NULL) {
         strcat(text, ".0");
     }
+}
+
+String *murmur_float_to_string(double value) {
+    char text[64];
+    float_text(value, text);
     return string_from_c(text);
 }
 
@@ -3848,7 +3959,9 @@ List *murmur_list_append(List *list, void *item) {
 
 // The bytes a block from `malloc` really holds, or 0 when unknown.
 static size_t usable_bytes(void *memory) {
-#if defined(__GLIBC__)
+#if defined(MURMUR_MIMALLOC)
+    return mi_usable_size(memory);
+#elif defined(__GLIBC__)
     return malloc_usable_size(memory);
 #elif defined(__APPLE__)
     return malloc_size(memory);
@@ -3877,10 +3990,7 @@ List *murmur_list_append_owned(List *list, void *item) {
         if (grown < needed) {
             grown = needed;
         }
-        list = realloc(list, grown);
-        if (list == NULL) {
-            out_of_memory();
-        }
+        list = object_resize(list, grown);
     }
     memcpy(list->data + list->length * size, item, (size_t)size);
     list->length++;
@@ -4155,6 +4265,10 @@ typedef struct MapNode {
     struct MapNode *left;
     struct MapNode *right;
     int64_t height;
+    // For string keys, the key's first 8 bytes and its length (see
+    // `compare_to_node`), so a lookup rarely has to read the key itself.
+    uint64_t key_prefix;
+    int64_t key_length;
     // The key, then the value at `value_offset`.
     _Alignas(8) char entry[];
 } MapNode;
@@ -4224,6 +4338,55 @@ static inline int64_t compare_keys(const Map *map, const void *left, const void 
     return map->compare((void *)left, (void *)right);
 }
 
+// String keys are ordered by their bytes (`string_order`). Each node keeps
+// its key's first 8 bytes as a big-endian number, padded with zeros, and
+// the key's length, and a lookup works out the same for its key once, so
+// most steps down the tree compare two numbers and never read the node's key
+// string, which is the cache miss that made lookups slow. When the two
+// prefixes are equal and either key has at most 8 bytes, the shorter key is
+// the start of the longer one, so the lengths decide; only two longer keys
+// with the same first 8 bytes read the strings. The order is unchanged.
+static inline bool string_keys(const Map *map) {
+    return map->compare == murmur_compare_string;
+}
+
+static inline uint64_t string_prefix(const String *text) {
+    uint64_t value = 0;
+    memcpy(&value, text->bytes, text->length < 8 ? (size_t)text->length : 8);
+    return __builtin_bswap64(value);
+}
+
+// The prefix of a key being looked up, inserted or removed (0 when the keys
+// are not strings, where it is not used).
+static inline uint64_t key_prefix(const Map *map, const void *key) {
+    return string_keys(map) ? string_prefix(*(String *const *)key) : 0;
+}
+
+static inline void set_key_summary(const Map *map, MapNode *node) {
+    if (string_keys(map)) {
+        const String *key = *(String *const *)node->entry;
+        node->key_prefix = string_prefix(key);
+        node->key_length = key->length;
+    }
+}
+
+// `compare_keys(map, key, node->entry)`, where `prefix` is
+// `key_prefix(map, key)`.
+static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t prefix,
+                                      const MapNode *node) {
+    if (string_keys(map)) {
+        if (prefix != node->key_prefix) {
+            return prefix < node->key_prefix ? -1 : 1;
+        }
+        const String *text = *(String *const *)key;
+        if (text->length <= 8 || node->key_length <= 8) {
+            return text->length < node->key_length ? -1 : (text->length > node->key_length ? 1 : 0);
+        }
+        return string_order(text, *(String *const *)node->entry);
+    }
+    return compare_keys(map, key, node->entry);
+}
+
 static inline MapNode *share(MapNode *node) {
     if (node != NULL) {
         murmur_retain(node);
@@ -4245,6 +4408,7 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     int64_t right_height = node_height(right);
     node->height = 1 + (left_height > right_height ? left_height : right_height);
     memcpy(node->entry, entry, (size_t)size);
+    set_key_summary(map, node);
     if (retain) {
         retain_entry(map->key_type, map->value_type, node->entry);
     }
@@ -4288,18 +4452,19 @@ static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const cha
 }
 
 // The tree with an owned entry added or replacing the one with its key.
-static MapNode *map_insert(const Map *map, MapNode *node, char *entry, bool *added) {
+static MapNode *map_insert(const Map *map, MapNode *node, char *entry, uint64_t prefix,
+                           bool *added) {
     if (node == NULL) {
         *added = true;
         return build(map, NULL, NULL, entry, false);
     }
-    int64_t order = compare_keys(map, entry, node->entry);
+    int64_t order = compare_to_node(map, entry, prefix, node);
     if (order < 0) {
-        return balance(map, map_insert(map, node->left, entry, added), share(node->right),
+        return balance(map, map_insert(map, node->left, entry, prefix, added), share(node->right),
                        node->entry, true);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_insert(map, node->right, entry, added),
+        return balance(map, share(node->left), map_insert(map, node->right, entry, prefix, added),
                        node->entry, true);
     }
     *added = false;
@@ -4318,15 +4483,15 @@ static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out) {
 }
 
 // The tree without the entry for `key`, which must be in it.
-static MapNode *map_remove(const Map *map, MapNode *node, void *key) {
-    int64_t order = compare_keys(map, key, node->entry);
+static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t prefix) {
+    int64_t order = compare_to_node(map, key, prefix, node);
     if (order < 0) {
-        return balance(map, map_remove(map, node->left, key), share(node->right), node->entry,
-                       true);
+        return balance(map, map_remove(map, node->left, key, prefix), share(node->right),
+                       node->entry, true);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_remove(map, node->right, key), node->entry,
-                       true);
+        return balance(map, share(node->left), map_remove(map, node->right, key, prefix),
+                       node->entry, true);
     }
     if (node->left == NULL) {
         return share(node->right);
@@ -4368,8 +4533,9 @@ int64_t murmur_map_length(Map *map) {
 // The value slot for `key` (borrowed) inside the map, or NULL.
 void *murmur_map_find(Map *map, void *key) {
     MapNode *node = map->root;
+    uint64_t prefix = key_prefix(map, key);
     while (node != NULL) {
-        int64_t order = compare_keys(map, key, node->entry);
+        int64_t order = compare_to_node(map, key, prefix, node);
         if (order == 0) {
             return node->entry + value_offset(map->key_type);
         }
@@ -4387,7 +4553,7 @@ Map *murmur_map_with(Map *map, void *key, void *value) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
     bool added = false;
-    MapNode *root = map_insert(map, map->root, entry, &added);
+    MapNode *root = map_insert(map, map->root, entry, key_prefix(map, entry), &added);
     return map_with_root(map, root, map->length + (added ? 1 : 0));
 }
 
@@ -4397,7 +4563,8 @@ Map *murmur_map_without(Map *map, void *key) {
         murmur_retain(map);
         return map;
     }
-    return map_with_root(map, map_remove(map, map->root, key), map->length - 1);
+    return map_with_root(map, map_remove(map, map->root, key, key_prefix(map, key)),
+                        map->length - 1);
 }
 
 // ----- Maps changed in place --------------------------------------------------
@@ -4471,24 +4638,27 @@ static MapNode *rebalance_owned(const Map *map, MapNode *node) {
 }
 
 // `map_insert` on an owned subtree that only its parent holds.
-static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, bool *added) {
+static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uint64_t prefix,
+                                 bool *added) {
     if (node == NULL) {
         *added = true;
         return build(map, NULL, NULL, entry, false);
     }
     node = own_node(map, node);
-    int64_t order = compare_keys(map, entry, node->entry);
+    int64_t order = compare_to_node(map, entry, prefix, node);
     if (order < 0) {
-        node->left = map_insert_owned(map, node->left, entry, added);
+        node->left = map_insert_owned(map, node->left, entry, prefix, added);
     } else if (order > 0) {
-        node->right = map_insert_owned(map, node->right, entry, added);
+        node->right = map_insert_owned(map, node->right, entry, prefix, added);
     } else {
         *added = false;
         release_entry(map->key_type, map->value_type, node->entry);
         memcpy(node->entry, entry, (size_t)entry_size(map->key_type, map->value_type));
         return node;
     }
-    return rebalance_owned(map, node);
+    // A replaced value leaves every height as it was: no need to read the
+    // children of each node on the path again.
+    return *added ? rebalance_owned(map, node) : node;
 }
 
 // The smallest entry moved out to `out`, and the subtree without it.
@@ -4509,15 +4679,15 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
 }
 
 // `map_remove` on an owned subtree that only its parent holds.
-static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key) {
+static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint64_t prefix) {
     node = own_node(map, node);
-    int64_t order = compare_keys(map, key, node->entry);
+    int64_t order = compare_to_node(map, key, prefix, node);
     if (order < 0) {
-        node->left = map_remove_owned(map, node->left, key);
+        node->left = map_remove_owned(map, node->left, key, prefix);
         return rebalance_owned(map, node);
     }
     if (order > 0) {
-        node->right = map_remove_owned(map, node->right, key);
+        node->right = map_remove_owned(map, node->right, key, prefix);
         return rebalance_owned(map, node);
     }
     if (node->left == NULL || node->right == NULL) {
@@ -4529,6 +4699,7 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key) {
     }
     release_entry(map->key_type, map->value_type, node->entry);
     node->right = map_remove_smallest_owned(map, node->right, node->entry);
+    set_key_summary(map, node);
     return rebalance_owned(map, node);
 }
 
@@ -4546,7 +4717,7 @@ Map *murmur_map_with_owned(Map *map, void *key, void *value) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
     bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, &added);
+    map->root = map_insert_owned(map, map->root, entry, key_prefix(map, entry), &added);
     map->length += added ? 1 : 0;
     return map;
 }
@@ -4558,7 +4729,7 @@ Map *murmur_map_without_owned(Map *map, void *key) {
         murmur_release(map);
         return result;
     }
-    map->root = map_remove_owned(map, map->root, key);
+    map->root = map_remove_owned(map, map->root, key, key_prefix(map, key));
     map->length--;
     return map;
 }
@@ -5160,11 +5331,7 @@ List *murmur_generator_to_list(Generator *generator) {
     for (;;) {
         if (list->length == capacity) {
             capacity *= 2;
-            List *grown = realloc(list, sizeof(List) + (size_t)(capacity * element->size));
-            if (grown == NULL) {
-                out_of_memory();
-            }
-            list = grown;
+            list = object_resize(list, sizeof(List) + (size_t)(capacity * element->size));
         }
         if (!iterator->next(iterator, list->data + list->length * element->size)) {
             break;
@@ -5675,13 +5842,31 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
 }
 
-static void record_run(BlockProfile *profile, int64_t gain) {
+// Every thread running a block (or a `map` over a pure function) reads its
+// profile, so a write to it costs each of them a cache miss: a recursion
+// whose calls all run one block made this line bounce between cores on
+// every call. So a profile is written only when that changes what is
+// decided from it: its first runs are counted, and its average moves only by
+// steps of more than a sixteenth of it and of `least` (small moves of a hint
+// change nothing), or when it crosses `line`.
+static void record_average(BlockProfile *profile, int64_t value, int64_t least, int64_t line) {
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     // Races between threads only blur the average, which is a hint.
-    average = runs == 0 ? gain : average + (gain - average) / 8;
-    atomic_store_explicit(&profile->average, average, memory_order_relaxed);
-    atomic_store_explicit(&profile->runs, runs + 1, memory_order_relaxed);
+    int64_t next = runs == 0 ? value : average + (value - average) / 8;
+    int64_t step = next > average ? next - average : average - next;
+    int64_t size = average < 0 ? -average : average;
+    if (runs == 0 || (step * 16 > size && step * 16 > least) ||
+        (next >= line) != (average >= line)) {
+        atomic_store_explicit(&profile->average, next, memory_order_relaxed);
+    }
+    if (runs < 4) {
+        atomic_store_explicit(&profile->runs, runs + 1, memory_order_relaxed);
+    }
+}
+
+static void record_run(BlockProfile *profile, int64_t gain) {
+    record_average(profile, gain, WORTH_SPLITTING, WORTH_SPLITTING);
 }
 
 // The most a run of a block could have gained from the pool, given the work
@@ -5771,7 +5956,7 @@ static void run_ready_helpers(InOrder *run, int32_t node) {
 // Runs a block's nodes in source order on this thread, returning like
 // `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
 // panic in a node goes straight up: the nodes before it are done, and the
-// ones after it would be skipped. One run in 64 times each node, to learn
+// ones after it would be skipped. One run in 256 times each node, to learn
 // what the pool could gain.
 static int32_t run_in_order(const BlockInfo *info, void *frame) {
     if (statistics) {
@@ -5783,7 +5968,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
     }
     int32_t count = info->node_count;
     int32_t helper_count = count - info->statement_count;
-    bool timed = info->profile != NULL && (tick & 63) == 0;
+    bool timed = info->profile != NULL && (tick & 255) == 0;
     // Room for the helpers' counts and, when measured, two numbers a node.
     size_t bytes = (size_t)helper_count * sizeof(int32_t) +
                    (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);
@@ -6045,16 +6230,25 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     return 0;
 }
 
+// Below this many nanoseconds of work in its calls, a batch runs on the
+// calling thread. Higher than for blocks: a batch is handed out again each
+// time a generator refills, and a batch of 1024 calls of 25 to 30 ns each
+// (a `for` over a range calling a short function) ran slower on the pool
+// than alone.
+#define BATCH_WORTH_SPLITTING (4 * WORTH_SPLITTING)
+
 // Runs the calls of a batch, on the pool when the calls are long enough.
-// The profile holds the average time of one call.
+// The profile holds the average work of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
     ensure_pool();
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
                     atomic_load(&queued) < thread_count &&
-                    (runs < 4 || average * batch->count >= WORTH_SPLITTING);
+                    (runs < 4 || average * batch->count >= BATCH_WORTH_SPLITTING);
     int64_t started = now();
+    int64_t outer_waited = waited;
+    int64_t outer_awaited = awaited_work;
     if (parallel) {
         int64_t chunks = (int64_t)thread_count * 4;
         if (chunks > batch->count) {
@@ -6073,12 +6267,10 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
         batch->chunk = batch->count;
         batch_chunk(batch, NULL, 0);
     }
-    if (batch->count > 0) {
-        int64_t each = (now() - started) / batch->count;
-        average = runs == 0 ? each : average + (each - average) / 8;
-        atomic_store_explicit(&profile->average, average, memory_order_relaxed);
-    }
-    atomic_fetch_add_explicit(&profile->runs, 1, memory_order_relaxed);
+    // The work of the calls, not the time they took: on the pool they
+    // overlap, and the time would make them look shorter than they are.
+    int64_t work = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+    record_average(profile, work / batch->count, 0, BATCH_WORTH_SPLITTING / batch->count);
 }
 
 // Raises the first panic of a batch, after freeing the other messages.

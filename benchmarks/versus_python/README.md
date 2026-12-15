@@ -75,12 +75,38 @@ Murmur on one thread: `json_data` 2.33 to 0.72 s, `maps` 1.16 to 0.40 s,
 requests a second (the first run's 48 was low by noise: a build of PR 44
 gives 78 on this machine).
 
+### Since PR 73 (string key prefixes in map nodes, mimalloc for objects)
+
+Main at f2c8dd2 against this change, built and run back to back on the same
+4-vCPU machine (faster than the one above), 7 runs each, median wall time
+in seconds:
+
+| Benchmark | Python | Before, 1 thread | After, 1 thread | Before, 4 threads | After, 4 threads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `maps` | 0.17-0.18 | 0.292 | 0.216 | 0.253 | 0.229 |
+| `strings` | 0.17-0.19 | 0.190 | 0.155 | 0.205 | 0.133 |
+| `json_data` | 0.61-0.76 | 0.593 | 0.412 | 0.486 | 0.436 |
+| `objects` | 3.01 | 0.158 | 0.146 | 0.115 | 0.091 |
+| `sqlite` | 0.21-0.22 | 0.413 | 0.360 | 0.770 | 0.663 |
+
+Peak memory is up to 8 MB higher with mimalloc (`lists` 25 to 33 MB,
+`json_data` 54 to 61 MB). The benchmarks that hardly allocate (`recursion`,
+`loops`, `floats`, `parallel`) move by up to 25% either way between builds
+for another reason: where the linker puts the program's functions. With the
+same code and the same runtime, padding `fibonacci` by 16, 32 or 48 bytes
+gives 0.069, 0.081, 0.085 and 0.073 s for `parallel` on one thread; linking
+mimalloc moves it, from 0.070 to 0.090 s here. Aligning hot functions (or
+LLVM's `-x86-branches-within-32B-boundaries`) would make these numbers
+stable; not done yet.
+
 ### What is still slower than Python (perf, 1 thread)
 
-- `sqlite`: each statement's SQL is parsed again (`sqlite3RunParser`,
-  `yy_reduce` in every profile; no prepared statement cache), and 4 threads
-  are 1.6x slower than one: the reads queue on one connection.
-- `maps`: `murmur_map_find` is 37% of the time, comparing strings down a
-  sorted tree where a Python dict hashes once.
-- `strings` on one thread: `murmur_release`, malloc and free for every line
-  and word. Even with Python on 4 threads.
+- `sqlite`: fixed since (spec item 113): statements are kept prepared and
+  `:memory:` reads run on a pool of connections; 0.33 s on 1 thread, 0.21 s
+  on 4 (Python 0.26 s) on the same machine. Before: each statement's SQL was
+  parsed again, and the reads queued on one connection.
+- `maps`: since the change above, lookups compare numbers kept in the
+  nodes, but still walk about 15 nodes scattered in memory where a Python
+  dict hashes once (`murmur_map_find` 35%, `map_insert_owned` 18%). A B-tree,
+  several keys per node, would keep key order with fewer cache misses.
+- `strings`: now even with Python on one thread and faster on four.

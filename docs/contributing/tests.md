@@ -44,3 +44,18 @@ cargo test --test cases -- match           # run only the cases whose path conta
 | `tests/fix.rs` | `mur fix` rewriting `?` and `??` on failures with the types in hand |
 
 Benchmarks live in `benchmarks/`, with their own README.
+
+## Benchmark guard on main
+
+After every push to `main`, the Benchmarks workflow (`.github/workflows/benchmarks.yml`) builds `mur` from the commit before the push and from the new one, and times every benchmark in `benchmarks/` and `benchmarks/versus_python/` with both, in turn on the same runner. The job fails when a benchmark got more than 15% slower (and more than 5 ms slower), on 1 thread or on all of the runner's cores, and still is when it is timed again with twice the runs. It does not run on pull requests or other branches.
+
+When it fails, the job summary has a table of every benchmark with its time before and after, and each benchmark that got slower is an error annotation on the commit. To see whether a change of yours would trip it before you merge, run the same comparison locally:
+
+```sh
+cargo build --release && cp target/release/mur /tmp/mur-mine
+git stash   # or check out main, then:
+cargo build --release
+python3 benchmarks/regression.py --before target/release/mur --after /tmp/mur-mine
+```
+
+A slowdown that is the price of something wanted (a check that must happen, say) is fine: the failing run stays on that commit, and the next push compares against it, so nothing needs updating. Say why in the pull request. A benchmark added in the push has no "before" yet and is listed but not compared. To compare two commits by hand, run the workflow from the Actions tab and give the older commit.
