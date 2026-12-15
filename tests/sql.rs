@@ -577,7 +577,11 @@ run()!
     for threads in [1, 4] {
         let _ = std::fs::remove_file(work.join("kept.db"));
         let output = run(&work, &program, threads);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             format!("{}taken\ntaken\n3\n{}", expected(2), expected(3))
