@@ -5797,13 +5797,31 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
 }
 
-static void record_run(BlockProfile *profile, int64_t gain) {
+// Every thread running a block (or a `map` over a pure function) reads its
+// profile, so a write to it costs each of them a cache miss: a recursion
+// whose calls all run one block made this line bounce between cores on
+// every call. So a profile is written only when that changes what is
+// decided from it: its first runs are counted, and its average moves only by
+// steps of more than a sixteenth of it and of `least` (small moves of a hint
+// change nothing), or when it crosses `line`.
+static void record_average(BlockProfile *profile, int64_t value, int64_t least, int64_t line) {
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     // Races between threads only blur the average, which is a hint.
-    average = runs == 0 ? gain : average + (gain - average) / 8;
-    atomic_store_explicit(&profile->average, average, memory_order_relaxed);
-    atomic_store_explicit(&profile->runs, runs + 1, memory_order_relaxed);
+    int64_t next = runs == 0 ? value : average + (value - average) / 8;
+    int64_t step = next > average ? next - average : average - next;
+    int64_t size = average < 0 ? -average : average;
+    if (runs == 0 || (step * 16 > size && step * 16 > least) ||
+        (next >= line) != (average >= line)) {
+        atomic_store_explicit(&profile->average, next, memory_order_relaxed);
+    }
+    if (runs < 4) {
+        atomic_store_explicit(&profile->runs, runs + 1, memory_order_relaxed);
+    }
+}
+
+static void record_run(BlockProfile *profile, int64_t gain) {
+    record_average(profile, gain, WORTH_SPLITTING, WORTH_SPLITTING);
 }
 
 // The most a run of a block could have gained from the pool, given the work
@@ -5893,7 +5911,7 @@ static void run_ready_helpers(InOrder *run, int32_t node) {
 // Runs a block's nodes in source order on this thread, returning like
 // `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
 // panic in a node goes straight up: the nodes before it are done, and the
-// ones after it would be skipped. One run in 64 times each node, to learn
+// ones after it would be skipped. One run in 256 times each node, to learn
 // what the pool could gain.
 static int32_t run_in_order(const BlockInfo *info, void *frame) {
     if (statistics) {
@@ -5905,7 +5923,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
     }
     int32_t count = info->node_count;
     int32_t helper_count = count - info->statement_count;
-    bool timed = info->profile != NULL && (tick & 63) == 0;
+    bool timed = info->profile != NULL && (tick & 255) == 0;
     // Room for the helpers' counts and, when measured, two numbers a node.
     size_t bytes = (size_t)helper_count * sizeof(int32_t) +
                    (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);
@@ -6167,16 +6185,25 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     return 0;
 }
 
+// Below this many nanoseconds of work in its calls, a batch runs on the
+// calling thread. Higher than for blocks: a batch is handed out again each
+// time a generator refills, and a batch of 1024 calls of 25 to 30 ns each
+// (a `for` over a range calling a short function) ran slower on the pool
+// than alone.
+#define BATCH_WORTH_SPLITTING (4 * WORTH_SPLITTING)
+
 // Runs the calls of a batch, on the pool when the calls are long enough.
-// The profile holds the average time of one call.
+// The profile holds the average work of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
     ensure_pool();
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
                     atomic_load(&queued) < thread_count &&
-                    (runs < 4 || average * batch->count >= WORTH_SPLITTING);
+                    (runs < 4 || average * batch->count >= BATCH_WORTH_SPLITTING);
     int64_t started = now();
+    int64_t outer_waited = waited;
+    int64_t outer_awaited = awaited_work;
     if (parallel) {
         int64_t chunks = (int64_t)thread_count * 4;
         if (chunks > batch->count) {
@@ -6195,12 +6222,10 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
         batch->chunk = batch->count;
         batch_chunk(batch, NULL, 0);
     }
-    if (batch->count > 0) {
-        int64_t each = (now() - started) / batch->count;
-        average = runs == 0 ? each : average + (each - average) / 8;
-        atomic_store_explicit(&profile->average, average, memory_order_relaxed);
-    }
-    atomic_fetch_add_explicit(&profile->runs, 1, memory_order_relaxed);
+    // The work of the calls, not the time they took: on the pool they
+    // overlap, and the time would make them look shorter than they are.
+    int64_t work = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+    record_average(profile, work / batch->count, 0, BATCH_WORTH_SPLITTING / batch->count);
 }
 
 // Raises the first panic of a batch, after freeing the other messages.
