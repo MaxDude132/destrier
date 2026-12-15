@@ -2,14 +2,19 @@
 // of a DOM for runtime/murmur.js, then follows a script of steps given as
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
 // `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
-// the title and the tags added to the head instead). Prints the page's text
-// (`#app`'s HTML) after the start and after each step.
+// the title and the tags added to the head instead), `{"link": "link text"}`
+// (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
+// page's text (`#app`'s HTML) after the start and after each step; after a
+// link, Back or Forward, the URL first (`at /blog/hello`, or `load <url>`
+// when the browser would have loaded the page).
 //
 //     node tests/browser/page.mjs <folder> <name> '<steps>' ['<replay>']
 //
 // A replay (JSON, as a rendered page holds it) goes into `#app` as the
 // page's `script#murmur-replay`. Prints `network: <n>` at the end, the
 // number of fetches the fake server answered.
+//
+// The page starts at the URL in the environment's PAGE_URL (default `/`).
 //
 // `fetch` answers from a fake notes server (examples/notes): `GET
 // /api/notes` lists the notes, `POST` adds one, `DELETE /api/notes/<id>`
@@ -131,6 +136,44 @@ class Element extends Node {
   removeAttribute(name) {
     this.attributes.delete(name);
   }
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+  hasAttribute(name) {
+    return this.attributes.has(name);
+  }
+  closest(tag) {
+    for (let node = this; node instanceof Element; node = node.parentNode) {
+      if (node.tagName === tag) return node;
+    }
+    return null;
+  }
+  contains(other) {
+    for (let node = other; node; node = node.parentNode) if (node === this) return true;
+    return false;
+  }
+  // A click, bubbling up from here; whether a listener prevented it.
+  click() {
+    const event = {
+      target: this,
+      button: 0,
+      defaultPrevented: false,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    for (let node = this; node instanceof Element; node = node.parentNode) {
+      for (const listener of node.listeners.click ?? []) listener(event);
+    }
+    return event.defaultPrevented;
+  }
+  scrollIntoView() {
+    scrolled = `#${this.getAttribute("id")}`;
+  }
   addEventListener(name, listener) {
     (this.listeners[name] ??= []).push(listener);
   }
@@ -156,9 +199,75 @@ globalThis.document = {
   createElement: (tag) => new Element(tag),
   createElementNS: (namespace, tag) => new Element(tag, namespace),
   createTextNode: (value) => new Text(value),
+  getElementById: (id) => {
+    const find = (node) => {
+      if (node instanceof Element && node.getAttribute("id") === id) return node;
+      for (const child of node.childNodes) {
+        const found = find(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    return find(document.body);
+  },
   body: null,
   head: null,
   title: "",
+};
+
+// The page's URL and history: `history` changes `location` without loading;
+// `location.assign` stands for loading another page.
+let scrolled = "";
+let loaded = null;
+const startUrl = process.env.PAGE_URL || "/";
+const entries = [new URL(startUrl, "http://localhost:8000")];
+let entry = 0;
+const windowListeners = {};
+globalThis.location = {
+  get href() {
+    return entries[entry].href;
+  },
+  get origin() {
+    return entries[entry].origin;
+  },
+  get pathname() {
+    return entries[entry].pathname;
+  },
+  get search() {
+    return entries[entry].search;
+  },
+  get hash() {
+    return entries[entry].hash;
+  },
+  assign: (url) => (loaded = url),
+  replace: (url) => (loaded = url),
+  reload: () => (loaded = location.href),
+};
+globalThis.history = {
+  pushState(state, title, url) {
+    entries.splice(entry + 1);
+    entries.push(new URL(url, location.href));
+    entry = entries.length - 1;
+  },
+  replaceState(state, title, url) {
+    entries[entry] = new URL(url, location.href);
+  },
+  back() {
+    if (entry > 0) {
+      entry--;
+      for (const listener of windowListeners.popstate ?? []) listener({});
+    }
+  },
+  forward() {
+    if (entry < entries.length - 1) {
+      entry++;
+      for (const listener of windowListeners.popstate ?? []) listener({});
+    }
+  },
+};
+globalThis.window = {
+  addEventListener: (name, listener) => (windowListeners[name] ??= []).push(listener),
+  scrollTo: () => (scrolled = "top"),
 };
 document.body = new Element("body");
 document.head = new Element("head");
@@ -236,8 +345,20 @@ for (const step of JSON.parse(stepsText)) {
     // The title and the head's tags, instead of the page.
     console.log(`title: ${document.title} head: ${document.head.childNodes.map((child) => child.html).join("")}`);
     continue;
+  } else if (step.link !== undefined) {
+    const link = all(root, "a").find((each) => each.textContent === step.link);
+    if (!link.click()) loaded = new URL(link.getAttribute("href"), location.href).href;
+  } else if (step.back !== undefined) {
+    history.back();
+  } else if (step.forward !== undefined) {
+    history.forward();
   }
   await settle(step.wait ?? 20);
+  if (step.link !== undefined || step.back !== undefined || step.forward !== undefined || loaded !== null) {
+    const here = entries[entry];
+    console.log(loaded !== null ? `load ${loaded}` : `at ${here.pathname}${here.search}${here.hash}`);
+    loaded = null;
+  }
   console.log(shown());
 }
 const problems = document.body.childNodes.filter((child) => child !== root);

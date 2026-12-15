@@ -1,0 +1,36 @@
+error: `route` attaches a view to a page
+  --> check/page_route_shapes.mur:40:2
+   |
+40 | @api.route("/c")
+   |  ^^^^^^^^^^^^^^^ not a page
+   = help: a server's routes are `@app.get(path)`, `@app.post(path)`...; `@app.route(path)` is for `app = Page(...)` of the `browser` module
+
+error: a page takes only `@app.route(path)`
+  --> check/page_route_shapes.mur:35:2
+   |
+35 | @app.get("/b")
+   |  ^^^^^^^^^^^^^ a server's annotation
+   = help: a page's annotation is `@app.route(path)`, on a function giving its view
+
+error: the path's `{slug}` is no parameter of the view
+  --> check/page_route_shapes.mur:15:12
+   |
+15 | @app.route("/blog/{slug}")
+   |            ^^^^^^^^^^^^^^ not a parameter
+   = help: add `slug: String` (or `Int`, `Float`, `Bool`) to the view's parameters
+
+error: a route's `names` cannot be a list
+  --> check/page_route_shapes.mur:21:29
+   |
+21 | fun tags(blog: Blog, names: List<String>) -> Html<Msg> {
+   |                             ^^^^^^^^^^^^ a list
+   = help: a route's values are one `String`, `Int`, `Float` or `Bool` each
+
+error: two views for the path `/a`
+  --> check/page_route_shapes.mur:30:2
+   |
+30 | @app.route("/a")
+   |  ^^^^^^^^^^^^^^^ a second route with this path
+   = help: each path of a page shows one view
+
+5 errors found in check/page_route_shapes.mur

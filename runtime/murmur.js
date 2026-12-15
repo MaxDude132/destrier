@@ -11,7 +11,9 @@
 // program, which shows its first view, and sends it each event as text.
 // The program answers with JSON: the new view, which is compared with the
 // one on screen to change only what differs, and commands (fetch, timers,
-// local storage) whose results go back as events. See library/browser.mur
+// local storage, history) whose results go back as events. Clicks on
+// links to the page's own URLs, and Back and Forward, change the page
+// without loading it again: the program gets the new URL as an event. See library/browser.mur
 // for the protocol.
 
 const encoder = new TextEncoder();
@@ -227,6 +229,112 @@ function patch(parent, element, old, node, send) {
   }
 }
 
+// ----- URLs --------------------------------------------------------------------------
+//
+// The program reads a URL with only `%`, `/`, `?`, `#`, `&`, `=`, `+`, `"`
+// and spaces encoded (library/browser.mur, `url_decode`), so the script
+// gives it URLs in that form: each part decoded, then those encoded again.
+
+function part(text) {
+  return text
+    .replace(/%/g, "%25")
+    .replace(/ /g, "%20")
+    .replace(/\//g, "%2F")
+    .replace(/\?/g, "%3F")
+    .replace(/#/g, "%23")
+    .replace(/&/g, "%26")
+    .replace(/=/g, "%3D")
+    .replace(/\+/g, "%2B")
+    .replace(/"/g, "%22");
+}
+
+function decoded(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+// A URL as the program reads it: `/blog/my%20post?tab=2#top`.
+function programUrl(url) {
+  const path = url.pathname
+    .split("/")
+    .map((segment) => part(decoded(segment)))
+    .join("/");
+  const pairs = [];
+  for (const [name, value] of new URLSearchParams(url.search)) pairs.push(`${part(name)}=${part(value)}`);
+  const query = pairs.length > 0 ? `?${pairs.join("&")}` : "";
+  const fragment = url.hash.length > 1 ? `#${part(decoded(url.hash.slice(1)))}` : "";
+  return path + query + fragment;
+}
+
+// Whether a route's path (`/blog/{slug}`) matches a URL's path.
+function fits(route, pathname) {
+  const wanted = route.split("/").filter((piece) => piece !== "");
+  const given = pathname.split("/").filter((piece) => piece !== "");
+  if (wanted.length !== given.length) return false;
+  return wanted.every(
+    (piece, index) => (piece.startsWith("{") && piece.endsWith("}")) || piece === decoded(given[index]),
+  );
+}
+
+// The page's own URLs: the program says which on its first answer.
+const pages = { routes: [], every: false };
+
+// Whether the page shows `url` itself (else the browser loads it).
+function ownUrl(url) {
+  if (url.origin !== location.origin) return false;
+  return pages.every || pages.routes.some((route) => fits(route, url.pathname));
+}
+
+// After the page changed to a new URL: to its `#fragment`, or to the top.
+function scrollFor(url) {
+  const id = url.hash.length > 1 ? decoded(url.hash.slice(1)) : "";
+  const target = id && document.getElementById(id);
+  if (target) target.scrollIntoView();
+  else window.scrollTo(0, 0);
+}
+
+// Goes to `href` (a link's, or `go`/`replace`'s): in the page when it is
+// one of the page's URLs, else by loading it.
+function navigate(href, send, replacing) {
+  const url = new URL(href, location.href);
+  if (!ownUrl(url)) {
+    if (replacing) location.replace(url.href);
+    else location.assign(url.href);
+    return;
+  }
+  const samePage = url.pathname === location.pathname && url.search === location.search;
+  if (replacing) history.replaceState(null, "", url.href);
+  else if (url.href !== location.href) history.pushState(null, "", url.href);
+  if (samePage && url.hash !== "" && !replacing) {
+    // Only the fragment changed: the browser's own scrolling.
+    scrollFor(url);
+    return;
+  }
+  send(`url\n${programUrl(url)}`);
+  if (!replacing) scrollFor(url);
+}
+
+// Link clicks inside the page: those to the page's own URLs change the page
+// without loading it, as `go` does.
+function followLinks(root, send) {
+  root.addEventListener("click", (happened) => {
+    if (happened.defaultPrevented || happened.button !== 0) return;
+    if (happened.metaKey || happened.ctrlKey || happened.shiftKey || happened.altKey) return;
+    const link = happened.target && happened.target.closest ? happened.target.closest("a") : null;
+    if (!link || !root.contains(link) || !link.hasAttribute("href")) return;
+    const target = link.getAttribute("target");
+    if ((target && target !== "_self") || link.hasAttribute("download")) return;
+    const url = new URL(link.getAttribute("href"), location.href);
+    if (!ownUrl(url)) return;
+    happened.preventDefault();
+    navigate(url.href, send, false);
+  });
+  window.addEventListener("popstate", () => send(`url\n${programUrl(new URL(location.href))}`));
+}
+
 // ----- Commands ----------------------------------------------------------------------
 
 function perform(command, send, replay) {
@@ -269,6 +377,15 @@ function perform(command, send, replay) {
       break;
     case "title":
       document.title = command.text;
+      break;
+    case "go":
+      queueMicrotask(() => navigate(command.url, send, false));
+      break;
+    case "replace":
+      queueMicrotask(() => navigate(command.url, send, true));
+      break;
+    case "back":
+      history.back();
       break;
     case "meta": {
       const name = command.name;
@@ -373,6 +490,10 @@ export async function run(url, root) {
     }
     if (text === "") return;
     const reply = JSON.parse(text);
+    if (reply.routes) {
+      pages.routes = reply.routes;
+      pages.every = reply.every === true;
+    }
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
     for (const command of reply.run) perform(command, send, replay);
@@ -394,7 +515,9 @@ export async function run(url, root) {
       return send;
     }
   }
-  send("start");
+  followLinks(root, send);
+  send(`start\n${programUrl(new URL(location.href))}`);
+  if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.
   setTimeout(() => replay.clear(), 0);

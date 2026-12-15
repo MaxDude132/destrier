@@ -332,6 +332,8 @@ pub struct Ready<'a> {
 /// replaces `head`'s title and tags (it is that head, with the title and
 /// `<meta>` tags the page's first commands set), and its view goes in
 /// `#app`, which the program replaces with its own view as it starts.
+/// A page with routes is served at many paths (`/blog/hello`): its
+/// `404.html` and a server's copy load the files from the site's root (`/`).
 pub fn page_html(
     name: &str,
     reload: Option<u16>,
@@ -494,5 +496,10 @@ pub fn build_web(
     };
     write("murmur.js", PAGE_SCRIPT)?;
     write("index.html", &page_html(name, reload, head, "./", None))?;
+    if !program.page_paths.is_empty() {
+        // Static hosts (GitHub Pages and others) answer a path they have no
+        // file for with 404.html: the page, which shows the route's view.
+        write("404.html", &page_html(name, reload, head, "/", None))?;
+    }
     Ok(())
 }

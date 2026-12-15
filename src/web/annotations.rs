@@ -69,9 +69,26 @@ pub struct Socket {
     pub span: Span,
 }
 
+/// A view attached to a page by `@app.route("/blog/{slug}")`.
+#[derive(Clone, Debug)]
+pub struct PageRoute {
+    /// The page's full name.
+    pub app: String,
+    /// The annotation's arguments: the path.
+    pub arguments: Vec<Argument>,
+    /// The function the route calls.
+    pub handler: String,
+    /// The annotated function's own name, which `url_for` names.
+    pub name: String,
+    pub parameters: Vec<Parameter>,
+    pub return_type: Option<TypeExpression>,
+    pub span: Span,
+}
+
 #[derive(Default, Debug)]
 pub struct Collected {
     pub routes: Vec<Route>,
+    pub page_routes: Vec<PageRoute>,
     pub middleware: Vec<Middleware>,
     pub sockets: Vec<Socket>,
 }
@@ -333,7 +350,17 @@ impl Expander<'_> {
                     member,
                     arguments,
                 }) => {
-                    if member == "middleware" && arguments.is_none() {
+                    if let ("route", Some(arguments)) = (member.as_str(), &arguments) {
+                        self.collected.page_routes.push(PageRoute {
+                            app,
+                            arguments: arguments.clone(),
+                            handler: current.clone(),
+                            name: name.clone(),
+                            parameters: parameters.clone(),
+                            return_type: return_type.clone(),
+                            span: annotation.span,
+                        });
+                    } else if member == "middleware" && arguments.is_none() {
                         self.collected.middleware.push(Middleware {
                             app,
                             function: current.clone(),
@@ -354,7 +381,7 @@ impl Expander<'_> {
                         });
                     } else {
                         let help = format!(
-                            "an app's annotations are {}, `middleware`, and `websocket(path)` on a class",
+                            "an app's annotations are {}, `middleware`, and `websocket(path)` on a class; a page's is `route(path)`",
                             ROUTE_METHODS
                                 .iter()
                                 .map(|method| format!("`{method}(path)`"))

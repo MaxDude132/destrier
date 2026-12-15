@@ -2075,7 +2075,7 @@ static char *web_render(const char *path, size_t *length) {
 
 // Answers a request for a path of the page with its HTML rendered now.
 // Gives false, having sent nothing, when that cannot be done.
-static bool web_page(WebConnection *connection, WebRequest *request, bool keep_alive) {
+static bool web_page(WebConnection *connection, WebRequest *request, bool keep_alive, int status) {
     const WebEmbedded *page = web_embedded("!page");
     const WebEmbedded *title = web_embedded("!title");
     if (page == NULL || title == NULL) {
@@ -2128,9 +2128,9 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
     free(rendered);
     WebText reply = {0};
     web_add_format(&reply,
-                   "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\n"
+                   "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
                    "content-length: %lld\r\ncache-control: no-cache\r\n",
-                   (long long)body.length);
+                   status, status == 200 ? "OK" : "Not Found", (long long)body.length);
     web_add_common_headers(&reply, keep_alive);
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
@@ -2140,6 +2140,89 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
     }
     free(body.bytes);
     return true;
+}
+
+static void web_send_embedded(WebConnection *connection, const WebEmbedded *embedded, int status,
+                              bool keep_alive) {
+    WebText head = {0};
+    web_add_format(&head,
+                   "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
+                   "content-length: %lld\r\ncache-control: no-cache\r\n",
+                   status, status == 200 ? "OK" : "Not Found", (long long)embedded->length);
+    web_add_common_headers(&head, keep_alive);
+    web_add(&head, "\r\n", 2);
+    bool sent = web_send_text(connection, &head);
+    free(head.bytes);
+    if (sent && !connection->head_only) {
+        web_send(connection, (const char *)embedded->bytes, embedded->length);
+    }
+}
+
+static bool web_path_fits(const char *pattern, const char *path);
+
+// For a page with routes (`@app.route(path)`), the page itself answers a
+// browser's GET that no route of the server answered: with 200 at the
+// paths of its routes (a deep link: `/blog/hello`), else with 404, its
+// view for URLs no route matches showing. Rendered for the request when
+// the page's renderer works. Gives the status sent, or 0 when the page
+// does not answer.
+static int web_page_route(WebConnection *connection, WebRequest *request, bool keep_alive) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return 0;
+    }
+    const char *accept = web_header(request, "accept");
+    if (accept == NULL || strstr(accept, "text/html") == NULL) {
+        return 0;
+    }
+    const WebEmbedded *routes = web_embedded("!routes");
+    const WebEmbedded *page = web_embedded("/index.html");
+    if (routes == NULL || page == NULL) {
+        return 0;
+    }
+    // The path without a final `/`, as the page reads it.
+    size_t length = strlen(request->path);
+    char *path = malloc(length + 1);
+    memcpy(path, request->path, length + 1);
+    while (length > 1 && path[length - 1] == '/') {
+        path[--length] = '\0';
+    }
+    int status = 404;
+    const char *at = (const char *)routes->bytes;
+    const char *end = at + routes->length;
+    while (at < end && status == 404) {
+        const char *line_end = memchr(at, '\n', (size_t)(end - at));
+        if (line_end == NULL) {
+            line_end = end;
+        }
+        char pattern[1024];
+        size_t pattern_length = (size_t)(line_end - at);
+        if (pattern_length < sizeof pattern) {
+            memcpy(pattern, at, pattern_length);
+            pattern[pattern_length] = '\0';
+            if (web_path_fits(pattern, path)) {
+                status = 200;
+            }
+        }
+        at = line_end + 1;
+    }
+    free(path);
+    if (!web_page(connection, request, keep_alive, status)) {
+        web_send_embedded(connection, page, status, keep_alive);
+    }
+    return status;
+}
+
+// The status of an answer the app gave.
+static int web_response_status(String *response) {
+    const char *at = response->bytes;
+    const char *status_text;
+    size_t status_length;
+    if (!web_read_field(&at, response->bytes + response->length, &status_text, &status_length)) {
+        return 0;
+    }
+    char digits[16] = {0};
+    memcpy(digits, status_text, status_length < 15 ? status_length : 15);
+    return atoi(digits);
 }
 #endif
 
@@ -2172,7 +2255,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
         const char *slash = strrchr(embedded->path, '/');
         bool page = strcmp(embedded->path, "/index.html") == 0 || strchr(slash, '.') == NULL;
-        if (page && web_page(connection, request, keep_alive)) {
+        if (page && web_page(connection, request, keep_alive, 200)) {
             *status = 200;
             return true;
         }
@@ -2815,7 +2898,19 @@ static void *web_connection_main(void *argument) {
                 }
                 murmur_release(response);
             } else {
+#ifdef MURMUR_FRONTEND
+                int page_status = 0;
+                if (web_response_status(response) == 404) {
+                    page_status = web_page_route(connection, &request, keep_alive);
+                }
+                if (page_status != 0) {
+                    status = page_status;
+                } else {
+                    status = web_send_response(connection, response, keep_alive);
+                }
+#else
                 status = web_send_response(connection, response, keep_alive);
+#endif
                 murmur_release(response);
             }
             web_turn_end();

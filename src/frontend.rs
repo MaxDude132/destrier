@@ -18,6 +18,8 @@ pub struct Built {
     pub name: String,
     /// Every file of the program, for `mur dev` to watch.
     pub files: Vec<PathBuf>,
+    /// The paths of the page's routes (`@app.route(path)`), if it has any.
+    pub paths: Vec<String>,
     /// The program built natively, which renders a path's HTML ahead of
     /// the browser; none for `mur dev`, which skips it.
     pub renderer: Option<Vec<u8>>,
@@ -99,6 +101,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
             renderer: None,
             ready: Vec::new(),
             head,
+            paths: program.page_paths.clone(),
         });
     }
     let work = driver::WorkDirectory::new().map_err(shown)?;
@@ -144,6 +147,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
         renderer: Some(renderer),
         ready,
         head,
+        paths: program.page_paths.clone(),
     })
 }
 
@@ -299,7 +303,9 @@ pub fn frontends(
 /// page's `paths` as rendered when built, and, for rendering a page per
 /// request, its renderer (`!renderer`), the page with room for that HTML
 /// (`!page`: \x01 for the head, \x02 for the view) and its default head
-/// (`!title`). Names that start with `!` are never served. `reload` is the
+/// (`!title`), and the paths of its routes, one per line (`!routes`), at
+/// which the server serves the page too. Names that start with `!` are
+/// never served. `reload` is the
 /// port of `mur dev`'s reloads, when it runs the server.
 pub fn embedded_files(
     pages: &[PathBuf],
@@ -324,6 +330,9 @@ pub fn embedded_files(
                 format!("error: cannot read the built frontend's `{file}`: {error}\n")
             })?;
             files.push((served, bytes));
+        }
+        if !built.paths.is_empty() {
+            files.push(("!routes".to_string(), built.paths.join("\n").into_bytes()));
         }
         let name = &built.name;
         if built.ready.is_empty() {

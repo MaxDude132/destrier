@@ -561,7 +561,7 @@ impl Generator {
                 .literal_argument(&app.arguments, "prefix")
                 .map(|(text, _)| text)
                 .unwrap_or_default(),
-            AppKind::Server => String::new(),
+            AppKind::Server | AppKind::Page => String::new(),
         };
         let prefix = join_paths(prefix, &own_prefix);
         let router_tags: Vec<String> = app
@@ -1765,7 +1765,7 @@ impl Generator {
 
 /// `Int`, `Float`, `String` or `Bool` (as `int`...), optional, or a list of
 /// one: (kind, optional, list).
-fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static str, bool, bool)> {
+pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static str, bool, bool)> {
     let simple = |type_expression: &TypeExpression| match &type_expression.kind {
         TypeKind::Named { name, arguments } if arguments.is_empty() => match name.name.as_str() {
             "Int" => Some("int"),
@@ -1830,7 +1830,7 @@ pub fn string_literal(expression: &Expression) -> Option<String> {
 }
 
 /// A route's path: a string whose `{name}` parts name parameters.
-fn path_literal(expression: &Expression) -> Option<String> {
+pub(crate) fn path_literal(expression: &Expression) -> Option<String> {
     match &expression.kind {
         ExpressionKind::String(parts) => {
             let mut text = String::new();

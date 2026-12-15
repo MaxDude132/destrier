@@ -1,0 +1,51 @@
+from browser import Page, Html, Step, text
+from server import Server
+
+enum Msg {
+    Nothing
+}
+
+class Blog {
+    count: Int = 0
+}
+
+app = Page(Blog(), missing, update)
+api = Server()
+
+@app.route("/blog/{slug}")
+fun post(blog: Blog) -> Html<Msg> {
+    text("post")
+}
+
+@app.route("/tags")
+fun tags(blog: Blog, names: List<String>) -> Html<Msg> {
+    text("tags")
+}
+
+@app.route("/a")
+fun a(blog: Blog) -> Html<Msg> {
+    text("a")
+}
+
+@app.route("/a")
+fun a_again(blog: Blog) -> Html<Msg> {
+    text("a")
+}
+
+@app.get("/b")
+fun b() -> String {
+    "b"
+}
+
+@api.route("/c")
+fun c(blog: Blog) -> Html<Msg> {
+    text("c")
+}
+
+fun missing(blog: Blog) -> Html<Msg> {
+    text("missing")
+}
+
+fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
+    Step(blog)
+}

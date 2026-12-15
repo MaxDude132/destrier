@@ -46,6 +46,10 @@ A page made only in the browser is an empty `<div>` to search engines and link p
 
 The page holds the answers its first fetches got, and the program in the browser replays them instead of asking again. Since `update` is pure, the same answers lead to the same state, so the page takes over without a second request or a flash, and without the state having to be turned into JSON (it may hold functions).
 
+## Routes look like a server's
+
+A page with several URLs declares them as a server does: `@app.route("/blog/{slug}")` on the function giving that URL's view, its values read the same way (`{name}` parts, then the query). One way to write a URL on both sides was worth more than the alternatives' strengths: a route enum would have been checked both ways, so `url_for` makes up for it, checking each link when the program is built. A change of URL is a message to `update` (`opened`), like everything else that happens to a page, so loading a post's data is an ordinary command. Plain links to the page's own URLs work without reloading, which keeps HTML rendered ahead and trusted HTML working; a server built with the page serves it at its routes, so shared links open where they point.
+
 ## How it is built
 
 The browser build is the same runtime, compiled by clang to `wasm32-wasi` with stand-ins for threads and signals (`runtime/web.h`), and linked with wasi-libc; the page's script gives it the few system calls it makes (the console, clocks, random bytes). The program and its script talk in text: an event is a line or two, and the answer is the new view and the new commands as JSON. The script compares each view with the one on screen and changes only what differs. Making the runtime work on 32-bit WebAssembly needed one change, the offset of a list's items, which is now the same on every target.
