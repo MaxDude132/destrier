@@ -1054,6 +1054,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
+            "run_end" => vec!["characters".into(), "position".into(), "kind".into()],
+            "run_text" => vec!["characters".into(), "start".into(), "end".into()],
             _ => return Ok(None),
         };
         let hints = vec![None; names.len()];
@@ -1142,6 +1144,36 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: self.int_from_count(code)?.into(),
                     ty: CType::Int,
+                }
+            }
+            "run_end" => {
+                let [characters, position, kind] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let end = self.call_runtime_value(
+                    "murmur_json_run_end",
+                    &[characters.value, position.value, kind.value],
+                )?;
+                self.release(characters.value, &characters.ty)?;
+                self.release(position.value, &CType::Int)?;
+                self.release(kind.value, &CType::Int)?;
+                Value {
+                    value: end,
+                    ty: CType::Int,
+                }
+            }
+            "run_text" => {
+                let [characters, start, end] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let text = self.call_runtime_value(
+                    "murmur_json_run_text",
+                    &[characters.value, start.value, end.value],
+                )?;
+                self.release(characters.value, &characters.ty)?;
+                self.release(start.value, &CType::Int)?;
+                self.release(end.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
                 }
             }
             "character_of" => {
