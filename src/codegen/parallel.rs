@@ -360,7 +360,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             edge_reasons.push(Vec::new());
         }
 
-        let block_name = self.fresh("block");
+        let block_owner = self.enclosing_name().unwrap_or_else(|| "block".to_string());
+        let block_name = self.fresh_inside("block");
         let pointer = self.pointer_type();
         let i32_type = self.context.i32_type();
         let node_type = i32_type.fn_type(&[pointer.into(), pointer.into(), i32_type.into()], false);
@@ -373,11 +374,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut narrowings: Vec<Narrowing> = Vec::new();
         let last = statements.len() - 1;
         for (index, statement) in statements[..count].iter().copied().enumerate() {
-            let function = self.module.add_function(
-                &format!("{block_name}.node{index}"),
-                node_type,
-                Some(Linkage::Private),
-            );
+            // After the function and the statement's line (`count.line12`)
+            // when the source is known, as `mur graph` shows it.
+            let name = match self.line_name(statement_span(statement)) {
+                Some(line) => format!("{}.{line}", block_owner),
+                None => format!("{block_name}.node{index}"),
+            };
+            let function = self
+                .module
+                .add_function(&name, node_type, Some(Linkage::Private));
             functions.push(function);
             // Edges this node can release as soon as it picks a branch.
             let drops = self.branch_drops(plan, index, &edges, &edge_reasons);

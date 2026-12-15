@@ -111,7 +111,20 @@ pub fn generate<'ctx>(
     program: &Program,
     checked: &Checked,
 ) -> Result<Module<'ctx>> {
+    generate_with_lines(context, program, checked, None)
+}
+
+/// Like [`generate`], with the program's source files, so that the
+/// functions running a block's statements are named after their line
+/// (`murmur.script.line17`), as `mur graph` numbers them, for profilers.
+pub fn generate_with_lines<'ctx, 'program>(
+    context: &'ctx Context,
+    program: &'program Program,
+    checked: &'program Checked,
+    source: Option<&'program crate::source::SourceMap>,
+) -> Result<Module<'ctx>> {
     let mut generator = Generator::new(context, program, checked);
+    generator.source = source;
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
@@ -245,6 +258,8 @@ pub struct Generator<'ctx, 'program> {
     builder: Builder<'ctx>,
     program: &'program Program,
     checked: &'program Checked,
+    /// The program's files, to name functions after source lines.
+    source: Option<&'program crate::source::SourceMap>,
 
     function_items: Vec<&'program Function>,
     function_names: HashMap<String, usize>,
@@ -434,6 +449,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             instance_classes: HashMap::new(),
             function_instances: HashMap::new(),
             pending: Vec::new(),
+            source: None,
             type_arguments: Vec::new(),
             fixed_bindings: Vec::new(),
             result_hint: None,
@@ -469,6 +485,48 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn fresh(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("{prefix}.{}", self.counter)
+    }
+
+    /// `line17` for a statement on line 17 of the entry file, `shapes.mur.line4`
+    /// in another file; `none` without the source files.
+    fn line_name(&self, span: Span) -> Option<String> {
+        let source = self.source?;
+        if span.is_empty() && span.start == 0 {
+            return None;
+        }
+        let file = source.file(span.start);
+        let (line, _) = file.line_column(span.start);
+        if std::ptr::eq(file, source.entry()) {
+            Some(format!("line{line}"))
+        } else {
+            let name = std::path::Path::new(&file.name)
+                .file_name()
+                .map_or(file.name.clone(), |name| {
+                    name.to_string_lossy().into_owned()
+                });
+            Some(format!("{name}.line{line}"))
+        }
+    }
+
+    /// The name of the function being lowered.
+    fn enclosing_name(&self) -> Option<String> {
+        self.builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .and_then(|function| function.get_name().to_str().ok().map(str::to_string))
+            .filter(|name| !name.is_empty())
+    }
+
+    /// A fresh name for a function that is part of the one being lowered
+    /// (a loop body, a node of a block), after it: `count.for.body.5`, so
+    /// a profiler shows whose work it is.
+    fn fresh_inside(&mut self, prefix: &str) -> String {
+        match self.enclosing_name() {
+            Some(enclosing) if !enclosing.is_empty() => {
+                self.fresh(&format!("{enclosing}.{prefix}"))
+            }
+            _ => self.fresh(prefix),
+        }
     }
 
     // ----- The program -------------------------------------------------------

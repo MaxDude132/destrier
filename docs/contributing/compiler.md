@@ -19,7 +19,7 @@
 
 ## The runtime
 
-`runtime/runtime.c` is linked into every program: reference counting, strings, lists, generators, maps, the console and files, atomic blocks, and the work-stealing thread pool. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) `runtime/security.c` with `runtime/argon2.c`, and `runtime/mail.c` (the SMTP client). For the browser, the same runtime is compiled to `wasm32-wasi` with `runtime/web.h` standing in for threads and signals, and `runtime/murmur.js` is the page's script that runs it and changes the page. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `mur` carries.
+`runtime/runtime.c` is linked into every program: reference counting, strings, lists, generators, maps, the console and files, atomic blocks, and the work-stealing thread pool. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) `runtime/security.c` with `runtime/argon2.c`, and `runtime/mail.c` (the SMTP client). For the browser, the same runtime is compiled to `wasm32-wasi` with `runtime/web.h` standing in for threads and signals, and `runtime/murmur.js` is the page's script that runs it and changes the page. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `mur` carries; mimalloc (`runtime/mimalloc`), which allocates the objects of every native program, into another.
 
 ## Tools
 

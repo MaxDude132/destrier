@@ -2594,7 +2594,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .context
             .void_type()
             .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
-        let name = self.fresh("for.body");
+        let name = self.fresh_inside("for.body");
         let function =
             self.module
                 .add_function(&name, body_type, Some(inkwell::module::Linkage::Private));
