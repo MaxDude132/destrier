@@ -30,7 +30,7 @@
 
 from browser import Html, Attribute, Step, Fetched, Location, Command, element, text, classes, attribute
 from browser import on_click, on_input, on_change, on_check, on_submit, on_key, prevent_keys, autofocus
-from browser import value, placeholder, kind, checked, disabled, href, fetch, after, replace, title
+from browser import value, placeholder, kind, checked, disabled, href, fetch, upload, after, replace, title
 from json import Json, parse
 
 // The settings of an admin: `Admin(Blog, title = "Blog admin")`, with the
@@ -210,6 +210,8 @@ enum Message {
     Loaded { reply: Fetched }
     Edit { field: String, text: String }
     Tick { field: String, on: Bool }
+    Upload { field: String }
+    Uploaded { field: String, reply: Fetched }
     FindChoice { field: String, text: String }
     Choices { field: String, reply: Fetched }
     Save
@@ -348,6 +350,26 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         }
         Message.Edit { field, text } => state.panel? {
             Step(state.with(panel = state.panel.with(values = state.panel.values.with(field, text))))
+        } else {
+            Step(state)
+        }
+        Message.Upload { field } => state.panel? {
+            table = current(state)
+            fun done(reply: Fetched) -> Message {
+                Message.Uploaded(field, reply)
+            }
+            Step(state.with(panel = state.panel.with(problem = "", field = "")), [upload("/admin/api/{table.slug}/files/{field}", "admin-file-{field}", done)])
+        } else {
+            Step(state)
+        }
+        Message.Uploaded { field, reply } => state.panel? {
+            if reply.ok() {
+                stored = reply.json().get("path").as_text() ?? ""
+                Step(state.with(panel = state.panel.with(values = state.panel.values.with(field, stored))))
+            } else {
+                found = problem_of(reply)
+                Step(state.with(panel = state.panel.with(problem = found.first, field = field)))
+            }
         } else {
             Step(state)
         }
@@ -1031,7 +1053,9 @@ fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Mess
         "date" => box("span", "tabular-nums text-zinc-600 dark:text-zinc-400", [text(text_of(json))])
         "int" => box("span", "tabular-nums", [text(text_of(json))])
         "float" => box("span", "tabular-nums", [text(text_of(json))])
-        _ => if column.field == table.list.first() ?? "" {
+        _ => if column.widget == "image" && !text_of(json).is_empty() {
+            element("img", [attribute("src", "/media/{text_of(json)}"), attribute("alt", ""), attribute("loading", "lazy"), classes("h-8 w-8 rounded object-cover")], [])
+        } else if column.field == table.list.first() ?? "" {
             box("span", "font-medium", [text(text_of(json))])
         } else {
             text(text_of(json))
@@ -1154,6 +1178,8 @@ fun field_input(state: State, table: Table, panel: Panel, column: Column, editab
                 "email" => element("input", [classes(names), kind("email"), value(current_text), on_input(edited)], [])
                 "url" => element("input", [classes(names), kind("url"), value(current_text), on_input(edited)], [])
                 "color" => element("input", [classes("h-9 w-16 rounded border border-zinc-300"), kind("color"), value(current_text), on_input(edited)], [])
+                "image" => file_input(field, current_text, true)
+                "file" => file_input(field, current_text, false)
                 _ => if current_text.length() > 80 {
                     element("textarea", [classes(names + " min-h-24"), value(current_text), on_input(edited)], [])
                 } else {
@@ -1258,4 +1284,32 @@ fun singular(label: String) -> String {
         return label.slice(0, label.length() - 1)
     }
     label
+}
+
+// A file or picture column: what it holds (served at /media/), a file
+// input that uploads the chosen file at once, and a button to empty it.
+fun file_input(field: String, path: String, picture: Bool) -> Html<Message> {
+    fun chosen(name: String) -> Message {
+        Message.Upload(field)
+    }
+    shown = if path.is_empty() {
+        text("")
+    } else if picture {
+        element("img", [attribute("src", "/media/{path}"), attribute("alt", path), classes("mb-2 max-h-40 rounded-lg border border-zinc-200 dark:border-zinc-800")], [])
+    } else {
+        element("a", [href("/media/{path}"), attribute("target", "_blank"), classes("mb-2 block text-sm text-indigo-600 underline")], [text(path)])
+    }
+    accept = if picture { "image/png,image/jpeg,image/gif,image/webp,image/avif" } else { "" }
+    clear = if path.is_empty() {
+        text("")
+    } else {
+        element("button", [kind("button"), classes("text-xs text-zinc-500 hover:text-red-600"), on_click(Message.Edit(field, ""))], [text("Remove")])
+    }
+    element("div", [], [
+        shown,
+        element("div", [classes("flex items-center gap-3")], [
+            element("input", [kind("file"), attribute("id", "admin-file-{field}"), attribute("accept", accept), classes("block text-sm text-zinc-600 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-100 file:px-3 file:py-1.5 file:text-sm file:font-medium hover:file:bg-zinc-200 dark:text-zinc-400 dark:file:bg-zinc-800"), on_change(chosen)], []),
+            clear,
+        ]),
+    ])
 }

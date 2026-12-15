@@ -822,7 +822,7 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                         if name == "labels" {
                             column.label = text;
                         } else {
-                            if matches!(text.as_str(), "textarea" | "markdown" | "password" | "email" | "url" | "color")
+                            if matches!(text.as_str(), "file" | "image" | "textarea" | "markdown" | "password" | "email" | "url" | "color")
                                 && column.kind != "string"
                             {
                                 problems.push(
@@ -887,8 +887,8 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
 }
 
 /// The widgets a column may use.
-pub const WIDGETS: [&str; 7] = [
-    "text", "textarea", "markdown", "password", "email", "url", "color",
+pub const WIDGETS: [&str; 9] = [
+    "text", "textarea", "markdown", "password", "email", "url", "color", "file", "image",
 ];
 
 /// `Map("title" -> "Headline", ...)`, as plain strings.
@@ -1150,6 +1150,10 @@ class admin#Done {{
 
 class admin#Deleted {{
     deleted: Int
+}}
+
+class admin#Stored {{
+    path: String
 }}
 
 fun admin#who(session: admin#Session) -> {administrator} ! admin#Problem {{
@@ -1572,6 +1576,27 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)?\n    found = {p}#find(who, id)?\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})?\n    saved = checked.save().map_failure(admin#refused)?\n    {p}#shown(who, saved)?\n}}\n\n\
              @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)?\n    found = {p}#find(who, id)?\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    gone = found.delete().map_failure(admin#refused)?\n    admin#Deleted(gone)\n}}\n\n"
         );
+
+        // Files and pictures, stored in the server's media folder under the
+        // table's name; the form then saves the path.
+        for column in table
+            .columns
+            .iter()
+            .filter(|column| matches!(column.widget.as_str(), "file" | "image"))
+        {
+            let field = &column.field;
+            let kind = self.n(if column.widget == "image" {
+                "server.Image"
+            } else {
+                "server.Upload"
+            });
+            let form = self.n("server.Form");
+            let _ = write!(
+                out,
+                "class {p}#File#{field} {{\n    file: {kind}\n}}\n\n\
+                 @{server}.post(\"/admin/api/{slug}/files/{field}\", status = 200, docs = false)\nfun {p}#file#{field}(session: {signed_in}<admin#Session>, form: {form}<{p}#File#{field}>) -> admin#Stored ! admin#Problem {{\n    admin#who(session)?\n    stored = match form.file.store(\"{slug}\") {{\n        Failure(error) => fail admin#Problem(error.message, \"{field}\", 500)\n        done => done\n    }}\n    admin#Stored(stored)\n}}\n\n"
+            );
+        }
 
         // Actions on the rows picked in the list.
         for action in &table.actions {

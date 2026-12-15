@@ -24,6 +24,7 @@ from browser import Html, text
 database Blog on sqlite("{database}") {
     table Author {
         name: String
+        photo: String = ""
     }
     table Post {
         title: String
@@ -43,6 +44,11 @@ enum Status {
 
 admin = Admin(Blog, title = "Blog admin", per_page = 2)
 app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Author)
+class AuthorAdmin {
+    widgets: Map<String, String> = Map("photo" -> "image")
+}
 
 @admin.table(Post)
 class PostAdmin {
@@ -118,6 +124,13 @@ line("action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids
 line("no action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": []}").with(headers = headers)))
 line("choices", app.test(Request.get("/admin/api/author/choices?search=A").with(headers = headers)))
 line("jump", app.test(Request.get("/admin/api/search?q=Ne").with(headers = headers)))
+fun picture(content: String) -> String {
+    "--edge\ncontent-disposition: form-data; name=\"file\"; filename=\"me.gif\"\n\n{content}\n--edge--\n"
+}
+files = headers.with("content-type", "multipart/form-data; boundary=edge")
+photo = app.test(Request.post("/admin/api/author/files/photo", picture("GIF89a \t \t")).with(headers = files))
+print("photo {photo.status} {photo.body.starts_with("\{\"path\":\"author/")} {photo.body.ends_with(".gif\"}")}")
+line("not a picture", app.test(Request.post("/admin/api/author/files/photo", picture("<svg></svg>")).with(headers = files)))
 line("docs", app.test(Request.get("/openapi.json")))
 out = app.test(Request.post("/admin/api/sign-out", "").with(headers = headers))
 print("out {out.status} {out.headers.get("set-cookie") ?? ""}")
@@ -181,6 +194,8 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"no action 422 {"message":"pick some posts","field":"","code":422}"#,
         r#"choices 200 [{"id":1,"label":"Ann"}]"#,
         r#"jump 200 [{"table":"post","id":4,"label":"«New»"}]"#,
+        "photo 200 true true",
+        "not a picture 422 ",
         r#"docs 200 {"info":{"title":"Murmur API","version":"0.1.0"},"openapi":"3.1.0","paths":{}}"#,
         "out 204 session=;",
     ];

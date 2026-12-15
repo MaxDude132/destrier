@@ -135,7 +135,9 @@ The settings, all optional:
 | `hidden` | `List<String>` | Columns left out of the form (they keep their value, or their default on a new row) |
 | `label` | `String` | The table's name in the page (`"Posts"` by default, from `Post`) |
 | `labels` | `Map<String, String>` | A column's name in the page |
-| `widgets` | `Map<String, String>` | How a text column is edited: `text`, `textarea`, `markdown`, `password`, `email`, `url` or `color` |
+| `widgets` | `Map<String, String>` | How a text column is edited: `text`, `textarea`, `markdown`, `password`, `email`, `url`, `color`, `file` or `image` (below) |
+
+A `file` or `image` column holds a path in the server's media folder ([storing files](server.md#storing-files)). Its form uploads the chosen file at once, through `POST /admin/api/<table>/files/<column>`, which stores it under the table's name (`media/author/k3Zq...Xw.png`) and fills in the path; the row keeps it once saved. An `image` column takes only PNG, JPEG, GIF, WebP and AVIF pictures, checked from their bytes with the server's `upload_limit` and `image_pixels` limits, and shows the picture in the list and the form. Files no row uses any more are not deleted.
 
 A reference column is named either way, `author` or `author_id`. A setting that names no column, or a column that cannot be searched or filtered, is an error when the program is built.
 
@@ -195,6 +197,7 @@ The page calls JSON routes under `/admin/api`, which a script may call too, sign
 | `DELETE /admin/api/post/7` | `{"deleted": 1}` |
 | `POST /admin/api/post/actions/publish` | An action on `{"ids": [1, 2]}`: `{"message": "2 published"}` |
 | `GET /admin/api/post/choices?search=` | Rows as `{"id", "label"}`, for the lists of references to the table |
+| `POST /admin/api/author/files/photo` | A file for a `file` or `image` column, as a form with the field `file`: `{"path": "author/k3Zq...Xw.png"}` |
 | `GET /admin/api/search?q=` | Rows of every table whose name matches, for `Ctrl+K` |
 
 Each row comes as `{"row": {...}, "label": "...", "labels": {"author_id": "Ann"}, "can_edit": true, "can_delete": false}`. A mistake answers `{"message": "...", "field": "...", "code": 422}`, with 401 when no one is signed in, 403 when a `can_...` method refuses and 404 for a row that is not there.

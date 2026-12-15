@@ -381,6 +381,19 @@ function perform(command, send, replay) {
         break;
       }
       const headers = { ...command.headers };
+      // `upload(...)`: the file of an input, sent as a form.
+      const upload = headers["x-murmur-upload"];
+      if (upload !== undefined) {
+        delete headers["x-murmur-upload"];
+        const [input, field] = upload.split(" ");
+        const form = new FormData();
+        const chosen = document.getElementById(input);
+        if (chosen && chosen.files && chosen.files.length > 0) form.append(field, chosen.files[0]);
+        fetch(command.url, { method: "POST", headers, body: form })
+          .then(async (response) => send(`fetched ${command.id}\n${response.status}\n${await response.text()}`))
+          .catch((error) => send(`fetched ${command.id}\n0\n${error.message || error}`));
+        break;
+      }
       const hasType = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
       if (command.body !== "" && !hasType) headers["content-type"] = "application/json";
       fetch(command.url, {

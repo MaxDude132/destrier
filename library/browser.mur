@@ -386,6 +386,21 @@ fun fetch<M>(
     Command.Fetch(method, url, body, headers, done)
 }
 
+// Sends the file chosen in the page's file input with the id `input`
+// (`element("input", [kind("file"), attribute("id", "photo")], [])`) to
+// `url`, as a form with the file under `field`: a POST the server reads
+// with `Form<...>` and an `Upload` or `Image` field. No file chosen sends an
+// empty form.
+fun upload<M>(
+    url: String,
+    input: String,
+    done: (Fetched) -> M,
+    field: String = "file",
+    headers: Map<String, String> = Map(),
+) -> Command<M> {
+    Command.Fetch("POST", url, "", headers.with("x-murmur-upload", "{input} {field}"), done)
+}
+
 // `message` after `milliseconds`.
 fun after<M>(milliseconds: Int, message: M) -> Command<M> {
     Command.After(milliseconds, message)

@@ -205,6 +205,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path([
 | Command | What it does |
 | --- | --- |
 | `fetch(url, done, method = "GET", body = "", headers = Map())` | An HTTP request; `done(reply)` is sent with a `Fetched { status, body, problem }`. A body is sent as JSON unless a `content-type` header says otherwise. |
+| `upload(url, input, done, field = "file", headers = Map())` | Sends the file chosen in the file input whose `id` is `input` as a form (a POST with the file under `field`), for a server route reading `Form<...>` with an `Upload` or `Image` field; `done(reply)` as for `fetch`. |
 | `after(milliseconds, message)` | Sends `message` later |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `title(text)` | Sets the page's title |
