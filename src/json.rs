@@ -287,6 +287,14 @@ impl Generator<'_> {
                 let _ = write!(body, "    fail {unknown}(path, variant, \"{listed}\")");
                 body
             }
+            // The `time` module's values are text, as their `parse` reads.
+            Type::Class(id) if is_time_text(&self.types.classes[*id].name) => {
+                let class = self.name(&self.types.classes[*id].name.clone());
+                let read_text = self.helper("read_text");
+                format!(
+                    "    text = {read_text}(value, path)?\n    match {class}.parse(text) {{\n        Failure(problem) => fail {error}(path = path, message = problem.message)\n        parsed => parsed\n    }}"
+                )
+            }
             Type::Class(id) => {
                 let fields = self.helper("read_fields");
                 let field_of = self.helper("field_of");
@@ -447,6 +455,10 @@ impl Generator<'_> {
                 }
                 format!("    match value {{\n{}\n    }}", arms.join("\n"))
             }
+            Type::Class(id) if is_time_text(&self.types.classes[*id].name) => {
+                let text = self.helper("write_text");
+                format!("    {text}(value.to_string())")
+            }
             // A single variant is written as its enum is.
             Type::Class(id) if self.types.classes[*id].enumeration.is_some() => {
                 let enumeration = self.types.classes[*id].enumeration.expect("checked");
@@ -483,6 +495,16 @@ impl Generator<'_> {
         let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
         name
     }
+}
+
+/// The `time` module's classes that JSON holds as text in ISO 8601 form:
+/// `"2026-12-14"`, `"09:30:00"`, `"2026-12-14T09:30:00"` and
+/// `"2026-12-14T09:30:00Z"`.
+fn is_time_text(name: &str) -> bool {
+    matches!(
+        name,
+        "time.Date" | "time.Time" | "time.DateTime" | "time.Instant"
+    )
 }
 
 /// Whether a span is in generated code.

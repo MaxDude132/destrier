@@ -145,6 +145,7 @@ fn sqlite_pool_and_threads() {
         "sql_raw",
         "sql_query_functions",
         "sql_update_order",
+        "sql_dates",
     ] {
         let (source, expected) = case(name);
         let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));

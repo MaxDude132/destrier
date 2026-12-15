@@ -106,6 +106,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
 | A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
 | `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 93](spec-questions.md#item-93) |
+| `Date` and `Instant` database columns (DATE/TIMESTAMPTZ in Postgres, text in SQLite); dates as ISO text in JSON | 2026-12-14 | [item 94](spec-questions.md#item-94) |
 | Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 95](spec-questions.md#item-95) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

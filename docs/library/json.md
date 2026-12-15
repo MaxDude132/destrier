@@ -61,6 +61,7 @@ What can be read and written:
 | A class made of these, generic and recursive ones included | Object, field by field in declaration order; a field with a default value may be left out |
 | A shape made of these (`type Problem = { message: String  fun status() -> Int }`) | Written only: an object of the fields the shape requires |
 | An enum made of these (not generic) | When no variant has fields, the variant's name: `"Open"`. Otherwise an object with the variant's name under `"type"` and its fields: `{"type": "Circle", "radius": 1.5}`, `{"type": "Empty"}`. Reading takes either form |
+| `Date`, `Time`, `DateTime`, `Instant` (from [`time`](random-and-time.md)) | String in ISO 8601 form, as their `to_string` writes and their `parse` reads: `"2026-12-14"`, `"09:30:00"`, `"2026-12-14T09:30:00"`, `"2026-12-14T09:30:00Z"`. An `Instant` is read with any offset (`+01:00`) and written in UTC |
 | `Json` | Anything |
 
 Anything else (functions, generators, generic enums, maps with other keys) is a compile error at the call, naming the field at fault.

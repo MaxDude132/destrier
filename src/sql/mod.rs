@@ -137,7 +137,10 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 let TypeKind::Named { name, arguments } = &base.kind else {
                     continue;
                 };
-                let known = matches!(name.name.as_str(), "Int" | "Float" | "String" | "Bool")
+                let known = matches!(
+                    name.name.as_str(),
+                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant"
+                )
                     || database.members.iter().any(|other| {
                         matches!(other, DatabaseMember::Table(other) if other.name.name == name.name)
                     })
@@ -145,7 +148,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 if !known {
                     errors.push(
                         Diagnostic::error(
-                            "a column holds an Int, Float, String, Bool or enum, or refers to a table",
+                            "a column holds an Int, Float, String, Bool, Date, Instant or enum, or refers to a table",
                             base.span,
                         )
                         .with_label("not a column type")
@@ -387,6 +390,8 @@ fn encoder(kind: Kind, optional: bool) -> String {
         Kind::Float => "float",
         Kind::String => "string",
         Kind::Bool => "bool",
+        Kind::Date => "date",
+        Kind::Instant => "instant",
     };
     if optional {
         format!("encode_optional_{base}")
@@ -401,6 +406,8 @@ fn reader(kind: Kind, optional: bool) -> String {
         Kind::Float => "float",
         Kind::String => "string",
         Kind::Bool => "bool",
+        Kind::Date => "date",
+        Kind::Instant => "instant",
     };
     if optional {
         format!("optional_{base}")
@@ -418,15 +425,18 @@ fn column_text(class: &str, column: &schema::TableColumn, value: &str) -> String
     }
 }
 
-fn type_text(kind: Kind, optional: bool) -> String {
-    if optional {
-        format!("{}?", kind.murmur())
-    } else {
-        kind.murmur().to_string()
-    }
-}
-
 impl Generator<'_> {
+    /// The Murmur type of a column's values: the `time` module's classes
+    /// by their full names.
+    fn type_text(&mut self, kind: Kind, optional: bool) -> String {
+        let base = match kind {
+            Kind::Date => self.name("time.Date"),
+            Kind::Instant => self.name("time.Instant"),
+            other => other.murmur().to_string(),
+        };
+        if optional { format!("{base}?") } else { base }
+    }
+
     /// The type of a table column's field.
     fn column_type(&mut self, column: &schema::TableColumn) -> String {
         match &column.enumeration {
@@ -438,7 +448,7 @@ impl Generator<'_> {
                     name
                 }
             }
-            None => type_text(column.kind, column.optional),
+            None => self.type_text(column.kind, column.optional),
         }
     }
 
@@ -610,7 +620,7 @@ impl Generator<'_> {
                 declared.push(format!(
                     "value{}: {}",
                     position + 1,
-                    type_text(*kind, *optional)
+                    self.type_text(*kind, *optional)
                 ));
                 list.push(format!(
                     "{sql}.{}(value{})",
@@ -658,7 +668,7 @@ impl Generator<'_> {
                 fields,
                 "    {}: {}",
                 column.name,
-                type_text(column.kind, column.optional)
+                self.type_text(column.kind, column.optional)
             );
             reads.push(format!(
                 "rows.{}(row, {index})?",
