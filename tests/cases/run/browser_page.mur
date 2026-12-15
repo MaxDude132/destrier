@@ -1,7 +1,7 @@
 // A page tried without a browser: `page.test()` sends messages to `update`
 // and shows the view as HTML.
 from browser import Page, Html, Step, Fetched, div, ul, li, input, button, text
-from browser import classes, value, checked, kind, on_click, on_input, on_check, fetch, after, html_text
+from browser import classes, value, checked, kind, on_click, on_input, on_check, fetch, after, html_text, unsafe_html
 
 enum Msg {
     Typed { text: String }
@@ -53,3 +53,4 @@ print(ticked.state.done)
 print(ticked.run.length())
 print(ticked.send(Msg.Saved(Fetched(201, "\{}"))).state.draft)
 print(html_text(div([], [text("a & b")])))
+print(html_text(div([], [unsafe_html("article", [classes("post")], "<p>a &amp; <em>b</em></p>")])))

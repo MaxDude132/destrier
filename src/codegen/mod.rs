@@ -609,7 +609,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The type of what `leave_with_exit_value` is given.
-    fn exit_value_type(&self) -> Option<CType> {
+    pub(super) fn exit_value_type(&self) -> Option<CType> {
         match self.states.last()?.returns.base() {
             Returns::Known(ty) => Some(ty.clone()),
             Returns::Script => Some(CType::String),
