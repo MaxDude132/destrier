@@ -97,13 +97,11 @@ pub fn infer(
     for (callable, function) in callables {
         let name = function.name.name.as_str();
         match callable {
-            Callable::Method { has_self, .. } => {
-                by_name.entry(name).or_default().push(Callee {
-                    callable: *callable,
-                    receiver: has_self.then_some(0),
-                    first: usize::from(*has_self),
-                })
-            }
+            Callable::Method { has_self, .. } => by_name.entry(name).or_default().push(Callee {
+                callable: *callable,
+                receiver: has_self.then_some(0),
+                first: usize::from(*has_self),
+            }),
             Callable::Function(_) => {
                 // `Enum.method`, called on a value with it as `self`.
                 if let Some((_, method)) = name.rsplit_once('.') {
@@ -152,9 +150,7 @@ pub fn infer(
                     let mut position = target.first;
                     for argument in arguments {
                         let slot = match &argument.name {
-                            Some(name) => target_names
-                                .iter()
-                                .position(|other| *other == name.name),
+                            Some(name) => target_names.iter().position(|other| *other == name.name),
                             None => {
                                 position += 1;
                                 Some(position - 1)
@@ -202,9 +198,9 @@ fn lent(expression: &Expression, names: &[String], borrowed: &[bool]) -> bool {
         | ExpressionKind::Bool(_)
         | ExpressionKind::None
         | ExpressionKind::Unit => true,
-        ExpressionKind::String(parts) => parts
-            .iter()
-            .all(|part| matches!(part, StringPart::Text(_))),
+        ExpressionKind::String(parts) => {
+            parts.iter().all(|part| matches!(part, StringPart::Text(_)))
+        }
         _ => name_of(expression)
             .and_then(|name| names.iter().position(|other| other == name))
             .is_some_and(|index| borrowed[index]),
@@ -238,13 +234,12 @@ fn callees(
             for candidate in by_name.get(field.name.as_str()).into_iter().flatten() {
                 match (static_class, candidate.callable) {
                     // `Class.function(...)`: no receiver.
-                    (Some(class), Callable::Method { class: owner, .. }) if class == owner => {
-                        found.push(Callee {
+                    (Some(class), Callable::Method { class: owner, .. }) if class == owner => found
+                        .push(Callee {
                             callable: candidate.callable,
                             receiver: None,
                             first: 0,
-                        })
-                    }
+                        }),
                     (Some(_), _) => {}
                     (None, _) => found.push(Callee { ..*candidate }),
                 }
@@ -411,4 +406,3 @@ pub(super) fn visit_expression<'a>(
         _ => {}
     }
 }
-

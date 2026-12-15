@@ -21,8 +21,9 @@
 //! the tag (the runtime ignores null).
 //!
 //! Ownership: every expression produces an owned value. Functions take their
-//! arguments owned and return an owned value. Bindings own their value and
-//! release it when their scope ends; narrowed names borrow.
+//! arguments owned, except borrowed parameters (borrow.rs), and return an
+//! owned value. Bindings own their value and release it when their scope
+//! ends; narrowed names and borrowed parameters borrow.
 //!
 //! Each function is compiled once per combination of concrete argument
 //! types ([`types::CType`]), so field access and method calls are direct.
@@ -2628,8 +2629,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let arguments: Vec<BasicValueEnum<'ctx>> = (0..parameters.len())
                 .map(|index| code.get_nth_param(index as u32 + 1).expect("argument"))
                 .collect();
-            let lent: Vec<(BasicValueEnum<'ctx>, CType)> =
-                arguments.iter().copied().zip(parameters.iter().cloned()).collect();
+            let lent: Vec<(BasicValueEnum<'ctx>, CType)> = arguments
+                .iter()
+                .copied()
+                .zip(parameters.iter().cloned())
+                .collect();
             this.call_owning(callable, instance.function, &arguments, &lent)
         })?;
         let i64_type = self.context.i64_type();

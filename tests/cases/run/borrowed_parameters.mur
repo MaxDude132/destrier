@@ -1,0 +1,87 @@
+// Borrowed parameters (spec-questions item 113): the same results and no
+// leaks whether a parameter is borrowed or owned.
+class Box {
+    label: String
+    items: List<String>
+
+    fun size() -> Int {
+        self.items.length()
+    }
+
+    fun labelled(prefix: String) -> String {
+        "{prefix}{self.label}"
+    }
+}
+
+type Sized = { fun size() -> Int }
+
+// Passes its text and list down at every step: borrowed, and still a tail
+// call, so a million steps do not use the stack.
+fun count(text: String, tokens: List<String>, index: Int, total: Int) -> Int {
+    if index >= 1000000 {
+        return total + text.length()
+    }
+    token = tokens.get(index % 3) ?? ""
+    count(text, tokens, index + 1, total + token.length())
+}
+
+// Reuses its list in place: owned, so building stays linear.
+fun build(items: List<Int>, n: Int) -> List<Int> {
+    if n == 0 { items } else { build(items.append(n), n - 1) }
+}
+
+// A tail call passing a new value to a borrowed parameter.
+fun longest(words: List<String>, best: String, index: Int) -> String {
+    word = words.get(index) ?? return best
+    longest(words, if word.length() > best.length() { "{word}!" } else { best }, index + 1)
+}
+
+// Keeps what it borrows: stored in a new object, returned, captured.
+fun keep(text: String) -> Box {
+    Box(text, [text])
+}
+
+fun same(text: String) -> String {
+    text
+}
+
+fun adder(prefix: String) -> (String) -> String {
+    fun add(word: String) -> String {
+        "{prefix}{word}"
+    }
+    add
+}
+
+fun total_size(things: List<Sized>) -> Int {
+    things.map(size_of).fold(0, plus)
+}
+
+fun size_of(thing: Sized) -> Int {
+    thing.size()
+}
+
+fun plus(a: Int, b: Int) -> Int {
+    a + b
+}
+
+fun first_word(words: List<String>) -> String {
+    match words.get(0) ?? "" {
+        "" => "nothing"
+        word => word.uppercase()
+    }
+}
+
+words = ["alpha", "be", "gamma"]
+print(count("abc", words, 0, 0))
+print(build([], 100000).length())
+print(longest(words, "", 0))
+box = keep("kept")
+print(box.label + box.items[0]!)
+print(same("returned"))
+print(words.map(adder("pre-")).join(","))
+print(words.map(same).join(" "))
+print(box.labelled("my "))
+print(words.map(box.labelled).join(" "))
+print(total_size([box, Box("other", ["a", "b"])]))
+print(first_word(words))
+print(first_word([]))

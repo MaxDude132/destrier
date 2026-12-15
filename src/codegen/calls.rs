@@ -596,14 +596,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// The argument slots (parameters without `self`) a caller may lend.
     fn lent_slots(&self, callable: Callable) -> Vec<bool> {
         let mut borrowed = self.borrowed_parameters(callable);
-        if matches!(
-            callable,
-            Callable::Method {
-                has_self: true,
-                ..
-            }
-        ) && !borrowed.is_empty()
-        {
+        if matches!(callable, Callable::Method { has_self: true, .. }) && !borrowed.is_empty() {
             borrowed.remove(0);
         }
         borrowed
@@ -678,8 +671,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // release after it, and what it lends must outlive the caller's
         // bindings: a constant, or a value the caller borrows itself.
         let lendable = lent.iter().all(|(value, _, owned)| {
-            is_constant(*value)
-                || (!owned && self.state().lent.contains(value))
+            is_constant(*value) || (!owned && self.state().lent.contains(value))
         });
         let tail_call = tail
             && lendable

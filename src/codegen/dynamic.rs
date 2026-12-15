@@ -439,9 +439,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let borrowed = this.borrowed_parameters(callable);
             for ((argument, ty), lent) in arguments.iter().zip(&key).zip(&borrowed) {
                 if *lent && ty.is_lendable() {
-                    let value: BasicValueEnum<'ctx> = (*argument)
-                        .try_into()
-                        .expect("arguments are values");
+                    let value: BasicValueEnum<'ctx> =
+                        (*argument).try_into().expect("arguments are values");
                     this.release(value, ty)?;
                 }
             }
