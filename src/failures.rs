@@ -24,6 +24,11 @@ use std::collections::HashMap;
 /// Where the helper is shown to come from.
 pub const GENERATED_FILE: &str = "<failures>";
 
+/// What a plain value given for a `Translated<T>` becomes a call of.
+pub const TRANSLATED_HELPER: &str = "sql.translated_default";
+/// The same, for a `Translated<T?>`.
+pub const TRANSLATED_OPTIONAL_HELPER: &str = "sql.translated_optional";
+
 /// The helper's full name, which no program can write.
 pub const HELPER: &str = "built_in.failure.map";
 
@@ -70,6 +75,17 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         match request {
             FailureRequest::Map(at) => {
                 replacements.insert(*at, Replacement::Lifted(HELPER.to_string(), span()));
+            }
+            FailureRequest::Translated(at, optional) => {
+                let helper = if *optional {
+                    TRANSLATED_OPTIONAL_HELPER
+                } else {
+                    TRANSLATED_HELPER
+                };
+                replacements.insert(
+                    *at,
+                    Replacement::Wrapped(helper.to_string(), [span(), span()]),
+                );
             }
             FailureRequest::Convert(at, class) => {
                 replacements.insert(

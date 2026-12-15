@@ -144,6 +144,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 let known = matches!(
                     name.name.as_str(),
                     "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant"
+                        | "Translated" | "sql.Translated"
                 )
                     || database.members.iter().any(|other| {
                         matches!(other, DatabaseMember::Table(other) if other.name.name == name.name)
@@ -198,8 +199,11 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             }
         }
         for table in &schema.tables {
-            for column in &table.columns {
-                if MODEL_NAMES.contains(&column.name.as_str()) {
+            for column in table.columns.iter().chain(&table.translated) {
+                let taken = MODEL_NAMES.contains(&column.name.as_str())
+                    || (!table.translated.is_empty()
+                        && matches!(column.name.as_str(), "language" | "translate"));
+                if taken && table.translation_of.is_none() {
                     errors.push(
                         Diagnostic::error(
                             format!("a column cannot be named `{}`", column.name),
@@ -664,9 +668,21 @@ impl Generator<'_> {
             match rows {
                 Some(row) => {
                     let row_type = self.name(&row);
+                    // A table's rows get their translations.
+                    let translated = schema
+                        .tables
+                        .iter()
+                        .any(|table| table.class == row && !table.translated.is_empty());
+                    let read = if translated {
+                        format!(
+                            "found = {row_type}.read_all#(rows, 0, empty)!\n        {row_type}.translate_all#(found, none)"
+                        )
+                    } else {
+                        format!("{row_type}.read_all#(rows, 0, empty)")
+                    };
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {row_type}.read_all#(rows, 0, empty)\n    }}\n",
+                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
                         declared.join(", ")
                     );
                     rows_classes.push(row);
@@ -716,9 +732,241 @@ impl Generator<'_> {
         )
     }
 
+    /// The tables writing a table's translations reaches.
+    fn translation_writes(&self, schema_index: usize, table_index: usize) -> String {
+        let schema = &self.schemas[schema_index];
+        let translation =
+            &schema.tables[schema.tables[table_index].translation.expect("translated")];
+        schema.reach(&[
+            (translation.sql.clone(), Operation::Insert),
+            (translation.sql.clone(), Operation::Update),
+        ])
+    }
+
+    /// The statement that writes one language of a row's translated
+    /// columns, `$1` the row's id, `$2` the language, then the columns:
+    /// those given as `NULL` keep their value.
+    fn upsert(&self, schema_index: usize, table_index: usize) -> String {
+        let schema = &self.schemas[schema_index];
+        let table = &schema.tables[table_index];
+        let translation = quote(&schema.tables[table.translation.expect("translated")].sql);
+        let names: Vec<String> = table
+            .translated
+            .iter()
+            .map(|column| quote(&column.name))
+            .collect();
+        let places: Vec<String> = (0..names.len())
+            .map(|index| format!("${}", index + 3))
+            .collect();
+        let keep: Vec<String> = names
+            .iter()
+            .map(|name| format!("{name} = COALESCE(excluded.{name}, {translation}.{name})"))
+            .collect();
+        format!(
+            "INSERT INTO {translation} (\"row_id\", \"language\", {}) VALUES ($1, $2, {}) ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {}",
+            names.join(", "),
+            places.join(", "),
+            keep.join(", ")
+        )
+    }
+
+    /// The functions of a class with translated columns that read and
+    /// write its translation table.
+    fn translations(&mut self, schema_index: usize, table_index: usize) -> String {
+        let schema = &self.schemas[schema_index];
+        let table = schema.tables[table_index].clone();
+        let translation = schema.tables[table.translation.expect("translated")].clone();
+        let languages = schema.languages.clone();
+        let default = languages.first().cloned().unwrap_or_default();
+        let class = self.name(&table.class);
+        let sql = self.sql();
+        let error = format!("{sql}.SqlError");
+        let short = literal(&schema.short);
+        let what = snake_case_words(&table.short);
+        let default_text = literal(&default);
+        let known = format!(
+            "[{}]",
+            languages
+                .iter()
+                .map(|code| literal(code))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut out = String::new();
+        // Empty values, which reading fills.
+        for column in &table.translated {
+            let ty = self.type_text(column.kind, column.optional);
+            let _ = writeln!(
+                out,
+                "    fun empty#{}() -> {sql}.Translated<{ty}> {{\n        empty: Map<String, {ty}> = Map()\n        {sql}.Translated(empty, {default_text}, none)\n    }}\n",
+                column.name
+            );
+        }
+        // A language of the database, or a failure naming them.
+        let listed = languages.join(", ");
+        let _ = writeln!(
+            out,
+            "    fun known_language#(language: String) -> Bool ! {error} {{\n        if !{known}.contains(language) {{\n            fail {sql}.SqlError({short}, \"the database has no language \\\"{{language}}\\\" (it has {listed})\")\n        }}\n        true\n    }}\n"
+        );
+        // Reading: every language of the rows, or one and the default.
+        let mut selected = vec!["\"row_id\"".to_string(), "\"language\"".to_string()];
+        selected.extend(table.translated.iter().map(|column| quote(&column.name)));
+        let base = format!(
+            "SELECT {} FROM {} WHERE \"row_id\" IN (",
+            selected.join(", "),
+            quote(&translation.sql)
+        );
+        let reads = schema.reach(&[(translation.sql.clone(), Operation::Read)]);
+        let statement = format!(
+            "{} + {sql}.parameter_list(ids.length()) + (language ? \") AND \\\"language\\\" IN ($\" + \"{{ids.length() + 1}}, $\" + \"{{ids.length() + 2}})\" : \")\")",
+            literal(&base)
+        );
+        let parameters = format!(
+            "language ? ids.map({sql}.encode_int).append({sql}.encode_string(language)).append({sql}.encode_string({default_text})) : ids.map({sql}.encode_int)"
+        );
+        let call = self.run(schema_index, &reads, &statement, &parameters);
+        let _ = writeln!(
+            out,
+            "    fun translate_all#(found: List<{class}>, language: String?) -> List<{class}> ! {error} {{\n        if found.is_empty() {{\n            return found\n        }}\n        ids = {class}.ids_of#(found, 0, [])\n        rows = {call}!\n        empty: Map<Int, {class}> = Map()\n        filled = {class}.fill#(rows, 0, {class}.by_ids#(found, 0, empty))!\n        {class}.finish#(found, 0, filled, language, [])\n    }}\n"
+        );
+        let _ = writeln!(
+            out,
+            "    fun ids_of#(rows: List<{class}>, index: Int, done: List<Int>) -> List<Int> {{\n        row = rows.get(index) ?? return done\n        {class}.ids_of#(rows, index + 1, done.append(row.id))\n    }}\n"
+        );
+        // Each translation row into the values of its row.
+        let mut fill = format!(
+            "    fun fill#(rows: {sql}.Rows, index: Int, done: Map<Int, {class}>) -> Map<Int, {class}> ! {error} {{\n        if index >= rows.count {{\n            return done\n        }}\n        id = rows.int(index, 0)!\n        language = rows.string(index, 1)!\n        row0 = done.get(id) ?? return {class}.fill#(rows, index + 1, done)\n"
+        );
+        for (position, column) in table.translated.iter().enumerate() {
+            let name = &column.name;
+            let _ = writeln!(
+                fill,
+                "        value{position} = rows.{}(index, {})!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
+                reader(column.kind, true),
+                position + 2,
+                position + 1
+            );
+        }
+        let _ = writeln!(
+            fill,
+            "        {class}.fill#(rows, index + 1, done.with(id, row{}))\n    }}\n",
+            table.translated.len()
+        );
+        out.push_str(&fill);
+        // The rows in their order, each with the default language's values
+        // (a failure when a required one has none) and the language read.
+        let mut finish = format!(
+            "    fun finish#(found: List<{class}>, index: Int, filled: Map<Int, {class}>, language: String?, done: List<{class}>) -> List<{class}> ! {error} {{\n        original = found.get(index) ?? return done\n        row0 = filled.get(original.id) ?? original\n"
+        );
+        for (position, column) in table.translated.iter().enumerate() {
+            let name = &column.name;
+            let next = position + 1;
+            if column.optional {
+                let _ = writeln!(
+                    finish,
+                    "        row{next} = if row{position}.{name}.values.contains_key({default_text}) {{ row{position} }} else {{ row{position}.with({name} = row{position}.{name}.with_language({default_text}, none)) }}"
+                );
+            } else {
+                let _ = writeln!(
+                    finish,
+                    "        if !row{position}.{name}.values.contains_key({default_text}) {{\n            fail {sql}.SqlError({short}, \"{what} {{row{position}.id}} has no {name} in {default}\")\n        }}\n        row{next} = row{position}"
+                );
+            }
+        }
+        let last = table.translated.len();
+        let picked: Vec<String> = table
+            .translated
+            .iter()
+            .map(|column| {
+                format!(
+                    "{} = row{last}.{}.with(language = language)",
+                    column.name, column.name
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            finish,
+            "        picked = row{last}.with({})\n        {class}.finish#(found, index + 1, filled, language, done.append(picked))\n    }}\n",
+            picked.join(", ")
+        );
+        out.push_str(&finish);
+        // Writing: the default language's required values first.
+        let mut declared = Vec::new();
+        let mut names = Vec::new();
+        for column in &table.translated {
+            let ty = self.type_text(column.kind, column.optional);
+            declared.push(format!("{}: {sql}.Translated<{ty}>", column.name));
+            names.push(column.name.clone());
+        }
+        let mut check = format!(
+            "    fun check_translations#({}) -> Bool ! {error} {{\n",
+            declared.join(", ")
+        );
+        for column in table.translated.iter().filter(|column| !column.optional) {
+            let name = &column.name;
+            let _ = writeln!(
+                check,
+                "        if !{sql}.translated_values({name}, {default_text}).contains_key({default_text}) {{\n            fail {sql}.SqlError({short}, \"a {what} needs its {name} in {default}\")\n        }}"
+            );
+        }
+        check.push_str("        true\n    }\n\n");
+        out.push_str(&check);
+        let values: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!("        values_{name} = {sql}.translated_values({name}, {default_text})")
+            })
+            .collect();
+        let keys: Vec<String> = names
+            .iter()
+            .map(|name| format!("values_{name}.keys()"))
+            .collect();
+        let maps: Vec<String> = names.iter().map(|name| format!("values_{name}")).collect();
+        let _ = writeln!(
+            out,
+            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty: List<String> = []\n        languages = empty.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages, 0, {})\n    }}\n",
+            declared.join(", "),
+            values.join("\n"),
+            keys.join(").append_all("),
+            maps.join(", ")
+        );
+        let mut map_parameters = Vec::new();
+        let mut encoded = vec![
+            format!("{sql}.encode_int(id)"),
+            format!("{sql}.encode_string(language)"),
+        ];
+        for column in &table.translated {
+            let ty = self.type_text(column.kind, column.optional);
+            map_parameters.push(format!("values_{}: Map<String, {ty}>", column.name));
+            encoded.push(format!(
+                "{sql}.{}(values_{}.get(language))",
+                encoder(column.kind, true),
+                column.name
+            ));
+        }
+        let call = self.run(
+            schema_index,
+            &self.translation_writes(schema_index, table_index),
+            &literal(&self.upsert(schema_index, table_index)),
+            &format!("[{}]", encoded.join(", ")),
+        );
+        let _ = writeln!(
+            out,
+            "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)!\n        {call}!\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
+            map_parameters.join(", "),
+            maps.join(", ")
+        );
+        out
+    }
+
     fn table(&mut self, schema_index: usize, table_index: usize) {
         let schema = &self.schemas[schema_index];
         let table = schema.tables[table_index].clone();
+        // A translation table's rows are read and written by its table's
+        // class.
+        if table.translation_of.is_some() {
+            return;
+        }
         let class = self.name(&table.class);
         let query = self.name(&format!("{}.Query", table.class));
         let fetched = self.name(&format!("{}.Fetched", table.class));
@@ -746,6 +994,10 @@ impl Generator<'_> {
         for column in &table.columns {
             let ty = self.column_type(column);
             let _ = writeln!(out, "    {}: {ty}", column.name);
+        }
+        for column in &table.translated {
+            let ty = self.type_text(column.kind, column.optional);
+            let _ = writeln!(out, "    {}: {sql}.Translated<{ty}>", column.name);
         }
         out.push('\n');
         // An enum column is stored as text: the variant's name, or the JSON
@@ -791,11 +1043,28 @@ impl Generator<'_> {
                 }
             })
             .collect();
+        // Translated columns are read empty, then filled from the
+        // translation table.
+        let mut reads_of = reads_of;
+        for column in &table.translated {
+            reads_of.push(format!("{class}.empty#{}()", column.name));
+        }
         out.push_str(&self.readers(&class, &sql, &reads_of));
+        if !table.translated.is_empty() {
+            let translations = self.translations(schema_index, table_index);
+            out.push_str(&translations);
+        }
+        let translate_all = |list: &str, language: &str| {
+            if table.translated.is_empty() {
+                list.to_string()
+            } else {
+                format!("{class}.translate_all#({list}, {language})!")
+            }
+        };
         // Queries start from the table.
         let _ = writeln!(
             out,
-            "\n    fun query#() -> {query} {{\n        {query}(\"\", [], \"\", none, 0)\n    }}\n"
+            "\n    fun query#() -> {query} {{\n        {query}(\"\", [], \"\", none, 0, none)\n    }}\n"
         );
         for (name, call) in [
             (
@@ -830,6 +1099,12 @@ impl Generator<'_> {
             out,
             "    fun get#(condition: String, values: List<String>) -> {class} ! {error} {{\n        {class}.query#().filter#(condition, values).get#()\n    }}\n"
         );
+        if !table.translated.is_empty() {
+            let _ = writeln!(
+                out,
+                "    fun language(code: String) -> {query} {{\n        {class}.query#().language(code)\n    }}\n"
+            );
+        }
 
         // create: required columns first, then those with defaults.
         let mut required = Vec::new();
@@ -843,6 +1118,19 @@ impl Generator<'_> {
                 }
                 None if column.optional => defaulted.push(format!("{}: {ty} = none", column.name)),
                 None => required.push(format!("{}: {ty}", column.name)),
+            }
+        }
+        // Translated columns after the others: a plain value is the
+        // default language's.
+        for column in &table.translated {
+            let ty = self.type_text(column.kind, column.optional);
+            if column.optional {
+                defaulted.push(format!(
+                    "{}: {sql}.Translated<{ty}> = {class}.empty#{}()",
+                    column.name, column.name
+                ));
+            } else {
+                required.push(format!("{}: {sql}.Translated<{ty}>", column.name));
             }
         }
         let parameters: Vec<String> = required.into_iter().chain(defaulted).collect();
@@ -876,11 +1164,25 @@ impl Generator<'_> {
             &literal(&statement),
             &format!("[{}]", values.join(", ")),
         );
-        let _ = writeln!(
-            out,
-            "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
-            parameters.join(", ")
-        );
+        if table.translated.is_empty() {
+            let _ = writeln!(
+                out,
+                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
+                parameters.join(", ")
+            );
+        } else {
+            let names: Vec<&str> = table
+                .translated
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect();
+            let names = names.join(", ");
+            let _ = writeln!(
+                out,
+                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows = {call}!\n        created = {class}.read#(rows, 0)!\n        {class}.write_translations#(created.id, {names})!\n        {class}.by_id#(created.id)\n    }}\n",
+                parameters.join(", ")
+            );
+        }
 
         // How often the table was written, for rows fetched ahead.
         let call = self.run(schema_index, &read_self, "\"\"", "[]");
@@ -898,7 +1200,8 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun by_id#(id: Int) -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n        }}\n        {class}.read#(rows, 0)\n    }}\n"
+            "    fun by_id#(id: Int) -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n        }}\n        found = {class}.read#(rows, 0)!\n        translated = {}\n        translated.first() ?? fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n    }}\n",
+            translate_all("[found]", "none")
         );
         let statement_text = format!(
             "{} + {sql}.parameter_list(ids.length()) + \")\"",
@@ -916,6 +1219,13 @@ impl Generator<'_> {
             out,
             "    fun fetch_many#(ids: List<Int>) -> {fetched} {{\n        empty: Map<Int, {class}> = Map()\n        version = match {class}.version#() {{\n            Failure(_) => return {fetched}(empty, -1)\n            version => version\n        }}\n        if ids.is_empty() || ids.length() > 30000 {{\n            return {fetched}(empty, version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {fetched}(empty, -1)\n            rows => {class}.read_all#(rows, 0, [])\n        }}\n        match found {{\n            Failure(_) => {fetched}(empty, -1)\n            list => {fetched}({class}.by_ids#(list, 0, empty), version)\n        }}\n    }}\n"
         );
+        if !table.translated.is_empty() {
+            // Rows fetched ahead have their translations too.
+            out = out.replace(
+                &format!("            list => {fetched}({class}.by_ids#(list, 0, empty), version)"),
+                &format!("            list => match {class}.translate_all#(list, none) {{\n                Failure(_) => {fetched}(empty, -1)\n                translated => {fetched}({class}.by_ids#(translated, 0, empty), version)\n            }}"),
+            );
+        }
         let _ = writeln!(
             out,
             "    fun by_ids#(rows: List<{class}>, index: Int, done: Map<Int, {class}>) -> Map<Int, {class}> {{\n        row = rows.get(index) ?? return done\n        {class}.by_ids#(rows, index + 1, done.with(row.id, row))\n    }}\n"
@@ -939,7 +1249,7 @@ impl Generator<'_> {
             })
             .collect();
         values.push(format!("{sql}.encode_int(self.id)"));
-        if !changed.is_empty() {
+        if !changed.is_empty() || !table.translated.is_empty() {
             let statement = format!(
                 "UPDATE {table_sql} SET {} WHERE \"id\" = ${} RETURNING {columns}",
                 assignments.join(", "),
@@ -951,10 +1261,32 @@ impl Generator<'_> {
                 &literal(&statement),
                 &format!("[{}]", values.join(", ")),
             );
-            let _ = writeln!(
-                out,
-                "    fun save() -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n        {class}.read#(rows, 0)\n    }}\n"
-            );
+            if table.translated.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    fun save() -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n        {class}.read#(rows, 0)\n    }}\n"
+                );
+            } else {
+                let names: Vec<String> = table
+                    .translated
+                    .iter()
+                    .map(|column| format!("self.{}", column.name))
+                    .collect();
+                let names = names.join(", ");
+                // Without other columns, the row's existence is checked by
+                // reading it.
+                let update = if changed.is_empty() {
+                    format!("        {class}.by_id#(self.id)!\n")
+                } else {
+                    format!(
+                        "        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n"
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "    fun save() -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n{update}        {class}.write_translations#(self.id, {names})!\n        {class}.by_id#(self.id)\n    }}\n"
+                );
+            }
         }
         let statement = format!("DELETE FROM {table_sql} WHERE \"id\" = $1");
         let call = self.run(
@@ -967,6 +1299,35 @@ impl Generator<'_> {
             out,
             "    fun delete() -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n"
         );
+
+        // One language of the row's translated columns.
+        if !table.translated.is_empty() {
+            let mut parameters = vec!["language: String".to_string()];
+            let mut values = vec![
+                format!("{sql}.encode_int(self.id)"),
+                format!("{sql}.encode_string(language)"),
+            ];
+            for column in &table.translated {
+                let ty = self.type_text(column.kind, true);
+                parameters.push(format!("{}: {ty} = none", column.name));
+                values.push(format!(
+                    "{sql}.{}({})",
+                    encoder(column.kind, true),
+                    column.name
+                ));
+            }
+            let call = self.run(
+                schema_index,
+                &self.translation_writes(schema_index, table_index),
+                &literal(&self.upsert(schema_index, table_index)),
+                &format!("[{}]", values.join(", ")),
+            );
+            let _ = writeln!(
+                out,
+                "    fun translate({}) -> {class} ! {error} {{\n        {class}.known_language#(language)!\n        {call}!\n        {class}.by_id#(self.id)\n    }}\n",
+                parameters.join(", ")
+            );
+        }
 
         // Fetching what a reference refers to.
         for column in &table.columns {
@@ -1070,9 +1431,19 @@ impl Generator<'_> {
             &count_statement,
             &format!("{sql}.number_parameters({count_statement}, 1)"),
         );
+        let language_method = if table.translated.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "    fun language(code: String) -> {query} {{\n        self.with(language# = code)\n    }}\n\n"
+            )
+        };
+        let all_translated = translate_all("found", "self.language#")
+            .trim_end_matches('?')
+            .to_string();
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n\n    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        {class}.read_all#(rows, 0, empty)\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
@@ -1160,9 +1531,15 @@ impl Generator<'_> {
             &format!("ids.map({sql}.encode_int)"),
         );
         let width = far.columns.len();
+        // Rows with translated columns read their languages in one query.
+        let translate = if far.translated.is_empty() {
+            "read".to_string()
+        } else {
+            format!("{far_class}.translate_all#(read, none)!")
+        };
         let _ = writeln!(
             classes,
-            "class {ahead_class} {{\n    rows: Map<Int, List<{far_class}>>\n    far_version: Int\n    link_version: Int\n\n    fun fetch#(ids: List<Int>) -> {ahead_class} {{\n        empty: Map<Int, List<{far_class}>> = Map()\n        far_version = match {far_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        link_version = match {link_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        if ids.length() > 30000 {{\n            return {ahead_class}(empty, -1, -1)\n        }}\n        if ids.is_empty() {{\n            return {ahead_class}(empty, far_version, link_version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            rows => {ahead_class}.group#(rows, 0, empty)\n        }}\n        match found {{\n            Failure(_) => {ahead_class}(empty, -1, -1)\n            grouped => {ahead_class}(grouped, far_version, link_version)\n        }}\n    }}\n\n    fun group#(rows: {sql}.Rows, index: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        if index >= rows.count {{\n            return done\n        }}\n        row = {far_class}.read#(rows, index)!\n        owner = rows.int(index, {width})!\n        empty: List<{far_class}> = []\n        list = done.get(owner) ?? empty\n        {ahead_class}.group#(rows, index + 1, done.with(owner, list.append(row)))\n    }}\n}}\n"
+            "class {ahead_class} {{\n    rows: Map<Int, List<{far_class}>>\n    far_version: Int\n    link_version: Int\n\n    fun fetch#(ids: List<Int>) -> {ahead_class} {{\n        empty: Map<Int, List<{far_class}>> = Map()\n        far_version = match {far_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        link_version = match {link_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        if ids.length() > 30000 {{\n            return {ahead_class}(empty, -1, -1)\n        }}\n        if ids.is_empty() {{\n            return {ahead_class}(empty, far_version, link_version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            rows => {ahead_class}.read#(rows, empty)\n        }}\n        match found {{\n            Failure(_) => {ahead_class}(empty, -1, -1)\n            grouped => {ahead_class}(grouped, far_version, link_version)\n        }}\n    }}\n\n    fun read#(rows: {sql}.Rows, empty: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        none_read: List<{far_class}> = []\n        read = {far_class}.read_all#(rows, 0, none_read)!\n        found = {translate}\n        {ahead_class}.group#(rows, found, 0, empty)\n    }}\n\n    fun group#(rows: {sql}.Rows, found: List<{far_class}>, index: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        row = found.get(index) ?? return done\n        owner = rows.int(index, {width})!\n        empty: List<{far_class}> = []\n        list = done.get(owner) ?? empty\n        {ahead_class}.group#(rows, found, index + 1, done.with(owner, list.append(row)))\n    }}\n}}\n"
         );
 
         // Changing the links.
@@ -1488,6 +1865,16 @@ struct ColumnPath {
     root: TableId,
     /// The names after the table: references, then (perhaps) a column.
     steps: Vec<Identifier>,
+    /// For a translated column read in a language, `Post.title.in(lang)`:
+    /// the language.
+    language: Option<Expression>,
+}
+
+/// A piece of the text of an `order_by`: SQL, or the language of a
+/// translated column as a quoted SQL literal, chosen when the query runs.
+enum Piece {
+    Text(String),
+    Language(Expression),
 }
 
 impl<'g, 'a> Rewriter<'g, 'a> {
@@ -1548,6 +1935,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             | "order_by"
                             | "limit"
                             | "skip"
+                            | "language"
                             | "filter#"
                             | "exclude#"
                             | "order_by#"
@@ -1967,7 +2355,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 // A whole row of a table is that table's class.
                 let table = self.schemas()[schema].tables.iter().find(|table| {
                     let relation = table.relation();
-                    relation.columns == columns
+                    relation.columns == columns && table.translation_of.is_none()
                 });
                 Some(match table {
                     Some(table) => table.class.clone(),
@@ -2007,6 +2395,17 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     fn column_path(&self, expression: &Expression) -> Option<ColumnPath> {
         let mut steps = Vec::new();
         let mut current = expression;
+        let mut language = None;
+        // `Post.title.in(lang)`: the column in a language.
+        if let ExpressionKind::Call { callee, arguments } = &current.kind
+            && let ExpressionKind::Field { object, field } = &callee.kind
+            && field.name == "in"
+            && let [argument] = arguments.as_slice()
+            && argument.name.is_none()
+        {
+            language = Some(argument.value.clone());
+            current = object;
+        }
         loop {
             match &current.kind {
                 ExpressionKind::Field { object, field } => {
@@ -2016,7 +2415,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 ExpressionKind::Name(name) => {
                     let root = self.table_named(name)?;
                     steps.reverse();
-                    return Some(ColumnPath { root, steps });
+                    return Some(ColumnPath {
+                        root,
+                        steps,
+                        language,
+                    });
                 }
                 _ => return None,
             }
@@ -2067,6 +2470,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     self.roots(&argument.value, found);
                 }
             }
+            ExpressionKind::Field { object, .. } => self.roots(object, found),
             _ => {}
         }
     }
@@ -2290,16 +2694,26 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         }
                     };
                 let _ = table;
+                let language = path.language.clone();
                 self.rooted(
                     &path,
                     Some((operator, value)),
                     &mut |rewriter, table, last, parameters| {
-                        rewriter.comparison(table, last, operator, value, parameters)
+                        rewriter.comparison(
+                            table,
+                            last,
+                            language.as_ref(),
+                            operator,
+                            value,
+                            parameters,
+                        )
                     },
                     parameters,
                 )
             }
-            ExpressionKind::Call { callee, arguments } => {
+            ExpressionKind::Call { callee, arguments }
+                if self.column_path(expression).is_none() =>
+            {
                 let ExpressionKind::Field { object, field } = &callee.kind else {
                     return self.unsupported(expression);
                 };
@@ -2330,6 +2744,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 };
                 let method = field.name.clone();
                 let argument = arguments.first().map(|argument| argument.value.clone());
+                let language = path.language.clone();
                 self.rooted(
                     &path,
                     None,
@@ -2337,6 +2752,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         rewriter.method_predicate(
                             table,
                             last,
+                            language.as_ref(),
                             &method,
                             argument.as_ref(),
                             parameters,
@@ -2345,13 +2761,19 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     parameters,
                 )
             }
-            ExpressionKind::Field { .. } | ExpressionKind::Name(_) => {
+            ExpressionKind::Field { .. }
+            | ExpressionKind::Name(_)
+            | ExpressionKind::Call { .. }
+                if self.column_path(expression).is_some() =>
+            {
                 let path = self.column_path(expression)?;
+                let language = path.language.clone();
                 self.rooted(
                     &path,
                     None,
-                    &mut |rewriter, table, last, _| {
-                        let column = rewriter.column_of(table, last)?;
+                    &mut |rewriter, table, last, parameters| {
+                        let (column, name) =
+                            rewriter.column_text(table, last, language.as_ref(), parameters)?;
                         if column.kind != Kind::Bool {
                             rewriter.errors.push(
                                 Diagnostic::error(
@@ -2362,7 +2784,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             );
                             return None;
                         }
-                        Some(format!("{} = TRUE", rewriter.qualified(&column.name)))
+                        Some(format!("{name} = TRUE"))
                     },
                     parameters,
                 )
@@ -2418,6 +2840,91 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 None
             }
         }
+    }
+
+    /// A column as SQL, with the column: its quoted name, or for a
+    /// translated column read in a language (`Post.title.in(lang)`), its
+    /// value in that language, else in the default one. The language is a
+    /// bound value, added to `parameters`.
+    fn column_text(
+        &mut self,
+        table: TableId,
+        step: &Identifier,
+        language: Option<&Expression>,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<(&'a schema::TableColumn, String)> {
+        let info = self.table_info(table);
+        let translated = info
+            .translated
+            .iter()
+            .find(|column| column.name == step.name);
+        match (translated, language) {
+            (Some(column), Some(language)) => {
+                let mut value = language.clone();
+                self.expression(&mut value);
+                parameters.push(encode(value, Kind::String, false));
+                let outer = self.qualifier.clone().unwrap_or_else(|| quote(&info.sql));
+                let text = self.translated_text(table, column, &outer, "?");
+                Some((column, text))
+            }
+            (Some(column), None) => {
+                self.errors.push(
+                    Diagnostic::error(
+                        format!("column `{}` is translated: say in which language", column.name),
+                        step.span,
+                    )
+                    .with_label("a value per language")
+                    .with_help(format!(
+                        "read it in one language, falling back to the default: `{}.{}.in(language)`",
+                        info.short, column.name
+                    )),
+                );
+                None
+            }
+            (None, Some(language)) => {
+                let column = self.column_of(table, step)?;
+                self.errors.push(
+                    Diagnostic::error(
+                        format!("column `{}` is not translated", column.name),
+                        language.span,
+                    )
+                    .with_label("`in` picks a language of a `Translated` column"),
+                );
+                None
+            }
+            (None, None) => {
+                let column = self.column_of(table, step)?;
+                Some((column, self.qualified(&column.name)))
+            }
+        }
+    }
+
+    /// The value of the translated `column` of `table`'s row `outer` (a
+    /// quoted table name or alias) in `language` (SQL text: `?`, or a
+    /// literal), else in the database's default language.
+    fn translated_text(
+        &self,
+        table: TableId,
+        column: &schema::TableColumn,
+        outer: &str,
+        language: &str,
+    ) -> String {
+        let info = self.table_info(table);
+        let schema = &self.schemas()[table.schema];
+        let translation = &schema.tables[info.translation.expect("translated columns")].sql;
+        let default = schema.languages.first().cloned().unwrap_or_default();
+        let value = |language: &str| {
+            format!(
+                "(SELECT \"t\".{} FROM {} AS \"t\" WHERE \"t\".\"row_id\" = {outer}.\"id\" AND \"t\".\"language\" = {language})",
+                quote(&column.name),
+                quote(translation)
+            )
+        };
+        format!(
+            "COALESCE({}, {})",
+            value(language),
+            value(&format!("'{default}'"))
+        )
     }
 
     /// Follows the references of a path with subqueries, then builds the
@@ -2610,6 +3117,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         &mut self,
         table: TableId,
         step: &Identifier,
+        language: Option<&Expression>,
         operator: BinaryOperator,
         value: &Expression,
         parameters: &mut Vec<Expression>,
@@ -2617,18 +3125,19 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let info = self.table_info(table);
         let is_none = matches!(value.kind, ExpressionKind::None);
         // A reference compares the rows' ids.
-        let (column, kind, value) = if let Some((column, _)) = info.reference(&step.name) {
+        let (column, kind, value, name) = if let Some((column, _)) = info.reference(&step.name)
+            && language.is_none()
+        {
             let mut value = value.clone();
             self.expression(&mut value);
             let id = field(value.clone(), "id", value.span);
-            (column, Kind::Int, id)
+            (column, Kind::Int, id, self.qualified(&column.name))
         } else {
-            let column = self.column_of(table, step)?;
+            let (column, name) = self.column_text(table, step, language, parameters)?;
             let mut value = value.clone();
             self.expression(&mut value);
-            (column, column.kind, value)
+            (column, column.kind, value, name)
         };
-        let name = self.qualified(&column.name);
         if is_none {
             return match operator {
                 BinaryOperator::Equal => Some(format!("{name} IS NULL")),
@@ -2683,12 +3192,12 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         &mut self,
         table: TableId,
         step: &Identifier,
+        language: Option<&Expression>,
         method: &str,
         argument: Option<&Expression>,
         parameters: &mut Vec<Expression>,
     ) -> Option<String> {
-        let column = self.column_of(table, step)?;
-        let name = self.qualified(&column.name);
+        let (column, name) = self.column_text(table, step, language, parameters)?;
         if column.kind != Kind::String {
             self.errors.push(
                 Diagnostic::error(
@@ -2807,26 +3316,51 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     || info
                         .reference(step)
                         .is_some_and(|(column, _)| column.optional)
+                    || info
+                        .translated
+                        .iter()
+                        .any(|column| column.name == *step && column.optional)
             };
-            let key = if path.steps.len() == 1 {
-                self.direct_column(&path).map(|name| quote(&name))
+            let info = self.table_info(path.root);
+            let translated = path.language.is_some()
+                || info
+                    .translated
+                    .iter()
+                    .any(|column| column.name == path.steps[0].name);
+            let outer = quote(&info.sql);
+            let mut count = 0;
+            let direct = if path.steps.len() == 1 && !translated {
+                match self.direct_column(&path) {
+                    Some(name) => Some(vec![Piece::Text(quote(&name))]),
+                    None => return true,
+                }
             } else {
-                let outer = quote(&self.table_info(path.root).sql);
-                let mut count = 0;
-                self.order_through(path.root, &outer, &path.steps, &mut count)
+                None
             };
-            let Some(key) = key else {
+            let Some(mut key) = direct.or_else(|| {
+                self.order_through(
+                    path.root,
+                    &outer,
+                    &path.steps,
+                    path.language.as_ref(),
+                    &mut count,
+                )
+            }) else {
                 return true;
             };
-            keys.push(format!(
-                "{key}{}",
+            if !keys.is_empty() {
+                keys.push(Piece::Text(", ".to_string()));
+            }
+            key.push(Piece::Text(
                 match (descending, nullable) {
                     (false, false) => "",
                     (true, false) => " DESC",
                     (false, true) => " NULLS FIRST",
                     (true, true) => " DESC NULLS LAST",
                 }
+                .to_string(),
             ));
+            keys.extend(key);
         }
         let Some(table) = root else {
             return false;
@@ -2853,9 +3387,60 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             _ => receiver,
         };
+        // The text, with the languages of translated columns put in when
+        // the query runs.
+        let schema = &self.schemas()[table.schema];
+        let mut text: Option<Expression> = None;
+        let mut pending = String::new();
+        let join = |text: &mut Option<Expression>, piece: Expression| {
+            *text = Some(match text.take() {
+                None => piece,
+                Some(left) => Expression {
+                    kind: ExpressionKind::Binary {
+                        operator: BinaryOperator::Add,
+                        left: Box::new(left),
+                        right: Box::new(piece),
+                    },
+                    span,
+                },
+            });
+        };
+        for piece in keys {
+            match piece {
+                Piece::Text(piece) => pending.push_str(&piece),
+                Piece::Language(mut language) => {
+                    self.expression(&mut language);
+                    if !pending.is_empty() {
+                        join(&mut text, string_expression(&pending, span));
+                        pending.clear();
+                    }
+                    let known = Expression {
+                        kind: ExpressionKind::List(
+                            schema
+                                .languages
+                                .iter()
+                                .map(|code| string_expression(code, span))
+                                .collect(),
+                        ),
+                        span,
+                    };
+                    join(
+                        &mut text,
+                        call(
+                            name_expression("sql.language_literal", span),
+                            vec![language, known],
+                            span,
+                        ),
+                    );
+                }
+            }
+        }
+        if !pending.is_empty() || text.is_none() {
+            join(&mut text, string_expression(&pending, span));
+        }
         *expression = call(
             field(receiver, "order_by#", span),
-            vec![string_expression(&keys.join(", "), span)],
+            vec![text.expect("joined")],
             span,
         );
         true
@@ -2870,17 +3455,37 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         table: TableId,
         outer: &str,
         steps: &[Identifier],
+        language: Option<&Expression>,
         count: &mut usize,
-    ) -> Option<String> {
+    ) -> Option<Vec<Piece>> {
         let info = self.table_info(table);
         if steps.len() == 1 {
+            // A translated column in a language: its SQL around the
+            // language, which is known when the query runs.
+            if info
+                .translated
+                .iter()
+                .any(|column| column.name == steps[0].name)
+                || language.is_some()
+            {
+                let mut ignored = Vec::new();
+                let (column, _) = self.column_text(table, &steps[0], language, &mut ignored)?;
+                let text = self.translated_text(table, column, outer, "\u{1}");
+                let (before, after) = text.split_once('\u{1}').expect("one language");
+                return Some(vec![
+                    Piece::Text(before.to_string()),
+                    Piece::Language(language.expect("checked").clone()),
+                    Piece::Text(after.to_string()),
+                ]);
+            }
             let path = ColumnPath {
                 root: table,
                 steps: steps.to_vec(),
+                language: None,
             };
             return self
                 .direct_column(&path)
-                .map(|name| format!("{outer}.{}", quote(&name)));
+                .map(|name| vec![Piece::Text(format!("{outer}.{}", quote(&name)))]);
         }
         let Some((column, reference)) = info.reference(&steps[0].name) else {
             self.errors.push(
@@ -2903,10 +3508,12 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let alias = quote(&format!("o{count}"));
         let link = format!("{outer}.{}", quote(&column.name));
         let target_sql = quote(&self.table_info(target).sql);
-        let inner = self.order_through(target, &alias, &steps[1..], count)?;
-        Some(format!(
-            "(SELECT {inner} FROM {target_sql} AS {alias} WHERE {alias}.\"id\" = {link})"
-        ))
+        let mut inner = self.order_through(target, &alias, &steps[1..], language, count)?;
+        inner.insert(0, Piece::Text("(SELECT ".to_string()));
+        inner.push(Piece::Text(format!(
+            " FROM {target_sql} AS {alias} WHERE {alias}.\"id\" = {link})"
+        )));
+        Some(inner)
     }
 
     /// `query.update(name = "Ann", active = false)`.
@@ -2927,7 +3534,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             .collect();
         let fits = |table: &schema::Table| {
             names.iter().all(|name| {
-                name != "id" && (table.column(name).is_some() || table.reference(name).is_some())
+                name != "id"
+                    && (table.column(name).is_some()
+                        || table.reference(name).is_some()
+                        || table.translated.iter().any(|column| column.name == *name))
             })
         };
         let table = match self.table_of(&receiver) {
@@ -2982,6 +3592,20 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 (column, Kind::Int, id)
             } else if let Some(column) = info.column(&name.name).filter(|_| name.name != "id") {
                 (column, column.kind, value)
+            } else if info
+                .translated
+                .iter()
+                .any(|column| column.name == name.name)
+            {
+                self.errors.push(
+                    Diagnostic::error(
+                        format!("column `{}` is translated: `update` cannot set it", name.name),
+                        name.span,
+                    )
+                    .with_label("a value per language")
+                    .with_help("set one language of a row with `row.translate(\"fr\", title = ...)`, or every language with `row.with(...).save()`"),
+                );
+                return true;
             } else {
                 self.errors.push(
                     Diagnostic::error(

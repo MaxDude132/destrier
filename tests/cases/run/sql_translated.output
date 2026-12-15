@@ -1,0 +1,19 @@
+Hello
+no French title
+Bonjour
+en fr
+three: Three / - in Tips
+two: Deux / Second in Tips
+hello: Bonjour / - in Nouvelles
+1
+1
+1
+hello three two
+{"id":2,"category_id":2,"slug":"two","views":0,"title":{"en":"Two","fr":"Deux"},"summary":{"en":"Second"}}
+[{"id":1,"category_id":1,"slug":"hello","views":0,"title":"Bonjour","summary":null}]
+Second post / Deux
+a post needs its title in en
+the database has no language "nb" (it has en, fr)
+2
+Nouvelles, Tips
+3

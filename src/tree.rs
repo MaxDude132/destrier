@@ -134,6 +134,9 @@ impl Printer {
                     if database.migrate_on_open.is_some() {
                         printer.line("Migrate on open");
                     }
+                    if let Some((languages, _)) = &database.languages {
+                        printer.labelled("Languages", languages);
+                    }
                     for member in &database.members {
                         match member {
                             DatabaseMember::Table(table) => {

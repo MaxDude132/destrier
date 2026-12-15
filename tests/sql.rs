@@ -198,6 +198,8 @@ fn postgres() {
         "sql_raw",
         "sql_query_functions",
         "sql_update_order",
+        "sql_translated",
+        "sql_translated_relations",
         "sql_relations",
     ] {
         let (source, expected) = case(name);

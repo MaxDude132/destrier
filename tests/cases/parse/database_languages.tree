@@ -1,0 +1,20 @@
+Database Site
+  Location
+    Call
+      Name sqlite
+      Argument
+        String "site.db"
+  Migrate on open
+  Languages
+    List
+      String "en"
+      String "fr"
+  Table Post
+    Column title: Translated<String>
+Binding title
+  Call
+    Field .in
+      Field .title
+        Name post
+    Argument
+      String "fr"
