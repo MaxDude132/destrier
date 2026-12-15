@@ -2,13 +2,13 @@
 
 `from mail import Mailer, Message, Security, MailError`
 
-The `mail` module sends email through an SMTP server: a contact form, a sign-up confirmation, a password reset link. All of it is native, built into `mur`: the SMTP client, TLS (the bundled Mbed TLS) and the message's MIME encoding. A page in the browser cannot import it.
+The `mail` module sends email through an SMTP server: a contact form, a sign-up confirmation, a password reset link. All of it is native, built into `dst`: the SMTP client, TLS (the bundled Mbed TLS) and the message's MIME encoding. A page in the browser cannot import it.
 
 ## Sending a message
 
 A `Mailer` says which server to send through and how to sign in; `send` takes a `Message` and gives `Unit ! MailError`.
 
-```murmur check
+```destrier check
 from mail import Mailer, Message
 from system import environment
 
@@ -21,7 +21,7 @@ mailer.send(Message(
     sender = "My site <site@example.com>",
     to = ["me@example.com"],
     subject = "Hello",
-    text = "Sent from Murmur.",
+    text = "Sent from Destrier.",
 ))!
 ```
 
@@ -57,7 +57,7 @@ There must be at least one address in `to`, `cc` or `bcc`. Names and subjects wi
 
 `send` fails with a `MailError`: `message` says what went wrong, and `code` is the server's reply code (550 for an unknown recipient, 535 for a refused sign-in...) when the server refused, or none when no reply explains it: no connection, a certificate that is not trusted, an address that is not one.
 
-```murmur check
+```destrier check
 from mail import Mailer, Message, MailError
 
 fun notify(mailer: Mailer, address: String) -> String {
@@ -86,7 +86,7 @@ Mail is an effect with a target of its own: sends keep the order they are writte
 
 A sent email cannot be taken back, so inside an [atomic block](../tutorial.md#atomic-blocks), and so in every [server handler](server.md#handlers-are-atomic), `send` does all of SMTP right away except its last step: it connects, signs in, gives the sender, the recipients and the whole message, so that a refused address or sign-in comes back as a failure there. The server delivers a message only when it gets the line that ends it, and that line is sent when the block succeeds. When the block fails, or runs again after a conflict, the connection is closed without it, and the server drops the message: a failed request sends no mail, and a request that runs twice sends it once.
 
-```murmur check
+```destrier check
 from mail import Mailer, Message
 from server import Server, Form
 from system import environment

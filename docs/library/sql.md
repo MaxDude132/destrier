@@ -2,9 +2,9 @@
 
 `from sql import sqlite, postgres, connect, SqlError, Translated`
 
-A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `mur`: a program needs no database library or client installed to run.
+A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `dst`: a program needs no database library or client installed to run.
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Shop on sqlite(":memory:") {
@@ -69,7 +69,7 @@ database Name on location {
 - `unique` after a field's type makes the column unique.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
-- An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `mur migrations make`.
+- An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `dst migrations make`.
 - A `Date` or `Instant` column compares, orders and updates as dates and instants do: `Post.filter(Post.published >= start).order_by(Post.edited.descending())`, `.update(archived = today)`. An instant is kept to the microsecond (Postgres's precision; the nanoseconds below are dropped), on both databases. SQLite holds both as fixed-width text, so they sort right for years 1 to 9999; its own `CURRENT_DATE` and `CURRENT_TIMESTAMP` write the same forms. A default that is not a literal (`created: Instant = now()`) is given by `create`, like any other. In JSON, a row's dates are written as text (`"2026-12-14"`, `"2026-12-14T09:30:00.25Z"`), see [json](json.md).
 - A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...), nor, in a table with translated columns, `language` or `translate`.
 
@@ -85,7 +85,7 @@ database Name on location {
 
 **Views and triggers** are SQL, which the compiler reads to know which tables they reach (see [Effects](#effects-run-in-order-per-table)). A view can be read in raw SQL. A trigger's body is one or more statements separated by `;`, and may use `new` and `old`:
 
-```murmur check
+```destrier check
 from sql import sqlite, SqlError
 
 database Shop on sqlite("shop.db") {
@@ -108,7 +108,7 @@ database Shop on sqlite("shop.db") {
 
 The expression after `on` gives the database's place. It is read when the database is first used, so it can come from the environment:
 
-```murmur check
+```destrier check
 from sql import postgres, SqlError
 from system import environment
 
@@ -121,7 +121,7 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 
 - `connect(url)`: either kind, chosen by the URL, so that one program can use SQLite in one place and Postgres in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or `postgres://...` (also `postgresql://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler checks every statement for both kinds of database; raw SQL that only one of them understands fails on the other when it runs.
 
-```murmur check
+```destrier check
 from sql import connect, SqlError
 from system import environment
 
@@ -134,7 +134,7 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 
 - `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs (one database for the whole program, which every connection of the pool opens). Files use write-ahead logging, so readers and a writer can work at once; in memory, reads run at once with each other, and a write waits for the reads running to end (new reads wait for it).
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
-- `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `mur`.
+- `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `dst`.
 
 Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64), so a statement that runs again is not parsed again.
 
@@ -182,7 +182,7 @@ An `update` value that uses the row's columns is computed by the database, row b
 
 A query's type is the table's name followed by `.Query`, so a function can give one for its callers to narrow and run:
 
-```murmur check
+```destrier check
 from sql import sqlite, SqlError
 
 database Shop on sqlite(":memory:") {
@@ -205,7 +205,7 @@ Rows are values like any other: a row read is not tied to the database, and chan
 
 ### Conditions
 
-A condition is a Murmur expression about the table's columns, written with the table's name: `User.age >= 18`. The compiler turns it into SQL, and every value in it into a bound parameter, so a value never becomes part of the SQL text.
+A condition is a Destrier expression about the table's columns, written with the table's name: `User.age >= 18`. The compiler turns it into SQL, and every value in it into a bound parameter, so a value never becomes part of the SQL text.
 
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
 - `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
@@ -214,7 +214,7 @@ A condition is a Murmur expression about the table's columns, written with the t
 - One of several values: `ids.contains(User.id)`, `["Ana", "Ben"].contains(User.name)`, with a list of values of the column's type (not for enum columns). An empty list matches no row.
 - Values may be any expression that does not mention the table: `User.age > limit + 1`.
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database School on sqlite(":memory:") {
@@ -257,7 +257,7 @@ Reading a reference of a row fetches the row it refers to: `order.user` is a `Us
 
 In a `for` loop over a list of rows, reading a reference of the loop's row would run one query per row. The compiler sees it and fetches all the rows the loop needs before it starts, with one query, then reads them from there:
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Shop on sqlite(":memory:") {
@@ -291,7 +291,7 @@ run()!
 40.0 for Ana
 ```
 
-This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `DESTRIER_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
 
 ## Many-to-many relations
 
@@ -301,7 +301,7 @@ A relation links rows of two tables both ways: a project uses several technologi
 name: List<Table> [through LinkTable] [back other_name]
 ```
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Site on sqlite(":memory:") {
@@ -354,7 +354,7 @@ Tool: Rust
 
 **`through`** names a table of the database to hold the links instead, for links with data of their own. It must refer once to each of the two tables (for a table with itself, twice: first to the row the relation starts from), and its other columns are given to `add`:
 
-```murmur check
+```destrier check
 from sql import sqlite, SqlError
 
 database Studio on sqlite(":memory:") {
@@ -408,13 +408,13 @@ A condition follows a relation like a reference: `Project.filter(Project.technol
 
 ### Migrations
 
-`mur migrations make` writes a relation as a step like a column's, `add Project.technologies: List<Technology> back projects`, and the made link table is created, renamed and dropped with it: renaming the table that declares it, or the relation, keeps the links. Dropping it (`destructive drop Project.technologies`) drops them. Changing what a relation links (its table, or its `through`) is a drop and an add.
+`dst migrations make` writes a relation as a step like a column's, `add Project.technologies: List<Technology> back projects`, and the made link table is created, renamed and dropped with it: renaming the table that declares it, or the relation, keeps the links. Dropping it (`destructive drop Project.technologies`) drops them. Changing what a relation links (its table, or its `through`) is a drop and an add.
 
 ## Translated columns
 
 A column whose type is `Translated<T>` holds one value per language, like Django's modeltranslation. The database lists its languages, the default first, and a row reads its value in any of them with `in`, which falls back to the default language when the row has none in that one:
 
-```murmur
+```destrier
 from sql import sqlite, SqlError, Translated
 
 database Site on sqlite(":memory:") {
@@ -470,13 +470,13 @@ news: Nouvelles / News
 
 A language the database does not list fails with a `SqlError`. `update` on a query cannot set a translated column. In `create`, translated columns come after the others, required ones before those with defaults; naming them is clearest.
 
-**Migrations.** `mur migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
+**Migrations.** `dst migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
 
 ## Raw SQL
 
 `Shop.query(sql)` runs a statement that gives rows, and `Shop.execute(sql)` one that changes them:
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Library on sqlite(":memory:") {
@@ -522,13 +522,13 @@ At run time, SQLite checks every statement against the tables the compiler expec
 
 Each table of each database is an effect target, like a file. Reads of a table may run at the same time as other reads of it; a write waits for every earlier read and write of the table, and later reads wait for it. Statements on different tables run at the same time. What a statement reaches includes what follows from the schema: deleting a user also writes the orders that cascade, a trigger's statements count as part of the statement that fires it, reading a view reads its tables, and a query through references reads the tables referred to.
 
-`mur graph` shows them: `table Shop.user (read)`, `table Shop.order`.
+`dst graph` shows them: `table Shop.user (read)`, `table Shop.order`.
 
 ## Atomic blocks are transactions
 
 Inside `atomic { }`, the statements on a database run in one transaction: committed when the block ends, rolled back if it fails, along with its prints and files (see the [tutorial](../tutorial.md)). An `atomic` block inside another is a savepoint.
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Bank on sqlite(":memory:") {
@@ -572,20 +572,20 @@ An `atomic` block may use only one database, since two databases cannot commit t
 
 ## Migrations
 
-A migration changes the schema of a database that already has data. Migrations are Murmur files, written by `mur migrations make` and kept with the program's code: the files of the database `Shop` declared in `app.mur` are in the folder `migrations/Shop/` next to `app.mur`, and are applied in the order of their names.
+A migration changes the schema of a database that already has data. Migrations are Destrier files, written by `dst migrations make` and kept with the program's code: the files of the database `Shop` declared in `app.dst` are in the folder `migrations/Shop/` next to `app.dst`, and are applied in the order of their names.
 
 ```text
-mur migrations make app.mur              # write the migrations the declaration needs
-mur migrations make --name emails app.mur
-mur migrate app.mur                      # apply the pending migrations, then stop
+dst migrations make app.dst              # write the migrations the declaration needs
+dst migrations make --name emails app.dst
+dst migrate app.dst                      # apply the pending migrations, then stop
 ```
 
 ### Writing them
 
-`mur migrations make` replays the migrations that exist, compares what they lead to with the declaration, and writes the steps that take one to the other. Its first file creates everything:
+`dst migrations make` replays the migrations that exist, compares what they lead to with the declaration, and writes the steps that take one to the other. Its first file creates everything:
 
-```murmur file=migrations/Shop/0001_initial.mur
-// Written by `mur migrations make`.
+```destrier file=migrations/Shop/0001_initial.dst
+// Written by `dst migrations make`.
 
 migration Shop {
     create table User {
@@ -612,11 +612,11 @@ A migration lists steps, then may end with a `data` block:
 | `create view V { "SQL" }`, `drop view V` | |
 | `create trigger t ... { "SQL" }`, `drop trigger t` | written like in the declaration |
 
-**Destructive steps.** A step that loses data is marked `destructive`; one that is not marked is a compile error. `mur migrations make` writes the word itself: it is there so that a reviewer sees what goes.
+**Destructive steps.** A step that loses data is marked `destructive`; one that is not marked is a compile error. `dst migrations make` writes the word itself: it is there so that a reviewer sees what goes.
 
-**Data.** A `data { }` block is Murmur code that runs after the steps, in the same transaction. It sees the tables as they are at that point of the history, not as they are declared now, so an old migration keeps compiling when the schema moves on. It may use the table functions and raw SQL of its database (`Shop.query`, `Shop.execute`), and gives up the migration with a `SqlError` passed up by `!`.
+**Data.** A `data { }` block is Destrier code that runs after the steps, in the same transaction. It sees the tables as they are at that point of the history, not as they are declared now, so an old migration keeps compiling when the schema moves on. It may use the table functions and raw SQL of its database (`Shop.query`, `Shop.execute`), and gives up the migration with a `SqlError` passed up by `!`.
 
-**Expand, then contract.** Changing a column that has rows can lock the table for a long time, or fail on rows that do not fit. So `mur migrations make` splits such a change into small files that run one after the other:
+**Expand, then contract.** Changing a column that has rows can lock the table for a long time, or fail on rows that do not fit. So `dst migrations make` splits such a change into small files that run one after the other:
 
 1. expand: the new column is added optional (`Int?`), which needs no rewrite of the table;
 2. backfill: a `data` block gives every existing row its value;
@@ -624,8 +624,8 @@ A migration lists steps, then may end with a `data` block:
 
 For a new required column without a default, the backfill gives the rows a value it cannot guess, with one `update`: it writes `TODO_age`, which does not compile until it is replaced. A changed type is a new column `age_new` filled from the old one (converted when the conversion is plain, such as `Int` to `Float` or anything to `String`; otherwise another `TODO_` value), then the old column dropped and the new one renamed.
 
-```murmur file=migrations/Shop/0002_add_user_age.mur
-// Written by `mur migrations make`.
+```destrier file=migrations/Shop/0002_add_user_age.dst
+// Written by `dst migrations make`.
 // Expand: new columns start optional; the files after this one fill and tighten them.
 
 migration Shop {
@@ -633,8 +633,8 @@ migration Shop {
 }
 ```
 
-```murmur file=migrations/Shop/0003_add_user_age_backfill.mur
-// Written by `mur migrations make`.
+```destrier file=migrations/Shop/0003_add_user_age_backfill.dst
+// Written by `dst migrations make`.
 // Backfill: gives the rows that exist their values. Replace each TODO_ value.
 
 migration Shop {
@@ -647,8 +647,8 @@ migration Shop {
 }
 ```
 
-```murmur file=migrations/Shop/0004_add_user_age_contract.mur
-// Written by `mur migrations make`.
+```destrier file=migrations/Shop/0004_add_user_age_contract.dst
+// Written by `dst migrations make`.
 // Contract: makes the new columns required and drops what is no longer declared.
 
 migration Shop {
@@ -658,11 +658,11 @@ migration Shop {
 
 ### Applying them
 
-`mur migrate app.mur` applies, in order, the migrations each database of the program has not had, and prints each one. Each file is one transaction: when a step or its `data` block fails, that file is undone and the files after it are not applied. On Postgres a lock makes two `mur migrate` at once take turns; on SQLite the transaction does. A change SQLite cannot make in place is made by building the table again and copying its rows, with references checked at the end.
+`dst migrate app.dst` applies, in order, the migrations each database of the program has not had, and prints each one. Each file is one transaction: when a step or its `data` block fails, that file is undone and the files after it are not applied. On Postgres a lock makes two `dst migrate` at once take turns; on SQLite the transaction does. A change SQLite cannot make in place is made by building the table again and copying its rows, with references checked at the end.
 
 A database declared with `migrate on open` applies its pending migrations itself, before the program's first statement runs:
 
-```murmur
+```destrier
 from sql import sqlite, SqlError
 
 database Shop on sqlite(":memory:") {
@@ -682,11 +682,11 @@ print(User.count()!)
 1
 ```
 
-A database records the migrations it has had in a table of its own, `murmur_migration`, by name only. When a program first uses a database:
+A database records the migrations it has had in a table of its own, `destrier_migration`, by name only. When a program first uses a database:
 
 - a database holding none of the declared tables is created as declared, and every migration is recorded as had (their `data` blocks do not run: there are no rows);
-- otherwise it must have had exactly the program's migrations. With some still to apply, each statement fails with a `SqlError` saying to run `mur migrate`; with a migration the program does not know (the database was migrated by a newer program), it fails too, so that an old program never writes to a newer schema;
-- a database made before its first migration existed, which matches that first migration, is given it as had by `mur migrate` rather than created again.
+- otherwise it must have had exactly the program's migrations. With some still to apply, each statement fails with a `SqlError` saying to run `dst migrate`; with a migration the program does not know (the database was migrated by a newer program), it fails too, so that an old program never writes to a newer schema;
+- a database made before its first migration existed, which matches that first migration, is given it as had by `dst migrate` rather than created again.
 
 Only names are compared: once a migration has been applied, changing its file changes nothing for that database. A migration cannot be undone; a mistake is fixed by a new one.
 
@@ -694,7 +694,7 @@ Only names are compared: once a migration has been applied, changing its file ch
 
 Every failure is a `SqlError`:
 
-```murmur check
+```destrier check
 class SqlError {
     database: String
     message: String

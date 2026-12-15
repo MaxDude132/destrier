@@ -1,13 +1,13 @@
 error: expected `Int`, found `String`
-  --> check/sql_types.mur:11:29
+  --> check/sql_types.dst:11:29
    |
 11 |     User.filter(User.age == "old").all()!
    |                             ^^^^^ argument `value`
 
 error: expected `Int`, found `String`
-  --> check/sql_types.mur:12:52
+  --> check/sql_types.dst:12:52
    |
 12 |     Shop.query("SELECT name FROM user WHERE age > {limit}")!
    |                                                    ^^^^^ argument `value1`
 
-2 errors found in check/sql_types.mur
+2 errors found in check/sql_types.dst

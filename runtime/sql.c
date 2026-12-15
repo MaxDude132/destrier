@@ -1,16 +1,16 @@
 // ----- Library: SQL databases ----------------------------------------------
 //
-// Included at the end of runtime.c (with MURMUR_SQL defined) in programs that
+// Included at the end of runtime.c (with DESTRIER_SQL defined) in programs that
 // use the `sql` module. SQLite comes from the bundled amalgamation
-// (runtime/sqlite), compiled once into the archive `mur` links in; Postgres
+// (runtime/sqlite), compiled once into the archive `dst` links in; Postgres
 // is spoken to over its wire protocol, written here.
 //
-// Generated code runs every statement through `murmur_sql_run`, giving the
+// Generated code runs every statement through `destrier_sql_run`, giving the
 // database's name and location, its schema (the statements that create it,
 // for each kind of database), the tables the compiler worked out that the
 // statement may touch, the statement, and its parameters.
 //
-// Values cross between Murmur and here as text with a one-letter tag: `n`
+// Values cross between Destrier and here as text with a one-letter tag: `n`
 // none, `i42` an Int, `r1.5` a Float, `ttext` a String, `b1` a Bool. A
 // result is a flat list: the number of columns, the number of rows changed,
 // the number of rows, then every cell, row after row.
@@ -146,7 +146,7 @@ static size_t integer_text(long long value, char *out) {
     return length;
 }
 
-// The cells of a result, gathered before they become a Murmur list.
+// The cells of a result, gathered before they become a Destrier list.
 typedef struct Cells {
     String **items;
     size_t count;
@@ -165,7 +165,7 @@ static void cells_add(Cells *cells, String *cell) {
 }
 
 static String *tagged(char tag, const char *bytes, size_t length) {
-    String *string = murmur_allocate((int64_t)sizeof(String) + (int64_t)length + 2, NULL);
+    String *string = destrier_allocate((int64_t)sizeof(String) + (int64_t)length + 2, NULL);
     string->length = (int64_t)length + 1;
     string->bytes[0] = tag;
     memcpy(string->bytes + 1, bytes, length);
@@ -179,7 +179,7 @@ static String *tagged_c(char tag, const char *text) {
 
 static void cells_free(Cells *cells) {
     for (size_t index = 0; index < cells->count; index++) {
-        murmur_release(cells->items[index]);
+        destrier_release(cells->items[index]);
     }
     free(cells->items);
     cells->items = NULL;
@@ -188,7 +188,7 @@ static void cells_free(Cells *cells) {
 
 static List *cells_list(Cells *cells, int64_t columns, int64_t changed, const TypeInfo *info) {
     int64_t rows = columns > 0 ? (int64_t)cells->count / columns : 0;
-    List *list = murmur_list_new(info, (int64_t)cells->count + 3);
+    List *list = destrier_list_new(info, (int64_t)cells->count + 3);
     int64_t header[3] = {columns, changed, rows};
     for (int index = 0; index < 3; index++) {
         char number[32];
@@ -338,7 +338,7 @@ typedef struct Database {
     // transaction, which the statements of `data` blocks share in turn.
     Connection *migration;
     pthread_mutex_t migration_lock;
-    // `mur migrate` prints what it does.
+    // `dst migrate` prints what it does.
     bool report;
     int applied;
     struct Database *next;
@@ -660,13 +660,13 @@ static void transaction_unlock(Transaction *transaction) {
 
 static _Atomic int savepoint_count = 0;
 
-// `MURMUR_SQL_LOG=1` prints each statement to stderr as it runs, and the
+// `DESTRIER_SQL_LOG=1` prints each statement to stderr as it runs, and the
 // statement that begins each atomic block's transaction.
 static bool sql_log(void) {
     static _Atomic int log_statements = -1;
     int setting = atomic_load_explicit(&log_statements, memory_order_relaxed);
     if (setting < 0) {
-        const char *value = getenv("MURMUR_SQL_LOG");
+        const char *value = getenv("DESTRIER_SQL_LOG");
         setting = value != NULL && strcmp(value, "1") == 0;
         atomic_store_explicit(&log_statements, setting, memory_order_relaxed);
     }
@@ -786,7 +786,7 @@ static char *group_connection(Database *database, const char *schema, Connection
     for (int index = first; index >= 0; index--) {
         int number = ++savepoint_count;
         char statement[64];
-        snprintf(statement, sizeof statement, "SAVEPOINT murmur_%d", number);
+        snprintf(statement, sizeof statement, "SAVEPOINT destrier_%d", number);
         char *error = driver_command(connection, statement);
         if (error != NULL) {
             return error;
@@ -815,7 +815,7 @@ static bool sql_group_commit(Group *group) {
         Transaction *next = transaction->next;
         char statement[64];
         if (transaction->savepoint != 0) {
-            snprintf(statement, sizeof statement, "RELEASE SAVEPOINT murmur_%d",
+            snprintf(statement, sizeof statement, "RELEASE SAVEPOINT destrier_%d",
                      transaction->savepoint);
         } else {
             snprintf(statement, sizeof statement, "COMMIT");
@@ -868,10 +868,10 @@ static void sql_group_abort(Group *group) {
         Transaction *next = transaction->next;
         if (transaction->savepoint != 0) {
             char statement[96];
-            snprintf(statement, sizeof statement, "ROLLBACK TO SAVEPOINT murmur_%d",
+            snprintf(statement, sizeof statement, "ROLLBACK TO SAVEPOINT destrier_%d",
                      transaction->savepoint);
             free(driver_command(transaction->connection, statement));
-            snprintf(statement, sizeof statement, "RELEASE SAVEPOINT murmur_%d",
+            snprintf(statement, sizeof statement, "RELEASE SAVEPOINT destrier_%d",
                      transaction->savepoint);
             free(driver_command(transaction->connection, statement));
         } else {
@@ -894,7 +894,7 @@ static List *migration_command(Database *database, const char *schema, const cha
 static List *migration_statement(Database *database, const char *tables, const char *statement,
                                  List *parameters, const TypeInfo *info, String **error);
 
-List *murmur_sql_run(String *name, String *driver, String *address, String *schema,
+List *destrier_sql_run(String *name, String *driver, String *address, String *schema,
                      String *tables, String *statement, List *parameters, const TypeInfo *info,
                      String **error) {
     Database *database = database_for(name->bytes, driver->bytes, address->bytes);
@@ -1030,7 +1030,7 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
     // `:memory:` is one database per program, which every connection
     // opens by its name in SQLite's `memdb`.
-    char *memory = database->memory ? text_format("/murmur-%ld-%p", (long)getpid(), (void *)database)
+    char *memory = database->memory ? text_format("/destrier-%ld-%p", (long)getpid(), (void *)database)
                                     : NULL;
     int opened = memory != NULL ? sqlite3_open_v2(memory, &db, flags, "memdb")
                                 : sqlite3_open_v2(database->address, &db, flags, NULL);
@@ -1172,7 +1172,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
     sqlite3 *db = sqlite->db;
     sqlite3_stmt *prepared = NULL;
     // Statements the compiler wrote are kept prepared; plain commands
-    // (`BEGIN`, `SAVEPOINT murmur_12`, migrations) are not.
+    // (`BEGIN`, `SAVEPOINT destrier_12`, migrations) are not.
     bool keep = expected != NULL;
     uint64_t hash = 0;
     if (keep) {
@@ -1482,24 +1482,24 @@ static char *sqlite_compare(Connection *connection, const char *schema, const ch
 // SCRAM-SHA-256), then each statement as Parse, Bind, Describe, Execute and
 // Sync, with every value as text. TLS and hashes come from tls.c.
 
-typedef struct MurmurTls MurmurTls;
-MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char *root_file,
+typedef struct DestrierTls DestrierTls;
+DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const char *root_file,
                             char **error);
-int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length);
-long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length);
-void murmur_tls_end(MurmurTls *tls);
-int murmur_random_bytes(unsigned char *out, size_t length);
-void murmur_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
-void murmur_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
+int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t length);
+long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length);
+void destrier_tls_end(DestrierTls *tls);
+int destrier_random_bytes(unsigned char *out, size_t length);
+void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
                         size_t length, unsigned char out[32]);
-int murmur_pbkdf2_sha256(const unsigned char *password, size_t password_length,
+int destrier_pbkdf2_sha256(const unsigned char *password, size_t password_length,
                          const unsigned char *salt, size_t salt_length, unsigned iterations,
                          unsigned char out[32]);
-void murmur_md5(const unsigned char *input, size_t length, unsigned char out[16]);
+void destrier_md5(const unsigned char *input, size_t length, unsigned char out[16]);
 
 typedef struct Postgres {
     int socket;
-    MurmurTls *tls;
+    DestrierTls *tls;
     // Received bytes not yet read.
     unsigned char *received;
     size_t received_start;
@@ -1680,7 +1680,7 @@ static bool postgres_send(Postgres *postgres) {
     size_t length = postgres->out.length;
     postgres->out.length = 0;
     if (postgres->tls != NULL) {
-        return murmur_tls_send(postgres->tls, bytes, length) == 0;
+        return destrier_tls_send(postgres->tls, bytes, length) == 0;
     }
     while (length > 0) {
         ssize_t sent = send(postgres->socket, bytes, length, MSG_NOSIGNAL);
@@ -1721,7 +1721,7 @@ static bool postgres_fill(Postgres *postgres, size_t wanted) {
         size_t room = postgres->received_capacity - postgres->received_end;
         long got;
         if (postgres->tls != NULL) {
-            got = murmur_tls_receive(postgres->tls, into, room);
+            got = destrier_tls_receive(postgres->tls, into, room);
         } else {
             do {
                 got = recv(postgres->socket, into, room, 0);
@@ -1934,7 +1934,7 @@ static char *postgres_sasl(Postgres *postgres, const unsigned char *mechanisms, 
         return copy_text("the server asks for a sign-in method other than SCRAM-SHA-256");
     }
     unsigned char random[18];
-    if (murmur_random_bytes(random, sizeof random) != 0) {
+    if (destrier_random_bytes(random, sizeof random) != 0) {
         return copy_text("cannot make random bytes for signing in");
     }
     char *client_nonce = base64_encode(random, sizeof random);
@@ -1992,7 +1992,7 @@ static char *postgres_sasl(Postgres *postgres, const unsigned char *mechanisms, 
         failure = copy_text("the server's sign-in answer is not valid SCRAM");
         goto done;
     }
-    if (murmur_pbkdf2_sha256((const unsigned char *)password, strlen(password), salt,
+    if (destrier_pbkdf2_sha256((const unsigned char *)password, strlen(password), salt,
                              (size_t)salt_length, (unsigned)iterations, salted) != 0) {
         failure = copy_text("cannot hash the password");
         goto done;
@@ -2001,11 +2001,11 @@ static char *postgres_sasl(Postgres *postgres, const unsigned char *mechanisms, 
     unsigned char stored_key[32];
     unsigned char signature[32];
     unsigned char proof[32];
-    murmur_hmac_sha256(salted, 32, (const unsigned char *)"Client Key", 10, client_key);
-    murmur_sha256(client_key, 32, stored_key);
+    destrier_hmac_sha256(salted, 32, (const unsigned char *)"Client Key", 10, client_key);
+    destrier_sha256(client_key, 32, stored_key);
     final_bare = text_format("c=biws,r=%s", server_nonce);
     auth = text_format("%s,%s,%s", first_bare, server_first, final_bare);
-    murmur_hmac_sha256(stored_key, 32, (const unsigned char *)auth, strlen(auth), signature);
+    destrier_hmac_sha256(stored_key, 32, (const unsigned char *)auth, strlen(auth), signature);
     for (int index = 0; index < 32; index++) {
         proof[index] = client_key[index] ^ signature[index];
     }
@@ -2031,8 +2031,8 @@ static char *postgres_sasl(Postgres *postgres, const unsigned char *mechanisms, 
     // The server proves it knows the password too.
     unsigned char server_key[32];
     unsigned char expected[32];
-    murmur_hmac_sha256(salted, 32, (const unsigned char *)"Server Key", 10, server_key);
-    murmur_hmac_sha256(server_key, 32, (const unsigned char *)auth, strlen(auth), expected);
+    destrier_hmac_sha256(salted, 32, (const unsigned char *)"Server Key", 10, server_key);
+    destrier_hmac_sha256(server_key, 32, (const unsigned char *)auth, strlen(auth), expected);
     char *verifier = scram_field((const char *)body + 4, body_length - 4, 'v');
     unsigned char given[64];
     long given_length =
@@ -2070,7 +2070,7 @@ static char *postgres_sign_in(Postgres *postgres, Address *address) {
     out_text(postgres, "TimeZone");
     out_text(postgres, "UTC");
     out_text(postgres, "application_name");
-    out_text(postgres, "murmur");
+    out_text(postgres, "destrier");
     out_byte(postgres, 0);
     message_end(postgres);
     if (!postgres_send(postgres)) {
@@ -2114,13 +2114,13 @@ static char *postgres_sign_in(Postgres *postgres, Address *address) {
             char outer_hex[33];
             unsigned char digest[16];
             char *inner = text_format("%s%s", password, address->user);
-            murmur_md5((const unsigned char *)inner, strlen(inner), digest);
+            destrier_md5((const unsigned char *)inner, strlen(inner), digest);
             free(inner);
             hex_digest(digest, 16, inner_hex);
             unsigned char salted[36];
             memcpy(salted, inner_hex, 32);
             memcpy(salted + 32, body + 4, 4);
-            murmur_md5(salted, 36, digest);
+            destrier_md5(salted, 36, digest);
             hex_digest(digest, 16, outer_hex);
             char *answer = text_format("md5%s", outer_hex);
             failure = postgres_password_message(postgres, answer);
@@ -2131,7 +2131,7 @@ static char *postgres_sign_in(Postgres *postgres, Address *address) {
             failure = postgres_sasl(postgres, body + 4, length - 4, password);
             break;
         default:
-            return text_format("Postgres asks for a sign-in method Murmur does not support "
+            return text_format("Postgres asks for a sign-in method Destrier does not support "
                                "(%u); use scram-sha-256 or md5",
                                method);
         }
@@ -2206,7 +2206,7 @@ static void postgres_close(Postgres *postgres) {
         message_end(postgres);
         postgres_send(postgres);
     }
-    murmur_tls_end(postgres->tls);
+    destrier_tls_end(postgres->tls);
     if (postgres->socket >= 0) {
         close(postgres->socket);
     }
@@ -2275,7 +2275,7 @@ static char *postgres_connect(Database *database, Connection *connection) {
             failure = copy_text("the connection to Postgres broke");
         } else if (answer == 'S') {
             postgres->tls =
-                murmur_tls_start(fd, address.host, verify, address.sslrootcert, &failure);
+                destrier_tls_start(fd, address.host, verify, address.sslrootcert, &failure);
             if (postgres->tls == NULL && failure == NULL) {
                 failure = copy_text("cannot start TLS");
             }
@@ -2633,7 +2633,7 @@ static char *postgres_compare(Connection *connection, const char *schema, const 
 
 // ----- Migrations ---------------------------------------------------------------------
 
-#define MIGRATION_TABLE "\"murmur_migration\""
+#define MIGRATION_TABLE "\"destrier_migration\""
 
 static char *driver_compare(Connection *connection, const char *schema, const char *name,
                             bool *empty) {
@@ -2696,9 +2696,9 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
     const char *exists =
         connection->driver == DRIVER_SQLITE
             ? "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = "
-              "'murmur_migration'"
+              "'destrier_migration'"
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-              "WHERE n.nspname = current_schema() AND c.relname = 'murmur_migration'";
+              "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
     char *failure = driver_query(connection, exists, &cells, &columns);
     if (failure != NULL) {
         return failure;
@@ -2782,7 +2782,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
             free(also.bytes);
         } else {
             free(failure);
-            failure = copy_text("the database has no record of its migrations: run `mur "
+            failure = copy_text("the database has no record of its migrations: run `dst "
                                 "migrate` to apply or record them");
         }
     } else {
@@ -2801,7 +2801,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
                                   unknown);
         } else if (pending.length > 0) {
             free(failure);
-            failure = text_format("the database has migrations to apply: %s; run `mur migrate`, or "
+            failure = text_format("the database has migrations to apply: %s; run `dst migrate`, or "
                                   "declare the database with `migrate on open`",
                                   pending.bytes);
         }

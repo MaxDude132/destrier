@@ -1,17 +1,17 @@
 #!/bin/sh
-# Checks a release build of `mur` before it is published: it prints its
+# Checks a release build of `dst` before it is published: it prints its
 # version, links only to libraries every Linux or macOS system has, and builds
 # and runs programs (one using the sql module) that link only to those too.
 #
-#     scripts/check-release.sh target/release/mur [expected version line]
+#     scripts/check-release.sh target/release/dst [expected version line]
 set -eu
 
-mur=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+dst=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 expected=${2:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-version=$("$mur" --version)
+version=$("$dst" --version)
 echo "$version"
 if [ -n "$expected" ] && [ "$version" != "$expected" ]; then
     echo "error: expected \`$expected\`" >&2
@@ -42,16 +42,16 @@ only_system_libraries() {
     echo "$(basename "$1") needs: $(libraries "$1" | tr '\n' ' ')"
 }
 
-only_system_libraries "$mur"
+only_system_libraries "$dst"
 if [ "$(uname -s)" = Linux ]; then
-    echo "newest glibc symbol: $(objdump -T "$mur" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+    echo "newest glibc symbol: $(objdump -T "$dst" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
 fi
 
 cd "$work"
-cat > hello.mur <<'MUR'
+cat > hello.dst <<'MUR'
 print("Hello, world")
 MUR
-cat > shop.mur <<'MUR'
+cat > shop.dst <<'MUR'
 from sql import sqlite, SqlError
 
 database Shop on sqlite(":memory:") {
@@ -69,11 +69,11 @@ fun run() -> Unit ! SqlError {
 
 run()!
 MUR
-"$mur" build hello.mur
-"$mur" build shop.mur
+"$dst" build hello.dst
+"$dst" build shop.dst
 test "$(./hello)" = "Hello, world"
 test "$(./shop)" = "1 adult"
 only_system_libraries ./hello
 only_system_libraries ./shop
-test "$("$mur" run hello.mur)" = "Hello, world"
+test "$("$dst" run hello.dst)" = "Hello, world"
 echo "release check passed"

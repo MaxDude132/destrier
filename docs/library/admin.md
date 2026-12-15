@@ -8,7 +8,7 @@ The `admin` module gives a database a ready-made admin: pages at `/admin` that l
 
 `Admin(Blog)` describes the admin of the database `Blog`; a server serves it with its `admin` setting. Signing in uses the server's [sessions](server.md), so the server needs the `sessions(...)` middleware:
 
-```murmur check
+```destrier check
 from sql import sqlite
 from server import Server, sessions
 from system import environment
@@ -34,7 +34,7 @@ app = Server(
 app.serve()!
 ```
 
-`mur dev blog.mur` (or the built program) then answers at `http://localhost:8000/admin`. The settings of `Admin`, read when the program is built, so each is a plain value:
+`dst dev blog.dst` (or the built program) then answers at `http://localhost:8000/admin`. The settings of `Admin`, read when the program is built, so each is a plain value:
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -49,10 +49,10 @@ The admin's routes are left out of the server's [API documents](server.md) (`/op
 The admin keeps its own accounts: it adds a table `AdminUser` (`name`, `password` hashed with Argon2, `joined`) to the database, and a migration file for it is written like for any table ([migrations](sql.md)). Accounts are added from the command line:
 
 ```sh
-mur admin user add blog.mur max
+dst admin user add blog.dst max
 ```
 
-It asks for the password twice (8 characters or more), or reads it from `MURMUR_ADMIN_PASSWORD` when that is set, which suits deployment scripts. Every account may see and change everything; a table's admin class narrows that (below). Sign-in sessions last as long as the server's sessions.
+It asks for the password twice (8 characters or more), or reads it from `DESTRIER_ADMIN_PASSWORD` when that is set, which suits deployment scripts. Every account may see and change everything; a table's admin class narrows that (below). Sign-in sessions last as long as the server's sessions.
 
 ## The page
 
@@ -66,7 +66,7 @@ The page is styled with [Tailwind](https://tailwindcss.com) classes, loaded from
 
 A class annotated with `@admin.table(Table)`, in any file of the program, changes that table's admin. Its fields are settings, read when the program is built; each needs its type, and is written as a plain value:
 
-```murmur check
+```destrier check
 from sql import sqlite
 from server import Server, sessions, Invalid
 from admin import Admin, Administrator, Message
@@ -160,7 +160,7 @@ The methods, also optional, each taking the table's row class:
 
 An `Administrator` has the account's `id` and `name`. The `can_...` and `action_...` methods run on the server and may use the database; the `view_...` methods run in the browser, so they may only use what a page can ([browser](browser.md)) and the row they are given:
 
-```murmur error
+```destrier error
 from sql import sqlite
 from server import Server, sessions
 from admin import Admin, Message
@@ -189,13 +189,13 @@ class AuthorAdmin {
 
 ```text output
 error: the database is not available in the admin's page
-  --> example.mur:18:23
+  --> example.dst:18:23
    |
 18 |         found = match Author.all() {
    |                       ^^^^^^^^^^ used by a view
    = help: `view_...` methods run in the browser: they get the row and may use its fields only
 
-1 error found in example.mur
+1 error found in example.dst
 ```
 
 ## The API

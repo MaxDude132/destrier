@@ -1,8 +1,8 @@
 error: cannot assign to this
- --> errors/assign_to_field.mur:2:5
+ --> errors/assign_to_field.dst:2:5
   |
 2 |     person.age = person.age + 1
   |     ^^^^^^^^^^ only a plain name can be bound with `=`
   = help: values never change; to update an object, make a copy: `older = person.with(age = 31)`
 
-1 error found in errors/assign_to_field.mur
+1 error found in errors/assign_to_field.dst

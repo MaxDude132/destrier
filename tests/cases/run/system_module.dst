@@ -1,0 +1,11 @@
+// The system module: arguments and environment variables (spec-questions
+// item 74). The test runs programs with no arguments and with
+// DESTRIER_CHECK_LEAKS set.
+from system import arguments, environment
+
+print(arguments().length())
+print(arguments().is_empty())
+print(environment("DESTRIER_CHECK_LEAKS") ?? "unset")
+print(environment("DESTRIER_SURELY_NOT_SET_ANYWHERE") ?? "unset")
+leaks = environment("DESTRIER_CHECK_LEAKS")
+print(leaks ? leaks.length() : -1)

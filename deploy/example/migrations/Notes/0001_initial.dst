@@ -1,0 +1,7 @@
+// Written by `dst migrations make`.
+
+migration Notes {
+    create table Note {
+        text: String
+    }
+}

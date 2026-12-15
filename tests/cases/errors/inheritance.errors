@@ -1,8 +1,8 @@
 error: expected `{` to start the class body, found `(`
- --> errors/inheritance.mur:1:10
+ --> errors/inheritance.dst:1:10
   |
 1 | class Dog(Animal) {
   |          ^ expected `{` to start the class body
-  = help: Murmur has no inheritance: reuse behavior by storing another object in a field
+  = help: Destrier has no inheritance: reuse behavior by storing another object in a field
 
-1 error found in errors/inheritance.mur
+1 error found in errors/inheritance.dst

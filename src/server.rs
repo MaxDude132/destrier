@@ -1,18 +1,18 @@
-//! `mur lsp`: the Murmur language server.
+//! `dst lsp`: the Destrier language server.
 //!
 //! It speaks the Language Server Protocol over standard input and output,
 //! so any editor with LSP support can use it. It offers:
 //!
 //! - errors as you type, in the file being edited and in the files it
 //!   imports;
-//! - formatting (`mur format`);
+//! - formatting (`dst format`);
 //! - the type of a binding or expression on hover;
 //! - go to definition, for declarations (across files), local bindings and
 //!   parameters, and the fields and methods of a class;
 //! - an outline of each file's declarations, databases included.
 //!
 //! Every change re-reads and re-checks the edited file with its imports,
-//! as `mur check` does, using the text of open files instead of what is on
+//! as `dst check` does, using the text of open files instead of what is on
 //! disk. A migration file is checked with the file that declares its
 //! database. Module paths are found from the workspace folder when the file
 //! is inside it, from the file's own folder otherwise.
@@ -221,20 +221,20 @@ impl Server {
                     checked: None,
                 },
                 Ok(loaded) => {
-                    // Checked as `mur check` does it: databases, default
+                    // Checked as `dst check` does it: databases, default
                     // values, references and JSON first write code of their
                     // own, so the checker works on a copy. Names are looked
                     // up in the program as written.
                     let mut sources = loaded.sources;
                     let mut program = loaded.program.clone();
-                    // The code of every migration is checked, as `mur
+                    // The code of every migration is checked, as `dst
                     // migrate` would, so that errors in `data` blocks show.
                     for migrations in &mut program.migrations {
                         migrations.run = true;
                     }
                     let (mut checked, mut diagnostics) = json::check(&mut program, &mut sources);
                     if effects && diagnostics.is_empty() && sql::uses_databases(&checked) {
-                        // As `mur check` does: one database per `atomic`.
+                        // As `dst check` does: one database per `atomic`.
                         lift::lift(&mut program, &mut checked);
                         diagnostics = sql::atomic_problems(&graph::build(&program, &checked));
                     }
@@ -381,7 +381,7 @@ impl Server {
         let index = Index::build(program);
         let shown = |label: String, span: Span| {
             json!({
-                "contents": { "kind": "markdown", "value": format!("```murmur\n{label}\n```") },
+                "contents": { "kind": "markdown", "value": format!("```destrier\n{label}\n```") },
                 "range": range_json(&file.text, Span::new(span.start - base, span.end - base)),
             })
         };
@@ -1228,7 +1228,7 @@ fn diagnostics_notification(uri: &str, diagnostics: Vec<Value>) -> Notification 
     )
 }
 
-/// For a file `folder/migrations/Shop/0001_initial.mur`, the file of
+/// For a file `folder/migrations/Shop/0001_initial.dst`, the file of
 /// `folder` that declares `database Shop`.
 fn migration_owner(path: &Path) -> Option<PathBuf> {
     let database_folder = path.parent()?;
@@ -1240,7 +1240,7 @@ fn migration_owner(path: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(migrations.parent()?)
         .ok()?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|file| file.extension().is_some_and(|extension| extension == "mur"))
+        .filter(|file| file.extension().is_some_and(|extension| extension == "dst"))
         .collect();
     candidates.sort();
     candidates.into_iter().find(|file| {
@@ -1302,7 +1302,7 @@ fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
     json!({
         "range": range,
         "severity": 1,
-        "source": "murmur",
+        "source": "destrier",
         "message": message,
         "relatedInformation": related,
     })
@@ -1440,7 +1440,7 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// `file:///home/max/a%20b.mur` -> `/home/max/a b.mur`
+/// `file:///home/max/a%20b.dst` -> `/home/max/a b.dst`
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let bytes = rest.as_bytes();
@@ -1467,7 +1467,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
-/// `/home/max/a b.mur` -> `file:///home/max/a%20b.mur`
+/// `/home/max/a b.dst` -> `file:///home/max/a%20b.dst`
 pub fn path_to_uri(path: &Path) -> String {
     let path = canonical(path);
     let text = path.to_string_lossy().replace('\\', "/");

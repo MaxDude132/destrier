@@ -1,8 +1,8 @@
 error: expected `:`, found a new line
- --> errors/choose_missing_colon.mur:1:24
+ --> errors/choose_missing_colon.dst:1:24
   |
 1 | name = user ? user.name
   |                        ^ expected `:`
   = help: `value ? a : b` needs both values; to pass absence up, write `value?` with no space
 
-1 error found in errors/choose_missing_colon.mur
+1 error found in errors/choose_missing_colon.dst

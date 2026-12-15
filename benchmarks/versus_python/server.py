@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts the same load on the Murmur benchmark app (benchmarks/server/app.mur)
+"""Puts the same load on the Destrier benchmark app (benchmarks/server/app.dst)
 and on the same app written with FastAPI (server_app.py).
 
     python3 benchmarks/versus_python/server.py [--python PYTHON] [--workers 1,2]
@@ -59,20 +59,20 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--workers", default="1,2")
     parser.add_argument("--python", default=sys.executable)
-    parser.add_argument("--mur", default=os.path.join(server.ROOT, "target", "release", "mur"))
+    parser.add_argument("--dst", default=os.path.join(server.ROOT, "target", "release", "dst"))
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     names = arguments.names or list(server.SCENARIOS)
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run(
-            [arguments.mur, "build", os.path.join(server.HERE, "app.mur")], cwd=folder, check=True
+            [arguments.dst, "build", os.path.join(server.HERE, "app.dst")], cwd=folder, check=True
         )
         load = os.path.join(folder, "load")
         subprocess.run(
             ["cc", "-O2", "-pthread", "-o", load, os.path.join(server.HERE, "load.c")], check=True
         )
         bodies = server.write_bodies(folder)
-        apps = [("murmur", [os.path.join(folder, "app")], {})]
+        apps = [("destrier", [os.path.join(folder, "app")], {})]
         for workers in arguments.workers.split(","):
             command = [arguments.python, "-c",
                        "import sys, os; sys.path.insert(0, sys.argv[1]);"

@@ -1,0 +1,10 @@
+// A panic inside an atomic block drops its held prints and staged writes.
+from files import write_file
+
+print("before")
+atomic {
+    write_file("/tmp/destrier-atomic-panic.txt", "x")!
+    print("held")
+    items = [1]
+    panic("stopped inside the block")
+}

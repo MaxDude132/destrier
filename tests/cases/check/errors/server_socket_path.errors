@@ -1,8 +1,8 @@
 error: the path names `board`, which `on_open` does not take
- --> check/errors/server_socket_path.mur:3:2
+ --> check/errors/server_socket_path.dst:3:2
   |
 3 | @app.websocket("/boards/{board}")
   |  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unused
   = help: give `Live` a `fun on_open(board: String) -> Reply<Live>`
 
-1 error found in check/errors/server_socket_path.mur
+1 error found in check/errors/server_socket_path.dst

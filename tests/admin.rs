@@ -137,18 +137,18 @@ print("out {out.status} {out.headers.get("set-cookie") ?? ""}")
 "#;
 
 fn work(name: &str) -> PathBuf {
-    let work = std::env::temp_dir().join(format!("murmur-admin-{name}-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-admin-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
     work
 }
 
-fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_mur"))
+fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
         .current_dir(folder)
         .output()
-        .expect("mur runs")
+        .expect("dst runs")
 }
 
 fn blog(database: &str, rest: &str) -> String {
@@ -166,8 +166,8 @@ fn text(output: &std::process::Output) -> String {
 #[test]
 fn the_api_lists_searches_filters_and_changes_rows() {
     let work = work("api");
-    std::fs::write(work.join("blog.mur"), blog(":memory:", API)).unwrap();
-    let ran = mur(&work, &["run", "blog.mur"]);
+    std::fs::write(work.join("blog.dst"), blog(":memory:", API)).unwrap();
+    let ran = dst(&work, &["run", "blog.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
@@ -196,7 +196,7 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"jump 200 [{"table":"post","id":4,"label":"«New»"}]"#,
         "photo 200 true true",
         "not a picture 422 ",
-        r#"docs 200 {"info":{"title":"Murmur API","version":"0.1.0"},"openapi":"3.1.0","paths":{}}"#,
+        r#"docs 200 {"info":{"title":"Destrier API","version":"0.1.0"},"openapi":"3.1.0","paths":{}}"#,
         "out 204 session=;",
     ];
     let lines: Vec<&str> = output.lines().collect();
@@ -269,9 +269,9 @@ fn mistakes_in_the_settings_are_reported() {
     ];
     let work = work("mistakes");
     for (index, (program, message)) in cases.iter().enumerate() {
-        let file = format!("case{index}.mur");
+        let file = format!("case{index}.dst");
         std::fs::write(work.join(&file), program).unwrap();
-        let checked = mur(&work, &["check", &file]);
+        let checked = dst(&work, &["check", &file]);
         let output = text(&checked);
         assert!(!checked.status.success(), "case {index} passed:\n{output}");
         assert!(
@@ -288,8 +288,8 @@ fn a_view_may_not_use_the_database() {
         "        text(post.title.uppercase())",
         "        found = match Author.all() {\n            Failure(_) => []\n            succeeded => succeeded\n        }\n        text(\"{found.length()}\")",
     );
-    std::fs::write(work.join("blog.mur"), program).unwrap();
-    let built = mur(&work, &["build", "blog.mur"]);
+    std::fs::write(work.join("blog.dst"), program).unwrap();
+    let built = dst(&work, &["build", "blog.dst"]);
     let output = text(&built);
     assert!(!built.status.success(), "{output}");
     assert!(
@@ -308,11 +308,11 @@ found? {
     print("nobody")
 }
 "#;
-    std::fs::write(work.join("blog.mur"), blog("blog.db", rest)).unwrap();
-    let short = Command::new(env!("CARGO_BIN_EXE_mur"))
-        .args(["admin", "user", "add", "blog.mur", "ana"])
+    std::fs::write(work.join("blog.dst"), blog("blog.db", rest)).unwrap();
+    let short = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["admin", "user", "add", "blog.dst", "ana"])
         .current_dir(&work)
-        .env("MURMUR_ADMIN_PASSWORD", "short")
+        .env("DESTRIER_ADMIN_PASSWORD", "short")
         .output()
         .unwrap();
     assert!(!short.status.success());
@@ -321,10 +321,10 @@ found? {
         "{}",
         text(&short)
     );
-    let added = Command::new(env!("CARGO_BIN_EXE_mur"))
-        .args(["admin", "user", "add", "blog.mur", "ana"])
+    let added = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["admin", "user", "add", "blog.dst", "ana"])
         .current_dir(&work)
-        .env("MURMUR_ADMIN_PASSWORD", "a good password")
+        .env("DESTRIER_ADMIN_PASSWORD", "a good password")
         .output()
         .unwrap();
     assert!(added.status.success(), "{}", text(&added));
@@ -334,10 +334,10 @@ found? {
         text(&added)
     );
     // The password may come on standard input too; the name is taken now.
-    let mut again = Command::new(env!("CARGO_BIN_EXE_mur"))
-        .args(["admin", "user", "add", "blog.mur", "ana"])
+    let mut again = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["admin", "user", "add", "blog.dst", "ana"])
         .current_dir(&work)
-        .env_remove("MURMUR_ADMIN_PASSWORD")
+        .env_remove("DESTRIER_ADMIN_PASSWORD")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -352,11 +352,11 @@ found? {
     let again = again.wait_with_output().unwrap();
     assert!(!again.status.success(), "{}", text(&again));
     assert!(text(&again).contains("UNIQUE"), "{}", text(&again));
-    let ran = mur(&work, &["run", "blog.mur"]);
+    let ran = dst(&work, &["run", "blog.dst"]);
     assert_eq!(text(&ran).trim(), "found ana true", "{}", text(&ran));
 }
 
-/// The page's logic, run as plain Murmur: messages in, state and HTML out.
+/// The page's logic, run as plain Destrier: messages in, state and HTML out.
 #[test]
 fn the_page_signs_in_lists_and_edits() {
     let work = work("page");
@@ -447,8 +447,8 @@ print("panel closed {closed.state.panel is none}")
 ticked = admin_update(listed.state, Message.Toggle(7, true))
 print(commands(admin_update(ticked.state, Message.Act("publish")).run))
 "#;
-    std::fs::write(work.join("page.mur"), program).unwrap();
-    let ran = mur(&work, &["run", "page.mur"]);
+    std::fs::write(work.join("page.dst"), program).unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = "\
@@ -487,10 +487,10 @@ POST /admin/api/post/actions/publish {\"ids\":[7]}
 #[test]
 fn the_page_is_served_at_admin() {
     let work = work("served");
-    let built = mur(&work, &["build", "--target", "web", "probe.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "probe.dst"]);
     let _ = built;
-    std::fs::write(work.join("hello.mur"), "print(\"hi\")\n").unwrap();
-    let probe = mur(&work, &["build", "--target", "web", "hello.mur"]);
+    std::fs::write(work.join("hello.dst"), "print(\"hi\")\n").unwrap();
+    let probe = dst(&work, &["build", "--target", "web", "hello.dst"]);
     if !probe.status.success() {
         eprintln!(
             "skipped: the browser build does not work here:\n{}",
@@ -500,11 +500,11 @@ fn the_page_is_served_at_admin() {
     }
     let port = 18000 + (std::process::id() % 2000) as u16;
     std::fs::write(
-        work.join("blog.mur"),
+        work.join("blog.dst"),
         blog(":memory:", &format!("app.serve(port = {port})!\n")),
     )
     .unwrap();
-    let built = mur(&work, &["build", "blog.mur"]);
+    let built = dst(&work, &["build", "blog.dst"]);
     assert!(built.status.success(), "{}", text(&built));
     let mut child = Command::new(work.join("blog"))
         .current_dir(&work)
@@ -532,7 +532,7 @@ fn the_page_is_served_at_admin() {
         String::new()
     };
     let page = get("/admin");
-    let script = get("/admin/murmur.js");
+    let script = get("/admin/destrier.js");
     let program = get("/admin/admin.wasm");
     let api = get("/admin/api/post");
     let _ = child.kill();
@@ -553,8 +553,8 @@ fn the_page_is_served_at_admin() {
 #[test]
 fn many_to_many_fields_are_lists_of_rows() {
     let work = work("many");
-    std::fs::write(work.join("site.mur"), MANY).unwrap();
-    let ran = mur(&work, &["run", "site.mur"]);
+    std::fs::write(work.join("site.dst"), MANY).unwrap();
+    let ran = dst(&work, &["run", "site.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
@@ -607,8 +607,8 @@ print(app.test(Request.get("/admin/api/project").with(headers = headers)).body)
 #[test]
 fn translated_columns_take_a_value_per_language() {
     let work = work("translated");
-    std::fs::write(work.join("site.mur"), TRANSLATED).unwrap();
-    let ran = mur(&work, &["run", "site.mur"]);
+    std::fs::write(work.join("site.dst"), TRANSLATED).unwrap();
+    let ran = dst(&work, &["run", "site.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [

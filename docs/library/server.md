@@ -4,9 +4,9 @@
 
 `from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, client_address`
 
-The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `mur`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
+The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `dst`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
 
-```murmur
+```destrier
 from server import Server, Invalid
 from http import Request
 
@@ -58,7 +58,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `title`, `version`, `description` | `String` | `"Murmur API"`, `"0.1.0"`, `""` | Shown in the API docs |
+| `title`, `version`, `description` | `String` | `"Destrier API"`, `"0.1.0"`, `""` | Shown in the API docs |
 | `files` | `Map<String, String>` | none | Folders served as they are, by path: `Map("/assets" -> "public")` |
 | `docs` | `Bool` | `true` | Whether `/openapi.json` and `/docs` are served |
 | `routers` | list of routers | none | The routers whose routes the app serves (see [Routers](#routers)) |
@@ -107,7 +107,7 @@ Inside the handler, `Header<String>` is a plain `String`. A parameter that is op
 
 When a parameter is missing or is not what its type says, the handler does not run and the answer is a 422 that lists every problem:
 
-```murmur
+```destrier
 from server import Server
 from http import Request
 
@@ -133,7 +133,7 @@ A body class may also check itself with `fun validate() -> Self ! Invalid`, run 
 
 A handler or a dependency may fail with `Invalid` as well, to refuse a value the types let through. It answers the same 422 list, placed where the parameter named by `field` is read from (or `location = "..."` says where; with no field, the location is `"request"`). A handler failing with a shape that `Invalid` fits, such as `type ApiError = { message: String  fun status() -> Int }`, answers an `Invalid` the same way:
 
-```murmur
+```destrier
 from server import Server, Invalid
 from http import Request
 
@@ -173,7 +173,7 @@ A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, 
 
 What several handlers need, such as the signed-in user, is a function of its own, given as a parameter's default with `depends`. The server calls it first, reading its parameters from the request the same way, and passes what it gives. When it fails, its failure is the answer and the handler does not run:
 
-```murmur
+```destrier
 from server import Server, Header, depends
 from http import Request
 
@@ -209,7 +209,7 @@ signed in as ada
 
 A function annotated with `@app.middleware` runs around every request: it gets the request and the rest of the chain, `next`, and gives the response. Middleware runs in the order it is declared, the first outermost.
 
-```murmur
+```destrier
 from server import Server
 from http import Request, Response
 
@@ -218,7 +218,7 @@ app = Server()
 @app.middleware
 fun tag(request: Request, next: (Request) -> Response) -> Response {
     response = next(request)
-    response.with(headers = response.headers.with("x-served-by", "murmur"))
+    response.with(headers = response.headers.with("x-served-by", "destrier"))
 }
 
 @app.get("/")
@@ -230,14 +230,14 @@ print(app.test(Request.get("/")).headers.get("x-served-by") ?? "none")
 ```
 
 ```text output
-murmur
+destrier
 ```
 
 ## Forms and uploads
 
 `Form<T>` reads the body as an HTML form into a class, the way a class parameter reads JSON. Both kinds of form work: `application/x-www-form-urlencoded`, what a plain `<form method="post">` sends, and `multipart/form-data`, which forms with files send. A field may be a `String`, an `Int`, a `Float`, a `Bool` (a checkbox: `true` when it is sent as `on`, `yes`, `1` or `true`, and `false` when it is not sent), a list of those (inputs sharing a name), an `Upload`, or optional. What does not fit is a 422, and `validate` runs as for JSON:
 
-```murmur
+```destrier
 from server import Server, Form
 from http import Request
 
@@ -270,7 +270,7 @@ ada@example.com, 36, true, ["math", "engines"]
 
 A file of a multipart form is an `Upload`: its `file_name` on the client, its `size` in bytes, the `path` of a temporary file that holds it, and what it is. What it is comes from its bytes, never from the file name or the media type the client sent, which anyone can fake: `kind` is `"png"`, `"jpeg"`, `"gif"`, `"webp"`, `"avif"`, `"heic"`, `"bmp"`, `"svg"`, `"pdf"`, `"zip"`, `"gz"`, `"mp4"`, `"mov"`, `"m4a"`, `"webm"`, `"mkv"`, `"mp3"`, `"wav"`, `"ogg"`, `"flac"` or `"txt"` (UTF-8 text), or `""` when the bytes are none of these, and `media_type` goes with it (`application/octet-stream` for `""`). The temporary file is deleted once the request is answered, so a handler that keeps the file stores it (below) or saves it with `upload.save(path)`, which copies its bytes as they are:
 
-```murmur
+```destrier
 from server import Server, Form, Upload
 from http import Request
 
@@ -313,7 +313,7 @@ Sunset: sunset.png, txt, text/plain, 20 bytes
 
 A field of the class `Image` takes only a picture: a PNG, JPEG, GIF, WebP or AVIF file, as its bytes say. Anything else, an SVG included (it can hold scripts), is a 422 for that field. An `Image` has what an `Upload` has, and its `width` and `height` in pixels, read from the file's header without decoding it:
 
-```murmur
+```destrier
 from server import Server, Form, Image
 from http import Request
 
@@ -363,7 +363,7 @@ A class's `validate` can ask for less, field by field, with two methods that giv
 - `only(kinds)`: the file is one of these kinds, `self.file.only(["pdf", "zip"])?`
 - `limit(...)`: at most `max_size` bytes, and for an `Image` also `min_width`, `max_width`, `min_height`, `max_height` in pixels, each optional
 
-```murmur
+```destrier
 from server import Server, Form, Upload, Image, Invalid, megabytes
 from http import Request
 
@@ -406,7 +406,7 @@ print(app.test(Request.post("/apply", body).with_header("content-type", "multipa
 
 `upload.store(folder)` keeps a file in the server's media folder: in `folder` inside it, under a new random name with the extension of its kind, never the client's name (`photos/k3Zq...Xw.png`). It gives that path, to keep in the database, and the server serves the file at `/media/` and that path. The media folder is the setting `media`, `"media"` by default, relative to the folder the server runs in; `media = ""` turns it off. A `folder` that leaves the media folder (`..`, an absolute path) is a `FileError`.
 
-```murmur
+```destrier
 from server import Server, Form, Image
 from http import Request
 
@@ -452,7 +452,7 @@ In the API docs, an `Image` field is a binary string with the media type `image/
 
 Handlers stay plain functions: they say what should happen, and the middleware does it. Everything else a session might hold, such as a cart, belongs in the database, keyed by the user.
 
-```murmur
+```destrier
 from server import Server, Form, SignIn, SignOut, SignedIn, sessions
 from security import hash_password, verify_password
 from http import Request
@@ -522,7 +522,7 @@ signed in as user 7
 
 By default the signed-in value is sealed into the cookie itself, encrypted and signed with the secret (see [sealed tokens](security.md#sealed-tokens)): the server keeps nothing, and several server processes share sessions as long as they share the secret. A sealed cookie stays valid until it expires, even after `SignOut` (the browser forgets it, but a copy would still work). With a `store`, the cookie holds only a random id, the value stays on the server, and signing out forgets it at once. `memory_store()` keeps sessions in the server's memory: lost when it stops, and not shared between processes. A `SessionStore` is made of three functions, so one over a database table is a few lines:
 
-```murmur check
+```destrier check
 from server import Server, SessionStore, sessions
 from sql import sqlite
 from system import environment
@@ -567,7 +567,7 @@ The session cookie is `HttpOnly` (the page's scripts cannot read it) and `SameSi
 
 Without sessions, a handler can read credentials itself. `token: Bearer` is the token of an `authorization: Bearer ...` header, and `credentials: Basic` the user name and password of HTTP basic authentication. A request without them gets a 401 that says what is expected (`www-authenticate`), which makes browsers ask for a user name and password for `Basic`. `Bearer?` and `Basic?` give `none` instead. They work in dependencies too, which is where checking them usually goes:
 
-```murmur
+```destrier
 from server import Server, Basic, depends
 from security import same_text
 from http import Request
@@ -615,7 +615,7 @@ A handler that sets other cookies answers a `Response` with `with_cookie(name, v
 
 The server's `middleware` setting takes a list of middleware, which runs around every request in order, the first outermost, before the functions annotated with `@app.middleware`. The module has five: the four below, and `languages()`, which picks each request's language (see [Translations](i18n.md#on-a-server)).
 
-```murmur check
+```destrier check
 from server import Server, sessions, cors, rate_limit, security_headers
 from system import environment
 from time import Duration
@@ -643,7 +643,7 @@ app = Server(
 
 **`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address; `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
 
-```murmur
+```destrier
 from server import Server, rate_limit
 from http import Request
 from time import Duration
@@ -677,7 +677,7 @@ A request's `client` is the address it came from, and its `attributes` hold what
 
 Routes in other files attach to a router, which a server then includes. A router takes `prefix` and `tags`, added to each of its routes:
 
-```murmur file=users.mur
+```destrier file=users.dst
 from server import Router
 
 users = Router(prefix = "/users", tags = ["users"])
@@ -688,7 +688,7 @@ fun show(id: Int) -> String {
 }
 ```
 
-```murmur
+```destrier
 from server import Server
 from http import Request
 from users import users
@@ -708,7 +708,7 @@ A router that no server includes is a compile error.
 
 A handler that gives a `Generator<String>` sends each text as soon as the generator makes it (HTTP chunked encoding), so a long answer starts at once:
 
-```murmur
+```destrier
 from server import Server
 from http import Request
 
@@ -742,7 +742,7 @@ A websocket is a class annotated with `@app.websocket(path)`. Each connection ha
 
 `Reply(state, send = [...], join = [...], leave = [...], publish = [...], close = false)` sends texts to this client, joins or leaves topics, publishes `Pair(topic, text)` messages to every connection that joined the topic, and closes the connection. Methods stay pure: the server does what the reply says.
 
-```murmur check
+```destrier check
 from server import Server, Reply
 
 app = Server()
@@ -765,7 +765,7 @@ app.serve(port = 8000)!
 
 `on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic` and `depends(function)` (it has no body or form, and does not read `SignedIn<T>` yet: sessions are read by the session middleware, which does not run for websockets). When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
 
-```murmur check
+```destrier check
 from server import Server, Reply, Header, depends
 
 app = Server()
@@ -819,7 +819,7 @@ The folders given in `files` are served as they are: `Server(files = Map("/asset
 
 `/openapi.json` is the API's OpenAPI 3.1 document, written by the compiler from the routes: paths, parameters, bodies and answers, with each class as a schema. `/docs` shows it with Swagger UI, which the browser loads from a CDN. `Server(docs = false)` turns both off.
 
-`mur openapi app.mur` prints the document without running anything, for client generators or to check it into a repository.
+`dst openapi app.dst` prints the document without running anything, for client generators or to check it into a repository.
 
 ## Handlers are atomic
 

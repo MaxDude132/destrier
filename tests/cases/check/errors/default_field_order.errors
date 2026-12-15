@@ -1,5 +1,5 @@
 error: field `height` needs a default value
- --> check/errors/default_field_order.mur:3:5
+ --> check/errors/default_field_order.dst:3:5
   |
 3 |     height: Int
   |     ^^^^^^ no default
@@ -7,4 +7,4 @@ error: field `height` needs a default value
   |     ^^^^^ this field before it has one
   = help: fields with default values come after all the others
 
-1 error found in check/errors/default_field_order.mur
+1 error found in check/errors/default_field_order.dst

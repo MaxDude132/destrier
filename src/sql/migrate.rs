@@ -4,7 +4,7 @@
 //! Shop` hold one `migration Shop { ... }` each, applied in the order of
 //! their names. Each is a list of steps (`create table`, `add User.nick:
 //! String?`, `rename User.name to full_name`, `destructive drop User.age`...)
-//! and an optional `data { ... }` block of Murmur that runs with the tables
+//! and an optional `data { ... }` block of Destrier that runs with the tables
 //! as they are after the steps.
 //!
 //! The compiler replays the steps from an empty schema: what the schema is
@@ -36,9 +36,9 @@ pub struct DatabaseMigrations {
     /// `migrate on open` in the declaration.
     pub on_open: bool,
     /// Whether the program applies the migrations: `migrate on open`, or a
-    /// program built by `mur migrate`.
+    /// program built by `dst migrate`.
     pub run: bool,
-    /// Whether applying them prints what it does (`mur migrate`).
+    /// Whether applying them prints what it does (`dst migrate`).
     pub report: bool,
     /// The declaration, as written (before names were made full).
     pub declared: Database,
@@ -52,7 +52,7 @@ pub struct DatabaseMigrations {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MigrationFile {
-    /// The file's name without `.mur`: `0002_add_nickname`.
+    /// The file's name without `.dst`: `0002_add_nickname`.
     pub name: String,
     /// The statements that apply it on SQLite and on Postgres.
     pub sqlite: Vec<String>,
@@ -404,7 +404,7 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
                         column.field.type_expression.span,
                     )
                     .with_label("a different relation")
-                    .with_help("drop the relation and add the new one; `mur migrations make` writes these steps"));
+                    .with_help("drop the relation and add the new one; `dst migrations make` writes these steps"));
                 }
             }
             let before = base_type_name(&found.columns[index].field.type_expression);
@@ -427,7 +427,7 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
                 .with_label("a different type")
                 .with_help(
                     "add a new column, copy the values in a `data` step, then drop the old \
-                     column and rename the new one; `mur migrations make` writes these steps",
+                     column and rename the new one; `dst migrations make` writes these steps",
                 ));
             }
             found.columns[index] = column.clone();
@@ -661,11 +661,11 @@ fn drop_constraint(table: &str, column: &str, kind: char) -> String {
     let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
     let relation = text(&quote(table));
     format!(
-        "DO $murmur$ DECLARE found text; BEGIN SELECT conname INTO found FROM pg_constraint \
+        "DO $destrier$ DECLARE found text; BEGIN SELECT conname INTO found FROM pg_constraint \
          WHERE conrelid = {relation}::regclass AND contype = '{kind}' AND conkey = ARRAY[(SELECT \
          attnum FROM pg_attribute WHERE attrelid = {relation}::regclass AND attname = {})]::smallint[]; \
          IF found IS NOT NULL THEN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', {}, found); \
-         END IF; END $murmur$",
+         END IF; END $destrier$",
         text(column),
         text(table)
     )
@@ -947,7 +947,7 @@ fn link_tables(start: &Schema, end: &Schema, followed: &[Followed]) -> LinkTable
         }
         let text = end.create_table(index, false);
         if text != start.create_table(old_index, false) {
-            let rebuild = "murmur_rebuild";
+            let rebuild = "destrier_rebuild";
             let prefix = format!("CREATE TABLE {} ", quote(&table.sql));
             let body = text.strip_prefix(&prefix).unwrap_or(&text);
             let names = |table: &schema::Table| {
@@ -1071,7 +1071,7 @@ fn sqlite_file(
         if text == start.create_table(old_index, false) {
             continue;
         }
-        let rebuild = "murmur_rebuild";
+        let rebuild = "destrier_rebuild";
         let prefix = format!("CREATE TABLE {} ", quote(&table.sql));
         let body = text.strip_prefix(&prefix).unwrap_or(&text);
         statements.push(format!("CREATE TABLE {} {body}", quote(rebuild)));
@@ -1153,7 +1153,7 @@ pub fn difference(
             "the migrations make `{extra}`, which is not declared"
         ));
     }
-    diagnostic.with_help("write a migration for the change with `mur migrations make <file.mur>`")
+    diagnostic.with_help("write a migration for the change with `dst migrations make <file.dst>`")
 }
 
 /// Whether two schemas (as [`Schema::creation`] gives them) create the same

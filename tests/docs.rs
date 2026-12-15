@@ -1,26 +1,26 @@
-//! Runs every Murmur snippet in the Markdown files under `docs/` (except
+//! Runs every Destrier snippet in the Markdown files under `docs/` (except
 //! `spec-questions.md`, a record of decisions whose snippets are often
 //! fragments), so that the documentation cannot drift from the compiler.
 //!
-//! A fenced block whose info string starts with `murmur` is a whole program.
-//! Words after `murmur` change what is done with it:
+//! A fenced block whose info string starts with `destrier` is a whole program.
+//! Words after `destrier` change what is done with it:
 //!
-//! - nothing: `mur run` must succeed.
-//! - `fails`: `mur run` must compile the program, which must then exit with a
+//! - nothing: `dst run` must succeed.
+//! - `fails`: `dst run` must compile the program, which must then exit with a
 //!   failure (a failure passed up at the top level, or a panic).
-//! - `error`: `mur check` must reject the program.
-//! - `check`: `mur check` must accept the program, which is not run. For
+//! - `error`: `dst check` must reject the program.
+//! - `check`: `dst check` must accept the program, which is not run. For
 //!   requests to servers that are only examples (`https://example.com`).
-//! - `file=a/b.mur`: not a program but a file of one, written next to the
+//! - `file=a/b.dst`: not a program but a file of one, written next to the
 //!   next program of the same Markdown file before that program runs.
 //! - `network`: the program makes web requests; it is only run when
-//!   `MURMUR_DOCS_NETWORK` is set, since tests do not assume network access.
+//!   `DESTRIER_DOCS_NETWORK` is set, since tests do not assume network access.
 //!
 //! A ```` ```text output ```` block right after a program is what it must
 //! print: its standard output, or, with `fails` or `error`, its standard
-//! error. Each program runs in a new empty folder, as `example.mur`, so
+//! error. Each program runs in a new empty folder, as `example.dst`, so
 //! snippets that write files start from nothing and error messages name
-//! `example.mur`.
+//! `example.dst`.
 //!
 //! Pass a filter to run only the files whose path contains it:
 //! `cargo test --test docs -- http`.
@@ -54,7 +54,7 @@ fn main() {
     collect(&root.join("docs"), &mut documents);
     documents.sort();
 
-    let network = std::env::var_os("MURMUR_DOCS_NETWORK").is_some();
+    let network = std::env::var_os("DESTRIER_DOCS_NETWORK").is_some();
     let (mut passed, mut skipped) = (0, 0);
     let mut failures = Vec::new();
     for document in &documents {
@@ -144,7 +144,7 @@ fn snippets(text: &str) -> Vec<Snippet> {
         }
         let words: Vec<&str> = info.split_whitespace().collect();
         match words.first() {
-            Some(&"murmur") => {
+            Some(&"destrier") => {
                 if let Some(file) = words.iter().find_map(|word| word.strip_prefix("file=")) {
                     files.push((file.to_string(), body));
                     after_program = false;
@@ -191,7 +191,7 @@ fn after_program_text(line: &str) -> bool {
 
 fn run(snippet: &Snippet) -> Result<(), String> {
     let folder = std::env::temp_dir().join(format!(
-        "murmur-docs-{}-{}",
+        "destrier-docs-{}-{}",
         std::process::id(),
         snippet.line
     ));
@@ -204,17 +204,17 @@ fn run(snippet: &Snippet) -> Result<(), String> {
         }
         std::fs::write(&path, text).map_err(|error| error.to_string())?;
     }
-    std::fs::write(folder.join("example.mur"), &snippet.code).map_err(|e| e.to_string())?;
+    std::fs::write(folder.join("example.dst"), &snippet.code).map_err(|e| e.to_string())?;
 
     let command = if matches!(snippet.expect, Expect::Error | Expect::Checks) {
         "check"
     } else {
         "run"
     };
-    let result = Command::new(env!("CARGO_BIN_EXE_mur"))
-        .args([command, "example.mur"])
+    let result = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args([command, "example.dst"])
         .current_dir(&folder)
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .env("TZ", "Europe/Paris")
         .stdin(Stdio::null())
         .output()

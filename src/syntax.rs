@@ -190,7 +190,7 @@ pub struct Trigger {
 
 /// `migration Shop { ... }`: what one migration file does to the schema of
 /// the database `Shop`, in order, then an optional `data { ... }` block of
-/// Murmur run with the tables as they are after those steps.
+/// Destrier run with the tables as they are after those steps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Migration {
     pub database: Identifier,
@@ -262,7 +262,7 @@ impl StepKind {
 }
 
 /// `from path.to.module import a, b`: brings the declarations `a` and `b`
-/// of the file `path/to/module.mur` in as plain names. `from .module` is
+/// of the file `path/to/module.dst` in as plain names. `from .module` is
 /// relative to the importing file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Import {

@@ -1,22 +1,22 @@
-# Murmur examples
+# Destrier examples
 
 Small but complete programs, each using a different part of the language and
 its library. Run them from the repository root:
 
 | Program | What it shows | Run it with |
 | --- | --- | --- |
-| [word_count.mur](word_count.mur) | command-line arguments, strings, maps, `fold`, `sorted_by_descending` | `mur run examples/word_count.mur examples/data/poem.txt 3` |
-| [inventory.mur](inventory.mur) | `parse<T>` and `to_json` on classes, the `Json` enum | `mur run examples/inventory.mur` |
-| [sales_report.mur](sales_report.mur) | CSV lines, failures as values, an enum of good and bad rows | `mur run examples/sales_report.mur` |
-| [meeting_planner.mur](meeting_planner.mur) | time zones, dates, weekdays | `mur run examples/meeting_planner.mur` |
-| [dice.mur](dice.mur) | random numbers as plain values | `mur run examples/dice.mur` |
-| [note_index.mur](note_index.mur) | folders, `path`, an all-or-nothing `atomic` block | `mur run examples/note_index.mur` |
-| [todo.mur](todo.mur) | commands read from standard input, a class that never changes | `mur run examples/todo.mur < examples/data/todo-commands.txt` |
-| [library.mur](library.mur) | a `database` block (SQLite, or Postgres by its URL), table functions, references, `atomic` transactions, raw SQL over several lines, and the [migrations](migrations/Library/) that built its schema | `mur run examples/library.mur` |
-| [task_board.mur](task_board.mur) | a web API with the `server` module: routes from annotations, path, query, header and JSON body parameters, validation, failures that carry their status, a dependency for signing in, middleware, a streamed CSV, a websocket, a `database` with its [migrations](migrations/Board/), atomic handlers, and `app.test` for the scripted session it runs | `mur run examples/task_board.mur`, or `mur run examples/task_board.mur serve` to serve it on port 8000 |
-| [fetch_status.mur](fetch_status.mur) | HTTP requests and their failures | `printf 'https://example.com/\n' \| mur run examples/fetch_status.mur` |
-| [counter.mur](counter.mur) | a page in the browser: state, `view`, `update` and messages, built to WebAssembly | `mur dev examples/counter.mur`, then open http://127.0.0.1:8000/ |
-| [notes/](notes/) | a page talking to its own server: `Server(frontend = ...)`, classes shared by both, `fetch` commands and their answers | `mur run examples/notes/notes.mur`, then open http://127.0.0.1:8000/ |
+| [word_count.dst](word_count.dst) | command-line arguments, strings, maps, `fold`, `sorted_by_descending` | `dst run examples/word_count.dst examples/data/poem.txt 3` |
+| [inventory.dst](inventory.dst) | `parse<T>` and `to_json` on classes, the `Json` enum | `dst run examples/inventory.dst` |
+| [sales_report.dst](sales_report.dst) | CSV lines, failures as values, an enum of good and bad rows | `dst run examples/sales_report.dst` |
+| [meeting_planner.dst](meeting_planner.dst) | time zones, dates, weekdays | `dst run examples/meeting_planner.dst` |
+| [dice.dst](dice.dst) | random numbers as plain values | `dst run examples/dice.dst` |
+| [note_index.dst](note_index.dst) | folders, `path`, an all-or-nothing `atomic` block | `dst run examples/note_index.dst` |
+| [todo.dst](todo.dst) | commands read from standard input, a class that never changes | `dst run examples/todo.dst < examples/data/todo-commands.txt` |
+| [library.dst](library.dst) | a `database` block (SQLite, or Postgres by its URL), table functions, references, `atomic` transactions, raw SQL over several lines, and the [migrations](migrations/Library/) that built its schema | `dst run examples/library.dst` |
+| [task_board.dst](task_board.dst) | a web API with the `server` module: routes from annotations, path, query, header and JSON body parameters, validation, failures that carry their status, a dependency for signing in, middleware, a streamed CSV, a websocket, a `database` with its [migrations](migrations/Board/), atomic handlers, and `app.test` for the scripted session it runs | `dst run examples/task_board.dst`, or `dst run examples/task_board.dst serve` to serve it on port 8000 |
+| [fetch_status.dst](fetch_status.dst) | HTTP requests and their failures | `printf 'https://example.com/\n' \| dst run examples/fetch_status.dst` |
+| [counter.dst](counter.dst) | a page in the browser: state, `view`, `update` and messages, built to WebAssembly | `dst dev examples/counter.dst`, then open http://127.0.0.1:8000/ |
+| [notes/](notes/) | a page talking to its own server: `Server(frontend = ...)`, classes shared by both, `fetch` commands and their answers | `dst run examples/notes/notes.dst`, then open http://127.0.0.1:8000/ |
 
 `cargo test --test examples` runs them all and checks what they print against
 `tests/examples/`. What writing them taught us about the language is item 71

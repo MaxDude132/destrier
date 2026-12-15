@@ -1,5 +1,5 @@
 error: `name` returns `String`, but its body ends with `Int`
- --> check/errors/return_types.mur:2:5
+ --> check/errors/return_types.dst:2:5
   |
 2 |     42
   |     ^^ this is `Int`
@@ -7,7 +7,7 @@ error: `name` returns `String`, but its body ends with `Int`
   |               ^^^^^^ return type declared here
 
 error: `find` returns `Int?`, but its body ends with `String?`
- --> check/errors/return_types.mur:6:5
+ --> check/errors/return_types.dst:6:5
   |
 6 |     if id > 0 { "found" }
   |     ^^^^^^^^^^^^^^^^^^^^^ this is `String?`
@@ -15,23 +15,23 @@ error: `find` returns `Int?`, but its body ends with `String?`
   |                      ^^^^ return type declared here
 
 error: the branches give different types: `Int` and `String`
-  --> check/errors/return_types.mur:10:24
+  --> check/errors/return_types.dst:10:24
    |
 10 |     if flag { 1 } else { "two" }
    |                        ^^^^^^^^^ this is `String`
    = help: every branch of a value must give the same type
 
 error: `return` needs a value here
-  --> check/errors/return_types.mur:14:5
+  --> check/errors/return_types.dst:14:5
    |
 14 |     return
    |     ^^^^^^ the function returns `Int`
 
 error: `return` outside a function
-  --> check/errors/return_types.mur:17:1
+  --> check/errors/return_types.dst:17:1
    |
 17 | return 1
    | ^^^^^^^^ the script has nothing to return to
    = help: to stop the script with an error, use `fail error`
 
-5 errors found in check/errors/return_types.mur
+5 errors found in check/errors/return_types.dst

@@ -37,7 +37,7 @@ fun log_both
       may leave early
 
 top level
-  effects: console, file "/tmp/murmur-graph.txt", file "b.txt" (read), file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
+  effects: console, file "/tmp/destrier-graph.txt", file "b.txt" (read), file "b.txt", file "c.txt", file "d.txt", file "out/a.txt", file "x.log", file "y.log", file "z.log", file <computed>
   24: save("out/a.txt", "a")!
       effects: console, file "out/a.txt"
       may leave early
@@ -68,9 +68,9 @@ top level
       effects: file "out/a.txt"
       after: 25 (file "out/a.txt"), 31 (maybe file "out/a.txt")
       may leave early
-  33: write_file("/tmp/murmur-graph.txt", "g")!
-      effects: file "/tmp/murmur-graph.txt"
-      after: 24 (maybe file "/tmp/murmur-graph.txt"), 25 (maybe file "/tmp/murmur-graph.txt"), 26 (maybe file "/tmp/murmur-graph.txt"), 27 (maybe file "/tmp/murmur-graph.txt"), 29 (maybe file "/tmp/murmur-graph.txt"), 31 (maybe file "/tmp/murmur-graph.txt"), 32 (maybe file "/tmp/murmur-graph.txt")
+  33: write_file("/tmp/destrier-graph.txt", "g")!
+      effects: file "/tmp/destrier-graph.txt"
+      after: 24 (maybe file "/tmp/destrier-graph.txt"), 25 (maybe file "/tmp/destrier-graph.txt"), 26 (maybe file "/tmp/destrier-graph.txt"), 27 (maybe file "/tmp/destrier-graph.txt"), 29 (maybe file "/tmp/destrier-graph.txt"), 31 (maybe file "/tmp/destrier-graph.txt"), 32 (maybe file "/tmp/destrier-graph.txt")
       may leave early
   34: log_twice("x.log")!
       effects: file "x.log"

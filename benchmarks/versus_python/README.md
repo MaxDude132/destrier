@@ -1,10 +1,10 @@
-# Murmur against Python
+# Destrier against Python
 
-Each `name.mur` here has a Python twin, `name.py`, that does the same work
+Each `name.dst` here has a Python twin, `name.py`, that does the same work
 and prints exactly the same output. The Python side is written the way a
 Python programmer would write it (loops, dicts, dataclasses, `sqlite3`), not
-translated line by line; the Murmur side uses folds, maps and immutable
-values, as Murmur has no mutation.
+translated line by line; the Destrier side uses folds, maps and immutable
+values, as Destrier has no mutation.
 
 ```sh
 cargo build --release
@@ -13,12 +13,12 @@ python3 benchmarks/versus_python/run.py --runs 10 --threads 1,2,4 --json results
 python3 benchmarks/versus_python/server.py --python path/to/python
 ```
 
-`run.py` builds each Murmur program, runs it on each thread count, runs the
+`run.py` builds each Destrier program, runs it on each thread count, runs the
 Python program (and `name_processes.py` with one process per thread, when
 there is one), and prints the median wall time, CPU time and peak memory
 (GNU `time`, `/usr/bin/time`). It stops if any two outputs differ.
 `server.py` runs the scenarios of `../server/run.py` against
-`../server/app.mur` and against `server_app.py` under uvicorn with 1 and 2
+`../server/app.dst` and against `server_app.py` under uvicorn with 1 and 2
 workers.
 
 | Benchmark | What it does |
@@ -42,7 +42,7 @@ CPython 3.13.18, median of 10 runs, seconds of wall time. All numbers are in
 `results.json`. Python's own times move by up to 15% between runs on this
 shared machine.
 
-| Benchmark | Python | Murmur 1 thread | Murmur 4 threads | Murmur vs Python (4 threads) |
+| Benchmark | Python | Destrier 1 thread | Destrier 4 threads | Destrier vs Python (4 threads) |
 | --- | ---: | ---: | ---: | ---: |
 | `parallel` | 1.749 | 0.131 | 0.038 | 46x faster (Python with 4 processes: 0.684) |
 | `objects` | 3.932 | 0.230 | 0.119 | 33x faster |
@@ -59,7 +59,7 @@ shared machine.
 Web server, requests (or websocket messages) per second, median of 3 runs of
 5 s, load client on 2 of the 4 cores:
 
-| Scenario | Murmur | FastAPI, 1 worker | FastAPI, 2 workers |
+| Scenario | Destrier | FastAPI, 1 worker | FastAPI, 2 workers |
 | --- | ---: | ---: | ---: |
 | `json` | 89,993 | 10,451 | 18,169 |
 | `database` | 56,822 | 2,162 | 3,302 |
@@ -70,7 +70,7 @@ Web server, requests (or websocket messages) per second, median of 3 runs of
 
 ### Since the first run (d264941, before PRs 69, 70 and 72)
 
-Murmur on one thread: `json_data` 2.33 to 0.72 s, `maps` 1.16 to 0.40 s,
+Destrier on one thread: `json_data` 2.33 to 0.72 s, `maps` 1.16 to 0.40 s,
 `sqlite` 0.98 to 0.63 s, `strings` 0.39 to 0.28 s; `body_json` 48 to 357
 requests a second (the first run's 48 was low by noise: a build of PR 44
 gives 78 on this machine).
@@ -107,6 +107,6 @@ stable; not done yet.
   parsed again, and the reads queued on one connection.
 - `maps`: since the change above, lookups compare numbers kept in the
   nodes, but still walk about 15 nodes scattered in memory where a Python
-  dict hashes once (`murmur_map_find` 35%, `map_insert_owned` 18%). A B-tree,
+  dict hashes once (`destrier_map_find` 35%, `map_insert_owned` 18%). A B-tree,
   several keys per node, would keep key order with fewer cache misses.
 - `strings`: now even with Python on one thread and faster on four.

@@ -1,4 +1,4 @@
-//! `mur format`: prints a program in the one Murmur style.
+//! `dst format`: prints a program in the one Destrier style.
 //!
 //! There are no options. The style:
 //!
@@ -72,7 +72,7 @@ fn align_comments(text: &str) -> String {
 pub const WIDTH: usize = 100;
 const INDENT: usize = 4;
 
-/// Formats `text`, a whole `.mur` file. Fails with the parser's errors when
+/// Formats `text`, a whole `.dst` file. Fails with the parser's errors when
 /// the file does not parse.
 pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
     let (program, diagnostics) = parser::parse_as_written(text);

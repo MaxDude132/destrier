@@ -1,8 +1,8 @@
 error: empty interpolation
- --> errors/empty_interpolation.mur:1:19
+ --> errors/empty_interpolation.dst:1:19
   |
 1 | message = "value: {}"
   |                   ^^ expected an expression between the braces
   = help: write `\{` for a literal brace
 
-1 error found in errors/empty_interpolation.mur
+1 error found in errors/empty_interpolation.dst

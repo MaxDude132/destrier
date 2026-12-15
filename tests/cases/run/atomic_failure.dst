@@ -1,0 +1,11 @@
+// A failure passed up by the script inside an atomic block ends the program;
+// nothing the block did happens.
+from files import read_file, write_file
+
+print("before")
+atomic {
+    write_file("/tmp/destrier-atomic-failure.txt", "x")!
+    print("held")
+    read_file("/tmp/destrier-no-such-dir/missing.txt")!
+}
+print("never")

@@ -1,10 +1,10 @@
-//! `mur fix`: applies the fixes the compiler suggests (see
+//! `dst fix`: applies the fixes the compiler suggests (see
 //! [`Diagnostic::fixes`]) to files, until none is left.
 //!
 //! It turns `value?` on a value that can fail into `value!`, the operator
 //! that passes failures up since spec item 100: the change needs the types,
 //! because `?` on an optional stays `?`. In Markdown files, it fixes the
-//! code of each ```` ```murmur ```` block.
+//! code of each ```` ```destrier ```` block.
 
 use crate::diagnostic::Diagnostic;
 use crate::modules;
@@ -17,7 +17,7 @@ const ROUNDS: usize = 8;
 
 /// The text with every fix applied, and how many were applied. `path` is
 /// where the file is (imports are found from its folder).
-pub fn fix_murmur(path: &Path, text: &str) -> (String, usize) {
+pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
     let root = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -34,7 +34,7 @@ pub fn fix_murmur(path: &Path, text: &str) -> (String, usize) {
         text = apply(&text, fixes);
     }
     // Some fixes write a `match` on one column: a file that was in the
-    // Murmur style is put back in it.
+    // Destrier style is put back in it.
     if formatted
         && applied > 0
         && let Ok(again) = crate::format::format(&text)
@@ -44,7 +44,7 @@ pub fn fix_murmur(path: &Path, text: &str) -> (String, usize) {
     (text, applied)
 }
 
-/// The text of a Markdown file with the code of every ```` ```murmur ````
+/// The text of a Markdown file with the code of every ```` ```destrier ````
 /// block fixed, and how many fixes were applied.
 pub fn fix_markdown(path: &Path, text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
@@ -53,7 +53,7 @@ pub fn fix_markdown(path: &Path, text: &str) -> (String, usize) {
     while let Some(line) = lines.next() {
         out.push_str(line);
         let fence = line.trim_start();
-        if !fence.starts_with("```murmur") {
+        if !fence.starts_with("```destrier") {
             continue;
         }
         let indent = &line[..line.len() - fence.len()];
@@ -66,7 +66,7 @@ pub fn fix_markdown(path: &Path, text: &str) -> (String, usize) {
             }
             code.push_str(line.strip_prefix(indent).unwrap_or(line));
         }
-        let (fixed, count) = fix_murmur(&path.with_extension("mur"), &code);
+        let (fixed, count) = fix_destrier(&path.with_extension("dst"), &code);
         applied += count;
         for line in fixed.split_inclusive('\n') {
             if !line.trim().is_empty() {

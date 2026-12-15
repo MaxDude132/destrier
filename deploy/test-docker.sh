@@ -7,8 +7,8 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-image=murmur-deploy-test
-name=murmur-deploy-test-$$
+image=destrier-deploy-test
+name=destrier-deploy-test-$$
 port=${PORT:-18000}
 
 docker build -t "$image" -f "$here/Dockerfile" "$@" "$here/example"
@@ -37,7 +37,7 @@ curl -fsS -X POST "http://127.0.0.1:$port/notes" -d '{"text": "hello"}' > /dev/n
 curl -fsS "http://127.0.0.1:$port/notes" | grep -q hello || fail "GET /notes did not list the note"
 echo "requests answered"
 
-[ "$(docker exec "$name" id -un)" = murmur ] || fail "the server does not run as murmur"
+[ "$(docker exec "$name" id -un)" = destrier ] || fail "the server does not run as destrier"
 
 # SIGTERM: the server stops at once (no request is in progress) with code 0,
 # long before Docker's 10 seconds are up.

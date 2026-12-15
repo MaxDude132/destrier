@@ -1,6 +1,6 @@
 # Pages in the browser
 
-The `browser` module and the WebAssembly build were designed with Maxime one question at a time on 2026-12-14, after the [server](web.md): the goal was to write a whole web app, page included, in Murmur.
+The `browser` module and the WebAssembly build were designed with Maxime one question at a time on 2026-12-14, after the [server](web.md): the goal was to write a whole web app, page included, in Destrier.
 
 ## The Elm architecture
 
@@ -10,7 +10,7 @@ fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> { ... }
 Page(Counter(), view, update).start()
 ```
 
-A page is a state, a pure view and a pure update; events become messages. This is the one UI model that needs nothing Murmur lacks. Reactive signals and components (Solid, Svelte) were rejected: they are cells whose contents change, and [nothing changes](immutability.md) in Murmur. Plain DOM calls were rejected too: they would be effects on one huge shared target, the document, so most of a page's code would be ordered one line after another, and every framework would have to be rebuilt on top. The same shape was already chosen for websockets on the server: event functions given the state, giving back the next state and what to send.
+A page is a state, a pure view and a pure update; events become messages. This is the one UI model that needs nothing Destrier lacks. Reactive signals and components (Solid, Svelte) were rejected: they are cells whose contents change, and [nothing changes](immutability.md) in Destrier. Plain DOM calls were rejected too: they would be effects on one huge shared target, the document, so most of a page's code would be ordered one line after another, and every framework would have to be rebuilt on top. The same shape was already chosen for websockets on the server: event functions given the state, giving back the next state and what to send.
 
 Messages are the program's own enum, so `match` in `update` must handle each of them, and the view is typed by them: a button cannot send a message the update does not know.
 
@@ -22,7 +22,7 @@ So a page runs on one thread. The concurrency model is unchanged: statements sti
 
 ## No JavaScript of your own, yet
 
-Only what the `browser` module offers reaches JavaScript: events, fetch, timers, local storage, the title. Declaring JavaScript functions (`@js("./chart.js") fun draw(...)`) was proposed and set aside for this version; a page is written in Murmur only, and what it needs most is in the module.
+Only what the `browser` module offers reaches JavaScript: events, fetch, timers, local storage, the title. Declaring JavaScript functions (`@js("./chart.js") fun draw(...)`) was proposed and set aside for this version; a page is written in Destrier only, and what it needs most is in the module.
 
 ## What a page cannot do is a build error
 
@@ -30,19 +30,19 @@ Importing `files`, `sql`, `server`, `system`, `http` or `security` in a page sto
 
 ## Tools: a folder, and a dev loop
 
-`mur build --target web` writes a folder of three files that any static host serves. `mur dev` rebuilds on save and reloads the page, since that loop is most of frontend work. A single HTML file with the WebAssembly inlined was rejected: a third bigger, and the program could not be cached apart from the page.
+`dst build --target web` writes a folder of three files that any static host serves. `dst dev` rebuilds on save and reloads the page, since that loop is most of frontend work. A single HTML file with the WebAssembly inlined was rejected: a third bigger, and the program could not be cached apart from the page.
 
 ## The head is written at build time
 
-A page's head (`Page(..., head = Head(...))`) is Murmur, type checked like the rest, but the build reads it and writes it into index.html instead of the program adding the tags once it runs. Style sheets and scripts such as Tailwind then load before the first view, so the page does not flash unstyled, and crawlers and link previews, which never run the WebAssembly, see the title and meta tags. The price is that the head must be written out, not computed; what changes while the page runs (its title, a meta tag) goes through commands like any other effect. An HTML file copied into the head was rejected: it would work, but it is a second language beside the program, with no checking.
+A page's head (`Page(..., head = Head(...))`) is Destrier, type checked like the rest, but the build reads it and writes it into index.html instead of the program adding the tags once it runs. Style sheets and scripts such as Tailwind then load before the first view, so the page does not flash unstyled, and crawlers and link previews, which never run the WebAssembly, see the title and meta tags. The price is that the head must be written out, not computed; what changes while the page runs (its title, a meta tag) goes through commands like any other effect. An HTML file copied into the head was rejected: it would work, but it is a second language beside the program, with no checking.
 
 ## A server can carry its page
 
-`Server(frontend = "web/app.mur")` builds the page with the server and keeps it in the program, served at `/`. One command builds and runs the whole app, the page and the API share an origin (no CORS), and the page imports the classes the server reads and writes, so both sides agree on the JSON. Serving a page built on its own as static files works too; both ways were kept.
+`Server(frontend = "web/app.dst")` builds the page with the server and keeps it in the program, served at `/`. One command builds and runs the whole app, the page and the API share an origin (no CORS), and the page imports the classes the server reads and writes, so both sides agree on the JSON. Serving a page built on its own as static files works too; both ways were kept.
 
 ## Rendered ahead, at build time and for each request
 
-A page made only in the browser is an empty `<div>` to search engines and link previews. Murmur renders it ahead in both places it is served: `mur build --target web` writes each listed path's first view into its HTML, and a server carrying its page renders it for each request, after the page's first fetches to that same server. Both use one renderer, the page program built natively, which answers a "render this path" event the way the browser's script asks for views. Maxime chose both over build time only (a blog post loaded from a database would show "Loading...") and per request only (a page served as static files would get nothing).
+A page made only in the browser is an empty `<div>` to search engines and link previews. Destrier renders it ahead in both places it is served: `dst build --target web` writes each listed path's first view into its HTML, and a server carrying its page renders it for each request, after the page's first fetches to that same server. Both use one renderer, the page program built natively, which answers a "render this path" event the way the browser's script asks for views. Maxime chose both over build time only (a blog post loaded from a database would show "Loading...") and per request only (a page served as static files would get nothing).
 
 The page holds the answers its first fetches got, and the program in the browser replays them instead of asking again. Since `update` is pure, the same answers lead to the same state, so the page takes over without a second request or a flash, and without the state having to be turned into JSON (it may hold functions).
 

@@ -5,5 +5,5 @@
 *.db-wal
 *.pem
 .env
-# Programs built by `mur build` on the host.
+# Programs built by `dst build` on the host.
 /app

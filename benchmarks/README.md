@@ -1,6 +1,6 @@
 # Benchmarks
 
-Small Murmur programs that exercise the parallel runtime, and a script that
+Small Destrier programs that exercise the parallel runtime, and a script that
 builds and times them:
 
 ```sh
@@ -11,7 +11,7 @@ python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 
 To see where a benchmark spends its time, build it and run it under perf
 (see [docs/tools/profiling.md](../docs/tools/profiling.md)):
-`mur build benchmarks/effects.mur && perf record -g ./effects && perf report`.
+`dst build benchmarks/effects.dst && perf record -g ./effects && perf report`.
 
 | Benchmark | What it stresses |
 | --- | --- |
@@ -34,13 +34,13 @@ memory of each, and stops if a program's output changes between runs.
 ## Regression guard
 
 `regression.py` compares two compilers on every benchmark here and in
-`versus_python/` (the Murmur side only). CI runs it after each push to main
+`versus_python/` (the Destrier side only). CI runs it after each push to main
 against the commit before; see "Benchmark guard on main" in
 docs/contributing/tests.md.
 
 ```sh
-python3 benchmarks/regression.py --before old/mur --after target/release/mur
-python3 benchmarks/regression.py --before old/mur --after new/mur --runs 20 json_data maps
+python3 benchmarks/regression.py --before old/dst --after target/release/dst
+python3 benchmarks/regression.py --before old/dst --after new/dst --runs 20 json_data maps
 ```
 
 It builds each benchmark with both, runs the two programs in turn (`--runs`
@@ -92,7 +92,7 @@ noise, on one thread or four.
 
 ## Web server
 
-`server/app.mur` is an app with one route per kind of load, and
+`server/app.dst` is an app with one route per kind of load, and
 `server/run.py` builds it, starts it and puts load on it with
 `server/load.c`, a small epoll client (Linux only) built with `cc`:
 
@@ -160,8 +160,8 @@ docs/spec-questions.md):
   allocating a string per ASCII character. `parse<T>` of the 1 MB body went
   from 0.84 s to 0.05 s, and `library_json` above from 2.76 to 1.65 s on one
   thread (peak memory 279 to 97 MB).
-- **Large bodies.** The request reached Murmur as length-prefixed fields that
-  a Murmur function split by slicing the rest of the text once per field,
+- **Large bodies.** The request reached Destrier as length-prefixed fields that
+  a Destrier function split by slicing the rest of the text once per field,
   counting characters each time; the runtime now splits it in one pass
   (`server_fields`), and counting characters reads 8 bytes at a time.
 - **Smaller things.** The request log line is one `write` instead of a
@@ -174,7 +174,7 @@ Not changed then: each connection still had a thread of its own (see
 
 ### Reading JSON bodies faster (item 106)
 
-`parse<T>` of the 1 MB body still called a Murmur function for each
+`parse<T>` of the 1 MB body still called a Destrier function for each
 character to find where white space, plain text and numbers end, and sliced
 the list of characters before joining each run. Those loops are now one
 native pass each (`run_end`, `run_text`, compiler functions private to the
@@ -225,34 +225,34 @@ runtime; below 1 is faster.
 
 | Setting | Geometric mean | Best | Worst |
 | --- | ---: | --- | --- |
-| `-O3` for both (and `mur build` 1.3x slower) | 1.01 | `strings` 0.90 | `maps` 1.27 |
+| `-O3` for both (and `dst build` 1.3x slower) | 1.01 | `strings` 0.90 | `maps` 1.27 |
 | runtime with clang instead of gcc | 1.01 to 1.02 | `loops` 0.95 | `parallel` 1.15 |
 | LTO (program bitcode + runtime, `clang -flto` and lld) | 0.94 to 0.99 | `loops` 0.54, `small_tasks` 0.68 | `lists` 1.31, `recursion` 1.28, `parallel` 1.13 |
-| LTO, LLVM's `lto<O2>` in `mur` itself (no lld) | 1.01 to 1.06 | `loops` 0.90 | `parallel` 1.33 |
+| LTO, LLVM's `lto<O2>` in `dst` itself (no lld) | 1.01 to 1.06 | `loops` 0.90 | `parallel` 1.33 |
 | PGO of the runtime (clang, trained on `benchmarks/` and `tests/cases/run`) | 0.96 | `loops` 0.82 | `parallel` 1.04 |
 | PGO + LTO | 0.92 | `loops` 0.41 | `lists` 1.16, `parallel` 1.14 |
 
 Nothing here is adopted: `-O3` gains nothing and builds slower, and the
-LTO and PGO gains need clang and lld on the machine that runs `mur` (or a
+LTO and PGO gains need clang and lld on the machine that runs `dst` (or a
 runtime shipped as LLVM bitcode with a profile tied to one LLVM version),
 for a few percent overall and losses on the scheduler-bound benchmarks.
 The one large gain is in `loops`: with LTO the runtime's integer helpers
-(`murmur_int_remainder`, 37% of its time, and `murmur_int_compare`) are
+(`destrier_int_remainder`, 37% of its time, and `destrier_int_compare`) are
 inlined into the program. Inlining those fast paths in the generated code
 gets that without LTO.
 
 What changed instead is the build time. Compiling the runtime took 1.6 of
-the 1.7 seconds of `mur build` for a small program, and it is the same
-for most programs, so `mur` now keeps the compiled runtime in a cache
-folder (`MURMUR_CACHE`, see `docs/tools/commands.md`), named after its
+the 1.7 seconds of `dst build` for a small program, and it is the same
+for most programs, so `dst` now keeps the compiled runtime in a cache
+folder (`DESTRIER_CACHE`, see `docs/tools/commands.md`), named after its
 source, flags and the C compiler's version. The runtime is compiled with
 the same compiler and flags as before, so programs run as before.
 
-| `mur build` | Before | First build | Next builds |
+| `dst build` | Before | First build | Next builds |
 | --- | ---: | ---: | ---: |
 | `loops` | 1.69 s | 1.76 s | 0.05 s |
 | `json_data` | 1.91 s | 1.95 s | 0.31 s |
 | `sqlite` (runtime with its SQL part, SQLite linked) | 2.67 s | 2.72 s | 0.43 s |
 
-`mur run` gains the same, and the test suite went from 4 min 43 s to
+`dst run` gains the same, and the test suite went from 4 min 43 s to
 3 min 39 s once the cache was warm.

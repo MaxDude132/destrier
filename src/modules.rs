@@ -1,9 +1,9 @@
 //! Programs made of several files.
 //!
 //! `from geometry.shapes import Circle, area` brings the declarations
-//! `Circle` and `area` of the file `geometry/shapes.mur` into the importing
+//! `Circle` and `area` of the file `geometry/shapes.dst` into the importing
 //! file. Module paths are found from the folder of the entry script (the file
-//! given to `mur`), so a file has the same module path wherever it is
+//! given to `dst`), so a file has the same module path wherever it is
 //! imported from.
 //!
 //! The loader reads the entry script and every file it imports, directly or
@@ -24,7 +24,7 @@ use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Declarations every program has, written in Murmur. They keep their
+/// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
 pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n";
 
@@ -34,26 +34,26 @@ pub const BUILT_IN_FILE: &str = "<built-in>";
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
 pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 
-/// The library modules written in Murmur, imported by name like a project's
+/// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
 const LIBRARY: [(&str, &str); 12] = [
-    ("admin", include_str!("../library/admin.mur")),
-    ("browser", include_str!("../library/browser.mur")),
-    ("http", include_str!("../library/http.mur")),
-    ("i18n", include_str!("../library/i18n.mur")),
-    ("json", include_str!("../library/json.mur")),
-    ("mail", include_str!("../library/mail.mur")),
-    ("path", include_str!("../library/path.mur")),
-    ("random", include_str!("../library/random.mur")),
-    ("security", include_str!("../library/security.mur")),
-    ("server", include_str!("../library/server.mur")),
-    ("sql", include_str!("../library/sql.mur")),
-    ("time", include_str!("../library/time.mur")),
+    ("admin", include_str!("../library/admin.dst")),
+    ("browser", include_str!("../library/browser.dst")),
+    ("http", include_str!("../library/http.dst")),
+    ("i18n", include_str!("../library/i18n.dst")),
+    ("json", include_str!("../library/json.dst")),
+    ("mail", include_str!("../library/mail.dst")),
+    ("path", include_str!("../library/path.dst")),
+    ("random", include_str!("../library/random.dst")),
+    ("security", include_str!("../library/security.dst")),
+    ("server", include_str!("../library/server.dst")),
+    ("sql", include_str!("../library/sql.dst")),
+    ("time", include_str!("../library/time.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
-/// module, and whether they are private to the module (used by its Murmur
+/// module, and whether they are private to the module (used by its Destrier
 /// code only).
 const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
     ("browser", &["browser_next", "browser_fetch"], true),
@@ -126,7 +126,7 @@ pub const FILE_FUNCTIONS: [&str; 7] = [
 pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
 
 /// Library modules made only of functions the compiler provides, with no
-/// Murmur source.
+/// Destrier source.
 const VIRTUAL_MODULES: [&str; 2] = ["files", "system"];
 
 /// The built-in function a name in the merged program stands for, by its
@@ -218,8 +218,8 @@ fn make_apps(program: &mut Program) {
     }
 }
 
-/// The extension of Murmur files.
-pub const EXTENSION: &str = "mur";
+/// The extension of Destrier files.
+pub const EXTENSION: &str = "dst";
 
 /// The entry script and every file it imports, merged into one program.
 pub struct Loaded {
@@ -244,7 +244,7 @@ struct Module {
 /// Loads the program whose entry script is `path`, holding `text`. On
 /// failure, returns the errors with the files read so far, to render them.
 pub fn load(path: &str, text: String) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
-    // `hello.mur` has an empty parent, which stands for the current folder.
+    // `hello.dst` has an empty parent, which stands for the current folder.
     let root = Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -435,7 +435,7 @@ pub fn load_with(
                     .last()
                     .is_some_and(|file| file.name.starts_with("<library>"))
             {
-                // Declared by the compiler, not in Murmur.
+                // Declared by the compiler, not in Destrier.
                 for (owner, functions, private) in COMPILER_FUNCTIONS {
                     if owner != module.name {
                         continue;
@@ -620,7 +620,7 @@ pub fn load_with(
         }
         private.extend(module.program.private);
     }
-    // The built-in declarations written in Murmur, after the program's own.
+    // The built-in declarations written in Destrier, after the program's own.
     let base = sources.end() + 1;
     let (built_in, errors) = parser::parse_program_at(BUILT_IN, base);
     debug_assert!(errors.is_empty(), "the built-in declarations parse");
@@ -701,7 +701,7 @@ impl Module {
     }
 }
 
-/// `geometry.shapes` for `root/geometry/shapes.mur`; empty for a file
+/// `geometry.shapes` for `root/geometry/shapes.dst`; empty for a file
 /// right in `root` (the usual entry script) or outside it.
 fn entry_module_name(root: &Path, path: &Path) -> String {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -754,7 +754,7 @@ fn module_name(importer: &str, import: &Import) -> Result<String, Diagnostic> {
     Ok(parts.join("."))
 }
 
-/// `root/geometry/shapes.mur` for `geometry.shapes`.
+/// `root/geometry/shapes.dst` for `geometry.shapes`.
 /// The migrations of a database found while loading.
 struct MigrationModule {
     /// The module declaring the database.
@@ -1484,7 +1484,7 @@ mod tests {
     #[test]
     fn library_modules_are_found_by_name() {
         let loaded = load_with_files(&[(
-            "main.mur",
+            "main.dst",
             "from path import join\nprint(join(\"a\", \"b\"))\n",
         )])
         .unwrap_or_else(|errors| panic!("{errors:?}"));
@@ -1493,15 +1493,15 @@ mod tests {
                 .sources
                 .files
                 .iter()
-                .any(|file| file.name == "<library>/path.mur")
+                .any(|file| file.name == "<library>/path.dst")
         );
     }
 
     #[test]
     fn a_project_file_named_like_a_library_module_is_an_error() {
         let errors = load_with_files(&[
-            ("main.mur", "from path import join\n"),
-            ("path.mur", "fun join() -> Int { 1 }\n"),
+            ("main.dst", "from path import join\n"),
+            ("path.dst", "fun join() -> Int { 1 }\n"),
         ])
         .err()
         .expect("the import is ambiguous");
@@ -1514,7 +1514,7 @@ mod tests {
 
     #[test]
     fn relative_imports_never_reach_the_library() {
-        let errors = load_with_files(&[("main.mur", "from .path import join\n")])
+        let errors = load_with_files(&[("main.dst", "from .path import join\n")])
             .err()
             .expect("there is no project file");
         assert!(errors[0].message.contains("cannot find the module `path`"));

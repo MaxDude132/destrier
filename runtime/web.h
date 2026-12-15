@@ -1,5 +1,5 @@
-// The runtime's browser build (`mur build --target web`), compiled to
-// WebAssembly against wasi-libc with `-DMURMUR_WEB`.
+// The runtime's browser build (`dst build --target web`), compiled to
+// WebAssembly against wasi-libc with `-DDESTRIER_WEB`.
 //
 // A browser page runs the program on one thread: the pool has no workers,
 // so every block runs its nodes in order on the calling thread (which the
@@ -8,11 +8,11 @@
 // rest of runtime.c compiles unchanged.
 //
 // A panic has no `sigsetjmp` boundary to land on: it goes to the page's
-// JavaScript (`murmur_web_panic`), which throws, unwinding the WebAssembly
+// JavaScript (`destrier_web_panic`), which throws, unwinding the WebAssembly
 // stack to whatever started the work (the program's start or one event).
 
-#ifndef MURMUR_WEB_H
-#define MURMUR_WEB_H
+#ifndef DESTRIER_WEB_H
+#define DESTRIER_WEB_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -22,15 +22,15 @@
 // One page, one program: there is no process id to tell temporary files apart.
 #define getpid() 1
 
-#define MURMUR_WEB_IMPORT(name) __attribute__((import_module("murmur"), import_name(name)))
+#define DESTRIER_WEB_IMPORT(name) __attribute__((import_module("destrier"), import_name(name)))
 
 // Threads: none are ever started. wasi-libc declares some pthread types of
 // its own, so these are renamed.
-#define pthread_mutex_t murmur_web_mutex_t
-#define pthread_cond_t murmur_web_cond_t
-#define pthread_once_t murmur_web_once_t
-#define pthread_t murmur_web_thread_t
-#define pthread_attr_t murmur_web_attr_t
+#define pthread_mutex_t destrier_web_mutex_t
+#define pthread_cond_t destrier_web_cond_t
+#define pthread_once_t destrier_web_once_t
+#define pthread_t destrier_web_thread_t
+#define pthread_attr_t destrier_web_attr_t
 typedef int pthread_mutex_t;
 typedef int pthread_cond_t;
 typedef int pthread_once_t;
@@ -67,7 +67,7 @@ static inline int pthread_join(pthread_t t, void **r) { (void)t; (void)r; return
 // Panic boundaries: a panic never comes back to one (see above).
 typedef int sigjmp_buf[1];
 #define sigsetjmp(buffer, save) ((void)(buffer), (void)(save), 0)
-MURMUR_WEB_IMPORT("panic") _Noreturn void murmur_web_panic(const char *message, int32_t length);
+DESTRIER_WEB_IMPORT("panic") _Noreturn void destrier_web_panic(const char *message, int32_t length);
 #define siglongjmp(buffer, value) __builtin_trap()
 
 // Shared libraries: never found, so the http module reports it missing.

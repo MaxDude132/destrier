@@ -1,21 +1,21 @@
 // The runtime's security part: password hashes, random tokens, sealed
 // tokens and HMAC signatures, for the `security` module. Included in the
-// runtime (with -DMURMUR_SECURITY) for programs that use it, and linked with
+// runtime (with -DDESTRIER_SECURITY) for programs that use it, and linked with
 // the bundled libraries, which hold Argon2id and Mbed TLS.
 //
-// The module calls `murmur_security_run` with an operation's name and its
+// The module calls `destrier_security_run` with an operation's name and its
 // arguments as fields (each its length in characters, `:`, then the text),
 // and gets fields back: "ok" and the results, or "error" and why.
 
-int murmur_random_bytes(unsigned char *out, size_t length);
-void murmur_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
-void murmur_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
+int destrier_random_bytes(unsigned char *out, size_t length);
+void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
                         size_t length, unsigned char out[32]);
-int murmur_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
+int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out);
-int murmur_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
+int destrier_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out);
-int murmur_argon2id(const unsigned char *password, size_t password_length,
+int destrier_argon2id(const unsigned char *password, size_t password_length,
                     const unsigned char *salt, size_t salt_length, const unsigned char *secret,
                     size_t secret_length, const unsigned char *data, size_t data_length,
                     uint32_t passes, uint32_t memory_kib, uint32_t lanes, unsigned char *tag,
@@ -184,8 +184,8 @@ static bool security_same(const unsigned char *a, const unsigned char *b, size_t
 static void security_hash_password(SecurityText *out, const char *password, size_t length) {
     unsigned char salt[16];
     unsigned char tag[32];
-    if (murmur_random_bytes(salt, sizeof salt) != 0 ||
-        murmur_argon2id((const unsigned char *)password, length, salt, sizeof salt, NULL, 0, NULL,
+    if (destrier_random_bytes(salt, sizeof salt) != 0 ||
+        destrier_argon2id((const unsigned char *)password, length, salt, sizeof salt, NULL, 0, NULL,
                         0, SECURITY_PASSES, SECURITY_MEMORY_KIB, SECURITY_LANES, tag,
                         sizeof tag) != 0) {
         security_field_c(out, "error");
@@ -230,7 +230,7 @@ static bool security_verify_password(const char *password, size_t length, const 
             unsigned char *tag = security_unbase64(dollar + 1, strlen(dollar + 1), &tag_length);
             if (salt != NULL && tag != NULL && tag_length >= 4 && tag_length <= 64) {
                 unsigned char computed[64];
-                if (murmur_argon2id((const unsigned char *)password, length, salt, salt_length,
+                if (destrier_argon2id((const unsigned char *)password, length, salt, salt_length,
                                     NULL, 0, NULL, 0, passes, memory, lanes, computed,
                                     (uint32_t)tag_length) == 0) {
                     same = security_same(computed, tag, tag_length);
@@ -247,20 +247,20 @@ static bool security_verify_password(const char *password, size_t length, const 
 // The key sealed tokens use: derived from the program's secret.
 static void security_key(const char *secret, size_t length, const char *purpose,
                          unsigned char key[32]) {
-    murmur_hmac_sha256((const unsigned char *)secret, length, (const unsigned char *)purpose,
+    destrier_hmac_sha256((const unsigned char *)secret, length, (const unsigned char *)purpose,
                        strlen(purpose), key);
 }
 
 static void security_seal(SecurityText *out, const char *secret, size_t secret_length,
                           const char *text, size_t length) {
     unsigned char key[32];
-    security_key(secret, secret_length, "murmur sealed token", key);
+    security_key(secret, secret_length, "destrier sealed token", key);
     unsigned char *sealed = malloc(12 + length + 16);
     if (sealed == NULL) {
         abort();
     }
-    if (murmur_random_bytes(sealed, 12) != 0 ||
-        murmur_aes_gcm_seal(key, sealed, (const unsigned char *)text, length, sealed + 12) != 0) {
+    if (destrier_random_bytes(sealed, 12) != 0 ||
+        destrier_aes_gcm_seal(key, sealed, (const unsigned char *)text, length, sealed + 12) != 0) {
         free(sealed);
         security_field_c(out, "error");
         security_field_c(out, "cannot seal the token");
@@ -285,13 +285,13 @@ static void security_unseal(SecurityText *out, const char *secret, size_t secret
         return;
     }
     unsigned char key[32];
-    security_key(secret, secret_length, "murmur sealed token", key);
+    security_key(secret, secret_length, "destrier sealed token", key);
     size_t text_length = sealed_length - 12 - 16;
     unsigned char *text = malloc(text_length + 1);
     if (text == NULL) {
         abort();
     }
-    if (murmur_aes_gcm_open(key, sealed, sealed + 12, text_length, text) != 0) {
+    if (destrier_aes_gcm_open(key, sealed, sealed + 12, text_length, text) != 0) {
         security_field_c(out, "error");
         security_field_c(out, "the token was not sealed with this secret, or was changed");
     } else {
@@ -302,7 +302,7 @@ static void security_unseal(SecurityText *out, const char *secret, size_t secret
     free(sealed);
 }
 
-String *murmur_security_run(String *operation, String *arguments) {
+String *destrier_security_run(String *operation, String *arguments) {
     const char *starts[4] = {0};
     size_t lengths[4] = {0};
     size_t count = security_fields(arguments->bytes, (size_t)arguments->length, starts, lengths, 4);
@@ -325,7 +325,7 @@ String *murmur_security_run(String *operation, String *arguments) {
             security_field_c(&out, "a token has 1 to 1024 bytes");
         } else {
             unsigned char bytes[1024];
-            if (murmur_random_bytes(bytes, (size_t)size) != 0) {
+            if (destrier_random_bytes(bytes, (size_t)size) != 0) {
                 security_field_c(&out, "error");
                 security_field_c(&out, "no random bytes");
             } else {
@@ -343,7 +343,7 @@ String *murmur_security_run(String *operation, String *arguments) {
     } else if (strcmp(name, "sign") == 0) {
         // HMAC-SHA256 of the text with the secret, in base64url.
         unsigned char signature[32];
-        murmur_hmac_sha256((const unsigned char *)starts[0], lengths[0],
+        destrier_hmac_sha256((const unsigned char *)starts[0], lengths[0],
                            (const unsigned char *)starts[1], lengths[1], signature);
         SecurityText text = {0};
         security_base64(&text, signature, sizeof signature, true);
@@ -383,7 +383,7 @@ String *murmur_security_run(String *operation, String *arguments) {
         security_field_c(&out, "error");
         security_field_c(&out, "unknown operation");
     }
-    String *result = murmur_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
+    String *result = destrier_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
     free(out.bytes);
     return result;
 }

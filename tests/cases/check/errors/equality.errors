@@ -1,22 +1,22 @@
 error: `==` cannot compare `Point` with `Point`
-  --> check/errors/equality.mur:13:5
+  --> check/errors/equality.dst:13:5
    |
 13 | a = Point(1) == Point(1)
    |     ^^^^^^^^^^^^^^^^^^^^ incompatible operands
    = help: to compare `Point` values, give the class a `fun equals(other: Point) -> Bool` method
 
 error: `==` cannot compare `Couple` with `Couple`
-  --> check/errors/equality.mur:14:5
+  --> check/errors/equality.dst:14:5
    |
 14 | b = Couple(1) == Couple(2)
    |     ^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
    = help: `==` calls `equals`, but `fun equals(other: Couple) -> Int` is not `fun equals(other: Couple) -> Bool`
 
 error: `==` cannot compare `List<Int>` with `List<Int>`
-  --> check/errors/equality.mur:15:5
+  --> check/errors/equality.dst:15:5
    |
 15 | c = [1] == [1]
    |     ^^^^^^^^^^ incompatible operands
    = help: `==` compares two values of the same basic type, or values whose type has an `equals` method
 
-3 errors found in check/errors/equality.mur
+3 errors found in check/errors/equality.dst

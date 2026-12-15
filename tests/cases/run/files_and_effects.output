@@ -1,9 +1,9 @@
 first
-saved /tmp/murmur-files-and-effects.txt
+saved /tmp/destrier-files-and-effects.txt
 read: hello
 file
-failed: /tmp/murmur-no-such-dir/missing.txt (No such file or directory)
+failed: /tmp/destrier-no-such-dir/missing.txt (No such file or directory)
 missing
-/tmp/murmur-no-such-dir/out.txt: No such file or directory
+/tmp/destrier-no-such-dir/out.txt: No such file or directory
 end of input
 last

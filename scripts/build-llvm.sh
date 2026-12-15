@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the LLVM that release builds of `mur` link statically: LLVM 18 with
+# Builds the LLVM that release builds of `dst` link statically: LLVM 18 with
 # only the X86 and AArch64 targets and none of the optional libraries (zlib,
-# zstd, terminfo, libxml2, libffi), so `mur` needs nothing beyond the C
+# zstd, terminfo, libxml2, libffi), so `dst` needs nothing beyond the C
 # library at run time. Used by .github/workflows/release.yml, which caches the
 # result; it also works on a Linux or macOS machine.
 #
@@ -14,7 +14,7 @@ version=18.1.8
 prefix=${1:?usage: scripts/build-llvm.sh <install folder>}
 mkdir -p "$prefix"
 prefix=$(cd "$prefix" && pwd)
-work=${TMPDIR:-/tmp}/murmur-llvm-$version
+work=${TMPDIR:-/tmp}/destrier-llvm-$version
 mkdir -p "$work"
 cd "$work"
 

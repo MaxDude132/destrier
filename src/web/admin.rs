@@ -8,7 +8,7 @@
 //!   database;
 //! - takes the `@admin.table(...)` annotations off their classes and reads
 //!   their settings (fields with plain default values) and methods;
-//! - writes the admin's API as Murmur: for each table, routes that list
+//! - writes the admin's API as Destrier: for each table, routes that list
 //!   rows (search, filters, sorting, pages), read, create, change and
 //!   delete one, run the class's actions, and give choices for references;
 //!   plus signing in and out and a search over every table. They are
@@ -194,23 +194,23 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
 }
 
 /// Turns the program into one that adds an admin account and does nothing
-/// else (`mur admin user add app.mur <name>`): its top-level statements are
-/// replaced by the creation of the account named by `MURMUR_ADMIN_NAME`,
-/// with the password in `MURMUR_ADMIN_PASSWORD`, hashed with Argon2id.
+/// else (`dst admin user add app.dst <name>`): its top-level statements are
+/// replaced by the creation of the account named by `DESTRIER_ADMIN_NAME`,
+/// with the password in `DESTRIER_ADMIN_PASSWORD`, hashed with Argon2id.
 pub fn adding_account(program: &mut Program, sources: &mut SourceMap) -> Result<(), String> {
     let spec = match describe(program) {
         Ok(Some(spec)) => spec,
         Ok(None) => return Err("the program has no admin: `admin = Admin(Database)`".to_string()),
         Err(_) => {
-            return Err("the program's admin has problems: `mur check` shows them".to_string());
+            return Err("the program's admin has problems: `dst check` shows them".to_string());
         }
     };
     let accounts = match spec.database.rsplit_once('.') {
         Some((module, _)) => format!("{module}.{ACCOUNTS}"),
         None => ACCOUNTS.to_string(),
     };
-    let text = "admin#name = Name0(\"MURMUR_ADMIN_NAME\") ?? \"\"\n\
-                admin#password = Name0(\"MURMUR_ADMIN_PASSWORD\") ?? \"\"\n\
+    let text = "admin#name = Name0(\"DESTRIER_ADMIN_NAME\") ?? \"\"\n\
+                admin#password = Name0(\"DESTRIER_ADMIN_PASSWORD\") ?? \"\"\n\
                 admin#made = Name1.create(name = admin#name, password = Name2(admin#password), joined = Name3())\n\
                 match admin#made {\n    Failure(error) => Name4(\"cannot add the admin account: {error.message}\")\n    made => print(\"added the admin account `{made.name}`\")\n}\n";
     let base = sources.end() + 1;
@@ -563,7 +563,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 (Some((name, _)), _) => name.clone(),
                 (None, Kind::Date) => "time.Date".to_string(),
                 (None, Kind::Instant) => "time.Instant".to_string(),
-                (None, kind) => kind.murmur().to_string(),
+                (None, kind) => kind.destrier().to_string(),
             };
             // A reference to the accounts table is shown as its number.
             let read_only = column.reference.is_some() && reference.is_none()
@@ -613,7 +613,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 reference: None,
                 type_text: format!(
                     "{}{}",
-                    column.kind.murmur(),
+                    column.kind.destrier(),
                     if column.optional { "?" } else { "" }
                 ),
                 widget: "text".to_string(),

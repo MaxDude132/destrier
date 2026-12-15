@@ -1,32 +1,32 @@
 error: a translated column needs the database's languages
- --> check/sql_translated_errors.mur:5:15
+ --> check/sql_translated_errors.dst:5:15
   |
 5 |         text: Translated<String>
   |               ^^^^^^^^^^^^^^^^^^ translated
   = help: list them in the database, the default first: `languages ["en", "fr"]`
 
 error: "en" is listed twice
-  --> check/sql_translated_errors.mur:10:22
+  --> check/sql_translated_errors.dst:10:22
    |
 10 |     languages ["en", "en", ""]
    |                      ^^^^ a second time
 
 error: a language is a code such as "en" or "fr-CA"
-  --> check/sql_translated_errors.mur:10:28
+  --> check/sql_translated_errors.dst:10:28
    |
 10 |     languages ["en", "en", ""]
    |                            ^^ not a language code
 
 error: a translated column cannot be unique
-  --> check/sql_translated_errors.mur:12:9
+  --> check/sql_translated_errors.dst:12:9
    |
 12 |         title: Translated<String> unique
    |         ^^^^^ translated
 
 error: a translated column holds an Int, Float, String, Bool, Date or Instant
-  --> check/sql_translated_errors.mur:13:26
+  --> check/sql_translated_errors.dst:13:26
    |
 13 |         body: Translated<Post>
    |                          ^^^^ not a translatable type
 
-5 errors found in check/sql_translated_errors.mur
+5 errors found in check/sql_translated_errors.dst

@@ -1,8 +1,8 @@
 error: expected `Named`, found `Int`
- --> check/errors/missing_field.mur:9:10
+ --> check/errors/missing_field.dst:9:10
   |
 9 | describe(42)
   |          ^^ argument `thing`
   = help: `Int` has no field `name`
 
-1 error found in check/errors/missing_field.mur
+1 error found in check/errors/missing_field.dst

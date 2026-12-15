@@ -1,6 +1,6 @@
 //! Counting references inline. The runtime is a separate C file compiled on
 //! its own, so a call into it can never be inlined, and generated code calls
-//! `murmur_retain` and `murmur_release` more than anything else. Once the
+//! `destrier_retain` and `destrier_release` more than anything else. Once the
 //! module is optimized and objects that cannot outlive their function are on
 //! the stack (`escape.rs`, which reads those calls by name), [`inline_counting`]
 //! gives the module its own copies of the two functions, doing exactly what
@@ -21,19 +21,19 @@ use crate::escape::STACK_OBJECT;
 /// `noinline` at its call (a big `Int`'s) stays a call.
 pub const INLINE: &str = "always-inline,function(instcombine<no-verify-fixpoint>,simplifycfg)";
 
-/// Replaces every call of the runtime's `murmur_retain` and `murmur_release`
+/// Replaces every call of the runtime's `destrier_retain` and `destrier_release`
 /// by a call of the module's own copy, marked to be inlined (run [`INLINE`]
 /// next). The copies behave like the runtime's (`runtime/runtime.c`,
 /// "Objects"): nothing for a null pointer or a constant object (negative
 /// count); otherwise one atomic step on the count. A release that leaves
-/// the count at zero calls `murmur_release_last`, and one that leaves a
-/// stack object's count at `STACK_OBJECT` calls `murmur_drop_stack_object`.
+/// the count at zero calls `destrier_release_last`, and one that leaves a
+/// stack object's count at `STACK_OBJECT` calls `destrier_drop_stack_object`.
 pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
     for release in [false, true] {
         let name = if release {
-            "murmur_release"
+            "destrier_release"
         } else {
-            "murmur_retain"
+            "destrier_retain"
         };
         let Some(runtime) = module.get_function(name) else {
             continue;
@@ -53,9 +53,9 @@ fn counting_function<'ctx>(
 ) -> Result<FunctionValue<'ctx>, BuilderError> {
     let context = module.get_context();
     let name = if release {
-        "murmur.release"
+        "destrier.release"
     } else {
-        "murmur.retain"
+        "destrier.retain"
     };
     let function = module.add_function(name, runtime.get_type(), Some(Linkage::Private));
     let inline = Attribute::get_named_enum_kind_id("alwaysinline");
@@ -113,7 +113,7 @@ fn counting_function<'ctx>(
         builder.build_conditional_branch(last, free, other)?;
         builder.position_at_end(free);
         builder.build_call(
-            runtime_function("murmur_release_last"),
+            runtime_function("destrier_release_last"),
             &[object.into()],
             "",
         )?;
@@ -128,7 +128,7 @@ fn counting_function<'ctx>(
         builder.build_conditional_branch(stack_end, stack, done)?;
         builder.position_at_end(stack);
         builder.build_call(
-            runtime_function("murmur_drop_stack_object"),
+            runtime_function("destrier_drop_stack_object"),
             &[object.into()],
             "",
         )?;

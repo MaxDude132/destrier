@@ -3,7 +3,7 @@
 
     python3 benchmarks/server/run.py [--seconds S] [--runs N] [name ...]
 
-Builds app.mur with the release `mur` (run `cargo build --release` first)
+Builds app.dst with the release `dst` (run `cargo build --release` first)
 and load.c with `cc`, starts the app on a free port, and runs each scenario
 below against it with keep-alive connections. Prints requests (or websocket
 messages) per second, latency percentiles in milliseconds, errors, and the
@@ -124,7 +124,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=float, default=5)
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--mur", default=os.path.join(ROOT, "target", "release", "mur"))
+    parser.add_argument("--dst", default=os.path.join(ROOT, "target", "release", "dst"))
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     names = arguments.names or list(SCENARIOS)
@@ -132,7 +132,7 @@ def main():
         if name not in SCENARIOS:
             sys.exit(f"no scenario {name}; there are {', '.join(SCENARIOS)}")
     with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([arguments.mur, "build", os.path.join(HERE, "app.mur")], cwd=folder, check=True)
+        subprocess.run([arguments.dst, "build", os.path.join(HERE, "app.dst")], cwd=folder, check=True)
         load = os.path.join(folder, "load")
         subprocess.run(
             ["cc", "-O2", "-pthread", "-o", load, os.path.join(HERE, "load.c")], check=True

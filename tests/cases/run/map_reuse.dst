@@ -1,0 +1,87 @@
+// A map or set that a binding holds for the last time, or a temporary, is
+// changed in place (reuse.rs, destrier_map_with_owned); whoever else holds it
+// sees the same entries as before.
+fun count(counts: Map<String, Int>, word: String) -> Map<String, Int> {
+    counts.with(word, (counts.get(word) ?? 0) + 1)
+}
+
+fun build(map: Map<Int, String>, n: Int) -> Map<Int, String> {
+    if n == 0 {
+        return map
+    }
+    build(map.with(n % 7, "v{n}"), n - 1)
+}
+
+fun drop_even(map: Map<Int, String>, n: Int) -> Map<Int, String> {
+    if n < 0 {
+        return map
+    }
+    drop_even(map.without(n * 2), n - 1)
+}
+
+fun grow(numbers: Set<Int>, n: Int) -> Set<Int> {
+    if n == 0 {
+        return numbers
+    }
+    grow(numbers.with(n * 37 % 101), n - 1)
+}
+
+fun shrink(numbers: Set<Int>, n: Int) -> Set<Int> {
+    if n == 0 {
+        return numbers
+    }
+    shrink(numbers.without(n), n - 1)
+}
+
+fun twice(map: Map<String, Int>) -> Int {
+    bigger = map.with("new", 1)
+    bigger.length() * 10 + map.length()
+}
+
+words = "the cat and the dog and the bird".split(" ")
+empty: Map<String, Int> = Map()
+counts = words.fold(empty, count)
+print(counts)
+print(empty.length())
+
+shared = Map(1 -> "one", 100 -> "hundred")
+built = build(shared, 50)
+print(built)
+print(shared)
+print(drop_even(built, 3))
+print(built.length())
+print(twice(counts))
+print(counts.length())
+
+chained = Map("a" -> 1).with("b", 2).with("c", 3).without("a").with("b", 20)
+print(chained)
+
+start = Set(5)
+numbers = grow(start, 200)
+print(numbers.length())
+print(start)
+print(shrink(numbers, 50).length())
+print(numbers.length())
+
+// Many keys, so the tree rotates on the way up and down.
+fun fill(map: Map<Int, Int>, n: Int) -> Map<Int, Int> {
+    if n == 0 {
+        return map
+    }
+    fill(map.with(n * 7919 % 10007, n), n - 1)
+}
+
+fun empty_out(map: Map<Int, Int>, n: Int) -> Map<Int, Int> {
+    if n == 0 {
+        return map
+    }
+    empty_out(map.without(n * 7919 % 10007), n - 1)
+}
+
+no_ints: Map<Int, Int> = Map()
+half = fill(no_ints, 5000)
+full = fill(half, 10000)
+print("{half.length()} {full.length()}")
+print(empty_out(full, 10000).length())
+print(half.keys().sum())
+print(full.keys().sum())

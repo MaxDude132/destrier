@@ -10,7 +10,7 @@ Ordering per target is the middle ground that keeps what a reader can observe de
 
 ## Why inferred
 
-Languages that track effects usually make the programmer write them (`throws`, `IO`, `async`, effect rows). Murmur's requirement was that concurrency needs no annotation, and the targets needed for ordering are visible to the compiler anyway: a function is effectful because it calls something effectful. Inference is done per compiled copy of a function, so `describe(quiet)` is pure when `Quiet.to_string` is, even if another class's `to_string` prints (decided 2026-12-12). Functions passed as values, stored in fields or in lists are followed too.
+Languages that track effects usually make the programmer write them (`throws`, `IO`, `async`, effect rows). Destrier's requirement was that concurrency needs no annotation, and the targets needed for ordering are visible to the compiler anyway: a function is effectful because it calls something effectful. Inference is done per compiled copy of a function, so `describe(quiet)` is pure when `Quiet.to_string` is, even if another class's `to_string` prints (decided 2026-12-12). Functions passed as values, stored in fields or in lists are followed too.
 
 ## Choices made for each kind of target
 

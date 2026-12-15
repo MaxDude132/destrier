@@ -1,10 +1,10 @@
 # Pages in the browser
 
-```murmur check
+```destrier check
 from browser import Page, Html, Step, div, button, h1, text, on_click
 ```
 
-The `browser` module writes the page side of a web app in Murmur. The program is compiled to WebAssembly with `mur build --target web` and runs in the page. It is built the way Elm builds pages:
+The `browser` module writes the page side of a web app in Destrier. The program is compiled to WebAssembly with `dst build --target web` and runs in the page. It is built the way Elm builds pages:
 
 - a **state**, any value (usually a class);
 - a **view**, a pure function from the state to the page's HTML;
@@ -14,7 +14,7 @@ Events on the page (a click, typing) send messages; the page calls `update`, the
 
 ## A counter
 
-```murmur fails
+```destrier fails
 from browser import Page, Html, Step, div, button, h1, text, on_click, classes
 
 enum Msg {
@@ -48,25 +48,25 @@ Page(Counter(), view, update).start()
 ```
 
 ```text output
-error: a page runs in a browser: build it with `mur build --target web`, or use `page.test()` to try it here
+error: a page runs in a browser: build it with `dst build --target web`, or use `page.test()` to try it here
 ```
 
-`mur run` refuses to start a page, as above. Build it for the browser instead:
+`dst run` refuses to start a page, as above. Build it for the browser instead:
 
 ```text
-$ mur build --target web counter.mur
+$ dst build --target web counter.dst
 built counter-web
 $ ls counter-web
-counter.wasm  index.html  murmur.js
+counter.wasm  index.html  destrier.js
 ```
 
-The folder is the whole app: serve it with any static file server, or put it on any static host. While writing it, `mur dev counter.mur` serves it at <http://127.0.0.1:8000/>, rebuilds it each time a file of the program is saved, and reloads the page (see [Commands](../tools/commands.md)).
+The folder is the whole app: serve it with any static file server, or put it on any static host. While writing it, `dst dev counter.dst` serves it at <http://127.0.0.1:8000/>, rebuilds it each time a file of the program is saved, and reloads the page (see [Commands](../tools/commands.md)).
 
 ## Messages
 
 Messages are usually an enum, so that `update` must handle every kind (a `match` that misses one does not compile). A message can carry values: `Typed { text: String }`. A variant with fields written without parentheses, `Msg.Typed`, is a function that makes one, which is what events that give a value take:
 
-```murmur
+```destrier
 from browser import Page, Html, Step, div, input, text, value, on_input
 
 enum Msg {
@@ -141,7 +141,7 @@ print(page.send(Msg.Typed("Ada")).html())
 
 A short form can keep each field in the state with `on_input`, as above. A longer one is easier read all at once when it is sent: `on_submit_form` reads the form's named fields into a class, the way a server's `Form<T>` reads a posted form. The message names the class: a variant holding one value of it, or a function taking one.
 
-```murmur
+```destrier
 from browser import Page, Html, Step, FormProblem, form, input, select, option, button, text
 from browser import on_submit_form, name, kind, value
 
@@ -202,7 +202,7 @@ A message or class that does not fit is found when the program is built: a varia
 
 `text` always escapes, so formatted content written as HTML, such as a blog post's body, would show its tags. `unsafe_html` puts markup in the page as it is:
 
-```murmur
+```destrier
 from browser import Html, div, h1, text, unsafe_html, classes, html_text
 
 class Post {
@@ -235,7 +235,7 @@ Events inside the markup (a link's click, say) do not send messages: links and f
 
 `svg` draws in the page: icons, charts, shapes. The page makes the `svg` element and everything inside it as SVG elements, so the browser draws them like an `<svg>` written in an HTML file. Inside a `foreignObject`, children are HTML again.
 
-```murmur
+```destrier
 from browser import Html, div, text, html_text, svg, path, circle, view_box, d, fill, stroke, stroke_width, width, height
 
 fun check<M>() -> Html<M> {
@@ -285,7 +285,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path([
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
-```murmur
+```destrier
 from browser import Page, Html, Step, Fetched, div, button, text, on_click, fetch
 from json import parse
 
@@ -331,7 +331,7 @@ print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
 
 By default the page's title is the program's name and its head holds nothing else. `Page(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
 
-```murmur
+```destrier
 from browser import Page, Html, Step, Head, div, text, meta, meta_property, icon, link, stylesheet, script, inline_script, head_tag
 
 enum Msg {
@@ -396,7 +396,7 @@ A `{` in a string starts an interpolation, so write `\{` for a literal brace in 
 
 A site with several pages gives each URL its own view, written like a server's routes: `app = Page(...)`, then a function annotated `@app.route(path)` for each URL. The view takes the state first; a `{name}` part of the path is the parameter of that name, and other parameters are read from the query (`?page=2`). Values may be `String`, `Int`, `Float` or `Bool`; query values may be optional (`String?`) or have a default.
 
-```murmur fails
+```destrier fails
 from browser import Page, Html, Step, Location, Fetched, div, h1, p, a, href, text, link_to, url_for, fetch
 
 enum Msg {
@@ -451,18 +451,18 @@ app.start()
 - **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `Page` (here `not_found`). A page without routes shows its `view` at every URL, as before.
 - **Links** are plain `a` elements: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
 - **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`). `link_to(url, children)` is a shorthand for `a([href(url)], children)`.
-- **`opened = Msg.Opened`** (optional) is the message `update` gets when the page starts and each time its URL changes, with a `Location`: `path` and `query` (decoded), `fragment`, the matching `route` as written in its annotation (`"/blog/\{slug}"` in Murmur text, empty when none) and its `params`. This is where a page loads what a URL needs. A page with `opened` and no routes handles every URL of its site itself.
+- **`opened = Msg.Opened`** (optional) is the message `update` gets when the page starts and each time its URL changes, with a `Location`: `path` and `query` (decoded), `fragment`, the matching `route` as written in its annotation (`"/blog/\{slug}"` in Destrier text, empty when none) and its `params`. This is where a page loads what a URL needs. A page with `opened` and no routes handles every URL of its site itself.
 - **Commands**: `go(url)` changes the page as a link does; `replace(url)` does too without a new entry in the history (for a URL that only records the state, like a search box's text); `back()` is the browser's Back.
 
-A server that builds the page in (`Server(frontend = "web/app.mur")`) serves it at each of its routes, so a link to `/blog/hello-world` shared elsewhere opens on that page. The server's own routes come first; then a browser's request (one that accepts `text/html`) for a path matching a page route gets the page, and any other path the page with a 404 status, which shows its view for unknown URLs. Requests that don't ask for HTML (`fetch`, API clients) get the server's usual answers. The page is rendered for each request as described under [Ready-made HTML for search engines](#ready-made-html-for-search-engines), starting from the route and its `opened` message: `/blog/hello-world` comes with the post's text, title and `<meta>` tags its fetches and commands set, so search engines and link previews see the post.
+A server that builds the page in (`Server(frontend = "web/app.dst")`) serves it at each of its routes, so a link to `/blog/hello-world` shared elsewhere opens on that page. The server's own routes come first; then a browser's request (one that accepts `text/html`) for a path matching a page route gets the page, and any other path the page with a 404 status, which shows its view for unknown URLs. Requests that don't ask for HTML (`fetch`, API clients) get the server's usual answers. The page is rendered for each request as described under [Ready-made HTML for search engines](#ready-made-html-for-search-engines), starting from the route and its `opened` message: `/blog/hello-world` comes with the post's text, title and `<meta>` tags its fetches and commands set, so search engines and link previews see the post.
 
-A page with routes loads its files from the site's root (`/murmur.js`, `/app.wasm`), since it is served at many paths. `mur build --target web` also writes `404.html`, the same page: static hosts such as GitHub Pages answer paths they have no file for with it, so deep links work there too (with a 404 status); `mur dev` does the same. Routes without values (`/about`) are rendered ahead into their own `index.html`; a route with values is rendered for the paths listed in `paths` (`paths = ["/blog/hello-world"]`). With `--api` or `--data` (see [Content while building](#content-while-building)) each one holds what its `opened` message loads; without, its first state.
+A page with routes loads its files from the site's root (`/destrier.js`, `/app.wasm`), since it is served at many paths. `dst build --target web` also writes `404.html`, the same page: static hosts such as GitHub Pages answer paths they have no file for with it, so deep links work there too (with a 404 status); `dst dev` does the same. Routes without values (`/about`) are rendered ahead into their own `index.html`; a route with values is rendered for the paths listed in `paths` (`paths = ["/blog/hello-world"]`). With `--api` or `--data` (see [Content while building](#content-while-building)) each one holds what its `opened` message loads; without, its first state.
 
 ### Status and redirects
 
 A route with values matches URLs whose content may not exist: `/blog/no-such-post` matches `/blog/{slug}`. Rendered by a server, it would answer 200 with a "Not found" view, which search engines take for a page to index (a "soft 404"). The page says what the status is with the `status(code)` command, typically once the fetch for the content says it is missing:
 
-```murmur check
+```destrier check
 from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, status, replace
 
 enum Msg {
@@ -509,7 +509,7 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 - **A page that forgets `status`** is still safe from soft 404s: when one of the render's fetches answered 404 and no `status(...)` was set, the answer is a 404. A page whose content is optional (a fetch that may 404 while the page is fine) says `status(200)` to keep a 200.
 - **A render that ends with `go(url)` or `replace(url)`** to another URL becomes a redirect there, with a `location` header: 302 (found) by default, or the status given with `status(...)` when it is 301, 302, 303, 307 or 308. Use `status(301)` for a post whose address changed for good.
 - **In the browser**, `status` does nothing: the page is already open, and `go`/`replace` change the URL as usual.
-- **When building** (`mur build --target web`), a path whose render sets a status of 400 or more is a build error naming the path: every path written to the folder must exist. Static files cannot answer with a redirect status, so a redirect is written two ways:
+- **When building** (`dst build --target web`), a path whose render sets a status of 400 or more is a build error naming the path: every path written to the folder must exist. Static files cannot answer with a redirect status, so a redirect is written two ways:
     - a small page at the old path that sends the browser on at once (`<meta http-equiv="refresh">`) and names the new address as canonical. Search engines follow it, but take it as a weaker signal than a real 301 and can be slower to move the old address's ranking to the new one. The canonical link is the path (`/blog/new`) unless the build is given the site's address with `--site https://example.com`, which makes it absolute, as search engines prefer;
     - a line in a `_redirects` file at the folder's root (`/blog/old /blog/new 301`), which Netlify and Cloudflare Pages read to answer a real redirect. GitHub Pages ignores it.
 
@@ -517,7 +517,7 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 
 `page.test().open(url)` goes to a URL in a test, `opened` message included:
 
-```murmur
+```destrier
 from browser import Page, Html, Step, Location, h1, text
 
 enum Msg {
@@ -541,44 +541,44 @@ fun update(visits: Int, message: Msg) -> Step<Int, Msg> {
 
 page = app.test()
 print(page.html())
-print(page.open("/tags/murmur?page=2").html())
-print(page.open("/tags/murmur").location.params)
+print(page.open("/tags/destrier?page=2").html())
+print(page.open("/tags/destrier").location.params)
 ```
 
 ```text output
 <h1>Not found</h1>
-<h1>murmur, page 2 (visit 1)</h1>
-Map("name" -> "murmur")
+<h1>destrier, page 2 (visit 1)</h1>
+Map("name" -> "destrier")
 ```
 
 ## Testing a page
 
 `page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
 
-## With a Murmur server
+## With a Destrier server
 
 A [web server](server.md) can build a page in and serve it at `/`:
 
-```murmur check
+```destrier check
 from server import Server
 
-app = Server(title = "Notes", frontend = "web/app.mur")
+app = Server(title = "Notes", frontend = "web/app.dst")
 ```
 
-`mur build` (or `mur run`) of the server then also builds `web/app.mur` for the browser and keeps its files in the program, served at `/` (and `/index.html`), `/murmur.js` and `/app.wasm`; `/` is rendered for each request (see [Ready-made HTML](#ready-made-html-for-search-engines)). The page and the API share an origin, so `fetch("/api/notes", ...)` reaches the server with no CORS setup, and the page can import the same classes the server reads and writes. `mur dev` on the server rebuilds and restarts it, and reloads the page, when any `.mur` file under its folder changes.
+`dst build` (or `dst run`) of the server then also builds `web/app.dst` for the browser and keeps its files in the program, served at `/` (and `/index.html`), `/destrier.js` and `/app.wasm`; `/` is rendered for each request (see [Ready-made HTML](#ready-made-html-for-search-engines)). The page and the API share an origin, so `fetch("/api/notes", ...)` reaches the server with no CORS setup, and the page can import the same classes the server reads and writes. `dst dev` on the server rebuilds and restarts it, and reloads the page, when any `.dst` file under its folder changes.
 
-A page cannot import a module above the entry script's folder, so shared classes live beside the page (`web/shared.mur`) and the server imports them as `from web.shared import Note`. [`examples/notes`](../../examples/notes) is a complete example: a notes API in `notes.mur` and its page in `web/app.mur`.
+A page cannot import a module above the entry script's folder, so shared classes live beside the page (`web/shared.dst`) and the server imports them as `from web.shared import Note`. [`examples/notes`](../../examples/notes) is a complete example: a notes API in `notes.dst` and its page in `web/app.dst`.
 
-A page built on its own (`mur build --target web`) can also be served as static files by any server, a Murmur one included: `Server(files = Map("/" -> "app-web"))`.
+A page built on its own (`dst build --target web`) can also be served as static files by any server, a Destrier one included: `Server(files = Map("/" -> "app-web"))`.
 
 ## Ready-made HTML for search engines
 
-A page's HTML is made by its program, in the browser. Search engines and link previews (chat apps, social sites) often read only the HTML a server sends, so Murmur renders each page ahead of the browser too, with no work in the program:
+A page's HTML is made by its program, in the browser. Search engines and link previews (chat apps, social sites) often read only the HTML a server sends, so Destrier renders each page ahead of the browser too, with no work in the program:
 
-- **When the page is built.** `mur build --target web` also builds the program for the computer it runs on and runs its first view for each of the page's `paths` (`["/"]` unless given). `index.html` holds that HTML in `#app`, and its head is the page's `head` with the title and `<meta>` tags its first commands set (`title(...)`, `set_meta(...)`), so each path can have its own link preview. Another path gets a folder of its own: `paths = ["/", "/about"]` writes `about/index.html` too, which loads the same program. Unless the build is told where to fetch from (below), nothing is fetched while building, so a page that loads its content shows its first state ("Loading...").
-- **For each request, on a Murmur server.** A server built with `frontend = "web/app.mur"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
+- **When the page is built.** `dst build --target web` also builds the program for the computer it runs on and runs its first view for each of the page's `paths` (`["/"]` unless given). `index.html` holds that HTML in `#app`, and its head is the page's `head` with the title and `<meta>` tags its first commands set (`title(...)`, `set_meta(...)`), so each path can have its own link preview. Another path gets a folder of its own: `paths = ["/", "/about"]` writes `about/index.html` too, which loads the same program. Unless the build is told where to fetch from (below), nothing is fetched while building, so a page that loads its content shows its first state ("Loading...").
+- **For each request, on a Destrier server.** A server built with `frontend = "web/app.dst"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
 
-```murmur check
+```destrier check
 from browser import Page, Html, Step, Fetched, div, h1, p, text, title, fetch
 
 enum Msg {
@@ -590,7 +590,7 @@ class Post {
 }
 
 fun view(post: Post) -> Html<Msg> {
-    div([], [h1([], [text(post.heading)]), p([], [text("Written in Murmur.")])])
+    div([], [h1([], [text(post.heading)]), p([], [text("Written in Destrier.")])])
 }
 
 fun update(post: Post, message: Msg) -> Step<Post, Msg> {
@@ -606,8 +606,8 @@ page = Page(Post(), view, update, run = [title("Blog"), fetch("/api/latest", Msg
 
 A site hosted as static files (GitHub Pages) has no server to render for each request, so the build fetches the content instead. Give it one source:
 
-- **`mur build --target web --api http://localhost:8000 blog.mur`**: the pages' fetches of a path (`/api/posts/hello`) go to that address (here your own server, running while you build); full URLs go where they say.
-- **`mur build --target web --data content blog.mur`**: the fetches are answered from the files of a folder, by path: `GET /api/posts/hello` reads `content/api/posts/hello` if that file exists, else `content/api/posts/hello.json`, else `content/api/posts/hello/index.json`. The query is not part of the file's name. Only `GET` is answered; `.json` files are sent as `application/json`.
+- **`dst build --target web --api http://localhost:8000 blog.dst`**: the pages' fetches of a path (`/api/posts/hello`) go to that address (here your own server, running while you build); full URLs go where they say.
+- **`dst build --target web --data content blog.dst`**: the fetches are answered from the files of a folder, by path: `GET /api/posts/hello` reads `content/api/posts/hello` if that file exists, else `content/api/posts/hello.json`, else `content/api/posts/hello/index.json`. The query is not part of the file's name. Only `GET` is answered; `.json` files are sent as `application/json`.
 
 The paths of a route with values can come from the same source: `paths_from` lists URLs the build fetches, each answering a JSON array of paths. A blog keeps the list of its posts in `content/api/paths.json` (`["/blog/hello-world", "/blog/second-post"]`) and the posts beside it, and the page says `Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])` (as in the example under [Status and redirects](#status-and-redirects)).
 
@@ -624,7 +624,7 @@ Rendering ahead has limits worth knowing:
 - The render is anonymous: it sends no cookies, so it shows what a visitor who is not signed in sees.
 - Only fetches run ahead: timers (`after`) and local storage (`load`) wait for the browser. A path (`/api/posts`) goes to the server that renders; a full URL goes where it says.
 - A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why. Each render starts the program once (a few milliseconds for a small page).
-- `mur dev` skips rendering ahead, to keep rebuilds quick.
+- `dst dev` skips rendering ahead, to keep rebuilds quick.
 - The program's own view replaces the ready-made HTML as it starts, before the browser paints, so nothing flickers; if the two differ (a page reading the clock or `random`), the program's view wins.
 
 ## What a page can use
@@ -638,4 +638,4 @@ A page runs in the browser's sandbox, on one thread, so:
 
 ## Building for the browser
 
-The browser build needs, besides `mur`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `MURMUR_WEB_CC` set to its `clang` (and `MURMUR_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression.
+The browser build needs, besides `dst`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` set to its `clang` (and `DESTRIER_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression.

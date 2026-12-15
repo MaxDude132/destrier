@@ -135,7 +135,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             PatternKind::String(expected) => {
                 let literal = self.string_literal(expected);
                 let test = self
-                    .call_runtime_value("murmur_string_equal", &[value.value, literal.into()])?
+                    .call_runtime_value("destrier_string_equal", &[value.value, literal.into()])?
                     .into_int_value();
                 self.require(test, fail)
             }

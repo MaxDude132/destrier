@@ -291,7 +291,7 @@ pub fn document(
         entry[placed.route.method.to_lowercase()] = operation;
     }
     let mut info = json!({
-        "title": setting("title", "Murmur API"),
+        "title": setting("title", "Destrier API"),
         "version": setting("version", "0.1.0"),
     });
     let description = setting("description", "");

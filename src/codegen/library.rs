@@ -40,7 +40,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.set_method(receiver, &item, name, arguments, span)?
             }
             (CType::Int, "absolute") => Some(Value {
-                value: self.call_runtime_value("murmur_int_absolute", &[receiver.value])?,
+                value: self.call_runtime_value("destrier_int_absolute", &[receiver.value])?,
                 ty: CType::Int,
             }),
             (CType::Int, "minimum" | "maximum") => {
@@ -50,7 +50,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let larger = self.flag(name == "maximum");
                 let picked = self.call_runtime_value(
-                    "murmur_int_pick",
+                    "destrier_int_pick",
                     &[receiver.value, values[0].value, larger],
                 )?;
                 self.discard(values[0].clone())?;
@@ -70,7 +70,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let operation = self.context.i64_type().const_int(operation, false);
                 Some(Value {
                     value: self.call_runtime_value(
-                        "murmur_float_math",
+                        "destrier_float_math",
                         &[receiver.value, operation.into()],
                     )?,
                     ty: CType::Float,
@@ -86,7 +86,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.discard(values[0].clone())?;
                 Some(Value {
                     value: self.call_runtime_value(
-                        "murmur_float_to_string_with",
+                        "destrier_float_to_string_with",
                         &[receiver.value, decimals.into()],
                     )?,
                     ty: CType::String,
@@ -101,13 +101,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let value = if name == "power" {
                     self.call_runtime_value(
-                        "murmur_float_power",
+                        "destrier_float_power",
                         &[receiver.value, values[0].value],
                     )?
                 } else {
                     let larger = self.flag(name == "maximum");
                     self.call_runtime_value(
-                        "murmur_float_pick",
+                        "destrier_float_pick",
                         &[receiver.value, values[0].value, larger],
                     )?
                 };
@@ -142,7 +142,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 else {
                     return Ok(Some(self.never_value()));
                 };
-                let function = format!("murmur_string_{name}");
+                let function = format!("destrier_string_{name}");
                 let result = self.call_runtime_value(&function, &[string, values[0].value])?;
                 self.discard(values[0].clone())?;
                 if name == "index_of" {
@@ -162,7 +162,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let info = self.type_info(&CType::String)?;
                 let list = self.call_runtime_value(
-                    "murmur_string_split",
+                    "destrier_string_split",
                     &[string, values[0].value, info.into()],
                 )?;
                 self.discard(values[0].clone())?;
@@ -173,7 +173,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "lines" | "characters" | "words" => {
                 let info = self.type_info(&CType::String)?;
-                let function = format!("murmur_string_{name}");
+                let function = format!("destrier_string_{name}");
                 Value {
                     value: self.call_runtime_value(&function, &[string, info.into()])?,
                     ty: strings,
@@ -187,14 +187,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let mode = self.context.i64_type().const_int(mode, false);
                 Value {
-                    value: self.call_runtime_value("murmur_string_trim", &[string, mode.into()])?,
+                    value: self
+                        .call_runtime_value("destrier_string_trim", &[string, mode.into()])?,
                     ty: CType::String,
                 }
             }
             "uppercase" | "lowercase" => {
                 let upper = self.flag(name == "uppercase");
                 Value {
-                    value: self.call_runtime_value("murmur_string_case", &[string, upper])?,
+                    value: self.call_runtime_value("destrier_string_case", &[string, upper])?,
                     ty: CType::String,
                 }
             }
@@ -209,7 +210,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let result = self.call_runtime_value(
-                    "murmur_string_replace",
+                    "destrier_string_replace",
                     &[string, values[0].value, values[1].value],
                 )?;
                 for value in values {
@@ -246,7 +247,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let width = self.plain_number(&values[0])?;
                 let at_start = self.flag(name == "pad_start");
                 let padded = self.call_runtime_value(
-                    "murmur_string_pad",
+                    "destrier_string_pad",
                     &[string, width.into(), values[1].value, at_start],
                 )?;
                 for value in values {
@@ -265,7 +266,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let times = self.plain_number(&values[0])?;
                 Value {
                     value: self
-                        .call_runtime_value("murmur_string_repeat", &[string, times.into()])?,
+                        .call_runtime_value("destrier_string_repeat", &[string, times.into()])?,
                     ty: CType::String,
                 }
             }
@@ -283,7 +284,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let end = self.plain_number(&values[1])?;
                 Value {
                     value: self.call_runtime_value(
-                        "murmur_string_slice",
+                        "destrier_string_slice",
                         &[string, start.into(), end.into()],
                     )?,
                     ty: CType::String,
@@ -331,7 +332,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let compare = self.compare_function(element, span)?;
                 let larger = self.flag(name == "maximum");
                 let index = self
-                    .call_runtime_value("murmur_list_extreme", &[list, compare, larger])?
+                    .call_runtime_value("destrier_list_extreme", &[list, compare, larger])?
                     .into_int_value();
                 self.optional_element(list.into_pointer_value(), element, index, span)?
             }
@@ -351,9 +352,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 // binding read for the last time, its reference moves too,
                 // and the runtime adds the item in place if it can.
                 let function = if consumed.is_some() {
-                    "murmur_list_append_owned"
+                    "destrier_list_append_owned"
                 } else {
-                    "murmur_list_append"
+                    "destrier_list_append"
                 };
                 let value = self.call_runtime_value(function, &[list, slot.into()])?;
                 self.receiver_taken(consumed);
@@ -373,7 +374,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let other = self.list_like(values[0].clone(), &list_type, span)?;
-                let joined = self.call_runtime_value("murmur_list_append_all", &[list, other])?;
+                let joined = self.call_runtime_value("destrier_list_append_all", &[list, other])?;
                 self.release(other, &list_type)?;
                 Value {
                     value: joined,
@@ -381,7 +382,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "reversed" => Value {
-                value: self.call_runtime_value("murmur_list_reversed", &[list])?,
+                value: self.call_runtime_value("destrier_list_reversed", &[list])?,
                 ty: list_type,
             },
             "slice" | "take" | "skip" => {
@@ -406,7 +407,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 Value {
                     value: self.call_runtime_value(
-                        "murmur_list_slice",
+                        "destrier_list_slice",
                         &[list, start.into(), end.into()],
                     )?,
                     ty: list_type,
@@ -435,7 +436,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let equal = self.equality_function(element, span)?;
                 let index = self
                     .call_runtime_value(
-                        "murmur_list_index_of",
+                        "destrier_list_index_of",
                         &[
                             list,
                             slot.into(),
@@ -475,7 +476,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let mode = i64_type.const_int(mode, false);
                 let found = self
                     .call_runtime_value(
-                        "murmur_list_search",
+                        "destrier_list_search",
                         &[
                             list,
                             function.value,
@@ -500,7 +501,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "sorted" => {
                 let compare = self.compare_function(element, span)?;
                 Value {
-                    value: self.call_runtime_value("murmur_list_sorted", &[list, compare])?,
+                    value: self.call_runtime_value("destrier_list_sorted", &[list, compare])?,
                     ty: list_type,
                 }
             }
@@ -520,7 +521,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let compare = self.compare_function(&key, span)?;
                 let descending = self.flag(name == "sorted_by_descending");
                 let sorted = self.call_runtime_value(
-                    "murmur_list_sorted_by",
+                    "destrier_list_sorted_by",
                     &[
                         list,
                         function.value,
@@ -555,7 +556,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let builder = self.pair_builder(instance)?;
                 Value {
                     value: self.call_runtime_value(
-                        "murmur_list_with_index",
+                        "destrier_list_with_index",
                         &[
                             list,
                             info.into(),
@@ -575,7 +576,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let unused = self.entry_alloca(&CType::Int)?;
                 Value {
                     value: self.call_runtime_value(
-                        "murmur_list_present",
+                        "destrier_list_present",
                         &[
                             list,
                             info.into(),
@@ -602,7 +603,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let position = self.entry_alloca(&CType::Int)?;
                 let kept = self
                     .call_runtime_value(
-                        "murmur_list_present",
+                        "destrier_list_present",
                         &[
                             list,
                             info.into(),
@@ -659,7 +660,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 // An empty list literal has no item type: nothing to join.
                 let joined = if matches!(element, CType::String) {
-                    self.call_runtime_value("murmur_list_join", &[list, values[0].value])?
+                    self.call_runtime_value("destrier_list_join", &[list, values[0].value])?
                 } else {
                     self.string_literal("").into()
                 };
@@ -671,11 +672,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "sum" => match element {
                 CType::Float => Value {
-                    value: self.call_runtime_value("murmur_list_sum_float", &[list])?,
+                    value: self.call_runtime_value("destrier_list_sum_float", &[list])?,
                     ty: CType::Float,
                 },
                 CType::Int => Value {
-                    value: self.call_runtime_value("murmur_list_sum_int", &[list])?,
+                    value: self.call_runtime_value("destrier_list_sum_int", &[list])?,
                     ty: CType::Int,
                 },
                 _ => Value {
@@ -722,7 +723,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// saturated. Releases the `Int`.
     fn plain_number(&mut self, value: &Value<'ctx>) -> Result<IntValue<'ctx>> {
         let number = self
-            .call_runtime_value("murmur_int_clamp", &[value.value])?
+            .call_runtime_value("destrier_int_clamp", &[value.value])?
             .into_int_value();
         self.discard(value.clone())?;
         Ok(number)
@@ -850,11 +851,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// memory.
     fn compare_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
         let name = match ty {
-            CType::Int => "murmur_compare_int",
-            CType::Float => "murmur_compare_float",
-            CType::String => "murmur_compare_string",
+            CType::Int => "destrier_compare_int",
+            CType::Float => "destrier_compare_float",
+            CType::String => "destrier_compare_string",
             // An empty list literal: never called.
-            CType::Never => "murmur_compare_int",
+            CType::Never => "destrier_compare_int",
             _ => {
                 return Err(CodegenError::new(
                     format!(
@@ -932,14 +933,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             None => self.null().into(),
         };
         let compare = self.key_compare_function(key, span)?;
-        self.call_runtime_value("murmur_map_new", &[key_info.into(), value_info, compare])
+        self.call_runtime_value("destrier_map_new", &[key_info.into(), value_info, compare])
     }
 
     /// Comparison for keys, which may also be `Bool`.
     fn key_compare_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
         if matches!(ty, CType::Bool) {
             return Ok(self
-                .runtime("murmur_compare_bool")
+                .runtime("destrier_compare_bool")
                 .as_global_value()
                 .as_pointer_value()
                 .into());
@@ -972,9 +973,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             None => self.null(),
         };
         let function = if take {
-            "murmur_map_with_owned"
+            "destrier_map_with_owned"
         } else {
-            "murmur_map_with"
+            "destrier_map_with"
         };
         self.call_runtime_value(function, &[map, key_slot.into(), value_slot.into()])
     }
@@ -991,7 +992,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let slot = self.entry_alloca(key_type)?;
         self.builder.build_store(slot, key)?;
         let found = self
-            .call_runtime_value("murmur_map_find", &[map, slot.into()])?
+            .call_runtime_value("destrier_map_find", &[map, slot.into()])?
             .into_pointer_value();
         self.release(key, key_type)?;
         Ok(found)
@@ -1226,7 +1227,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let keys = self.flag(name == "keys");
                 let element = if name == "keys" { key_type } else { value_type };
                 Value {
-                    value: self.call_runtime_value("murmur_map_list", &[map, keys])?,
+                    value: self.call_runtime_value("destrier_map_list", &[map, keys])?,
                     ty: CType::List(Rc::new(element.clone())),
                 }
             }
@@ -1242,13 +1243,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let CType::Class(instance) = *pair else {
                     return Err(CodegenError::new("internal error: entries are pairs", span));
                 };
-                let keys = self.call_runtime_value("murmur_map_list", &[map, self.flag(true)])?;
+                let keys = self.call_runtime_value("destrier_map_list", &[map, self.flag(true)])?;
                 let values =
-                    self.call_runtime_value("murmur_map_list", &[map, self.flag(false)])?;
+                    self.call_runtime_value("destrier_map_list", &[map, self.flag(false)])?;
                 let info = self.type_info(&CType::Class(instance))?;
                 let builder = self.pair_builder(instance)?;
                 let entries = self.call_runtime_value(
-                    "murmur_list_zip",
+                    "destrier_list_zip",
                     &[
                         keys,
                         values,
@@ -1345,7 +1346,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.collection_combine(set, &set_type, values[0].clone(), filter, span)?
             }
             "to_list" => Value {
-                value: self.call_runtime_value("murmur_map_list", &[set, self.flag(true)])?,
+                value: self.call_runtime_value("destrier_map_list", &[set, self.flag(true)])?,
                 ty: CType::List(Rc::new(item_type.clone())),
             },
             _ => return Ok(None),
@@ -1355,7 +1356,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     fn collection_size(&mut self, map: BasicValueEnum<'ctx>, name: &str) -> Result<Value<'ctx>> {
         let length = self
-            .call_runtime_value("murmur_map_length", &[map])?
+            .call_runtime_value("destrier_map_length", &[map])?
             .into_int_value();
         Ok(if name == "length" {
             Value {
@@ -1391,9 +1392,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let slot = self.entry_alloca(key_type)?;
         self.builder.build_store(slot, key)?;
         let function = if take {
-            "murmur_map_without_owned"
+            "destrier_map_without_owned"
         } else {
-            "murmur_map_without"
+            "destrier_map_without"
         };
         let result = self.call_runtime_value(function, &[map, slot.into()])?;
         self.release(key, key_type)?;
@@ -1415,9 +1416,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Value<'ctx>> {
         let other_value = self.same_collection(other, map_type, span)?;
         let result = match filter {
-            None => self.call_runtime_value("murmur_map_with_all", &[map, other_value])?,
+            None => self.call_runtime_value("destrier_map_with_all", &[map, other_value])?,
             Some(keep) => self.call_runtime_value(
-                "murmur_map_filter_keys",
+                "destrier_map_filter_keys",
                 &[map, other_value, self.flag(keep)],
             )?,
         };
@@ -1542,7 +1543,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(function)
     }
 
-    /// A function `(item: *E, out: *T) -> i64` for `murmur_list_present`:
+    /// A function `(item: *E, out: *T) -> i64` for `destrier_list_present`:
     /// when the list item (an optional or a fallible `element`) is there, it
     /// stores its value, retained, at `out` and gives 1; otherwise 0.
     /// `none` and `failure` say what is taken off the item.
@@ -1612,13 +1613,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (**item).clone()
                 };
                 let empty = self.new_map(&item, None, span)?;
-                self.call_runtime_value("murmur_map_from_list", &[empty, list, self.null().into()])?
+                self.call_runtime_value(
+                    "destrier_map_from_list",
+                    &[empty, list, self.null().into()],
+                )?
             }
             (CType::Map(key, value), CType::Class(instance)) => {
                 let empty = self.new_map(key, Some(value), span)?;
                 let splitter = self.pair_splitter(*instance, key, value)?;
                 self.call_runtime_value(
-                    "murmur_map_from_list",
+                    "destrier_map_from_list",
                     &[
                         empty,
                         list,
@@ -1693,7 +1697,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `to_string()` of an owned list, map, set or pair, or `None` for other
-    /// values. Items are shown as they are written in Murmur: strings
+    /// values. Items are shown as they are written in Destrier: strings
     /// quoted, absent items as `none`.
     pub(super) fn container_text(
         &mut self,
@@ -1704,14 +1708,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::List(item) => {
                 let item = (**item).clone();
                 let function = self.text_function(&item, span)?;
-                self.call_runtime_value("murmur_list_text", &[value.value, function])?
+                self.call_runtime_value("destrier_list_text", &[value.value, function])?
             }
             CType::Map(key, item) => {
                 let (key, item) = ((**key).clone(), (**item).clone());
                 let key_function = self.text_function(&key, span)?;
                 let value_function = self.text_function(&item, span)?;
                 self.call_runtime_value(
-                    "murmur_map_text",
+                    "destrier_map_text",
                     &[value.value, key_function, value_function],
                 )?
             }
@@ -1719,7 +1723,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let item = (**item).clone();
                 let function = self.text_function(&item, span)?;
                 self.call_runtime_value(
-                    "murmur_map_text",
+                    "destrier_map_text",
                     &[value.value, function, self.null().into()],
                 )?
             }
@@ -1729,9 +1733,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let second = self.display_of(second, true, span)?;
                 let arrow = self.string_literal(" -> ");
                 let start =
-                    self.call_runtime_value("murmur_string_concat", &[first, arrow.into()])?;
+                    self.call_runtime_value("destrier_string_concat", &[first, arrow.into()])?;
                 self.release(first, &CType::String)?;
-                let text = self.call_runtime_value("murmur_string_concat", &[start, second])?;
+                let text = self.call_runtime_value("destrier_string_concat", &[start, second])?;
                 self.release(start, &CType::String)?;
                 self.release(second, &CType::String)?;
                 // `pair_fields` released the pair.
@@ -1752,7 +1756,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<BasicValueEnum<'ctx>> {
         match value.ty.clone() {
             CType::String => {
-                let text = self.call_runtime_value("murmur_string_quote", &[value.value])?;
+                let text = self.call_runtime_value("destrier_string_quote", &[value.value])?;
                 self.release(value.value, &value.ty)?;
                 Ok(text)
             }
@@ -1782,10 +1786,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let open = self.string_literal("(");
                 let close = self.string_literal(")");
                 let start =
-                    self.call_runtime_value("murmur_string_concat", &[open.into(), text])?;
+                    self.call_runtime_value("destrier_string_concat", &[open.into(), text])?;
                 self.release(text, &CType::String)?;
                 let whole =
-                    self.call_runtime_value("murmur_string_concat", &[start, close.into()])?;
+                    self.call_runtime_value("destrier_string_concat", &[start, close.into()])?;
                 self.release(start, &CType::String)?;
                 Ok(whole)
             }

@@ -1,9 +1,9 @@
-error: tuples are not part of Murmur
- --> errors/tuple.mur:1:11
+error: tuples are not part of Destrier
+ --> errors/tuple.dst:1:11
   |
 1 | point = (1, 2)
   |           ^ unexpected `,`
   |         ^ inside these parentheses
   = help: group related values in a class instead
 
-1 error found in errors/tuple.mur
+1 error found in errors/tuple.dst

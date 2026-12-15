@@ -2,7 +2,7 @@
 
 Parameters and class fields can have default values, written after the type. A call or a constructor may then leave them out.
 
-```murmur
+```destrier
 fun connect(host: String, port: Int = 80, secure: Bool = port == 443) -> String {
     "{host}:{port} secure={secure}"
 }
@@ -39,7 +39,7 @@ The rules:
 
 A required parameter after a defaulted one is an error:
 
-```murmur error
+```destrier error
 fun greet(greeting: String = "Hello", name: String) -> String {
     "{greeting}, {name}"
 }

@@ -14,7 +14,7 @@ The starting requirement was the opposite: *as soon as a line's dependencies are
 
 ## Why it is safe
 
-Running lines out of order is normally dangerous because two of them may touch the same memory. In Murmur nothing can be changed after it is made ([Nothing changes](immutability.md)), so the only thing a statement can depend on is a value another statement made. Those dependencies are exactly the names it reads, which the compiler sees. The graph is therefore exact, and it has no cycles, since a name can only be read after it is bound:
+Running lines out of order is normally dangerous because two of them may touch the same memory. In Destrier nothing can be changed after it is made ([Nothing changes](immutability.md)), so the only thing a statement can depend on is a value another statement made. Those dependencies are exactly the names it reads, which the compiler sees. The graph is therefore exact, and it has no cycles, since a name can only be read after it is bound:
 
 - no data races, because nothing is written twice;
 - no deadlocks, because nothing waits in a cycle;
@@ -38,7 +38,7 @@ None of this changes what a program prints, only how fast it runs.
 
 **Effects written before an early exit always run** (decided 2026-12-12). When a function leaves early, only the effects written after the exit are cancelled. A `print` above a failing line always appears, so a program's output never depends on how fast the failing line was.
 
-**Nothing runs ahead of an early exit when it could recurse** (decided 2026-12-12: always wait, the safe rule). Recursion is how Murmur loops, and its base case is often an early exit: `if n == 0 { return 0 }` then `rest = count(n - 1)`. Starting `count(n - 1)` before the `if` decides would recurse forever. So a statement that may call a recursive function waits for every earlier statement of its block that may leave.
+**Nothing runs ahead of an early exit when it could recurse** (decided 2026-12-12: always wait, the safe rule). Recursion is how Destrier loops, and its base case is often an early exit: `if n == 0 { return 0 }` then `rest = count(n - 1)`. Starting `count(n - 1)` before the `if` decides would recurse forever. So a statement that may call a recursive function waits for every earlier statement of its block that may leave.
 
 **Clock reads wait for the work above them** (decided 2026-12-12, revised 2026-12-14). At first `now()` followed the target rule strictly: it was ordered only with other clock reads, so `finish = now()` could run before the work written above it, and timing a request could read 0 ms. The sample programs ran into exactly that. The rule was changed so that `now()` waits for every statement above it in its block; statements below still do not wait for it unless they use its value. A `measure` helper was considered and rejected: timing code should just work as written.
 

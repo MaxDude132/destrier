@@ -1,0 +1,9 @@
+// Imported by geometry/shapes.dst with a relative import. It imports
+// shapes back: imports may form cycles.
+from .shapes import Square
+
+fun double(value: Float) -> Float { value * 2.0 }
+
+fun unit_side() -> Float { Square.unit().side }
+
+class Counter { total: Int }

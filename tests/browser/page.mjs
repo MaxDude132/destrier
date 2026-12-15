@@ -1,5 +1,5 @@
-// Runs a page built with `mur build --target web` in Node, with just enough
-// of a DOM for runtime/murmur.js, then follows a script of steps given as
+// Runs a page built with `dst build --target web` in Node, with just enough
+// of a DOM for runtime/destrier.js, then follows a script of steps given as
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
 // `{"fill": ["field name", "text"]}` (an input or textarea; for a select,
 // the value or list of values to choose), `{"tick": "field name"}` (a
@@ -13,7 +13,7 @@
 //     node tests/browser/page.mjs <folder> <name> '<steps>' ['<replay>']
 //
 // A replay (JSON, as a rendered page holds it) goes into `#app` as the
-// page's `script#murmur-replay`. Prints `network: <n>` at the end, the
+// page's `script#destrier-replay`. Prints `network: <n>` at the end, the
 // number of fetches the fake server answered.
 //
 // The page starts at the URL in the environment's PAGE_URL (default `/`).
@@ -334,13 +334,13 @@ globalThis.fetch = async (url, options = {}) => {
 globalThis.Response = undefined;
 
 const settle = (milliseconds = 20) => new Promise((done) => setTimeout(done, milliseconds));
-const { run } = await import(pathToFileURL(path.join(folder, "murmur.js")).href);
+const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
 const root = new Element("div");
 root.setAttribute("id", "app");
 document.body.appendChild(root);
 if (replayText !== undefined) {
   const script = new Element("script");
-  script.setAttribute("id", "murmur-replay");
+  script.setAttribute("id", "destrier-replay");
   script.appendChild(new Text(replayText));
   root.appendChild(script);
 }

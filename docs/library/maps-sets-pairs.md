@@ -1,10 +1,10 @@
 # Maps, sets and pairs
 
-`Map`, `Set` and `Pair` are built in and need no import. Like every Murmur value they never change: `with`, `without` and the other methods return a new map or set.
+`Map`, `Set` and `Pair` are built in and need no import. Like every Destrier value they never change: `with`, `without` and the other methods return a new map or set.
 
 They print the way they are written, when their parts can be printed: `Map("a" -> 1, "b" -> 2)`, `Set(1, 2)`, `"Ada" -> 36`. Strings inside are quoted, and a pair inside a pair is put in parentheses.
 
-```murmur
+```destrier
 print(Map("b" -> 2, "a" -> 1))
 print(Set(3, 1))
 print("Ada" -> 36)
@@ -22,7 +22,7 @@ Set(1, 3)
 
 `->` binds looser than arithmetic and `??` and tighter than comparisons, so `"a" -> 1 + 2` is `"a" -> 3`. It does not chain: write `(a -> b) -> c`.
 
-```murmur
+```destrier
 pair = "Ada" -> 36
 print(pair.first)
 print(pair.second + 1)
@@ -58,7 +58,7 @@ Keys must be `Int`, `Float`, `String` or `Bool`. Maps are ordered by key, so `ke
 
 A list of pairs becomes a map with `to_map()`.
 
-```murmur
+```destrier
 fun describe(entry: Pair<String, Int>) -> String {
     "{entry.first}={entry.second}"
 }
@@ -91,7 +91,7 @@ true
 
 A common way to build a map from a list is to turn each item into a pair, then call `to_map()`:
 
-```murmur
+```destrier
 class User {
     id: Int
     name: String
@@ -124,7 +124,7 @@ A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates 
 
 A list becomes a set with `to_set()`.
 
-```murmur
+```destrier
 fun text(number: Int) -> String { "{number}" }
 
 colors = Set("red", "green", "red")

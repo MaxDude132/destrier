@@ -1,6 +1,0 @@
-// Written by `mur migrations make`.
-// Contract: makes the new columns required and drops what is no longer declared.
-
-migration Library {
-    change Member.joined: Int
-}

@@ -10,7 +10,7 @@
 //! The page can still change its title and meta tags as it runs, with the
 //! `title` and `set_meta` commands.
 //!
-//! What this file computes must match `head_text` in library/browser.mur,
+//! What this file computes must match `head_text` in library/browser.dst,
 //! which gives the same HTML for `PageTest.head_html()`.
 
 use crate::diagnostic::Diagnostic;

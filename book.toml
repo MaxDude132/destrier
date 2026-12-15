@@ -3,8 +3,8 @@
 # .github/workflows/docs.yml publishes it to GitHub Pages.
 
 [book]
-title = "The Murmur Programming Language"
-description = "Documentation for Murmur: a compiled language where code reads sequentially but runs in parallel."
+title = "The Destrier Programming Language"
+description = "Documentation for Destrier: a compiled language where code reads sequentially but runs in parallel."
 authors = ["Maxime"]
 language = "en"
 src = "docs"
@@ -19,11 +19,11 @@ create-missing = false
 command = "python3 scripts/docs-links.py"
 
 [output.html]
-git-repository-url = "https://github.com/MaxDude132/murmurlang"
-edit-url-template = "https://github.com/MaxDude132/murmurlang/edit/main/{path}"
-site-url = "/murmurlang/"
-additional-js = ["theme/murmur-highlight.js"]
-additional-css = ["theme/murmur.css"]
+git-repository-url = "https://github.com/MaxDude132/destrier"
+edit-url-template = "https://github.com/MaxDude132/destrier/edit/main/{path}"
+site-url = "/destrier/"
+additional-js = ["theme/destrier-highlight.js"]
+additional-css = ["theme/destrier.css"]
 no-section-label = true
 default-theme = "light"
 preferred-dark-theme = "navy"

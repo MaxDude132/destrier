@@ -1,18 +1,18 @@
 #!/bin/sh
-# Installs `mur`, the Murmur compiler, from the GitHub releases.
+# Installs `dst`, the Destrier compiler, from the GitHub releases.
 #
-#     curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
 #     curl -fsSL .../install.sh | sh -s -- --nightly
 #     sh install.sh --version 0.1.0 --dir /usr/local/bin
 #
 # It picks the archive for this system, checks it against the release's
-# SHA256SUMS, and puts `mur` in ~/.local/bin unless --dir says otherwise.
+# SHA256SUMS, and puts `dst` in ~/.local/bin unless --dir says otherwise.
 # If a plain download fails, it tries the GitHub CLI (`gh`) instead.
 set -eu
 
-repository=MaxDude132/murmurlang
+repository=MaxDude132/destrier
 # Where release files are; the tests point it at a local folder.
-base=${MURMUR_RELEASES_URL:-https://github.com/$repository/releases/download}
+base=${DESTRIER_RELEASES_URL:-https://github.com/$repository/releases/download}
 version=latest
 directory=$HOME/.local/bin
 
@@ -22,7 +22,7 @@ Usage: install.sh [--version X.Y.Z | --nightly] [--dir folder]
 
   --version X.Y.Z  install that release instead of the latest one
   --nightly        install the nightly build of main
-  --dir folder     where to put mur (default: ~/.local/bin)
+  --dir folder     where to put dst (default: ~/.local/bin)
 TEXT
 }
 
@@ -44,12 +44,12 @@ fail() {
 case $(uname -s) in
     Linux) system=linux ;;
     Darwin) system=macos ;;
-    *) fail "no prebuilt mur for $(uname -s); on Windows, run this inside WSL, or build from source (see the README)" ;;
+    *) fail "no prebuilt dst for $(uname -s); on Windows, run this inside WSL, or build from source (see the README)" ;;
 esac
 case $(uname -m) in
     x86_64 | amd64) machine=x86_64 ;;
     arm64 | aarch64) machine=arm64 ;;
-    *) fail "no prebuilt mur for $(uname -m) processors; build from source (see the README)" ;;
+    *) fail "no prebuilt dst for $(uname -m) processors; build from source (see the README)" ;;
 esac
 # A shell running under Rosetta on an Apple Silicon Mac reports x86_64.
 if [ "$system" = macos ] && [ "$machine" = x86_64 ] &&
@@ -95,7 +95,7 @@ else
     tag=v$version
 fi
 
-archive=mur-$version-$platform.tar.gz
+archive=dst-$version-$platform.tar.gz
 echo "Downloading $archive"
 download "$tag" "$archive" SHA256SUMS 2> /dev/null ||
     download_with_gh "$tag" "$archive" SHA256SUMS ||
@@ -112,11 +112,11 @@ fi
 
 tar -xzf "$work/$archive" -C "$work"
 mkdir -p "$directory"
-# Replacing the file, rather than writing into it, is safe while mur runs.
-cp "$work/mur-$version-$platform/mur" "$directory/mur.new"
-chmod +x "$directory/mur.new"
-mv "$directory/mur.new" "$directory/mur"
-echo "Installed $("$directory/mur" --version) in $directory"
+# Replacing the file, rather than writing into it, is safe while dst runs.
+cp "$work/dst-$version-$platform/dst" "$directory/dst.new"
+chmod +x "$directory/dst.new"
+mv "$directory/dst.new" "$directory/dst"
+echo "Installed $("$directory/dst" --version) in $directory"
 
 case ":$PATH:" in
     *":$directory:"*) ;;
@@ -124,7 +124,7 @@ case ":$PATH:" in
 esac
 if ! command -v "${CC:-cc}" > /dev/null; then
     case $system in
-        macos) echo "mur needs a C compiler to link programs: run \`xcode-select --install\`" ;;
-        linux) echo "mur needs a C compiler to link programs: install gcc or clang (for example \`sudo apt install gcc\`)" ;;
+        macos) echo "dst needs a C compiler to link programs: run \`xcode-select --install\`" ;;
+        linux) echo "dst needs a C compiler to link programs: install gcc or clang (for example \`sudo apt install gcc\`)" ;;
     esac
 fi

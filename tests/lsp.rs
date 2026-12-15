@@ -1,8 +1,8 @@
 //! Drives the language server through an in-memory connection, as an
 //! editor would.
 
+use destrier::server::{self, Server, path_to_uri};
 use lsp_server::{Connection, Message, Notification};
-use murmur::server::{self, Server, path_to_uri};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -78,7 +78,7 @@ impl Client {
     fn open(&self, uri: &str, text: &str) {
         self.notify(
             "textDocument/didOpen",
-            json!({ "textDocument": { "uri": uri, "languageId": "murmur", "version": 1, "text": text } }),
+            json!({ "textDocument": { "uri": uri, "languageId": "destrier", "version": 1, "text": text } }),
         );
     }
 
@@ -101,7 +101,7 @@ impl Drop for Client {
 }
 
 fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("murmur-lsp-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("destrier-lsp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for (path, text) in files {
         let path = root.join(path);
@@ -133,10 +133,10 @@ print(total)
 fn errors_as_you_type() {
     let root = project(
         "errors",
-        &[("main.mur", MAIN), ("geometry/shapes.mur", SHAPES)],
+        &[("main.dst", MAIN), ("geometry/shapes.dst", SHAPES)],
     );
     let client = Client::start(&root);
-    let main = path_to_uri(&root.join("main.mur"));
+    let main = path_to_uri(&root.join("main.dst"));
     client.open(&main, MAIN);
     assert_eq!(client.diagnostics_for(&main), Vec::<Value>::new());
 
@@ -162,12 +162,12 @@ fn errors_as_you_type() {
 fn errors_in_imported_files_and_unsaved_text() {
     let root = project(
         "imported",
-        &[("main.mur", MAIN), ("geometry/shapes.mur", SHAPES)],
+        &[("main.dst", MAIN), ("geometry/shapes.dst", SHAPES)],
     );
     let client = Client::start(&root);
-    let main = path_to_uri(&root.join("main.mur"));
-    let shapes = path_to_uri(&root.join("geometry/shapes.mur"));
-    // The editor has an unsaved, broken version of shapes.mur open.
+    let main = path_to_uri(&root.join("main.dst"));
+    let shapes = path_to_uri(&root.join("geometry/shapes.dst"));
+    // The editor has an unsaved, broken version of shapes.dst open.
     client.open(
         &shapes,
         "class Circle { radius: Float }\nfun area(circle: Circle) -> Float { circle.size }\n",
@@ -184,25 +184,25 @@ fn errors_in_imported_files_and_unsaved_text() {
 fn hover_definition_symbols_and_formatting() {
     let root = project(
         "navigation",
-        &[("main.mur", MAIN), ("geometry/shapes.mur", SHAPES)],
+        &[("main.dst", MAIN), ("geometry/shapes.dst", SHAPES)],
     );
     let mut client = Client::start(&root);
-    let main = path_to_uri(&root.join("main.mur"));
-    let shapes = path_to_uri(&root.join("geometry/shapes.mur"));
+    let main = path_to_uri(&root.join("main.dst"));
+    let shapes = path_to_uri(&root.join("geometry/shapes.dst"));
     client.open(&main, MAIN);
     client.diagnostics_for(&main);
 
     // Hover on the binding `total`.
     let hover = client.request("textDocument/hover", position(3, 2, &main));
-    assert_eq!(hover["contents"]["value"], "```murmur\ntotal: Float\n```");
+    assert_eq!(hover["contents"]["value"], "```destrier\ntotal: Float\n```");
     // Hover on the use of `circle`.
     let hover = client.request("textDocument/hover", position(3, 15, &main));
     assert_eq!(
         hover["contents"]["value"],
-        "```murmur\ncircle: geometry.shapes.Circle\n```"
+        "```destrier\ncircle: geometry.shapes.Circle\n```"
     );
 
-    // `area` is declared in geometry/shapes.mur.
+    // `area` is declared in geometry/shapes.dst.
     let definition = client.request("textDocument/definition", position(3, 9, &main));
     assert_eq!(definition["uri"], shapes);
     assert_eq!(
@@ -224,7 +224,7 @@ fn hover_definition_symbols_and_formatting() {
         "a named argument is not a field use"
     );
 
-    // The outline of shapes.mur.
+    // The outline of shapes.dst.
     client.open(&shapes, SHAPES);
     client.diagnostics_for(&shapes);
     // `circle.radius` goes to the field of Circle.
@@ -304,10 +304,10 @@ fn definition_start(client: &mut Client, line: u64, character: u64, uri: &str) -
 
 #[test]
 fn databases_and_default_values() {
-    let root = project("databases", &[("main.mur", SHOP)]);
+    let root = project("databases", &[("main.dst", SHOP)]);
     let mut client = Client::start(&root);
-    let main = path_to_uri(&root.join("main.mur"));
-    // Checked as `mur check` does: the tables are classes, `greet("Ann")`
+    let main = path_to_uri(&root.join("main.dst"));
+    // Checked as `dst check` does: the tables are classes, `greet("Ann")`
     // leaves out an argument with a default value.
     client.open(&main, SHOP);
     assert_eq!(client.diagnostics_for(&main), Vec::<Value>::new());
@@ -315,7 +315,7 @@ fn databases_and_default_values() {
     // `User` in `User.filter(...)` is the table.
     assert_eq!(
         hover_text(&mut client, 20, 10, &main),
-        "```murmur\ntable User\n```"
+        "```destrier\ntable User\n```"
     );
     assert_eq!(
         definition_start(&mut client, 20, 10, &main),
@@ -324,7 +324,7 @@ fn databases_and_default_values() {
     // `User.age` is its column.
     assert_eq!(
         hover_text(&mut client, 20, 27, &main),
-        "```murmur\nage: Int = 0\n```"
+        "```destrier\nage: Int = 0\n```"
     );
     assert_eq!(
         definition_start(&mut client, 20, 27, &main),
@@ -333,7 +333,7 @@ fn databases_and_default_values() {
     // `order.user` is the reference column, `.name` a column of User.
     assert_eq!(
         hover_text(&mut client, 22, 17, &main),
-        "```murmur\nuser: User on delete cascade\n```"
+        "```destrier\nuser: User on delete cascade\n```"
     );
     assert_eq!(
         definition_start(&mut client, 22, 23, &main),
@@ -342,17 +342,17 @@ fn databases_and_default_values() {
     // A column in the declaration.
     assert_eq!(
         hover_text(&mut client, 9, 9, &main),
-        "```murmur\nuser: User on delete cascade\n```"
+        "```destrier\nuser: User on delete cascade\n```"
     );
     // The rows a query gives.
     assert_eq!(
         hover_text(&mut client, 20, 2, &main),
-        "```murmur\nadults: List<User>\n```"
+        "```destrier\nadults: List<User>\n```"
     );
     // A function with a default value, at a call that leaves it out.
     assert_eq!(
         hover_text(&mut client, 24, 8, &main),
-        "```murmur\nfun greet(name: String, greeting: String = \"Hello\") -> String\n```"
+        "```destrier\nfun greet(name: String, greeting: String = \"Hello\") -> String\n```"
     );
     assert_eq!(
         definition_start(&mut client, 24, 8, &main),
@@ -431,14 +431,14 @@ fn migration_files() {
     let root = project(
         "migrations",
         &[
-            ("main.mur", &shop),
-            ("migrations/Shop/0001_initial.mur", INITIAL),
-            ("migrations/Shop/0002_nickname.mur", SECOND),
+            ("main.dst", &shop),
+            ("migrations/Shop/0001_initial.dst", INITIAL),
+            ("migrations/Shop/0002_nickname.dst", SECOND),
         ],
     );
     let mut client = Client::start(&root);
-    let first = path_to_uri(&root.join("migrations/Shop/0001_initial.mur"));
-    let second = path_to_uri(&root.join("migrations/Shop/0002_nickname.mur"));
+    let first = path_to_uri(&root.join("migrations/Shop/0001_initial.dst"));
+    let second = path_to_uri(&root.join("migrations/Shop/0002_nickname.dst"));
 
     // A migration file is checked with the program that declares its
     // database, `data` block included.
@@ -467,11 +467,11 @@ fn migration_files() {
     );
     assert_eq!(
         hover_text(&mut client, 3, 21, &second),
-        "```murmur\ntable User\n```"
+        "```destrier\ntable User\n```"
     );
     assert_eq!(
         hover_text(&mut client, 4, 13, &second),
-        "```murmur\nuser: migrations.Shop.0002_nickname.User\n```"
+        "```destrier\nuser: migrations.Shop.0002_nickname.User\n```"
     );
     assert_eq!(
         definition_start(&mut client, 4, 34, &second),
@@ -500,9 +500,9 @@ fun double(text: String) -> Int ! String {
     parse(text)? * 2
 }
 ";
-    let root = project("quick-fix", &[("main.mur", text)]);
+    let root = project("quick-fix", &[("main.dst", text)]);
     let mut client = Client::start(&root);
-    let main = path_to_uri(&root.join("main.mur"));
+    let main = path_to_uri(&root.join("main.dst"));
     client.open(&main, text);
     let diagnostics = client.diagnostics_for(&main);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");

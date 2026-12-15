@@ -1,5 +1,5 @@
 """The web server benchmark's app written with FastAPI, for comparison with
-benchmarks/server/app.mur: the same routes, the same SQLite table.
+benchmarks/server/app.dst: the same routes, the same SQLite table.
 
 Run by versus_python/server.py with uvicorn (uvloop, httptools).
 """

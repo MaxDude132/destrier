@@ -1,10 +1,10 @@
-//! `mur dev app.mur`: builds a page, serves it, and rebuilds it and
+//! `dst dev app.dst`: builds a page, serves it, and rebuilds it and
 //! reloads the browser each time one of its files is saved.
 //!
 //! A page program is served as static files from its build folder on
 //! `--port` (8000). A server program with a frontend (`Server(frontend =
 //! ...)`) is run instead, and restarted after each rebuild; it serves its
-//! page itself. Either way the page built by `mur dev` listens for reloads
+//! page itself. Either way the page built by `dst dev` listens for reloads
 //! on the next port (8001), as server-sent events.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,14 +32,14 @@ pub fn run(arguments: &[String]) -> ExitCode {
             }
             other if path.is_none() => path = Some(other.to_string()),
             _ => {
-                eprintln!("usage: mur dev [--port 8000] <file.mur>");
+                eprintln!("usage: dst dev [--port 8000] <file.dst>");
                 return ExitCode::from(2);
             }
         }
         index += 1;
     }
     let Some(path) = path else {
-        eprintln!("usage: mur dev [--port 8000] <file.mur>");
+        eprintln!("usage: dst dev [--port 8000] <file.dst>");
         return ExitCode::from(2);
     };
     let reload_port = port.wrapping_add(1);
@@ -51,7 +51,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         }
     };
     let server = is_server(&path);
-    let folder = murmur::frontend::default_folder(&path);
+    let folder = destrier::frontend::default_folder(&path);
     let mut child: Option<Child> = None;
     let mut files = build(&path, &folder, reload_port, server, port, &mut child);
     if !server {
@@ -107,7 +107,7 @@ fn build(
     child: &mut Option<Child>,
 ) -> Vec<PathBuf> {
     if !server {
-        return match murmur::frontend::build(path, folder, Some(reload_port)) {
+        return match destrier::frontend::build(path, folder, Some(reload_port)) {
             Ok(built) => built.files,
             Err(report) => {
                 eprint!("{report}");
@@ -117,12 +117,12 @@ fn build(
     }
     // A server: built natively with its frontend, then run.
     let executable = folder.with_extension("dev");
-    let mur = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mur"));
-    let status = Command::new(&mur)
+    let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
+    let status = Command::new(&dst)
         .arg("build")
         .arg(path)
-        .env("MURMUR_DEV_RELOAD", reload_port.to_string())
-        .env("MURMUR_DEV_OUTPUT", &executable)
+        .env("DESTRIER_DEV_RELOAD", reload_port.to_string())
+        .env("DESTRIER_DEV_OUTPUT", &executable)
         .status();
     if !status.is_ok_and(|status| status.success()) {
         return Vec::new();
@@ -132,7 +132,7 @@ fn build(
         let _ = running.wait();
     }
     match Command::new(&executable)
-        .env("MURMUR_PORT", port.to_string())
+        .env("DESTRIER_PORT", port.to_string())
         .spawn()
     {
         Ok(started) => *child = Some(started),
@@ -141,7 +141,7 @@ fn build(
     watched_files(path)
 }
 
-/// The `.mur` files in the program's folder and below: a server's own files
+/// The `.dst` files in the program's folder and below: a server's own files
 /// and its frontend's.
 fn watched_files(path: &str) -> Vec<PathBuf> {
     let root = Path::new(path)
@@ -162,7 +162,7 @@ fn watched_files(path: &str) -> Vec<PathBuf> {
                 if !name.starts_with('.') && !name.ends_with("-web") && name != "target" {
                     folders.push(path);
                 }
-            } else if name.ends_with(".mur") {
+            } else if name.ends_with(".dst") {
                 found.push(path);
             }
         }

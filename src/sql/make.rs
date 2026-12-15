@@ -1,4 +1,4 @@
-//! `mur migrations make`: writes the migrations that take a database from
+//! `dst migrations make`: writes the migrations that take a database from
 //! the schema its migrations lead to, to the schema declared.
 //!
 //! Changes that can run as they are go in one file. A change that would
@@ -11,7 +11,7 @@
 //! 3. the column is made required, the old column dropped and the new one
 //!    renamed, with the other drops.
 //!
-//! The three files apply one after the other in one `mur migrate`, each in
+//! The three files apply one after the other in one `dst migrate`, each in
 //! a short transaction of its own. A value the generator cannot work out is
 //! left as `TODO_...`, which does not compile until it is written.
 
@@ -21,7 +21,7 @@ use crate::syntax::*;
 use crate::tree::type_text;
 use std::fmt::Write;
 
-/// A migration file to write: its name (without `.mur`) and text.
+/// A migration file to write: its name (without `.dst`) and text.
 pub struct Planned {
     pub name: String,
     pub text: String,
@@ -29,7 +29,7 @@ pub struct Planned {
     pub todo: bool,
 }
 
-/// A Murmur string literal holding `text`.
+/// A Destrier string literal holding `text`.
 fn string_literal(text: &str) -> String {
     let mut out = String::from("\"");
     for character in text.chars() {
@@ -60,7 +60,7 @@ fn plain_text(expression: &Expression) -> Option<String> {
     Some(text)
 }
 
-/// A default value as Murmur, when it is a literal (the only defaults the
+/// A default value as Destrier, when it is a literal (the only defaults the
 /// database holds).
 fn literal_text(expression: &Expression) -> Option<String> {
     match &expression.kind {
@@ -748,7 +748,7 @@ fn write_files(
         },
     };
     let file = |steps: &[String], data: Option<&[String]>, note: Option<&str>| {
-        let mut text = String::from("// Written by `mur migrations make`.\n");
+        let mut text = String::from("// Written by `dst migrations make`.\n");
         if let Some(note) = note {
             let _ = writeln!(text, "// {note}");
         }

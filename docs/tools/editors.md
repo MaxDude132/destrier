@@ -1,10 +1,10 @@
 # Editors and the language server
 
-`mur lsp` is a language server. Any editor that speaks the Language Server Protocol gets:
+`dst lsp` is a language server. Any editor that speaks the Language Server Protocol gets:
 
 - errors as you type, in the file and in the files it imports, using the unsaved text of open files;
-- formatting (the same as `mur format`);
-- quick fixes for errors that come with one, such as `?` on a value that can fail (the same as `mur fix`);
+- formatting (the same as `dst format`);
+- quick fixes for errors that come with one, such as `?` on a value that can fail (the same as `dst fix`);
 - the type of a binding or expression on hover;
 - go to definition: declarations in any file, local bindings and parameters, fields and methods, database tables and their columns;
 - an outline of each file, including each database's tables.
@@ -13,19 +13,19 @@ It knows `database` blocks and migration files: a migration file is checked toge
 
 ## VS Code
 
-The extension in [editors/vscode](../../editors/vscode) adds syntax colors and starts `mur lsp`. Build and install it from a clone of the repository:
+The extension in [editors/vscode](../../editors/vscode) adds syntax colors and starts `dst lsp`. Build and install it from a clone of the repository:
 
 ```sh
 cd editors/vscode
 npm install
-npm run package                       # writes murmur-0.1.0.vsix
-code --install-extension murmur-0.1.0.vsix
+npm run package                       # writes destrier-0.1.0.vsix
+code --install-extension destrier-0.1.0.vsix
 ```
 
-If `mur` is not on your `PATH`, set `murmur.path` in your settings to its full path. To format on save:
+If `dst` is not on your `PATH`, set `destrier.path` in your settings to its full path. To format on save:
 
 ```json
-"[murmur]": { "editor.formatOnSave": true }
+"[destrier]": { "editor.formatOnSave": true }
 ```
 
 ## Neovim
@@ -33,9 +33,9 @@ If `mur` is not on your `PATH`, set `murmur.path` in your settings to its full p
 Neovim 0.11 or later, in `init.lua`:
 
 ```lua
-vim.filetype.add({ extension = { mur = "murmur" } })
-vim.lsp.config("murmur", { cmd = { "mur", "lsp" }, filetypes = { "murmur" }, root_markers = { ".git" } })
-vim.lsp.enable("murmur")
+vim.filetype.add({ extension = { dst = "destrier" } })
+vim.lsp.config("destrier", { cmd = { "dst", "lsp" }, filetypes = { "destrier" }, root_markers = { ".git" } })
+vim.lsp.enable("destrier")
 ```
 
 ## Helix
@@ -44,22 +44,22 @@ In `languages.toml`:
 
 ```toml
 [[language]]
-name = "murmur"
-scope = "source.murmur"
-file-types = ["mur"]
+name = "destrier"
+scope = "source.destrier"
+file-types = ["dst"]
 roots = [".git"]
 comment-token = "//"
 indent = { tab-width = 4, unit = "    " }
-language-servers = ["murmur"]
+language-servers = ["destrier"]
 auto-format = true
 
-[language-server.murmur]
-command = "mur"
+[language-server.destrier]
+command = "dst"
 args = ["lsp"]
 ```
 
 ## Other editors
 
-Any LSP client works: run `mur lsp`, which talks over standard input and output. Zed adds languages only through extensions, so it needs a small Zed extension that is not written yet.
+Any LSP client works: run `dst lsp`, which talks over standard input and output. Zed adds languages only through extensions, so it needs a small Zed extension that is not written yet.
 
 Not offered yet: completion, rename and find references.

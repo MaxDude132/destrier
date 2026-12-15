@@ -648,7 +648,7 @@ impl Parser {
         let type_parameters = self.type_parameters()?;
         if self.at(&TokenKind::LeftParenthesis) || self.at(&TokenKind::Colon) {
             return Err(self.expected("`{` to start the class body").with_help(
-                "Murmur has no inheritance: reuse behavior by storing another object in a field",
+                "Destrier has no inheritance: reuse behavior by storing another object in a field",
             ));
         }
         let (fields, methods) = self.class_body("the class", false)?;
@@ -2181,7 +2181,7 @@ impl Parser {
                     let inner = self.with_no_block(false, |parser| parser.expression())?;
                     if self.at(&TokenKind::Comma) {
                         return Err(Diagnostic::error(
-                            "tuples are not part of Murmur",
+                            "tuples are not part of Destrier",
                             self.peek().span,
                         )
                         .with_label("unexpected `,`")
@@ -2243,7 +2243,7 @@ impl Parser {
                 ExpressionKind::Fail(Box::new(self.expression()?))
             }
             TokenKind::Fun => {
-                return Err(Diagnostic::error("lambdas are not part of Murmur V1", token.span)
+                return Err(Diagnostic::error("lambdas are not part of Destrier V1", token.span)
                     .with_label("`fun` can't be used inside an expression")
                     .with_help("declare a named function at the top level and pass it by name, as in `numbers.map(square)`"));
             }

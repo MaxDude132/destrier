@@ -1,14 +1,14 @@
 // ----- Library: web servers --------------------------------------------------
 //
-// Included at the end of runtime.c (with MURMUR_SERVER defined) in programs
-// that use the `server` module. `app.serve(...)` calls `murmur_server_run`,
+// Included at the end of runtime.c (with DESTRIER_SERVER defined) in programs
+// that use the `server` module. `app.serve(...)` calls `destrier_server_run`,
 // which listens and answers connections with an event loop (see "The event
 // loop"): HTTP/1.1 with keep-alive, HTTPS over the bundled Mbed TLS (tls.c),
 // static files, streamed answers and websockets. An open connection that
 // waits costs no thread: only requests being answered do.
 //
-// Requests cross to Murmur as text made of fields, each written as its
-// length in characters, `:`, then the text (see library/server.mur): the
+// Requests cross to Destrier as text made of fields, each written as its
+// length in characters, `:`, then the text (see library/server.dst): the
 // generated `answer` function reads them and gives the response the same
 // way.
 //
@@ -36,11 +36,11 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #endif
-#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
 #include <sys/epoll.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
-    defined(MURMUR_KQUEUE)
-// MURMUR_KQUEUE: kqueue on Linux too, through libkqueue (to test it there).
+    defined(DESTRIER_KQUEUE)
+// DESTRIER_KQUEUE: kqueue on Linux too, through libkqueue (to test it there).
 #include <sys/event.h>
 #else
 #error "the web server needs epoll or kqueue"
@@ -50,17 +50,17 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-typedef struct MurmurTls MurmurTls;
-typedef struct MurmurTlsServer MurmurTlsServer;
-MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key, char **error);
-void murmur_tls_server_end(MurmurTlsServer *server);
-MurmurTls *murmur_tls_accept(MurmurTlsServer *server, int socket);
-int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length);
-long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length);
-long murmur_tls_pending(MurmurTls *tls);
-void murmur_tls_end(MurmurTls *tls);
-void murmur_sha1(const unsigned char *input, size_t length, unsigned char out[20]);
-void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room);
+typedef struct DestrierTls DestrierTls;
+typedef struct DestrierTlsServer DestrierTlsServer;
+DestrierTlsServer *destrier_tls_server_new(const char *certificate, const char *key, char **error);
+void destrier_tls_server_end(DestrierTlsServer *server);
+DestrierTls *destrier_tls_accept(DestrierTlsServer *server, int socket);
+int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t length);
+long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length);
+long destrier_tls_pending(DestrierTls *tls);
+void destrier_tls_end(DestrierTls *tls);
+void destrier_sha1(const unsigned char *input, size_t length, unsigned char out[20]);
+void destrier_base64(const unsigned char *input, size_t length, char *out, size_t room);
 
 #define WEB_HEAD_LIMIT (64 * 1024)
 #define WEB_BODY_LIMIT (32 * 1024 * 1024)  // unless `Server(body_limit = ...)` says
@@ -287,9 +287,9 @@ static bool web_read_field(const char **at, const char *end, const char **bytes,
 }
 
 // `server_fields(text)`: the fields of a text made of fields, as a list of
-// strings (library/server.mur reads requests with it). Stops at the first
+// strings (library/server.dst reads requests with it). Stops at the first
 // part that is not a field.
-List *murmur_server_fields(String *text, const TypeInfo *info) {
+List *destrier_server_fields(String *text, const TypeInfo *info) {
     Pieces pieces = {0};
     const char *at = text->bytes;
     const char *end = text->bytes + text->length;
@@ -348,7 +348,7 @@ static bool web_running = false;
 
 static Closure *web_answer;
 static Adapter1 web_adapter;
-static MurmurTlsServer *web_tls;
+static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
 static WebFields web_mounts;   // alternating: path, folder
 static WebFields web_sockets;  // websocket paths, by index
@@ -373,7 +373,7 @@ typedef struct WebMessage {
 
 typedef struct WebConnection {
     int socket;
-    MurmurTls *tls;
+    DestrierTls *tls;
     int64_t id;
     char address[64];
     // Received bytes, from `start` to `end`, not used yet.
@@ -685,7 +685,7 @@ typedef struct WebHeld {
 
 static _Thread_local WebHeld *web_held = NULL;
 
-void murmur_server_publish(String *topic, String *text) {
+void destrier_server_publish(String *topic, String *text) {
     if (current_group == NULL) {
         web_deliver(topic->bytes, text->bytes);
         return;
@@ -734,7 +734,7 @@ static bool web_send(WebConnection *connection, const char *bytes, size_t length
         return false;
     }
     if (connection->tls != NULL) {
-        if (murmur_tls_send(connection->tls, (const unsigned char *)bytes, length) != 0) {
+        if (destrier_tls_send(connection->tls, (const unsigned char *)bytes, length) != 0) {
             connection->failed = true;
         }
         return !connection->failed;
@@ -801,10 +801,10 @@ static bool web_take(WebConnection *connection) {
         if (connection->tls != NULL) {
             // Mbed TLS reads a whole record, waiting (SO_RCVTIMEO at most)
             // for the rest of one that has started to arrive.
-            if (murmur_tls_pending(connection->tls) == 0 && !web_readable_now(connection)) {
+            if (destrier_tls_pending(connection->tls) == 0 && !web_readable_now(connection)) {
                 break;
             }
-            received = murmur_tls_receive(connection->tls,
+            received = destrier_tls_receive(connection->tls,
                                           (unsigned char *)connection->buffer + connection->end,
                                           room);
         } else {
@@ -950,7 +950,7 @@ static char *web_decode(const char *bytes, size_t length, bool query, size_t *de
     return out;
 }
 
-// Answers a request the server refuses before Murmur sees it.
+// Answers a request the server refuses before Destrier sees it.
 static void web_refuse(WebConnection *connection, int status, const char *reason) {
     WebText text = {0};
     char body[256];
@@ -1190,11 +1190,11 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
     return read;
 }
 
-// ----- Calling Murmur ------------------------------------------------------------------
+// ----- Calling Destrier ------------------------------------------------------------------
 
 // Gives `text` to the program's answer function; NULL when it panicked.
 static String *web_call(WebText *text) {
-    String *argument = murmur_string_new(text->bytes == NULL ? "" : text->bytes,
+    String *argument = destrier_string_new(text->bytes == NULL ? "" : text->bytes,
                                          (int64_t)text->length);
     String *result = NULL;
     Boundary here;
@@ -1213,7 +1213,7 @@ static String *web_call(WebText *text) {
     panic_message = NULL;
     // Undo what the handler's open atomic groups did.
     while (current_group != NULL) {
-        murmur_atomic_abort();
+        destrier_atomic_abort();
     }
     draining = false;
     pending_count = 0;
@@ -1261,7 +1261,7 @@ static void web_add_header(WebText *text, const char *name, size_t name_length,
 static void web_add_common_headers(WebText *text, bool keep_alive) {
     char date[64];
     web_date(date, sizeof date);
-    web_add_format(text, "date: %s\r\nserver: murmur\r\n", date);
+    web_add_format(text, "date: %s\r\nserver: destrier\r\n", date);
     if (!keep_alive) {
         web_add_c(text, "connection: close\r\n");
     } else {
@@ -1269,7 +1269,7 @@ static void web_add_common_headers(WebText *text, bool keep_alive) {
     }
 }
 
-// Sends the response Murmur gave. Gives its status.
+// Sends the response Destrier gave. Gives its status.
 static int web_send_response(WebConnection *connection, String *response, bool keep_alive) {
     const char *at = response->bytes;
     const char *end = response->bytes + response->length;
@@ -1327,7 +1327,7 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     web_date(date, sizeof date);
     web_add_format(&text, "date: %s\r\n", date);
     if (!has_server) {
-        web_add_c(&text, "server: murmur\r\n");
+        web_add_c(&text, "server: destrier\r\n");
     }
     web_add_c(&text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
     bool bodiless = status < 200 || status == 204 || status == 304;
@@ -1346,7 +1346,7 @@ static int web_send_response(WebConnection *connection, String *response, bool k
 static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
                           char ***files, size_t *file_count);
 
-// The Murmur text of a request.
+// The Destrier text of a request.
 static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
     web_field_c(text, "request");
     char number[32];
@@ -1466,7 +1466,7 @@ static char *web_save_upload(const char *bytes, size_t length) {
     }
     size_t room = strlen(folder) + 32;
     char *path = allocate_bytes(room);
-    snprintf(path, room, "%s/murmur-upload-XXXXXX", folder);
+    snprintf(path, room, "%s/destrier-upload-XXXXXX", folder);
     int descriptor = mkstemp(path);
     if (descriptor < 0) {
         free(path);
@@ -1934,7 +1934,7 @@ static void web_state_prune(int64_t nanoseconds) {
     }
 }
 
-// The fields of a Murmur text, as up to `room` copies; gives how many.
+// The fields of a Destrier text, as up to `room` copies; gives how many.
 static size_t web_state_arguments(String *text, char **items, size_t *lengths, size_t room) {
     const char *at = text->bytes;
     const char *end = text->bytes + text->length;
@@ -1967,7 +1967,7 @@ static void web_delete_test_uploads(void) {
 // What the `server` module asks of the runtime, by operation: rate limits,
 // the memory session store, and reading forms and basic auth for `app.test`.
 // Arguments and results are fields.
-String *murmur_server_state(String *operation, String *arguments) {
+String *destrier_server_state(String *operation, String *arguments) {
     char *items[3];
     size_t lengths[3];
     web_state_arguments(arguments, items, lengths, 3);
@@ -2054,7 +2054,7 @@ String *murmur_server_state(String *operation, String *arguments) {
         // files are deleted when the program ends.
         char **files = NULL;
         size_t file_count = 0;
-        // Murmur strings have no `\r`: a test's body may break its lines
+        // Destrier strings have no `\r`: a test's body may break its lines
         // with `\n` alone.
         char *body = items[1];
         size_t body_length = lengths[1];
@@ -2155,7 +2155,7 @@ String *murmur_server_state(String *operation, String *arguments) {
     for (size_t index = 0; index < 3; index++) {
         free(items[index]);
     }
-    String *result = murmur_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
+    String *result = destrier_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
     free(out.bytes);
     return result;
 }
@@ -2215,13 +2215,13 @@ static const char *web_media_type(const char *path) {
     return "application/octet-stream";
 }
 
-#ifdef MURMUR_FRONTEND
+#ifdef DESTRIER_FRONTEND
 // ----- Pages rendered per request ------------------------------------------------
 //
 // The page's program, built natively too (`!renderer`), renders a path's
-// HTML: run with MURMUR_PAGE_RENDER=<path>, it prints the head's HTML on
+// HTML: run with DESTRIER_PAGE_RENDER=<path>, it prints the head's HTML on
 // its lines (the head's line count first), then the view's, after making its first fetches against this
-// server (MURMUR_PAGE_BASE). That goes into the page (`!page`, \x01 for the
+// server (DESTRIER_PAGE_BASE). That goes into the page (`!page`, \x01 for the
 // head, \x02 for the view). Search engines and link previews then see the
 // content; the program in the browser takes over from there.
 
@@ -2240,9 +2240,9 @@ static char web_renderer_path[64];
 static int web_renderer_state = 0;
 
 static const WebEmbedded *web_embedded(const char *path) {
-    for (size_t index = 0; index < murmur_frontend_count; index++) {
-        if (strcmp(murmur_frontend_files[index].path, path) == 0) {
-            return &murmur_frontend_files[index];
+    for (size_t index = 0; index < destrier_frontend_count; index++) {
+        if (strcmp(destrier_frontend_files[index].path, path) == 0) {
+            return &destrier_frontend_files[index];
         }
     }
     return NULL;
@@ -2259,7 +2259,7 @@ static bool web_renderer_ready(const WebEmbedded *renderer) {
     pthread_mutex_lock(&web_renderer_lock);
     if (web_renderer_state == 0) {
         const char *folder = getenv("TMPDIR");
-        snprintf(web_renderer_path, sizeof web_renderer_path, "%s/murmur-page-XXXXXX",
+        snprintf(web_renderer_path, sizeof web_renderer_path, "%s/destrier-page-XXXXXX",
                  folder != NULL && strlen(folder) < 40 ? folder : "/tmp");
         int file = mkstemp(web_renderer_path);
         bool written = file >= 0;
@@ -2307,15 +2307,15 @@ static char *web_render(const char *path, size_t *length) {
     char **environment = calloc(count + 3, sizeof(char *));
     size_t used = 0;
     for (size_t index = 0; index < count; index++) {
-        if (strncmp(environ[index], "MURMUR_PAGE_", 12) != 0) {
+        if (strncmp(environ[index], "DESTRIER_PAGE_", 12) != 0) {
             environment[used++] = environ[index];
         }
     }
     size_t room = strlen(path) + 32;
     char *wanted = malloc(room);
-    snprintf(wanted, room, "MURMUR_PAGE_RENDER=%s", path);
+    snprintf(wanted, room, "DESTRIER_PAGE_RENDER=%s", path);
     char base[sizeof web_base + 32];
-    snprintf(base, sizeof base, "MURMUR_PAGE_BASE=%s", web_base);
+    snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
     environment[used++] = wanted;
     environment[used++] = base;
     environment[used] = NULL;
@@ -2387,8 +2387,8 @@ static char *web_render(const char *path, size_t *length) {
         free(output.bytes);
         return NULL;
     }
-    // The page's HTML is between marks (see runtime.c, murmur_browser_next).
-    const char *start_mark = "\x1e\x1emurmur-page\n";
+    // The page's HTML is between marks (see runtime.c, destrier_browser_next).
+    const char *start_mark = "\x1e\x1e" "destrier-page\n";
     const char *end_mark = "\n\x1e\x1e";
     char *start = output.bytes == NULL ? NULL
                                        : memmem(output.bytes, output.length, start_mark,
@@ -2639,7 +2639,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
     if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
         return false;
     }
-#ifdef MURMUR_FRONTEND
+#ifdef DESTRIER_FRONTEND
     // The page built from `Server(frontend = ...)`, kept in the program. A
     // path of the page (`/`, or one of its `paths`) is rendered for each
     // request when the page's renderer works, or else served as rendered
@@ -2662,8 +2662,8 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
             }
         }
     }
-    for (size_t index = 0; index < murmur_frontend_count; index++) {
-        const WebEmbedded *embedded = &murmur_frontend_files[index];
+    for (size_t index = 0; index < destrier_frontend_count; index++) {
+        const WebEmbedded *embedded = &destrier_frontend_files[index];
         if (strcmp(wanted, embedded->path) != 0) {
             continue;
         }
@@ -2781,7 +2781,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
 // Called by `server.stream`: the first call sends the head (fields: the
 // status and the media type), each later one a piece of the body. False
 // once the client is gone.
-bool murmur_server_stream(int64_t connection_word, String *text) {
+bool destrier_server_stream(int64_t connection_word, String *text) {
     (void)connection_word;
     WebConnection *connection = web_current;
     if (connection == NULL || connection->failed) {
@@ -2981,7 +2981,7 @@ static bool web_socket_event(WebConnection *connection, size_t index, const char
 static bool web_socket_apply(WebConnection *connection, const char *kind, char **state,
                              String *reply) {
     WebFields step = web_fields(reply->bytes, (size_t)reply->length);
-    murmur_release(reply);
+    destrier_release(reply);
     free(*state);
     *state = copy_text(web_field_at(&step, 0));
     bool close_now = web_field_at(&step, 1)[0] != '\0';
@@ -3062,10 +3062,10 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
     web_add_c(&key, web_header(request, "sec-websocket-key"));
     web_add_c(&key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     unsigned char digest[20];
-    murmur_sha1((const unsigned char *)key.bytes, key.length, digest);
+    destrier_sha1((const unsigned char *)key.bytes, key.length, digest);
     free(key.bytes);
     char accept[64];
-    murmur_base64(digest, sizeof digest, accept, sizeof accept);
+    destrier_base64(digest, sizeof digest, accept, sizeof accept);
     // `on_open` reads the request first, and may refuse it with an answer.
     WebText upgrade = {0};
     web_request_text(connection, request, &upgrade);
@@ -3081,11 +3081,11 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
         WebFields step = web_fields(opened->bytes, (size_t)opened->length);
         const char *refusal = web_field_at(&step, 6);
         if (refusal[0] != '\0') {
-            String *answer = murmur_string_new(refusal, (int64_t)strlen(refusal));
+            String *answer = destrier_string_new(refusal, (int64_t)strlen(refusal));
             web_send_response(connection, answer, false);
-            murmur_release(answer);
+            destrier_release(answer);
             web_fields_free(&step);
-            murmur_release(opened);
+            destrier_release(opened);
             return false;
         }
         web_fields_free(&step);
@@ -3093,12 +3093,12 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
     WebText head = {0};
     web_add_format(&head,
                    "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: "
-                   "Upgrade\r\nsec-websocket-accept: %s\r\nserver: murmur\r\n\r\n",
+                   "Upgrade\r\nsec-websocket-accept: %s\r\nserver: destrier\r\n\r\n",
                    accept);
     bool open = web_send_text(connection, &head);
     free(head.bytes);
     if (!open) {
-        murmur_release(opened);
+        destrier_release(opened);
         return false;
     }
     connection->websocket = true;
@@ -3286,9 +3286,9 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
             static const char last[] = "0\r\n\r\n";
             web_send(connection, last, sizeof last - 1);
         }
-        murmur_release(response);
+        destrier_release(response);
     } else {
-#ifdef MURMUR_FRONTEND
+#ifdef DESTRIER_FRONTEND
         int page_status = 0;
         if (web_response_status(response) == 404) {
             page_status = web_page_route(connection, request, *keep_alive);
@@ -3301,7 +3301,7 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
 #else
         status = web_send_response(connection, response, *keep_alive);
 #endif
-        murmur_release(response);
+        destrier_release(response);
     }
     web_turn_end();
     web_delete_uploads(connection);
@@ -3314,7 +3314,7 @@ static bool web_http_serve(WebConnection *connection, unsigned wanted) {
     if (web_tls != NULL && !connection->handshaken) {
         // The client's hello has come; the rest of the handshake waits
         // (SO_RCVTIMEO at most) on this thread.
-        connection->tls = murmur_tls_accept(web_tls, connection->socket);
+        connection->tls = destrier_tls_accept(web_tls, connection->socket);
         if (connection->tls == NULL) {
             return false;
         }
@@ -3471,7 +3471,7 @@ static uint64_t web_token(WebConnection *connection) {
 }
 
 static bool web_poller_open(void) {
-#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
     web_poller = epoll_create1(EPOLL_CLOEXEC);
 #else
     web_poller = kqueue();
@@ -3485,7 +3485,7 @@ static bool web_poller_open(void) {
 // Asks the poller to report `descriptor` once when it can be read: for the
 // first time (`first`), or again.
 static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
-#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
     struct epoll_event event;
     memset(&event, 0, sizeof event);
     event.events = EPOLLIN | EPOLLONESHOT;
@@ -3501,7 +3501,7 @@ static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
 }
 
 static void web_poller_forget(int descriptor) {
-#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
     struct epoll_event event;
     memset(&event, 0, sizeof event);
     epoll_ctl(web_poller, EPOLL_CTL_DEL, descriptor, &event);
@@ -3514,7 +3514,7 @@ static void web_poller_forget(int descriptor) {
 
 // Waits for one report: 1 (and its token), 0 after `milliseconds`.
 static int web_poller_wait(uint64_t *token, int milliseconds) {
-#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
     struct epoll_event event;
     int got = epoll_wait(web_poller, &event, 1, milliseconds);
     if (got == 1) {
@@ -3619,7 +3619,7 @@ static void web_end(WebConnection *connection) {
     // A program it started (a page's renderer) may share the socket, so
     // the poller is told, not left to see the socket closed.
     web_poller_forget(connection->socket);
-    murmur_tls_end(connection->tls);
+    destrier_tls_end(connection->tls);
     close(connection->socket);
     pthread_mutex_lock(&connection->lock);
     WebMessage *messages = connection->messages;
@@ -4059,7 +4059,7 @@ static void web_address(struct sockaddr_storage *peer, char *out, size_t room) {
 
 // Serves until SIGINT or SIGTERM, then waits (a while) for the requests
 // already started. Gives "" or why the server could not start.
-String *murmur_server_run(String *host, int64_t port_word, String *certificate, String *key,
+String *destrier_server_run(String *host, int64_t port_word, String *certificate, String *key,
                           String *files, String *sockets, int64_t body_limit_word,
                           Closure *answer, Adapter1 adapter) {
     if (!is_small(port_word) || small_value(port_word) < 0 || small_value(port_word) > 65535) {
@@ -4082,7 +4082,7 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
     web_tls = NULL;
     if (certificate->length > 0) {
         char *error = NULL;
-        web_tls = murmur_tls_server_new(certificate->bytes, key->bytes, &error);
+        web_tls = destrier_tls_server_new(certificate->bytes, key->bytes, &error);
         if (web_tls == NULL) {
             problem = web_problem("%s", error != NULL ? error : "cannot set up TLS");
             free(error);
@@ -4090,7 +4090,7 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
     }
     int bound_port = port;
     int listener = problem == NULL ? web_listen(host->bytes, port, &problem, &bound_port) : -1;
-#ifdef MURMUR_FRONTEND
+#ifdef DESTRIER_FRONTEND
     // Where the page's renderer asks for what it fetches: this server.
     if (problem == NULL) {
         const char *own = host->bytes;
@@ -4135,7 +4135,7 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
             close(web_poller);
             web_poller = -1;
         }
-        murmur_tls_server_end(web_tls);
+        destrier_tls_server_end(web_tls);
         web_tls = NULL;
         pthread_mutex_lock(&web_running_lock);
         web_running = false;
@@ -4242,7 +4242,7 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
         web_ready_pipe[0] = web_ready_pipe[1] = -1;
         close(web_poller);
         web_poller = -1;
-        murmur_tls_server_end(web_tls);
+        destrier_tls_server_end(web_tls);
         web_tls = NULL;
         web_fields_free(&web_mounts);
         web_fields_free(&web_sockets);

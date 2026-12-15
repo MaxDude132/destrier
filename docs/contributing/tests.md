@@ -4,24 +4,24 @@
 cargo test
 ```
 
-runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `MURMUR_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres too when `MURMUR_POSTGRES_URL` is set, as in CI.
+runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `DESTRIER_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres too when `DESTRIER_POSTGRES_URL` is set, as in CI.
 
 ## Case files
 
-Each case is a `.mur` file under `tests/cases`, with one or more expectation files next to it:
+Each case is a `.dst` file under `tests/cases`, with one or more expectation files next to it:
 
 | File | Meaning |
 | --- | --- |
-| `name.tree` | The file parses, and `mur parse` prints exactly this tree |
-| `name.types` | The file type checks, and `mur check` prints exactly this summary |
-| `name.graph` | `mur graph` prints exactly these effects and graphs (cases under `tests/cases/graph`) |
+| `name.tree` | The file parses, and `dst parse` prints exactly this tree |
+| `name.types` | The file type checks, and `dst check` prints exactly this summary |
+| `name.graph` | `dst graph` prints exactly these effects and graphs (cases under `tests/cases/graph`) |
 | `name.errors` | The file fails, and these are exactly the errors printed |
-| `name.output` | `mur run` prints exactly this (cases under `tests/cases/run`) |
+| `name.output` | `dst run` prints exactly this (cases under `tests/cases/run`) |
 
-Programs under `tests/cases/run` run with `MURMUR_CHECK_LEAKS` set, so a value that is never freed fails the case. To add a case, write the `.mur` file, record the compiler's current output, and review it:
+Programs under `tests/cases/run` run with `DESTRIER_CHECK_LEAKS` set, so a value that is never freed fails the case. To add a case, write the `.dst` file, record the compiler's current output, and review it:
 
 ```sh
-MURMUR_BLESS=1 cargo test --test cases   # writes the expectation files
+DESTRIER_BLESS=1 cargo test --test cases   # writes the expectation files
 git diff tests/cases                       # check they are right
 cargo test --test cases -- match           # run only the cases whose path contains "match"
 ```
@@ -30,32 +30,32 @@ cargo test --test cases -- match           # run only the cases whose path conta
 
 | Test | What it checks |
 | --- | --- |
-| `tests/docs.rs` | Every Murmur example in `docs/` runs and prints what the page shows (see [Writing these docs](docs.md)) |
+| `tests/docs.rs` | Every Destrier example in `docs/` runs and prints what the page shows (see [Writing these docs](docs.md)) |
 | `tests/examples.rs` | Every program in `examples/` prints `tests/examples/<name>.output`, with its input and arguments |
-| `tests/parallel.rs` | Every run case, many times with 1, 2, 4 and 8 threads (`MURMUR_STRESS_RUNS`, 25 by default), prints the same and frees everything; programs under `tests/parallel` really overlap |
+| `tests/parallel.rs` | Every run case, many times with 1, 2, 4 and 8 threads (`DESTRIER_STRESS_RUNS`, 25 by default), prints the same and frees everything; programs under `tests/parallel` really overlap |
 | `tests/graph_properties.rs` | For every case, with random run-time targets and branches, any two effects on the same target stay ordered |
 | `tests/format.rs` | Formatting keeps the syntax tree and comments of every case, and formatting twice changes nothing |
 | `tests/lsp.rs` | The language server, driven as an editor would |
-| `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `MURMUR_POSTGRES_URL` set, the SQL cases run on Postgres too |
+| `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `DESTRIER_POSTGRES_URL` set, the SQL cases run on Postgres too |
 | `tests/server.rs`, `tests/server_auth.rs`, `tests/uploads.rs`, `tests/http.rs` | The web server (upload validation included) and the HTTP client, against local servers |
 | `tests/browser.rs` | Pages built for the browser, run in Node with a small DOM (`tests/browser/page.mjs`): events, commands, routes, forms, the head, pages rendered ahead, and servers carrying a page. Needs `node`, a clang that targets WebAssembly and wasi-libc |
-| `tests/admin.rs` | The admin: its API, mistakes in its settings, accounts added with `mur admin user add`, and its page served at `/admin` |
+| `tests/admin.rs` | The admin: its API, mistakes in its settings, accounts added with `dst admin user add`, and its page served at `/admin` |
 | `tests/mail.rs` | The `mail` module against a small SMTP server the test starts (`tests/mail/fake_smtp.py`); needs `python3` and `openssl` |
-| `tests/fix.rs` | `mur fix` rewriting `?` and `??` on failures with the types in hand |
+| `tests/fix.rs` | `dst fix` rewriting `?` and `??` on failures with the types in hand |
 
 Benchmarks live in `benchmarks/`, with their own README.
 
 ## Benchmark guard on main
 
-After every push to `main`, the Benchmarks workflow (`.github/workflows/benchmarks.yml`) builds `mur` from the commit before the push and from the new one, and times every benchmark in `benchmarks/` and `benchmarks/versus_python/` with both, in turn on the same runner. The job fails when a benchmark got more than 15% slower (and more than 5 ms slower), on 1 thread or on all of the runner's cores, and still is when it is timed again with twice the runs. It does not run on pull requests or other branches.
+After every push to `main`, the Benchmarks workflow (`.github/workflows/benchmarks.yml`) builds `dst` from the commit before the push and from the new one, and times every benchmark in `benchmarks/` and `benchmarks/versus_python/` with both, in turn on the same runner. The job fails when a benchmark got more than 15% slower (and more than 5 ms slower), on 1 thread or on all of the runner's cores, and still is when it is timed again with twice the runs. It does not run on pull requests or other branches.
 
 When it fails, the job summary has a table of every benchmark with its time before and after, and each benchmark that got slower is an error annotation on the commit. To see whether a change of yours would trip it before you merge, run the same comparison locally:
 
 ```sh
-cargo build --release && cp target/release/mur /tmp/mur-mine
+cargo build --release && cp target/release/dst /tmp/dst-mine
 git stash   # or check out main, then:
 cargo build --release
-python3 benchmarks/regression.py --before target/release/mur --after /tmp/mur-mine
+python3 benchmarks/regression.py --before target/release/dst --after /tmp/dst-mine
 ```
 
 A slowdown that is the price of something wanted (a check that must happen, say) is fine: the failing run stays on that commit, and the next push compares against it, so nothing needs updating. Say why in the pull request. A benchmark added in the push has no "before" yet and is listed but not compared. To compare two commits by hand, run the workflow from the Actions tab and give the older commit.

@@ -21,7 +21,7 @@
 //! before it, and the effect analysis and code generation see ordinary
 //! functions. Field defaults work the same way, with a helper per set of
 //! fields a constructor gives. Helper names contain `#`, which no name in
-//! the source can, and are left out of `mur check` and `mur graph`.
+//! the source can, and are left out of `dst check` and `dst graph`.
 
 use crate::checker::{self, Checked, DefaultRequest};
 use crate::diagnostic::Diagnostic;

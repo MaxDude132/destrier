@@ -1,8 +1,0 @@
-// Written by `mur migrations make`.
-// Expand: new columns start optional; the files after this one fill and tighten them.
-
-migration Library {
-    add Member.joined: Int?
-    rename Book.author to writer
-    add Loan.returned: Bool = false
-}

@@ -1,34 +1,34 @@
 error: `!` would pass a failure up, but the function returns `Int`
- --> check/errors/pass_up.mur:6:5
+ --> check/errors/pass_up.dst:6:5
   |
 6 |     parse_age("1")!
   |     ^^^^^^^^^^^^^^^ this is `Int ! String`
   = help: declare that the function can fail: `-> Int ! String`, or handle the failure with `match` or `value! { } else { }`
 
 error: `?` would pass `none` up, but the function returns `Int ! String`
-  --> check/errors/pass_up.mur:10:5
+  --> check/errors/pass_up.dst:10:5
    |
 10 |     "12".to_int()?
    |     ^^^^^^^^^^^^^^ this is `Int?`
    = help: make the function return `Int? ! String`, turn absence into a failure with `?? fail error`, or give a fallback with `??`
 
 error: `!` would pass up a `String`, but the function fails with `Int`
-  --> check/errors/pass_up.mur:14:5
+  --> check/errors/pass_up.dst:14:5
    |
 14 |     parse_age("1")!
    |     ^^^^^^^^^^^^^^^ incompatible error type
 
 error: expected `String`, found `Int`
-  --> check/errors/pass_up.mur:18:10
+  --> check/errors/pass_up.dst:18:10
    |
 18 |     fail 42
    |          ^^ the function fails with `String`
 
 error: `fail` in a function that cannot fail
-  --> check/errors/pass_up.mur:22:5
+  --> check/errors/pass_up.dst:22:5
    |
 22 |     fail "nope"
    |     ^^^^^^^^^^^ the function returns `Int`
    = help: declare that the function can fail: `-> Int ! String`
 
-5 errors found in check/errors/pass_up.mur
+5 errors found in check/errors/pass_up.dst

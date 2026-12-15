@@ -2,7 +2,7 @@
 
 Functions, classes and enums can take type parameters. They are declared in angle brackets after the name, and calls never write them: the compiler works them out from the arguments.
 
-```murmur
+```destrier
 fun first<T>(items: List<T>) -> T? {
     items.get(0)
 }
@@ -37,7 +37,7 @@ A type parameter is usually a single capital letter, `T`, `K`, `V`, `R`: the one
 
 Where a type is written, its arguments are written too: `Box<Int>`, `Map<String, Int>`, `List<Pair<String, Int>>`. `Box` alone as a type is an error that names the missing parameters. Inside its own class, `Box<T>` means the class itself.
 
-```murmur
+```destrier
 class Box<T> {
     value: T
 }
@@ -58,7 +58,7 @@ print(unbox(Box(7)) + empty.length())
 
 Inside a generic function, an unbounded `T` has no members: it cannot be printed, compared or have its fields read, since it could be anything. A bound, written as a shape, gives it the bound's members, and every type argument must fit it.
 
-```murmur
+```destrier
 type Named = {
     name: String
 }
@@ -96,7 +96,7 @@ Montreal
 
 A type argument that does not fit the bound is an error at the call that gives it:
 
-```murmur error
+```destrier error
 type Named = {
     name: String
 }
@@ -112,7 +112,7 @@ print(greet(42))
 
 An enum's type parameters belong to every variant. A variant whose fields do not use a parameter leaves it open, so it fits any version of the enum:
 
-```murmur
+```destrier
 enum Tree<T> {
     Leaf { value: T }
     Branch { left: Tree<T>, right: Tree<T> }

@@ -6,9 +6,11 @@
 //! statements whose effects act on the same concrete target must still be
 //! ordered: the later one must reach the earlier one through the edges left.
 
-use murmur::checker::check_program;
-use murmur::graph::{self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target, Targets};
-use murmur::parser::parse_program;
+use destrier::checker::check_program;
+use destrier::graph::{
+    self, BlockGraph, FilePath, FileUse, FunctionGraph, Reason, Target, Targets,
+};
+use destrier::parser::parse_program;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -266,7 +268,7 @@ fn collect(directory: &Path, cases: &mut Vec<PathBuf>) {
         let path = entry.expect("readable entry").path();
         if path.is_dir() {
             collect(&path, cases);
-        } else if path.extension().is_some_and(|extension| extension == "mur") {
+        } else if path.extension().is_some_and(|extension| extension == "dst") {
             cases.push(path);
         }
     }
@@ -291,7 +293,7 @@ fn same_target_effects_stay_ordered_at_run_time() {
         if !diagnostics.is_empty() {
             continue;
         }
-        murmur::lift::lift(&mut program, &mut checked);
+        destrier::lift::lift(&mut program, &mut checked);
         analyzed += 1;
         let program_graph = graph::build(&program, &checked);
         let mut files = BTreeSet::new();

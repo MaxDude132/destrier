@@ -1,5 +1,5 @@
 add buy milk
-add write the Murmur examples
+add write the Destrier examples
 add call Ada
 list
 done 2

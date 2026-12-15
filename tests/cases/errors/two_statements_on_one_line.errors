@@ -1,8 +1,8 @@
 error: expected a new line, found name `b`
- --> errors/two_statements_on_one_line.mur:2:11
+ --> errors/two_statements_on_one_line.dst:2:11
   |
 2 |     a = 1 b = 2
   |           ^ expected a new line
   = help: put each statement on its own line
 
-1 error found in errors/two_statements_on_one_line.mur
+1 error found in errors/two_statements_on_one_line.dst

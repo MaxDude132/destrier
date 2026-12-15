@@ -1,5 +1,5 @@
-//! Pages built with `mur build --target web`, run in Node with the small DOM
-//! of tests/browser/page.mjs (the page's script, runtime/murmur.js, and the
+//! Pages built with `dst build --target web`, run in Node with the small DOM
+//! of tests/browser/page.mjs (the page's script, runtime/destrier.js, and the
 //! WebAssembly program, as a browser runs them), and servers that build a
 //! page in (`Server(frontend = ...)`).
 //!
@@ -18,7 +18,7 @@ fn root() -> &'static Path {
 }
 
 fn work(name: &str) -> PathBuf {
-    let work = std::env::temp_dir().join(format!("murmur-browser-{name}-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-browser-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
     work
@@ -53,8 +53,8 @@ fn check_tools() -> bool {
         return false;
     }
     let work = work("tools");
-    std::fs::write(work.join("hello.mur"), "print(\"hi\")\n").unwrap();
-    let built = mur(&work, &["build", "--target", "web", "hello.mur"]);
+    std::fs::write(work.join("hello.dst"), "print(\"hi\")\n").unwrap();
+    let built = dst(&work, &["build", "--target", "web", "hello.dst"]);
     if !built.status.success() {
         eprintln!(
             "skipped: the browser build does not work here:\n{}",
@@ -65,12 +65,12 @@ fn check_tools() -> bool {
     true
 }
 
-fn mur(folder: &Path, arguments: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_mur"))
+fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
         .current_dir(folder)
         .output()
-        .expect("mur runs")
+        .expect("dst runs")
 }
 
 /// Builds `file` (in `folder`) for the web and runs the steps on its page;
@@ -97,7 +97,7 @@ fn page_with(
     replay: Option<&str>,
     url: &str,
 ) -> Vec<String> {
-    let built = mur(folder, &["build", "--target", "web", file]);
+    let built = dst(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
         "{file} does not build:\n{}",
@@ -134,12 +134,12 @@ fn the_counter_counts() {
     }
     let work = work("counter");
     copy(
-        &root().join("examples/counter.mur"),
-        &work.join("counter.mur"),
+        &root().join("examples/counter.dst"),
+        &work.join("counter.dst"),
     );
     let shown = page(
         &work,
-        "counter.mur",
+        "counter.dst",
         r#"[{"click":"+"},{"click":"+"},{"click":"-"},{"click":"Reset"}]"#,
     );
     let counts: Vec<&str> = shown
@@ -167,7 +167,7 @@ fn the_notes_page_talks_to_its_server() {
     copy(&root().join("examples/notes"), &work);
     let shown = page(
         &work,
-        "web/app.mur",
+        "web/app.dst",
         r#"[{"type":[0,"milk"]},{"submit":0,"wait":60},{"type":[0,"bread"]},{"submit":0,"wait":60},
             {"click":"x","wait":60},{"type":[0,"  "]},{"submit":0,"wait":60}]"#,
     );
@@ -211,7 +211,7 @@ fn a_panic_in_update_is_shown_and_the_page_keeps_its_state() {
     }
     let work = work("panic");
     std::fs::write(
-        work.join("boom.mur"),
+        work.join("boom.dst"),
         r#"from browser import Page, Html, Step, div, button, text, on_click
 
 enum Msg {
@@ -236,7 +236,7 @@ Page(0, view, update).start()
     .unwrap();
     let shown = page(
         &work,
-        "boom.mur",
+        "boom.dst",
         r#"[{"click":"add"},{"click":"boom"},{"click":"add"}]"#,
     );
     assert!(shown[1].starts_with("<div>1"), "{}", shown[1]);
@@ -258,7 +258,7 @@ fn a_page_built_for_the_web_has_its_html_ready() {
     }
     let work = work("ready");
     std::fs::write(
-        work.join("site.mur"),
+        work.join("site.dst"),
         r#"from browser import Page, Html, Step, Head, div, h1, p, text, title, set_meta, meta
 
 enum Msg {
@@ -280,7 +280,7 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
 "#,
     )
     .unwrap();
-    let built = mur(&work, &["build", "--target", "web", "site.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "site.dst"]);
     assert!(
         built.status.success(),
         "{}",
@@ -313,15 +313,15 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
         index.contains(r#"<meta property="og:title" content="Max">"#),
         "{index}"
     );
-    assert!(index.contains("from \"./murmur.js\""), "{index}");
+    assert!(index.contains("from \"./destrier.js\""), "{index}");
     let about = std::fs::read_to_string(folder.join("about/index.html")).unwrap();
     assert!(
-        about.contains("from \"../murmur.js\"") && about.contains("run(\"../site.wasm\""),
+        about.contains("from \"../destrier.js\"") && about.contains("run(\"../site.wasm\""),
         "{about}"
     );
     let post = std::fs::read_to_string(folder.join("blog/first/index.html")).unwrap();
     assert!(
-        post.contains("from \"../../murmur.js\"") && post.contains("Hello, Max"),
+        post.contains("from \"../../destrier.js\"") && post.contains("Hello, Max"),
         "{post}"
     );
     // The program's prints are not part of the page.
@@ -351,7 +351,7 @@ fn a_page_path_must_be_one_a_folder_can_hold() {
     }
     let work = work("bad-path");
     std::fs::write(
-        work.join("bad.mur"),
+        work.join("bad.dst"),
         r#"from browser import Page, Html, Step, text
 
 fun view(count: Int) -> Html<Int> {
@@ -366,7 +366,7 @@ Page(0, view, update, paths = ["/", "/../etc"]).start()
 "#,
     )
     .unwrap();
-    let built = mur(&work, &["build", "--target", "web", "bad.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "bad.dst"]);
     assert!(!built.status.success());
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(
@@ -386,7 +386,7 @@ fn a_rendered_page_replays_its_first_fetches() {
     let replay = r#"[{"method":"GET","url":"/api/notes","body":"","status":200,"text":"[{\"id\":7,\"text\":\"from the server \u003c3\"}]"}]"#;
     let shown = page_with(
         &work,
-        "web/app.mur",
+        "web/app.dst",
         r#"[{"type":[0,"milk"]},{"submit":0,"wait":60}]"#,
         Some(replay),
         "/",
@@ -416,7 +416,7 @@ fn unsafe_html_puts_markup_in_as_it_is_and_follows_the_state() {
     }
     let work = work("unsafe-html");
     std::fs::write(
-        work.join("post.mur"),
+        work.join("post.dst"),
         r#"from browser import Page, Html, Step, div, button, text, unsafe_html, classes, on_click
 
 enum Msg {
@@ -461,7 +461,7 @@ Page(Blog(), view, update).start()
     .unwrap();
     let shown = page(
         &work,
-        "post.mur",
+        "post.dst",
         r#"[{"click":"Next"},{"click":"Pick"},{"click":"Plain"},{"click":"Plain"}]"#,
     );
     let post = |html: &str| {
@@ -499,7 +499,7 @@ fn svg_elements_are_made_in_the_svg_namespace() {
     }
     let work = work("svg");
     std::fs::write(
-        work.join("icon.mur"),
+        work.join("icon.dst"),
         r#"from browser import Page, Html, Step, div, button, text, on_click, element, attribute
 from browser import svg, g, path, circle, rect, svg_text, view_box, d, fill, stroke_width, width, height
 
@@ -528,7 +528,7 @@ Page(false, view, update).start()
 "#,
     )
     .unwrap();
-    let shown = page(&work, "icon.mur", r#"[{"click":"toggle"}]"#);
+    let shown = page(&work, "icon.dst", r#"[{"click":"toggle"}]"#);
     // The fake DOM writes `xmlns` where an element's namespace is not its
     // parent's: the `svg` and all inside it are SVG, the `foreignObject`'s
     // children HTML again, and attribute names keep their case.
@@ -557,7 +557,7 @@ fn a_form_is_read_into_a_class_when_sent() {
     }
     let work = work("form");
     std::fs::write(
-        work.join("signup.mur"),
+        work.join("signup.dst"),
         r#"from browser import Page, Html, Step, FormProblem, text, form, input, textarea, select, option, button, aside
 from browser import on_submit_form, name, kind, value, multiple
 
@@ -605,7 +605,7 @@ Page("", view, update).start()
     .unwrap();
     let shown = page(
         &work,
-        "signup.mur",
+        "signup.dst",
         r#"[{"fill":["email","a@b.c"]},{"fill":["age","41"]},{"fill":["tags",["a","b"]]},{"tick":"news"},{"submit":0},
             {"fill":["plan","Free"]},{"fill":["bio","hi"]},{"tick":"news"},{"fill":["tags",[]]},{"submit":0},
             {"fill":["age","old"]},{"submit":0}]"#,
@@ -630,11 +630,11 @@ Page("", view, update).start()
 fn a_page_cannot_import_files() {
     let work = work("refused");
     std::fs::write(
-        work.join("page.mur"),
+        work.join("page.dst"),
         "from files import read_file\nprint(read_file(\"notes.txt\") ?? \"\")\n",
     )
     .unwrap();
-    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "page.dst"]);
     assert!(!built.status.success());
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(
@@ -645,7 +645,7 @@ fn a_page_cannot_import_files() {
 
 #[test]
 fn a_page_run_natively_says_where_it_runs() {
-    let ran = mur(&root().join("examples"), &["run", "counter.mur"]);
+    let ran = dst(&root().join("examples"), &["run", "counter.dst"]);
     assert_eq!(ran.status.code(), Some(1));
     let errors = String::from_utf8_lossy(&ran.stderr);
     assert!(errors.contains("a page runs in a browser"), "{errors}");
@@ -698,16 +698,16 @@ fn a_server_serves_the_page_it_was_built_with() {
     let work = work("embedded");
     copy(&root().join("examples/notes"), &work);
     // Any free port: the server says which.
-    let program = std::fs::read_to_string(work.join("notes.mur"))
+    let program = std::fs::read_to_string(work.join("notes.dst"))
         .unwrap()
         .replace("app.serve(port = 8000)!", "app.serve(port = 0)!");
-    std::fs::write(work.join("notes.mur"), program).unwrap();
+    std::fs::write(work.join("notes.dst"), program).unwrap();
     std::fs::write(
         work.join("notes.json"),
         r#"{"items": [{"id": 1, "text": "from disk"}]}"#,
     )
     .unwrap();
-    let built = mur(&work, &["build", "notes.mur"]);
+    let built = dst(&work, &["build", "notes.dst"]);
     assert!(
         built.status.success(),
         "{}",
@@ -738,7 +738,7 @@ fn a_server_serves_the_page_it_was_built_with() {
     // server, which the page holds for the browser.
     assert!(page.contains("<span>from disk</span>"), "{page}");
     assert!(page.contains("<h1>Notes (1)</h1>"), "{page}");
-    assert!(page.contains("id=\"murmur-replay\""), "{page}");
+    assert!(page.contains("id=\"destrier-replay\""), "{page}");
     assert!(page.contains(r#""url":"/api/notes""#), "{page}");
     // A note added since shows on the next request.
     post(port, "/api/notes", r#"{"text": "added later"}"#);
@@ -754,7 +754,7 @@ fn a_server_serves_the_page_it_was_built_with() {
         "{head}"
     );
     assert_eq!(&body[..4], b"\0asm");
-    let (status, _, body) = get(port, "/murmur.js");
+    let (status, _, body) = get(port, "/destrier.js");
     assert!(
         status.contains("200")
             && String::from_utf8_lossy(&body).contains("export async function run")
@@ -773,12 +773,12 @@ fn a_page_sets_its_head() {
     }
     let work = work("head");
     copy(
-        &root().join("tests/browser/head.mur"),
-        &work.join("head.mur"),
+        &root().join("tests/browser/head.dst"),
+        &work.join("head.dst"),
     );
     let shown = page(
         &work,
-        "head.mur",
+        "head.dst",
         r#"[{"head":1},{"click":"rename"},{"head":1}]"#,
     );
     let index = std::fs::read_to_string(work.join("head-web/index.html")).unwrap();
@@ -797,7 +797,7 @@ fn a_page_sets_its_head() {
         assert!(index.contains(expected), "no {expected} in:\n{index}");
     }
     // The head's tags come before the page's script.
-    assert!(index.find("cdn.tailwindcss.com") < index.find("murmur.js"));
+    assert!(index.find("cdn.tailwindcss.com") < index.find("destrier.js"));
     // At run time: the title and meta commands.
     assert_eq!(shown[1], "title:  head: ", "{shown:?}");
     assert_eq!(
@@ -815,10 +815,10 @@ fn a_page_without_a_head_gets_the_default_one() {
     }
     let work = work("no-head");
     copy(
-        &root().join("examples/counter.mur"),
-        &work.join("counter.mur"),
+        &root().join("examples/counter.dst"),
+        &work.join("counter.dst"),
     );
-    let built = mur(&work, &["build", "--target", "web", "counter.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "counter.dst"]);
     assert!(
         built.status.success(),
         "{}",
@@ -836,7 +836,7 @@ fn a_page_without_a_head_gets_the_default_one() {
 fn a_head_known_only_at_run_time_is_refused() {
     let work = work("late-head");
     std::fs::write(
-        work.join("page.mur"),
+        work.join("page.dst"),
         r#"from browser import Page, Html, Step, Head, div, text, script
 
 fun view(count: Int) -> Html<Int> {
@@ -855,7 +855,7 @@ Page(0, view, update, head = Head(title = named())).start()
 "#,
     )
     .unwrap();
-    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "page.dst"]);
     assert!(!built.status.success());
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(
@@ -864,7 +864,7 @@ Page(0, view, update, head = Head(title = named())).start()
         "{errors}"
     );
     std::fs::write(
-        work.join("page.mur"),
+        work.join("page.dst"),
         r#"from browser import Page, Html, Step, Head, div, text, inline_script
 
 fun view(count: Int) -> Html<Int> {
@@ -879,7 +879,7 @@ Page(0, view, update, head = Head(tags = [inline_script("x = '</script>'")])).st
 "#,
     )
     .unwrap();
-    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    let built = dst(&work, &["build", "--target", "web", "page.dst"]);
     assert!(!built.status.success());
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(errors.contains("cannot hold `</script`"), "{errors}");
@@ -892,12 +892,12 @@ fn links_and_back_change_the_page_without_loading_it() {
     }
     let work = work("routes");
     copy(
-        &root().join("tests/browser/routes.mur"),
-        &work.join("routes.mur"),
+        &root().join("tests/browser/routes.dst"),
+        &work.join("routes.dst"),
     );
     let shown = page(
         &work,
-        "routes.mur",
+        "routes.dst",
         r#"[{"link":"Hello"},{"link":"Home"},{"link":"2024"},{"back":true},{"back":true},{"forward":true},
             {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Elsewhere"},{"link":"Outside"}]"#,
     );
@@ -951,7 +951,7 @@ fn links_and_back_change_the_page_without_loading_it() {
     let folder = work.join("routes-web");
     let missing = std::fs::read_to_string(folder.join("404.html")).unwrap();
     assert!(
-        missing.contains("from \"/murmur.js\"") && missing.contains("run(\"/routes.wasm\""),
+        missing.contains("from \"/destrier.js\"") && missing.contains("run(\"/routes.wasm\""),
         "{missing}"
     );
     // `/` is rendered ahead from its route, after `opened`.
@@ -969,27 +969,27 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     }
     let work = work("deep-link");
     copy(
-        &root().join("tests/browser/routes.mur"),
-        &work.join("routes.mur"),
+        &root().join("tests/browser/routes.dst"),
+        &work.join("routes.dst"),
     );
     let shown = page_at(
         &work,
-        "routes.mur",
+        "routes.dst",
         r#"[{"link":"Home"}]"#,
         "/blog/a%2Fb?x=1",
     );
     assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
     assert_eq!(shown[1], "at /");
-    let shown = page_at(&work, "routes.mur", "[]", "/archive/abc");
+    let shown = page_at(&work, "routes.dst", "[]", "/archive/abc");
     assert_eq!(shown[0], "<h1>Not found</h1>");
 }
 
-/// The page server of `tests/browser/blog.mur`: a post's text, 404 for
+/// The page server of `tests/browser/blog.dst`: a post's text, 404 for
 /// `gone`, and a new address for `old`.
 const BLOG_SERVER: &str = r#"from server import Server, text_response, json_response
 from http import Response
 
-app = Server(frontend = "web/blog.mur")
+app = Server(frontend = "web/blog.dst")
 
 @app.get("/api/paths")
 fun paths() -> Response {
@@ -1049,11 +1049,11 @@ fn a_server_renders_a_deep_link_with_its_content() {
     let work = work("routes-content");
     std::fs::create_dir_all(work.join("web")).unwrap();
     copy(
-        &root().join("tests/browser/blog.mur"),
-        &work.join("web/blog.mur"),
+        &root().join("tests/browser/blog.dst"),
+        &work.join("web/blog.dst"),
     );
-    std::fs::write(work.join("site.mur"), BLOG_SERVER).unwrap();
-    let built = mur(&work, &["build", "site.mur"]);
+    std::fs::write(work.join("site.dst"), BLOG_SERVER).unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
     assert!(
         built.status.success(),
         "{}",
@@ -1118,7 +1118,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
     );
     // The same page built as static files, its posts and their content
     // fetched from this server (`--api`), the paths from `paths_from`.
-    let built = mur(
+    let built = dst(
         &work,
         &[
             "build",
@@ -1126,7 +1126,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
             "web",
             "--api",
             &format!("http://127.0.0.1:{port}"),
-            "web/blog.mur",
+            "web/blog.dst",
         ],
     );
     let _ = child.kill();
@@ -1160,8 +1160,8 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     }
     let work = work("static-data");
     copy(
-        &root().join("tests/browser/blog.mur"),
-        &work.join("blog.mur"),
+        &root().join("tests/browser/blog.dst"),
+        &work.join("blog.dst"),
     );
     let posts = work.join("content/api/posts");
     std::fs::create_dir_all(&posts).unwrap();
@@ -1177,15 +1177,15 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     // A file named as the path is, without `.json`.
     std::fs::write(posts.join("second"), "plain").unwrap();
     // `paths_from` needs somewhere to fetch from.
-    let alone = mur(&work, &["build", "--target", "web", "blog.mur"]);
+    let alone = dst(&work, &["build", "--target", "web", "blog.dst"]);
     let said = String::from_utf8_lossy(&alone.stderr);
     assert!(
         !alone.status.success() && said.contains("`/api/paths`") && said.contains("--data"),
         "{said}"
     );
-    let built = mur(
+    let built = dst(
         &work,
-        &["build", "--target", "web", "--data", "content", "blog.mur"],
+        &["build", "--target", "web", "--data", "content", "blog.dst"],
     );
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "{said}");
@@ -1219,7 +1219,7 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     assert!(second.contains("<p>plain</p>"), "{second}");
     // With the site's address, and the data copied for later fetches:
     // `hello.json` is also `hello`, the path a static host answers.
-    let built = mur(
+    let built = dst(
         &work,
         &[
             "build",
@@ -1230,7 +1230,7 @@ fn a_static_build_renders_paths_from_a_data_folder() {
             "--copy-data",
             "--site",
             "https://example.com",
-            "blog.mur",
+            "blog.dst",
         ],
     );
     let said = String::from_utf8_lossy(&built.stderr);
@@ -1255,9 +1255,9 @@ fn a_static_build_renders_paths_from_a_data_folder() {
         r#"["/blog/hello", "/blog/gone"]"#,
     )
     .unwrap();
-    let failed = mur(
+    let failed = dst(
         &work,
-        &["build", "--target", "web", "--data", "content", "blog.mur"],
+        &["build", "--target", "web", "--data", "content", "blog.dst"],
     );
     let said = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -1277,15 +1277,15 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     let work = work("routes-server");
     std::fs::create_dir_all(work.join("web")).unwrap();
     copy(
-        &root().join("tests/browser/routes.mur"),
-        &work.join("web/routes.mur"),
+        &root().join("tests/browser/routes.dst"),
+        &work.join("web/routes.dst"),
     );
     std::fs::write(
-        work.join("site.mur"),
-        "from server import Server\n\napp = Server(frontend = \"web/routes.mur\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)!\n",
+        work.join("site.dst"),
+        "from server import Server\n\napp = Server(frontend = \"web/routes.dst\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)!\n",
     )
     .unwrap();
-    let built = mur(&work, &["build", "site.mur"]);
+    let built = dst(&work, &["build", "site.dst"]);
     assert!(
         built.status.success(),
         "{}",

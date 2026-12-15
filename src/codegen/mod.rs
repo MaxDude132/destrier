@@ -62,7 +62,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
 
-/// LLVM's `fastcc`, used for every Murmur function so that tail calls can be
+/// LLVM's `fastcc`, used for every Destrier function so that tail calls can be
 /// guaranteed.
 const FAST_CALL: u32 = 8;
 
@@ -119,7 +119,7 @@ pub fn generate<'ctx>(
 
 /// Like [`generate`], with the program's source files, so that the
 /// functions running a block's statements are named after their line
-/// (`murmur.script.line17`), as `mur graph` numbers them, for profilers.
+/// (`destrier.script.line17`), as `dst graph` numbers them, for profilers.
 pub fn generate_with_lines<'ctx, 'program>(
     context: &'ctx Context,
     program: &'program Program,
@@ -534,7 +534,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         format!("{prefix}.{}", self.counter)
     }
 
-    /// `line17` for a statement on line 17 of the entry file, `shapes.mur.line4`
+    /// `line17` for a statement on line 17 of the entry file, `shapes.dst.line4`
     /// in another file; `none` without the source files.
     fn line_name(&self, span: Span) -> Option<String> {
         let source = self.source?;
@@ -579,12 +579,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- The program -------------------------------------------------------
 
     fn generate_program(&mut self) -> Result<()> {
-        // The script becomes `murmur_script`, called by `main`.
+        // The script becomes `destrier_script`, called by `main`.
         let unit = self.unit_type();
         let script_type = unit.fn_type(&[], false);
         let script =
             self.module
-                .add_function("murmur.script", script_type, Some(Linkage::Internal));
+                .add_function("destrier.script", script_type, Some(Linkage::Internal));
         let statements: Vec<&Statement> = self
             .program
             .items
@@ -623,7 +623,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let argument_count = main.get_nth_param(0).expect("argc");
         let arguments = main.get_nth_param(1).expect("argv");
         let code = self.call_runtime_value(
-            "murmur_main",
+            "destrier_main",
             &[
                 script.as_global_value().as_pointer_value().into(),
                 argument_count,
@@ -1264,7 +1264,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn retain(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
-        let retain = self.runtime("murmur_retain");
+        let retain = self.runtime("destrier_retain");
         for counted in pointers {
             match counted {
                 Counted::Pointer(pointer) => {
@@ -1279,7 +1279,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     fn release(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) -> Result<()> {
         let mut pointers = Vec::new();
         self.counted_pointers(value, ty, &mut pointers)?;
-        let release = self.runtime("murmur_release");
+        let release = self.runtime("destrier_release");
         for counted in pointers {
             match counted {
                 Counted::Pointer(pointer) => {
@@ -1310,61 +1310,63 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let bool_type = self.context.bool_type();
         let pointer_return = self.pointer_type();
         let function_type = match name {
-            "murmur_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
-            "murmur_retain"
-            | "murmur_release"
-            | "murmur_print"
-            | "murmur_panic"
-            | "murmur_panic_text"
-            | "murmur_script_failed" => void.fn_type(&[pointer], false),
-            "murmur_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
-            "murmur_float_error_text" => pointer_return.fn_type(&[f64_type], false),
-            "murmur_key_error_text" => pointer_return.fn_type(&[pointer], false),
-            "murmur_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "murmur_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "murmur_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
-            "murmur_string_compare" => self.context.i64_type().fn_type(&[pointer, pointer], false),
-            "murmur_string_length" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_int_to_string" | "murmur_bool_to_string" => {
+            "destrier_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
+            "destrier_retain"
+            | "destrier_release"
+            | "destrier_print"
+            | "destrier_panic"
+            | "destrier_panic_text"
+            | "destrier_script_failed" => void.fn_type(&[pointer], false),
+            "destrier_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
+            "destrier_float_error_text" => pointer_return.fn_type(&[f64_type], false),
+            "destrier_key_error_text" => pointer_return.fn_type(&[pointer], false),
+            "destrier_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
+            "destrier_string_compare" => {
+                self.context.i64_type().fn_type(&[pointer, pointer], false)
+            }
+            "destrier_string_length" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_int_to_string" | "destrier_bool_to_string" => {
                 pointer_return.fn_type(&[i64_type], false)
             }
-            "murmur_float_to_string" => pointer_return.fn_type(&[f64_type], false),
-            "murmur_string_to_int" | "murmur_string_to_float" => {
+            "destrier_float_to_string" => pointer_return.fn_type(&[f64_type], false),
+            "destrier_string_to_int" | "destrier_string_to_float" => {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
-            "murmur_read_line" => pointer_return.fn_type(&[], false),
-            "murmur_int_from_i64" | "murmur_int_negate" => {
+            "destrier_read_line" => pointer_return.fn_type(&[], false),
+            "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
-            "murmur_int_from_text" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_int_add"
-            | "murmur_int_subtract"
-            | "murmur_int_multiply"
-            | "murmur_int_divide"
-            | "murmur_int_remainder"
-            | "murmur_int_compare" => self
+            "destrier_int_from_text" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_int_add"
+            | "destrier_int_subtract"
+            | "destrier_int_multiply"
+            | "destrier_int_divide"
+            | "destrier_int_remainder"
+            | "destrier_int_compare" => self
                 .context
                 .i64_type()
                 .fn_type(&[i64_type, i64_type], false),
-            "murmur_int_equal" => bool_type.fn_type(&[i64_type, i64_type], false),
-            "murmur_int_to_float" => self.context.f64_type().fn_type(&[i64_type], false),
-            "murmur_float_to_int" => self.context.i64_type().fn_type(&[f64_type], false),
+            "destrier_int_equal" => bool_type.fn_type(&[i64_type, i64_type], false),
+            "destrier_int_to_float" => self.context.f64_type().fn_type(&[i64_type], false),
+            "destrier_float_to_int" => self.context.i64_type().fn_type(&[f64_type], false),
             "llvm.sadd.with.overflow.i64"
             | "llvm.ssub.with.overflow.i64"
             | "llvm.smul.with.overflow.i64" => self
                 .context
                 .struct_type(&[self.context.i64_type().into(), bool_type.into()], false)
                 .fn_type(&[i64_type, i64_type], false),
-            "murmur_atomic_begin" => void.fn_type(&[pointer], false),
-            "murmur_atomic_commit" | "murmur_atomic_abort" => void.fn_type(&[], false),
-            "murmur_atomic_end" | "murmur_atomic_retry" => self
+            "destrier_atomic_begin" => void.fn_type(&[pointer], false),
+            "destrier_atomic_commit" | "destrier_atomic_abort" => void.fn_type(&[], false),
+            "destrier_atomic_end" | "destrier_atomic_retry" => self
                 .context
                 .i64_type()
                 .fn_type(&[i64_type, i64_type], false),
-            "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
-            "murmur_split_wanted" => self.context.i32_type().fn_type(&[pointer], false),
-            "murmur_release_edges" => void.fn_type(
+            "destrier_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
+            "destrier_split_wanted" => self.context.i32_type().fn_type(&[pointer], false),
+            "destrier_release_edges" => void.fn_type(
                 &[
                     pointer,
                     self.context.i32_type().into(),
@@ -1373,59 +1375,61 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
-            "murmur_finish" => self.context.i32_type().fn_type(&[], false),
-            "murmur_intern_literals" => void.fn_type(&[pointer, i64_type], false),
-            "murmur_main" => self
+            "destrier_finish" => self.context.i32_type().fn_type(&[], false),
+            "destrier_intern_literals" => void.fn_type(&[pointer, i64_type], false),
+            "destrier_main" => self
                 .context
                 .i32_type()
                 .fn_type(&[pointer, self.context.i32_type().into(), pointer], false),
-            "murmur_arguments" | "murmur_environment" => pointer_return.fn_type(&[pointer], false),
-            "murmur_read_file" | "murmur_write_file" | "murmur_append_file" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
-            "murmur_delete_file" | "murmur_create_folder" => {
+            "destrier_arguments" | "destrier_environment" => {
                 pointer_return.fn_type(&[pointer], false)
             }
-            "murmur_file_exists" => bool_type.fn_type(&[pointer], false),
-            "murmur_system_seed" | "murmur_now" => self.context.i64_type().fn_type(&[], false),
-            "murmur_local_zone" => pointer_return.fn_type(&[], false),
-            "murmur_string_code" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_json_quoted" => pointer_return.fn_type(&[pointer], false),
-            "murmur_json_tokens" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_json_token_position" => {
+            "destrier_read_file" | "destrier_write_file" | "destrier_append_file" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "destrier_delete_file" | "destrier_create_folder" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
+            "destrier_file_exists" => bool_type.fn_type(&[pointer], false),
+            "destrier_system_seed" | "destrier_now" => self.context.i64_type().fn_type(&[], false),
+            "destrier_local_zone" => pointer_return.fn_type(&[], false),
+            "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "destrier_json_tokens" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
-            "murmur_string_of_code" => {
+            "destrier_string_of_code" => {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }
-            "murmur_pause" => void.fn_type(&[self.context.i64_type().into()], false),
-            "murmur_http" => pointer_return.fn_type(
+            "destrier_pause" => void.fn_type(&[self.context.i64_type().into()], false),
+            "destrier_http" => pointer_return.fn_type(
                 &[pointer, pointer, pointer, pointer, i64_type, pointer],
                 false,
             ),
-            "murmur_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
-            "murmur_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
-            "murmur_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
-            "murmur_server_run" => pointer_return.fn_type(
+            "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
+            "destrier_server_run" => pointer_return.fn_type(
                 &[
                     pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
                     pointer,
                 ],
                 false,
             ),
-            "murmur_server_publish" | "murmur_browser_next" => {
+            "destrier_server_publish" | "destrier_browser_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
-            "murmur_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_server_state" | "murmur_security_run" | "murmur_mail_run" => {
+            "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_server_state" | "destrier_security_run" | "destrier_mail_run" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
-            "murmur_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
-            "murmur_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "murmur_list_map" | "murmur_generator_map" => {
+            "destrier_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
+            "destrier_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_list_map" | "destrier_generator_map" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "murmur_list_map_keyed" => pointer_return.fn_type(
+            "destrier_list_map_keyed" => pointer_return.fn_type(
                 &[
                     pointer,
                     pointer,
@@ -1437,121 +1441,123 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
-            "murmur_list_filter" | "murmur_generator_filter" => {
+            "destrier_list_filter" | "destrier_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "murmur_list_fold" | "murmur_generator_fold" => {
+            "destrier_list_fold" | "destrier_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
-            "murmur_generator_start"
-            | "murmur_generator_start_in_order"
-            | "murmur_list_generator"
-            | "murmur_generator_to_list" => pointer_return.fn_type(&[pointer], false),
-            "murmur_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
-            "murmur_same_file" => bool_type.fn_type(&[pointer, pointer], false),
-            "murmur_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
-            "murmur_string_contains" | "murmur_string_starts_with" | "murmur_string_ends_with" => {
-                bool_type.fn_type(&[pointer, pointer], false)
-            }
-            "murmur_string_index_of"
-            | "murmur_compare_int"
-            | "murmur_compare_float"
-            | "murmur_compare_string" => {
+            "destrier_generator_start"
+            | "destrier_generator_start_in_order"
+            | "destrier_list_generator"
+            | "destrier_generator_to_list" => pointer_return.fn_type(&[pointer], false),
+            "destrier_iterator_next" => bool_type.fn_type(&[pointer, pointer], false),
+            "destrier_same_file" => bool_type.fn_type(&[pointer, pointer], false),
+            "destrier_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
+            "destrier_string_contains"
+            | "destrier_string_starts_with"
+            | "destrier_string_ends_with" => bool_type.fn_type(&[pointer, pointer], false),
+            "destrier_string_index_of"
+            | "destrier_compare_int"
+            | "destrier_compare_float"
+            | "destrier_compare_string" => {
                 self.context.i64_type().fn_type(&[pointer, pointer], false)
             }
-            "murmur_string_split" | "murmur_string_replace" => {
+            "destrier_string_split" | "destrier_string_replace" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
-            "murmur_string_lines"
-            | "murmur_string_characters"
-            | "murmur_string_words"
-            | "murmur_list_append"
-            | "murmur_list_append_owned"
-            | "murmur_list_append_all"
-            | "murmur_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_string_trim" | "murmur_string_case" | "murmur_string_repeat" => {
+            "destrier_string_lines"
+            | "destrier_string_characters"
+            | "destrier_string_words"
+            | "destrier_list_append"
+            | "destrier_list_append_owned"
+            | "destrier_list_append_all"
+            | "destrier_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_string_trim" | "destrier_string_case" | "destrier_string_repeat" => {
                 pointer_return.fn_type(&[pointer, i64_type], false)
             }
-            "murmur_string_slice" | "murmur_list_slice" => {
+            "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
-            "murmur_int_clamp" | "murmur_int_absolute" => {
+            "destrier_int_clamp" | "destrier_int_absolute" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
-            "murmur_int_pick" => self
+            "destrier_int_pick" => self
                 .context
                 .i64_type()
                 .fn_type(&[i64_type, i64_type, i64_type], false),
-            "murmur_float_math" => self
+            "destrier_float_math" => self
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, i64_type], false),
-            "murmur_float_power" => self
+            "destrier_float_power" => self
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, f64_type], false),
-            "murmur_float_pick" => self
+            "destrier_float_pick" => self
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, f64_type, i64_type], false),
-            "murmur_list_reversed" => pointer_return.fn_type(&[pointer], false),
-            "murmur_list_index_of" => self
+            "destrier_list_reversed" => pointer_return.fn_type(&[pointer], false),
+            "destrier_list_index_of" => self
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer], false),
-            "murmur_list_search" => self
+            "destrier_list_search" => self
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer, i64_type], false),
-            "murmur_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_list_sorted_by" => pointer_return.fn_type(
+            "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_list_sorted_by" => pointer_return.fn_type(
                 &[pointer, pointer, pointer, pointer, pointer, i64_type],
                 false,
             ),
-            "murmur_string_pad" => {
+            "destrier_string_pad" => {
                 pointer_return.fn_type(&[pointer, i64_type, pointer, i64_type], false)
             }
-            "murmur_float_to_string_with" => pointer_return.fn_type(&[f64_type, i64_type], false),
-            "murmur_list_builder_new" | "murmur_list_builder_finish" => {
+            "destrier_float_to_string_with" => pointer_return.fn_type(&[f64_type, i64_type], false),
+            "destrier_list_builder_new" | "destrier_list_builder_finish" => {
                 pointer_return.fn_type(&[pointer], false)
             }
-            "murmur_list_builder_add" => void.fn_type(&[pointer, pointer], false),
-            "murmur_list_with_index" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
-            "murmur_list_present" => {
+            "destrier_list_builder_add" => void.fn_type(&[pointer, pointer], false),
+            "destrier_list_with_index" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer], false)
+            }
+            "destrier_list_present" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, i64_type, pointer], false)
             }
-            "murmur_list_extreme" => self
+            "destrier_list_extreme" => self
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, i64_type], false),
-            "murmur_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
-            "murmur_map_length" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_map_find"
-            | "murmur_map_without"
-            | "murmur_map_without_owned"
-            | "murmur_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_map_with" | "murmur_map_with_owned" | "murmur_map_from_list" => {
+            "destrier_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_map_length" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_map_find"
+            | "destrier_map_without"
+            | "destrier_map_without_owned"
+            | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_map_with" | "destrier_map_with_owned" | "destrier_map_from_list" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
-            "murmur_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "murmur_string_quote" => pointer_return.fn_type(&[pointer], false),
-            "murmur_list_text" => pointer_return.fn_type(&[pointer, pointer], false),
-            "murmur_map_text" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
-            "murmur_map_filter_keys" => {
+            "destrier_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_string_quote" => pointer_return.fn_type(&[pointer], false),
+            "destrier_list_text" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_map_text" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_map_filter_keys" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type], false)
             }
-            "murmur_list_zip" => {
+            "destrier_list_zip" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "murmur_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
-            "murmur_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
-            "murmur_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
+            "destrier_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "destrier_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
             other => panic!("unknown runtime function `{other}`"),
         };
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "murmur_panic" | "murmur_panic_text" | "murmur_script_failed"
+            "destrier_panic" | "destrier_panic_text" | "destrier_script_failed"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(
@@ -1559,7 +1565,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.context.create_enum_attribute(noreturn, 0),
             );
         }
-        if name == "murmur_split_wanted" {
+        if name == "destrier_split_wanted" {
             // Called only while some thread is idle: keep the code around
             // the call out of the way of the plain path.
             let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
@@ -1646,7 +1652,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let array = pointer.const_array(&values);
         let global = self
             .module
-            .add_global(array.get_type(), None, "murmur.literals");
+            .add_global(array.get_type(), None, "destrier.literals");
         global.set_initializer(&array);
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
@@ -1655,7 +1661,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .i64_type()
             .const_int(values.len() as u64, false);
         self.call_runtime(
-            "murmur_intern_literals",
+            "destrier_intern_literals",
             &[global.as_pointer_value().into(), count.into()],
         )?;
         Ok(())
@@ -1673,7 +1679,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             None => self.null(),
         };
         Ok(self
-            .call_runtime_value("murmur_allocate", &[size.into(), drop.into()])?
+            .call_runtime_value("destrier_allocate", &[size.into(), drop.into()])?
             .into_pointer_value())
     }
 
@@ -2552,7 +2558,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let scratch_type = self.context.void_type().fn_type(&[], false);
         let scratch =
             self.module
-                .add_function("murmur.scratch", scratch_type, Some(Linkage::Private));
+                .add_function("destrier.scratch", scratch_type, Some(Linkage::Private));
         let item = self.callable_item(key.callable);
         let parameters = key.parameters.clone();
         let result = self.with_function(scratch, Returns::Inferring(Vec::new()), |this| {
@@ -2729,10 +2735,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // small to split: in a recursion, every call below it would ask.
         self.builder.position_at_end(check);
         let pointer = self.pointer_type();
-        let floor_global = match self.module.get_global("murmur_split_floor") {
+        let floor_global = match self.module.get_global("destrier_split_floor") {
             Some(global) => global,
             None => {
-                let global = self.module.add_global(pointer, None, "murmur_split_floor");
+                let global = self
+                    .module
+                    .add_global(pointer, None, "destrier_split_floor");
                 global.set_linkage(Linkage::External);
                 global.set_thread_local(true);
                 global
@@ -2777,15 +2785,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(())
     }
 
-    /// `murmur_idle_threads`, the runtime's count of idle pool threads.
+    /// `destrier_idle_threads`, the runtime's count of idle pool threads.
     pub(super) fn idle_threads_global(&mut self) -> inkwell::values::GlobalValue<'ctx> {
-        match self.module.get_global("murmur_idle_threads") {
+        match self.module.get_global("destrier_idle_threads") {
             Some(global) => global,
             None => {
                 let i32_type = self.context.i32_type();
                 let global = self
                     .module
-                    .add_global(i32_type, None, "murmur_idle_threads");
+                    .add_global(i32_type, None, "destrier_idle_threads");
                 global.set_linkage(Linkage::External);
                 global
             }

@@ -25,7 +25,7 @@ use std::fmt::Write;
 use std::rc::Rc;
 
 /// What the checker learned about a program: the resolved declarations and
-/// the inferred type of every binding, printed by `mur check`.
+/// the inferred type of every binding, printed by `dst check`.
 #[derive(Clone)]
 pub struct Checked {
     pub summary: String,
@@ -177,7 +177,7 @@ fn without_library(summary: &str) -> String {
 }
 
 /// Whether methods taken from values of this type are built into the
-/// compiler (`text.uppercase`), rather than written in Murmur.
+/// compiler (`text.uppercase`), rather than written in Destrier.
 fn is_built_in_value(ty: &Type) -> bool {
     matches!(
         ty,
@@ -480,7 +480,7 @@ impl Checker {
     /// other in any order.
     fn declare(&mut self, program: &Program) {
         let mut seen: HashMap<String, Span> = HashMap::new();
-        // The built-in declarations written in Murmur come last; a program
+        // The built-in declarations written in Destrier come last; a program
         // declaration with one of their names comes before.
         let last_class_named = |wanted: &str| {
             program
@@ -3006,7 +3006,7 @@ impl Checker {
                 if name.starts_with("TODO_") {
                     diagnostic = diagnostic
                         .with_label("a value to fill in")
-                        .with_help("`mur migrations make` left this for you: replace it with the value the rows that exist get");
+                        .with_help("`dst migrations make` left this for you: replace it with the value the rows that exist get");
                 } else if crate::modules::FILE_FUNCTIONS.contains(&name) {
                     diagnostic = diagnostic.with_help(format!(
                         "`{name}` is in the `files` module: add `from files import {name}`"

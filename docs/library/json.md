@@ -1,6 +1,6 @@
 # JSON
 
-```murmur
+```destrier
 from json import parse, to_json, Json, JsonError
 ```
 
@@ -17,7 +17,7 @@ The `json` module reads and writes JSON in two ways:
 
 ## Typed reading and writing
 
-```murmur
+```destrier
 from json import parse, to_json
 
 class Address {
@@ -46,11 +46,11 @@ no email
 {"name":"Ada","age":37,"tags":["admin"],"address":{"city":"London","country":"UK"},"email":null}
 ```
 
-`{` opens an interpolation in a Murmur string, so a literal brace is written `\{`. JSON usually comes from a file or a web response rather than a literal.
+`{` opens an interpolation in a Destrier string, so a literal brace is written `\{`. JSON usually comes from a file or a web response rather than a literal.
 
 What can be read and written:
 
-| Murmur type | JSON |
+| Destrier type | JSON |
 | --- | --- |
 | `Int`, `Float` | Number. An `Int` needs a whole number (`2.0` is fine, `2.5` is not) |
 | `Bool` | `true`, `false` |
@@ -70,7 +70,7 @@ Field names match JSON keys only when they are spelled exactly the same: a field
 
 Reading is strict. Extra keys are ignored, but a missing key is an error unless the field is optional or has a default value (`pinned: Bool = false` reads a missing `pinned` as `false`), and so is a value of the wrong kind or a name that is not one of an enum's variants. The error is a `JsonError { path, message, also }`, where the path starts at `$` and adds `.key` and `[index]` steps. Every field of an object is read before the first problem is reported, so when several fields are wrong, `also` holds the others (the first is the error itself):
 
-```murmur
+```destrier
 from json import parse, JsonError
 
 class Item {
@@ -142,7 +142,7 @@ Objects keep their keys in the order of the text.
 | `to_string()` | `String` | Compact JSON |
 | `pretty(indent)` | `String` | JSON over several lines, indented by `indent` spaces a level |
 
-```murmur
+```destrier
 from json import parse, Json
 
 fun key_of(field: Pair<String, Json>) -> String { field.first }

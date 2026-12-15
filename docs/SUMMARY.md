@@ -4,12 +4,12 @@
 
 # Getting started
 
-- [Installing Murmur](getting-started/installing.md)
+- [Installing Destrier](getting-started/installing.md)
 - [Your first program](getting-started/first-program.md)
 
 # The language
 
-- [A tour of Murmur](tutorial.md)
+- [A tour of Destrier](tutorial.md)
 - [Generics](language/generics.md)
 - [Default values](language/defaults.md)
 - [Effects and concurrency in depth](language/effects.md)
@@ -38,7 +38,7 @@
 
 # Tools
 
-- [The mur command](tools/commands.md)
+- [The dst command](tools/commands.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)

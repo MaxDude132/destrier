@@ -94,18 +94,18 @@ fn cases() -> PathBuf {
 #[test]
 fn requests() {
     let server = serve();
-    let work = std::env::temp_dir().join(format!("murmur-http-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-http-{}", std::process::id()));
     std::fs::create_dir_all(&work).expect("a temporary directory");
-    let source = cases().join("requests.mur");
-    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+    let source = cases().join("requests.dst");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("build")
         .arg(&source)
         .current_dir(&work)
         .output()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     assert!(
         built.status.success(),
-        "requests.mur does not compile:\n{}",
+        "requests.dst does not compile:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
     let expected = std::fs::read_to_string(cases().join("requests.output"))
@@ -115,8 +115,8 @@ fn requests() {
         for _ in 0..5 {
             server.log.lock().expect("the log").clear();
             let mut child = Command::new(work.join("requests"))
-                .env("MURMUR_THREADS", threads.to_string())
-                .env("MURMUR_CHECK_LEAKS", "1")
+                .env("DESTRIER_THREADS", threads.to_string())
+                .env("DESTRIER_CHECK_LEAKS", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -143,22 +143,22 @@ fn requests() {
 #[test]
 fn items_overlap() {
     let server = serve();
-    let work = std::env::temp_dir().join(format!("murmur-http-items-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-http-items-{}", std::process::id()));
     std::fs::create_dir_all(&work).expect("a temporary directory");
-    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("build")
-        .arg(cases().join("items.mur"))
+        .arg(cases().join("items.dst"))
         .current_dir(&work)
         .output()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     assert!(
         built.status.success(),
-        "items.mur does not compile:\n{}",
+        "items.dst does not compile:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
     let mut child = Command::new(work.join("items"))
-        .env("MURMUR_THREADS", "4")
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_THREADS", "4")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -1,9 +1,9 @@
 error: `visible` is imported twice
- --> check/errors/import_clash.mur:2:35
+ --> check/errors/import_clash.dst:2:35
   |
 2 | from modules.library.other import visible
   |                                   ^^^^^^^ imported again here
 1 | from modules.library.tools import visible
   |                                   ^^^^^^^ first imported here
 
-1 error found in check/errors/import_clash.mur
+1 error found in check/errors/import_clash.dst

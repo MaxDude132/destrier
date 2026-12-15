@@ -1,15 +1,15 @@
 error: a shape's fields have no default values
- --> errors/default_in_shape.mur:1:29
+ --> errors/default_in_shape.dst:1:29
   |
 1 | type Sized = { width: Int = 1, fun area(scale: Int = 1) -> Int }
   |                             ^ remove this
   = help: a shape only says what a value must have: give defaults in a class
 
 error: a shape's methods have no default values
- --> errors/default_in_shape.mur:1:54
+ --> errors/default_in_shape.dst:1:54
   |
 1 | type Sized = { width: Int = 1, fun area(scale: Int = 1) -> Int }
   |                                                      ^ remove this
   = help: a shape only says what a value must have: give defaults in a class
 
-2 errors found in errors/default_in_shape.mur
+2 errors found in errors/default_in_shape.dst

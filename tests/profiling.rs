@@ -1,6 +1,6 @@
 //! Programs can be profiled as they are built (docs/tools/profiling.md):
-//! every function has a symbol named after the Murmur code it runs, and
-//! functions keep frame pointers unless `MURMUR_FRAME_POINTERS=0`.
+//! every function has a symbol named after the Destrier code it runs, and
+//! functions keep frame pointers unless `DESTRIER_FRAME_POINTERS=0`.
 //!
 //! Uses `nm` and `objdump` from binutils; a test whose tool is missing
 //! passes with a note. The frame pointer test reads x86-64 code, so it runs
@@ -9,27 +9,27 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Builds `tests/profiling/program.mur` into a new folder, with the given
+/// Builds `tests/profiling/program.dst` into a new folder, with the given
 /// environment, and returns the executable's path.
 fn build(name: &str, environment: &[(&str, &str)]) -> PathBuf {
     let folder =
-        std::env::temp_dir().join(format!("murmur-profiling-{name}-{}", std::process::id()));
+        std::env::temp_dir().join(format!("destrier-profiling-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).expect("temporary folder");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("profiling")
-        .join("program.mur");
-    let output = Command::new(env!("CARGO_BIN_EXE_mur"))
+        .join("program.dst");
+    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("build")
         .arg(&source)
         .current_dir(&folder)
         .envs(environment.iter().copied())
         .output()
-        .expect("mur runs");
+        .expect("dst runs");
     assert!(
         output.status.success(),
-        "mur build failed:\n{}",
+        "dst build failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     folder.join("program")
@@ -63,12 +63,12 @@ fn every_function_has_a_readable_symbol() {
         "no `fibonacci` in {names:?}"
     );
     assert!(
-        has(&|name| name == "murmur.script"),
-        "no `murmur.script` in {names:?}"
+        has(&|name| name == "destrier.script"),
+        "no `destrier.script` in {names:?}"
     );
     // The statements of the top level that run on the pool, by line.
     for line in [10, 11] {
-        let wanted = format!("murmur.script.line{line}");
+        let wanted = format!("destrier.script.line{line}");
         assert!(has(&|name| name == wanted), "no `{wanted}` in {names:?}");
     }
     // A loop body, after the function it is in: private to LLVM, which
@@ -101,13 +101,13 @@ fn functions_keep_frame_pointers_unless_told_not_to() {
         return;
     }
     let kept = build("frames", &[]);
-    let omitted = build("no-frames", &[("MURMUR_FRAME_POINTERS", "0")]);
+    let omitted = build("no-frames", &[("DESTRIER_FRAME_POINTERS", "0")]);
     let sets_frame = |lines: &[String]| {
         lines.iter().take(2).any(|line| line == "push %rbp")
             && lines.iter().take(3).any(|line| line == "mov %rsp,%rbp")
     };
-    // A Murmur function, and functions of the runtime's C code.
-    for function in ["fibonacci", "murmur_list_join"] {
+    // A Destrier function, and functions of the runtime's C code.
+    for function in ["fibonacci", "destrier_list_join"] {
         let Some(lines) = prologue(&kept, function) else {
             eprintln!("objdump is not installed or `{function}` is missing: not checked");
             return;

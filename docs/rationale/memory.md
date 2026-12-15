@@ -6,7 +6,7 @@
 
 Because nothing can be mutated, a value can only point to values that existed before it. Reference cycles are therefore impossible, and reference counting frees everything: its one weakness does not apply.
 
-| Approach | Fit for Murmur |
+| Approach | Fit for Destrier |
 | --- | --- |
 | **Reference counting (chosen)** | Strong. No cycles to worry about, memory is freed as soon as the last user finishes, no pauses, and simple to generate in LLVM. The cost is counting traffic, especially atomic counts across threads, which the optimizations below reduce. |
 | Tracing garbage collector | Weak. Its main advantage, collecting cycles, is not needed. It adds pauses, needs stack maps from LLVM, and a parallel collector is a large project on its own. |

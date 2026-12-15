@@ -3,7 +3,7 @@
 //! When the dependency graph of a block says that some of its work can
 //! overlap, each statement becomes a *node*: a function of its own that reads
 //! the bindings it needs from the block's *frame* and stores the binding it
-//! makes there. The block itself becomes a call to `murmur_run_block` with a
+//! makes there. The block itself becomes a call to `destrier_run_block` with a
 //! constant table of the nodes and of the graph's edges; the runtime starts
 //! each node once every node it waits for has finished, and returns once all
 //! of them are done. The bindings then move from the frame into the scope of
@@ -197,7 +197,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let i32_type = self.context.i32_type();
         let wanted = self
-            .call_runtime_value("murmur_split_wanted", &[profile.into()])?
+            .call_runtime_value("destrier_split_wanted", &[profile.into()])?
             .into_int_value();
         let wanted = self.builder.build_int_compare(
             IntPredicate::NE,
@@ -410,7 +410,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let last = statements.len() - 1;
         for (index, statement) in statements[..count].iter().copied().enumerate() {
             // After the function and the statement's line (`count.line12`)
-            // when the source is known, as `mur graph` shows it.
+            // when the source is known, as `dst graph` shows it.
             let name = match self.line_name(statement_span(statement)) {
                 Some(line) => format!("{}.{line}", block_owner),
                 None => format!("{block_name}.node{index}"),
@@ -673,7 +673,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
 
         let winner = self
-            .call_runtime_value("murmur_run_block", &[info.into(), frame.into()])?
+            .call_runtime_value("destrier_run_block", &[info.into(), frame.into()])?
             .into_int_value();
 
         // The bindings move into the block's scope.
@@ -928,7 +928,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let first = load(self, first)?;
             let second = load(self, second)?;
             let result = self
-                .call_runtime_value("murmur_same_file", &[first, second])?
+                .call_runtime_value("destrier_same_file", &[first, second])?
                 .into_int_value();
             same = self.builder.build_or(same, result, "")?;
         }
@@ -947,7 +947,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
         self.call_runtime(
-            "murmur_release_edges",
+            "destrier_release_edges",
             &[
                 block.into(),
                 i32_type.const_int(index as u64, false).into(),
@@ -1028,7 +1028,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
         self.call_runtime(
-            "murmur_release_edges",
+            "destrier_release_edges",
             &[
                 block.into(),
                 i32_type.const_int(index as u64, false).into(),

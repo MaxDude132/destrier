@@ -74,24 +74,24 @@ struct Served {
 impl Served {
     fn start(name: &str) -> Served {
         let work =
-            std::env::temp_dir().join(format!("murmur-uploads-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("destrier-uploads-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).expect("a temporary directory");
-        std::fs::write(work.join("live.mur"), PROGRAM).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+        std::fs::write(work.join("live.dst"), PROGRAM).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_dst"))
             .arg("build")
-            .arg("live.mur")
+            .arg("live.dst")
             .current_dir(&work)
             .output()
-            .expect("the mur binary runs");
+            .expect("the dst binary runs");
         assert!(
             built.status.success(),
-            "live.mur does not compile:\n{}",
+            "live.dst does not compile:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
         let mut child = Command::new(work.join("live"))
             .current_dir(&work)
-            .env("MURMUR_CHECK_LEAKS", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -439,7 +439,7 @@ fn uploads_are_checked_by_their_bytes() {
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with("murmur-upload-")
+                .starts_with("destrier-upload-")
         })
         .count();
     assert_eq!(leftovers, 0);

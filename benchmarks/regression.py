@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Checks that a new `mur` did not make any benchmark slower than an old one.
+"""Checks that a new `dst` did not make any benchmark slower than an old one.
 
     python3 benchmarks/regression.py --before OLD_MUR --after NEW_MUR
         [--runs N] [--threads 1,4] [--tolerance 0.15] [--min-delta 0.005]
         [--summary FILE] [--json FILE] [name ...]
 
 Builds every benchmark in benchmarks/ and benchmarks/versus_python/ (the
-Murmur side only) with both compilers, from the same sources, then runs the
+Destrier side only) with both compilers, from the same sources, then runs the
 two programs in turn on the same machine, N times each, alternating which one
 goes first. Wall times are compared by their medians.
 
@@ -40,7 +40,7 @@ def find_benchmarks(names):
     found = {}
     for folder in FOLDERS:
         for entry in sorted(os.listdir(folder)):
-            if entry.endswith(".mur"):
+            if entry.endswith(".dst"):
                 found.setdefault(entry[:-4], os.path.join(folder, entry))
     if not names:
         return found
@@ -50,17 +50,17 @@ def find_benchmarks(names):
     return {name: found[name] for name in names}
 
 
-def build(mur, source, folder):
+def build(dst, source, folder):
     """Builds `source` into `folder`; returns the program's path, or None."""
     os.makedirs(folder, exist_ok=True)
-    done = subprocess.run([mur, "build", source], cwd=folder, capture_output=True, text=True)
+    done = subprocess.run([dst, "build", source], cwd=folder, capture_output=True, text=True)
     if done.returncode != 0:
         return None, done.stderr.strip() or done.stdout.strip()
     return os.path.join(folder, os.path.basename(source)[:-4]), None
 
 
 def run_once(program, threads):
-    environment = dict(os.environ, MURMUR_THREADS=str(threads))
+    environment = dict(os.environ, DESTRIER_THREADS=str(threads))
     started = time.perf_counter()
     done = subprocess.run([program], cwd=os.path.dirname(program), env=environment,
                           capture_output=True)
@@ -122,8 +122,8 @@ def markdown(rows, notes, tolerance, regressed, before_label, after_label):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--before", required=True, help="the old mur")
-    parser.add_argument("--after", required=True, help="the new mur")
+    parser.add_argument("--before", required=True, help="the old dst")
+    parser.add_argument("--after", required=True, help="the new dst")
     parser.add_argument("--before-label", default="before")
     parser.add_argument("--after-label", default="after")
     parser.add_argument("--runs", type=int, default=10)
@@ -146,12 +146,12 @@ def main():
         for name, source in benchmarks.items():
             after, error = build(arguments.after, source, os.path.join(folder, "after"))
             if after is None:
-                sys.exit(f"the new mur cannot build {name}:\n{error}")
+                sys.exit(f"the new dst cannot build {name}:\n{error}")
             before, error = build(arguments.before, source, os.path.join(folder, "before"))
             if before is None:
                 notes.append(f"`{name}` is new or uses something the old compiler does "
                              f"not have, so it was not compared.")
-                print(f"{name:<18} skipped: the old mur cannot build it")
+                print(f"{name:<18} skipped: the old dst cannot build it")
                 continue
             programs[name] = (before, after)
             for threads in thread_counts:

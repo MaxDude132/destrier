@@ -96,14 +96,14 @@ Every design decision, newest areas last, with the date it was made and a link t
 
 | Decision | Date | Record |
 | --- | --- | --- |
-| SQLite and Postgres built in; schema declared in Murmur; conditions as expressions | 2026-12-14 | [item 81](spec-questions.md#item-81) |
+| SQLite and Postgres built in; schema declared in Destrier; conditions as expressions | 2026-12-14 | [item 81](spec-questions.md#item-81) |
 | Generated migrations, `destructive` marks, `data` blocks, expand/backfill/contract | 2026-12-14 | [item 82](spec-questions.md#item-82) |
 | Driver chosen by URL; Postgres atomic is SERIALIZABLE with retries | 2026-12-14 | [item 83](spec-questions.md#item-83) |
 | Annotations and the FastAPI-style `server` module | 2026-12-14 | [item 84](spec-questions.md#item-84) |
 | Deployment: Dockerfile on `debian:bookworm-slim` | 2026-12-14 | [item 85](spec-questions.md#item-85) |
 | Sessions, sign-in, Argon2id, forms, CORS, rate limits | 2026-12-14 | [item 87](spec-questions.md#item-87) |
 | `map_failure` plus `!` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
-| Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `mur dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
+| Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `dst dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
 | SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
 | A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
 | HTML the program trusts: `unsafe_html(tag, attributes, markup)`, never escaped, named so the risk shows | 2026-12-14 | [item 92](spec-questions.md#item-92) |
@@ -118,7 +118,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Many-to-many relations: `List<Table>` fields with optional `through` and `back`, read as a query that adds and removes links, conditions through them about one related row per `filter` | 2026-12-15 | [item 102](spec-questions.md#item-102) |
 | Translated columns: `Translated<T>` with `languages [...]` on the database, a translation table, `in(lang)` falling back to the default language, `.language(lang)` queries, JSON by fetch, migrations keeping text as the default language's | 2026-12-15 | [item 103](spec-questions.md#item-103) |
 | The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 104](spec-questions.md#item-104) |
-| Profiling: frame pointers kept by default (`MURMUR_FRAME_POINTERS=0` to leave them out), every compiler-written function named after its function and line | 2026-12-15 | [item 109](spec-questions.md#item-109) |
-| Calls inside one statement (`f(a) + f(b)`) run apart on the pool while a thread is idle, when they act on nothing; `MURMUR_SPLIT=0` turns it off | 2026-12-15 | [item 117](spec-questions.md#item-117) |
+| Profiling: frame pointers kept by default (`DESTRIER_FRAME_POINTERS=0` to leave them out), every compiler-written function named after its function and line | 2026-12-15 | [item 109](spec-questions.md#item-109) |
+| Calls inside one statement (`f(a) + f(b)`) run apart on the pool while a thread is idle, when they act on nothing; `DESTRIER_SPLIT=0` turns it off | 2026-12-15 | [item 117](spec-questions.md#item-117) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

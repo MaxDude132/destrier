@@ -1,0 +1,91 @@
+// A notes API with its page: `dst run examples/notes/notes.dst`, then open
+// http://127.0.0.1:8000/. The page is web/app.dst, built with the server.
+from server import Server
+from files import read_file, write_file
+from json import parse, to_json
+from web.shared import Note, NewNote
+
+app = Server(title = "Notes", frontend = "web/app.dst")
+
+class Notes {
+    items: List<Note> = []
+}
+
+class Rejected {
+    message: String
+
+    fun status() -> Int {
+        422
+    }
+}
+
+class NotFound {
+    message: String
+
+    fun status() -> Int {
+        404
+    }
+}
+
+fun saved() -> Notes {
+    text = match read_file("notes.json") {
+        Failure(_) => "\{\"items\": []}"
+        succeeded => succeeded
+    }
+    match parse<Notes>(text) {
+        Failure(_) => Notes()
+        succeeded => succeeded
+    }
+}
+
+@app.get("/api/notes")
+fun all() -> List<Note> {
+    saved().items
+}
+
+@app.post("/api/notes", status = 201)
+fun add(note: NewNote) -> Note ! Rejected {
+    text = note.text.trim()
+    if text.is_empty() {
+        fail Rejected("a note needs some text")
+    }
+    notes = saved()
+    next = notes.items.map(note_id).fold(0, larger) + 1
+    added = Note(next, text)
+    match write_file("notes.json", to_json(Notes(notes.items.append(added)))) {
+        Failure(_) => ()
+        _ => ()
+    }
+    added
+}
+
+@app.delete("/api/notes/{id}")
+fun remove(id: Int) -> List<Note> ! NotFound {
+    notes = saved()
+    kept = notes.items.filter(fun_other(id))
+    if kept.length() == notes.items.length() {
+        fail NotFound("no note {id}")
+    }
+    match write_file("notes.json", to_json(Notes(kept))) {
+        Failure(_) => ()
+        _ => ()
+    }
+    kept
+}
+
+fun note_id(note: Note) -> Int {
+    note.id
+}
+
+fun larger(a: Int, b: Int) -> Int {
+    if a > b { a } else { b }
+}
+
+fun fun_other(id: Int) -> (Note) -> Bool {
+    fun other(note: Note) -> Bool {
+        note.id != id
+    }
+    other
+}
+
+app.serve(port = 8000)!

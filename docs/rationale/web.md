@@ -45,11 +45,11 @@ Decided with Maxime on 2026-12-15 ([item 104](../spec-questions.md#item-104)), w
 
 - **A server setting**: `Server(admin = Admin(Blog))` serves every table at `/admin`. Rejected: an app value mounted on the server, and generated source files to edit (a scaffold that drifts from the schema).
 - **An annotated class per table**, like Django's `ModelAdmin`: `@admin.table(Post) class PostAdmin { ... }` holds settings and methods. Rejected: settings inside `Admin(...)`, which was my pick, and hints in the `database` block.
-- **Its own accounts**, an `AdminUser` table with Argon2id hashes and `mur admin user add`, so an app without sign-in still gets a safe admin.
+- **Its own accounts**, an `AdminUser` table with Argon2id hashes and `dst admin user add`, so an app without sign-in still gets a safe admin.
 - **Settings plus view code**: `view_<column>` methods run in the browser, compiled into the admin's page, so a column can be shown any way a page can draw it.
 - **A list with a side panel**, a search that runs as you type and `Ctrl+K` to jump anywhere, styled with Tailwind classes like Maxime's own site. Rejected: a spreadsheet grid, a separate form page, and a built-in stylesheet (my pick).
 - **Every account may do everything**, narrowed per table and row by `can_view`, `can_edit` and `can_delete` methods, rather than Django's permission tables.
 
 ## API docs and deployment
 
-`/openapi.json` is written by the compiler from the handlers' types, and `/docs` serves Swagger UI; `mur openapi` prints the document. For deployment, the provided Dockerfile's runtime stage is `debian:bookworm-slim`: distroless was rejected because it has no shell, no `curl` for health checks and no libcurl for the `http` module.
+`/openapi.json` is written by the compiler from the handlers' types, and `/docs` serves Swagger UI; `dst openapi` prints the document. For deployment, the provided Dockerfile's runtime stage is `debian:bookworm-slim`: distroless was rejected because it has no shell, no `curl` for health checks and no libcurl for the `http` module.

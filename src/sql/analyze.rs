@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-/// The type of a column or a value, as far as Murmur sees it.
+/// The type of a column or a value, as far as Destrier sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Int,
@@ -26,7 +26,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn murmur(self) -> &'static str {
+    pub fn destrier(self) -> &'static str {
         match self {
             Kind::Int => "Int",
             Kind::Float => "Float",
@@ -671,8 +671,8 @@ impl Parser<'_> {
                             message: format!(
                                 "column `{}` is {} on one side and {} on the other",
                                 column.name,
-                                column.kind.murmur(),
-                                other.kind.murmur()
+                                column.kind.destrier(),
+                                other.kind.destrier()
                             ),
                             offset: start,
                             unsupported: false,
