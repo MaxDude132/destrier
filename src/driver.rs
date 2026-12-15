@@ -317,35 +317,75 @@ pub const NOT_IN_BROWSER: [&str; 7] = [
     "files", "system", "sql", "server", "http", "security", "mail",
 ];
 
+/// What a page's renderer gives for one path: the head's HTML (its title,
+/// if any, and tags) and the view's.
+pub struct Ready<'a> {
+    pub head: &'a str,
+    pub view: &'a str,
+}
+
 /// The page that loads a program built for the browser. `reload` adds the
 /// script `mur dev` uses to reload the page when the program changes.
-pub fn page_html(name: &str, reload: Option<u16>, head: &crate::head::PageHead) -> String {
+/// `head` is the page's head as the program writes it. `root` comes before
+/// the script's and program's file names (`./` beside them, `../` a folder
+/// below, `/` on a server). `ready` is the path's ready-made HTML: its head
+/// replaces `head`'s title and tags (it is that head, with the title and
+/// `<meta>` tags the page's first commands set), and its view goes in
+/// `#app`, which the program replaces with its own view as it starts.
+pub fn page_html(
+    name: &str,
+    reload: Option<u16>,
+    head: &crate::head::PageHead,
+    root: &str,
+    ready: Option<&Ready>,
+) -> String {
     let reload = match reload {
         Some(port) => format!(
             "\n    <script>new EventSource(\"http://\" + location.hostname + \":{port}/\").onmessage = () => location.reload();</script>"
         ),
         None => String::new(),
     };
-    let title = crate::head::escape(if head.title.is_empty() {
-        name
-    } else {
-        &head.title
-    });
     let language = crate::head::escape(head.language());
-    let tags = head.tags_html("    ");
+    let default_title = format!(
+        "    <title>{}</title>\n",
+        crate::head::escape(if head.title.is_empty() {
+            name
+        } else {
+            &head.title
+        })
+    );
+    let tags = match ready {
+        Some(ready) => {
+            let mut tags = String::new();
+            // `\u{1}` is where a server puts the head it renders.
+            if !ready.head.contains("<title>") && ready.head != "\u{1}" {
+                tags.push_str(&format!(
+                    "    <title>{}</title>\n",
+                    crate::head::escape(name)
+                ));
+            }
+            for line in ready.head.lines() {
+                tags.push_str("    ");
+                tags.push_str(line);
+                tags.push('\n');
+            }
+            tags
+        }
+        None => default_title + &head.tags_html("    "),
+    };
+    let view = ready.map_or("", |ready| ready.view);
     format!(
         r#"<!DOCTYPE html>
 <html lang="{language}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{title}</title>
 {tags}  </head>
   <body>
-    <div id="app"></div>
+    <div id="app">{view}</div>
     <script type="module">
-      import {{ run }} from "./murmur.js";
-      run("{name}.wasm", document.getElementById("app"));
+      import {{ run }} from "{root}murmur.js";
+      run("{root}{name}.wasm", document.getElementById("app"));
     </script>{reload}
   </body>
 </html>
@@ -453,6 +493,6 @@ pub fn build_web(
         })
     };
     write("murmur.js", PAGE_SCRIPT)?;
-    write("index.html", &page_html(name, reload, head))?;
+    write("index.html", &page_html(name, reload, head, "./", None))?;
     Ok(())
 }

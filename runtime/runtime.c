@@ -2902,6 +2902,8 @@ enum {
     CURL_FOLLOWLOCATION = 52,
     CURL_NOSIGNAL = 99,
     CURL_TIMEOUT_MS = 155,
+    CURL_SSL_VERIFYPEER = 64,
+    CURL_SSL_VERIFYHOST = 81,
     CURL_ACCEPT_ENCODING = 10102,
     CURL_RESPONSE_CODE = 0x200002,
     CURL_GLOBAL_ALL = 3,
@@ -3028,6 +3030,15 @@ String *murmur_http(String *method, String *url, String *headers, String *body,
     curl.easy_setopt(handle, CURL_HEADERDATA, &head);
     if (milliseconds > 0) {
         curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
+    }
+    // A page rendered by its own server asks that server over loopback
+    // (MURMUR_PAGE_BASE, https://127.0.0.1:<port> when it serves HTTPS),
+    // where its certificate names another host: that server is trusted.
+    const char *own = getenv("MURMUR_PAGE_BASE");
+    if (own != NULL && strncmp(own, "https://127.0.0.1:", 18) == 0 &&
+        strncmp(url->bytes, own, strlen(own)) == 0) {
+        curl.easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
+        curl.easy_setopt(handle, CURL_SSL_VERIFYHOST, 0L);
     }
     if (strcmp(method->bytes, "HEAD") == 0) {
         curl.easy_setopt(handle, CURL_NOBODY, 1L);
@@ -5637,8 +5648,41 @@ static Adapter1 page_adapter;
 
 void murmur_browser_next(Closure *handler, Adapter1 adapter) {
 #ifndef MURMUR_WEB
-    (void)handler;
-    (void)adapter;
+    // Built natively, a page is its own renderer: with MURMUR_PAGE_RENDER
+    // set to a path, it prints that path's ready-made HTML (see
+    // `browser.mur`, "Ready-made HTML"), between the marks
+    // "\x1e\x1emurmur-page\n" and "\n\x1e\x1e", and stops; set to `?paths`, the
+    // paths it renders at build time. MURMUR_PAGE_BASE is the server its
+    // first fetches go to (none when empty).
+    const char *wanted = getenv("MURMUR_PAGE_RENDER");
+    if (wanted != NULL) {
+        static bool rendering = false;
+        if (rendering) {
+            // The page setting its next handler while it renders.
+            return;
+        }
+        rendering = true;
+        const char *base = getenv("MURMUR_PAGE_BASE");
+        char *text;
+        if (strcmp(wanted, "?paths") == 0) {
+            text = strdup("paths");
+        } else {
+            size_t room = strlen(wanted) + (base != NULL ? strlen(base) : 0) + 16;
+            text = malloc(room);
+            snprintf(text, room, "render\n%s\n%s", wanted, base != NULL ? base : "");
+        }
+        String *argument = murmur_string_new(text, (int64_t)strlen(text));
+        free(text);
+        String *result = NULL;
+        adapter(handler, &argument, &result);
+        fflush(stderr);
+        // Between marks, apart from what the program prints.
+        fputs("\x1e\x1emurmur-page\n", stdout);
+        fwrite(result->bytes, 1, (size_t)result->length, stdout);
+        fputs("\n\x1e\x1e", stdout);
+        fflush(stdout);
+        exit(0);
+    }
     fflush(stdout);
     fputs("error: a page runs in a browser: build it with `mur build --target web`, or "
           "use `page.test()` to try it here\n",
