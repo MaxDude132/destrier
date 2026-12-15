@@ -122,3 +122,20 @@ Not changed: each connection still has a thread of its own. With 1,000
 connections the server holds 1,000 threads, which works (`connections`
 above) but costs memory and scheduling; an event loop handing requests to
 the pool would be the next step if that matters.
+
+### Reading JSON bodies faster (item 106)
+
+`parse<T>` of the 1 MB body still called a Murmur function for each
+character to find where white space, plain text and numbers end, and sliced
+the list of characters before joining each run. Those loops are now one
+native pass each (`run_end`, `run_text`, compiler functions private to the
+`json` module), and `characters()` makes its list once at its size.
+Same machine, `main` (d32d905) against this change, median of 3 runs of 5 s:
+
+| Scenario | Per second before | after | p50 before | after | p99 before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `body_json` | 77 | 181 | 199.8 | 85.7 | 318.8 | 118.4 |
+
+`parse<T>` of the body alone went from 44 to 13 ms on one thread. The other
+scenarios did not change beyond run-to-run noise (`body_text` moves between
+about 850 and 1,500 from one run to the next on this container).

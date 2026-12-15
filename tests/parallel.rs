@@ -249,6 +249,16 @@ fn mapping_a_pure_function_computes_items_at_once() {
 }
 
 #[test]
+fn items_that_only_read_a_table_are_never_compared() {
+    let (work, executable) = overlap_program("table_reads");
+    let result = run(&executable, &work, 4, true);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "5920\na.txt\n");
+    // 2,000 reads by key compare no pair; the 4 file writes compare all 6.
+    assert_eq!(statistic(&result.stderr, "item pairs compared"), 6);
+}
+
+#[test]
 fn writes_to_paths_that_differ_at_run_time_overlap() {
     let result = eventually("paths_at_run_time", 4, |run| {
         statistic(&run.stderr, "edges dropped early") >= 1

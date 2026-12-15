@@ -1,0 +1,13 @@
+[1,2,3]
+"café naïve 日本語 😀"
+"a\nb\"c\\dée"
+"plain then \t escape then plain"
+$: a line break or control character inside a string, at character 6
+$: a line break or control character inside a string, at character 4
+[1500,-0.25,12,0]
+$: expected `,` or `]`, found `x` at character 7
+$: expected a value, found `-` at character 2
+$: expected a closing `"`, found the end of the text at character 14
+""
+$: expected a value, found the end of the text at character 3
+5002

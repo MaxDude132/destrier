@@ -1245,6 +1245,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "murmur_system_seed" | "murmur_now" => self.context.i64_type().fn_type(&[], false),
             "murmur_local_zone" => pointer_return.fn_type(&[], false),
             "murmur_string_code" => self.context.i64_type().fn_type(&[pointer], false),
+            "murmur_json_run_text" => {
+                let i64_type = self.context.i64_type();
+                pointer_return.fn_type(&[pointer, i64_type.into(), i64_type.into()], false)
+            }
+            "murmur_json_run_end" => {
+                let i64_type = self.context.i64_type();
+                i64_type.fn_type(&[pointer, i64_type.into(), i64_type.into()], false)
+            }
             "murmur_string_of_code" => {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }

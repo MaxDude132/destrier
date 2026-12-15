@@ -142,13 +142,10 @@ private fun failure(characters: List<String>, position: Int, expected: String) -
     )
 }
 
-private fun is_space(character: String) -> Bool {
-    character == " " || character == "\n" || character == "\t" || code_of(character) == 13
-}
-
+// Where the white space from `position` ends. `run_end` is the compiler's:
+// one native pass over the characters instead of a call per character.
 private fun skip_space(characters: List<String>, position: Int) -> Int {
-    character = characters.get(position) ?? return position
-    if is_space(character) { skip_space(characters, position + 1) } else { position }
+    run_end(characters, position, 0)
 }
 
 private fun value_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
@@ -180,18 +177,14 @@ private fun word_at(
     Parsed(value = value, next = position + word.length())
 }
 
-private fun is_number_character(character: String) -> Bool {
-    "0123456789+-.eE".contains(character)
-}
-
+// Where the characters that can be part of a number (`0123456789+-.eE`) end.
 private fun number_end(characters: List<String>, position: Int) -> Int {
-    character = characters.get(position) ?? return position
-    if is_number_character(character) { number_end(characters, position + 1) } else { position }
+    run_end(characters, position, 2)
 }
 
 private fun number_at(characters: List<String>, position: Int) -> Parsed<Json> ! JsonError {
     end = number_end(characters, position)
-    text = characters.slice(position, end).join("")
+    text = run_text(characters, position, end)
     if !is_json_number(text) {
         fail failure(characters, position, "a value")
     }
@@ -237,12 +230,7 @@ private fun all_digits(text: String) -> Bool {
 // Where the characters that stand for themselves in a string end, from
 // `position`: at a quote, a backslash, a control character or the end.
 private fun plain_end(characters: List<String>, position: Int) -> Int {
-    character = characters.get(position) ?? return position
-    if character == "\"" || character == "\\" || code_of(character) < 32 {
-        position
-    } else {
-        plain_end(characters, position + 1)
-    }
+    run_end(characters, position, 1)
 }
 
 // The text of a string whose opening quote is just before `start`. Each run
@@ -254,7 +242,7 @@ private fun text_at(
 ) -> Parsed<String> ! JsonError {
     position = plain_end(characters, start)
     pieces = if position > start {
-        so_far.append(characters.slice(start, position).join(""))
+        so_far.append(run_text(characters, start, position))
     } else {
         so_far
     }
