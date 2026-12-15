@@ -2106,18 +2106,30 @@ static List *pieces_finish(Pieces *pieces, const TypeInfo *info) {
     return pieces->list;
 }
 
+// Counted first, so the list is made once at its size (a megabyte of text is
+// a million characters: growing the list by doubling copied it 20 times).
 List *murmur_string_characters(String *string, const TypeInfo *info) {
-    Pieces pieces = {0};
+    int64_t count = character_count(string->bytes, string->length);
+    List *list = murmur_list_new(info, count);
+    String **items = (String **)list->data;
+    const unsigned char *bytes = (const unsigned char *)string->bytes;
     int64_t start = 0;
-    while (start < string->length) {
+    int64_t index = 0;
+    for (; index < count && start < string->length; index++) {
+        if (bytes[start] < 0x80) {
+            items[index] = (String *)&ascii_strings[bytes[start]];
+            start++;
+            continue;
+        }
         int64_t end = start + 1;
         while (end < string->length && is_continuation(string->bytes[end])) {
             end++;
         }
-        pieces_add(&pieces, info, string->bytes + start, end - start);
+        items[index] = murmur_string_new(string->bytes + start, end - start);
         start = end;
     }
-    return pieces_finish(&pieces, info);
+    list->length = index;
+    return list;
 }
 
 // Splits at every occurrence of `separator`; an empty separator splits into
@@ -3007,9 +3019,13 @@ String *murmur_string_of_code(int64_t word) {
 // is read and written, and every message about text that is not JSON, stay
 // the same.
 
-// Where the character starting at `start` ends.
+// Where the character starting at `start` ends: an ASCII byte alone, or a
+// byte with the continuation bytes after it, as `characters()` splits text.
 static int64_t json_character_end(const String *text, int64_t start) {
     int64_t end = start + 1;
+    if ((unsigned char)text->bytes[start] < 0x80) {
+        return end;
+    }
     while (end < text->length && is_continuation(text->bytes[end])) {
         end++;
     }
@@ -5266,6 +5282,8 @@ static _Atomic int32_t busy_threads;
 static _Atomic int32_t peak_busy;
 static _Thread_local int32_t node_depth;
 static _Atomic int64_t edges_dropped;
+// Pairs of items whose keys `murmur_list_map_keyed` compared.
+static _Atomic int64_t item_pairs;
 
 static void print_statistics(void) {
     if (getenv("MURMUR_STATS") == NULL) {
@@ -5274,10 +5292,10 @@ static void print_statistics(void) {
     fprintf(stderr,
             "stats: threads %d, parallel blocks %" PRId64 ", sequential blocks %" PRId64
             ", nodes %" PRId64 ", peak busy threads %d, edges dropped early %" PRId64
-            ", peak objects %" PRId64 "\n",
+            ", peak objects %" PRId64 ", item pairs compared %" PRId64 "\n",
             thread_count, atomic_load(&parallel_blocks), atomic_load(&sequential_blocks),
             atomic_load(&nodes_run), (int)atomic_load(&peak_busy), atomic_load(&edges_dropped),
-            atomic_load(&peak_objects));
+            atomic_load(&peak_objects), atomic_load(&item_pairs));
 }
 
 static void become_busy(void) {
@@ -6166,90 +6184,11 @@ static bool keys_conflict(const ResolvedKey *first, const ResolvedKey *second) {
            path_inside(second->name, first->name);
 }
 
-List *murmur_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
-                            const TypeInfo *result, const ItemKey *keys, int32_t key_count,
-                            BlockProfile *profile) {
+// Runs the items of `list` as the nodes of a block, each edge making its later
+// item wait for its earlier one. Frees `edges`.
+static List *keyed_run(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                       int32_t (*edges)[2], int64_t edge_count, BlockProfile *profile) {
     int64_t count = list->length;
-    if (count < 2 || count > INT32_MAX / 2) {
-        return list_map_in_order(list, function, adapter, result);
-    }
-    // Each item's keys; an item's own text is its file or URL.
-    ResolvedKey *resolved = allocate_bytes((size_t)(count * key_count) * sizeof(ResolvedKey) + 1);
-    bool *writes = allocate_bytes((size_t)count);
-    for (int64_t item = 0; item < count; item++) {
-        writes[item] = false;
-        for (int32_t index = 0; index < key_count; index++) {
-            const ItemKey *key = &keys[index];
-            ResolvedKey *slot = &resolved[item * key_count + index];
-            slot->web = key->web != 0;
-            slot->write = key->write != 0;
-            writes[item] |= slot->write;
-            const char *name = NULL;
-            if (key->source == 0) {
-                name = (*(String **)(list->data + item * list->element->size))->bytes;
-            } else if (key->source == 1) {
-                name = key->literal;
-            }
-            slot->name = name == NULL ? NULL : slot->web ? strdup(name) : normalized_path(name);
-        }
-    }
-    // The edges: each item waits for the earlier items it conflicts with.
-    int64_t edge_capacity = 16;
-    int64_t edge_count = 0;
-    int32_t(*edges)[2] = allocate_bytes((size_t)edge_capacity * sizeof(*edges));
-    // Too many edges to keep: the items run in order.
-    bool too_many = false;
-    for (int64_t later = 1; later < count && !too_many; later++) {
-        for (int64_t earlier = 0; earlier < later; earlier++) {
-            if (!writes[later] && !writes[earlier]) {
-                continue;
-            }
-            bool conflict = false;
-            for (int32_t first = 0; first < key_count && !conflict; first++) {
-                for (int32_t second = 0; second < key_count && !conflict; second++) {
-                    conflict = keys_conflict(&resolved[later * key_count + first],
-                                             &resolved[earlier * key_count + second]);
-                }
-            }
-            if (!conflict) {
-                continue;
-            }
-            if (edge_count == (int64_t)1 << 24) {
-                too_many = true;
-                break;
-            }
-            if (edge_count == edge_capacity) {
-                edge_capacity *= 2;
-                edges = realloc(edges, (size_t)edge_capacity * sizeof(*edges));
-                if (edges == NULL) {
-                    out_of_memory();
-                }
-            }
-            edges[edge_count][0] = (int32_t)earlier;
-            edges[edge_count][1] = (int32_t)later;
-            edge_count++;
-        }
-    }
-    for (int64_t index = 0; index < count * key_count; index++) {
-        free(resolved[index].name);
-    }
-    free(resolved);
-    free(writes);
-
-    // Each item waiting for the one before it: nothing can overlap.
-    bool chain = too_many || edge_count >= count - 1;
-    if (chain && !too_many) {
-        int64_t found = 0;
-        for (int64_t edge = 0; edge < edge_count; edge++) {
-            found += edges[edge][1] == edges[edge][0] + 1;
-        }
-        chain = found == count - 1;
-    }
-    if (chain) {
-        free(edges);
-        return list_map_in_order(list, function, adapter, result);
-    }
-
     NodeInfo *nodes = allocate_bytes((size_t)count * sizeof(NodeInfo));
     Successor *successors = allocate_bytes((size_t)edge_count * sizeof(Successor) + 1);
     for (int64_t node = 0; node < count; node++) {
@@ -6282,6 +6221,108 @@ List *murmur_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
     free(nodes);
     free(successors);
     return mapped;
+}
+
+List *murmur_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
+                            const TypeInfo *result, const ItemKey *keys, int32_t key_count,
+                            BlockProfile *profile) {
+    int64_t count = list->length;
+    if (count < 2 || count > INT32_MAX / 2) {
+        return list_map_in_order(list, function, adapter, result);
+    }
+    // Two keys conflict only when one of them writes. When the compiler found
+    // no target an item may write (reads of tables, files or URLs), no two
+    // items can conflict: they all run at once, with no pairwise check.
+    bool any_write = false;
+    for (int32_t index = 0; index < key_count; index++) {
+        any_write |= keys[index].write != 0;
+    }
+    if (!any_write) {
+        return keyed_run(list, function, adapter, result, NULL, 0, profile);
+    }
+    // Each item's keys; an item's own text is its file or URL.
+    ResolvedKey *resolved = allocate_bytes((size_t)(count * key_count) * sizeof(ResolvedKey) + 1);
+    bool *writes = allocate_bytes((size_t)count);
+    for (int64_t item = 0; item < count; item++) {
+        writes[item] = false;
+        for (int32_t index = 0; index < key_count; index++) {
+            const ItemKey *key = &keys[index];
+            ResolvedKey *slot = &resolved[item * key_count + index];
+            slot->web = key->web != 0;
+            slot->write = key->write != 0;
+            writes[item] |= slot->write;
+            const char *name = NULL;
+            if (key->source == 0) {
+                name = (*(String **)(list->data + item * list->element->size))->bytes;
+            } else if (key->source == 1) {
+                name = key->literal;
+            }
+            slot->name = name == NULL ? NULL : slot->web ? strdup(name) : normalized_path(name);
+        }
+    }
+    // The edges: each item waits for the earlier items it conflicts with.
+    int64_t edge_capacity = 16;
+    int64_t edge_count = 0;
+    int32_t(*edges)[2] = allocate_bytes((size_t)edge_capacity * sizeof(*edges));
+    // Too many edges to keep: the items run in order.
+    bool too_many = false;
+    int64_t compared = 0;
+    for (int64_t later = 1; later < count && !too_many; later++) {
+        for (int64_t earlier = 0; earlier < later; earlier++) {
+            if (!writes[later] && !writes[earlier]) {
+                continue;
+            }
+            compared++;
+            bool conflict = false;
+            for (int32_t first = 0; first < key_count && !conflict; first++) {
+                for (int32_t second = 0; second < key_count && !conflict; second++) {
+                    conflict = keys_conflict(&resolved[later * key_count + first],
+                                             &resolved[earlier * key_count + second]);
+                }
+            }
+            if (!conflict) {
+                continue;
+            }
+            if (edge_count == (int64_t)1 << 24) {
+                too_many = true;
+                break;
+            }
+            if (edge_count == edge_capacity) {
+                edge_capacity *= 2;
+                edges = realloc(edges, (size_t)edge_capacity * sizeof(*edges));
+                if (edges == NULL) {
+                    out_of_memory();
+                }
+            }
+            edges[edge_count][0] = (int32_t)earlier;
+            edges[edge_count][1] = (int32_t)later;
+            edge_count++;
+        }
+    }
+    if (statistics) {
+        atomic_fetch_add(&item_pairs, compared);
+    }
+    for (int64_t index = 0; index < count * key_count; index++) {
+        free(resolved[index].name);
+    }
+    free(resolved);
+    free(writes);
+
+    // Each item waiting for the one before it: nothing can overlap.
+    bool chain = too_many || edge_count >= count - 1;
+    if (chain && !too_many) {
+        int64_t found = 0;
+        for (int64_t edge = 0; edge < edge_count; edge++) {
+            found += edges[edge][1] == edges[edge][0] + 1;
+        }
+        chain = found == count - 1;
+    }
+    if (chain) {
+        free(edges);
+        return list_map_in_order(list, function, adapter, result);
+    }
+
+    return keyed_run(list, function, adapter, result, edges, edge_count, profile);
 }
 typedef struct BatchIterator {
     Iterator iterator;

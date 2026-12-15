@@ -1,0 +1,46 @@
+// The JSON reader's native tokens (spec items 106 and 107) at their edges:
+// carriage returns, tabs, characters of several bytes, escapes next to
+// plain text, a control character inside a string, and numbers cut short
+// by other characters.
+from json import parse, Json
+
+fun shown(text: String) -> String {
+    match parse(text) {
+        Failure(error) => error.to_string()
+        value => value.to_string()
+    }
+}
+
+return_ = character_of_code(13)
+tab = "\t"
+bell = character_of_code(7)
+
+fun character_of_code(code: Int) -> String {
+    match parse("\"\\u{code_hex(code)}\"") {
+        Failure(_) => "?"
+        value => value.as_text() ?? "?"
+    }
+}
+
+fun code_hex(code: Int) -> String {
+    digits = "0123456789abcdef"
+    "00{digits.slice(code / 16, code / 16 + 1)}{digits.slice(code % 16, code % 16 + 1)}"
+}
+
+print(shown("{return_}\n{tab} [1,{return_}\n 2 ,{tab}3]{return_}\n"))
+print(shown("\"café naïve 日本語 😀\""))
+print(shown("\"a\\nb\\\"c\\\\d\\u00e9e\""))
+print(shown("\"plain then \\t escape then plain\""))
+print(shown("\"line{bell}break\""))
+print(shown("\"ab\ncd\""))
+print(shown("[1.5e3, -0.25, 12, 0]"))
+print(shown("[1.5e3x]"))
+print(shown("[--1]"))
+print(shown("\"unterminated"))
+print(shown("\"\""))
+print(shown("  "))
+long = "\"é{"x".repeat(5000)}é\""
+print(match parse(long) {
+    Failure(error) => error.to_string()
+    value => (value.as_text() ?? "").length().to_string()
+})
