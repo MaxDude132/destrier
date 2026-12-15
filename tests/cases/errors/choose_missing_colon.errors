@@ -3,6 +3,6 @@ error: expected `:`, found a new line
   |
 1 | name = user ? user.name
   |                        ^ expected `:`
-  = help: `value ? a : b` needs both values; to pass absence or failure up, write `value?` with no space
+  = help: `value ? a : b` needs both values; to pass absence up, write `value?` with no space
 
 1 error found in errors/choose_missing_colon.mur

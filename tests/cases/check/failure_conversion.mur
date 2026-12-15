@@ -11,7 +11,7 @@ fun risky() -> Int ! Low {
 }
 
 fun pass() -> Int ! High {
-    risky()?
+    risky()!
 }
 
 fun wrong() -> Int ! High {

@@ -4,6 +4,7 @@
 
 - errors as you type, in the file and in the files it imports, using the unsaved text of open files;
 - formatting (the same as `mur format`);
+- quick fixes for errors that come with one, such as `?` on a value that can fail (the same as `mur fix`);
 - the type of a binding or expression on hover;
 - go to definition: declarations in any file, local bindings and parameters, fields and methods, database tables and their columns;
 - an outline of each file, including each database's tables.

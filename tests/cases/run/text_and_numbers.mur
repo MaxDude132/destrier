@@ -10,7 +10,10 @@ print(-7 / 2)
 print(-7 % 3)
 print(7.0 / 2.0)
 print(10.0 % 4.0)
-print(3.99.to_int() ?? 0)
+print(match 3.99.to_int() {
+    Failure(_) => 0
+    succeeded => succeeded
+})
 print(3.to_float())
 print(true)
 print("é" + "t" + "é")
@@ -27,13 +30,17 @@ name = "Max"
 print("Hello, {name}! Next year you'll be {30 + 1}. Braces: \{ }")
 print("tab:\tend, quote: \", backslash: \\")
 count = [1, 2, 3].length()
-print("{count} items, {count * (1.5.to_int() ?? 0)} things, {count.to_float() / 2.0} halves")
+whole = 1.5.to_int()
+print("{count} items, {count * (whole ! whole : 0)} things, {count.to_float() / 2.0} halves")
 
 // Infinity and NaN have no Int: `to_int` fails with a `FloatError`.
 infinity = 1.0 / 0.0
-print(infinity.to_int() ?? -1)
+print(match infinity.to_int() {
+    Failure(_) => -1
+    succeeded => succeeded
+})
 match (infinity - infinity).to_int() {
     Failure(error) => print("{error}, value {error.value}")
     value => print(value)
 }
-print((0.0 - infinity).to_int() ? "an Int" : "no Int")
+print((0.0 - infinity).to_int() ! "an Int" : "no Int")

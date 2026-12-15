@@ -3,7 +3,7 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 fun no_failure() -> Int {
-    parse_age("1")?
+    parse_age("1")!
 }
 
 fun from_optional() -> Int ! String {
@@ -11,7 +11,7 @@ fun from_optional() -> Int ! String {
 }
 
 fun wrong_error() -> Int ! Int {
-    parse_age("1")?
+    parse_age("1")!
 }
 
 fun plain() -> Int ! String {

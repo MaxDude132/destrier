@@ -1,7 +1,7 @@
-error: `?` would end the script with a `Problem`, which cannot be printed
+error: `!` would end the script with a `Problem`, which cannot be printed
   --> check/errors/script_failures.mur:13:9
    |
-13 | value = risky()?
+13 | value = risky()!
    |         ^^^^^^^^ incompatible error type
    = help: `Problem` has no method `to_string`
 

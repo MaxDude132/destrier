@@ -99,7 +99,7 @@ class Rows {
     }
 
     fun int(row: Int, column: Int) -> Int ! SqlError {
-        self.optional_int(row, column)? ?? fail self.failure(row, column, "an Int")
+        self.optional_int(row, column)! ?? fail self.failure(row, column, "an Int")
     }
 
     fun optional_int(row: Int, column: Int) -> Int? ! SqlError {
@@ -111,7 +111,10 @@ class Rows {
             "b" => if value == "1" { 1 } else { 0 }
             "r" => {
                 number = value.to_float() ?? fail self.failure(row, column, "an Int")
-                whole = number.to_int() ?? fail self.failure(row, column, "an Int")
+                whole = match number.to_int() {
+                    Failure(_) => fail self.failure(row, column, "an Int")
+                    succeeded => succeeded
+                }
                 if whole.to_float() == number {
                     whole
                 } else {
@@ -123,7 +126,7 @@ class Rows {
     }
 
     fun float(row: Int, column: Int) -> Float ! SqlError {
-        self.optional_float(row, column)? ?? fail self.failure(row, column, "a Float")
+        self.optional_float(row, column)! ?? fail self.failure(row, column, "a Float")
     }
 
     fun optional_float(row: Int, column: Int) -> Float? ! SqlError {
@@ -138,7 +141,7 @@ class Rows {
     }
 
     fun string(row: Int, column: Int) -> String ! SqlError {
-        self.optional_string(row, column)? ?? fail self.failure(row, column, "a String")
+        self.optional_string(row, column)! ?? fail self.failure(row, column, "a String")
     }
 
     fun optional_string(row: Int, column: Int) -> String? ! SqlError {
@@ -150,7 +153,7 @@ class Rows {
     }
 
     fun bool(row: Int, column: Int) -> Bool ! SqlError {
-        self.optional_bool(row, column)? ?? fail self.failure(row, column, "a Bool")
+        self.optional_bool(row, column)! ?? fail self.failure(row, column, "a Bool")
     }
 
     fun optional_bool(row: Int, column: Int) -> Bool? ! SqlError {
@@ -166,11 +169,11 @@ class Rows {
     }
 
     fun date(row: Int, column: Int) -> Date ! SqlError {
-        self.optional_date(row, column)? ?? fail self.failure(row, column, "a Date")
+        self.optional_date(row, column)! ?? fail self.failure(row, column, "a Date")
     }
 
     fun optional_date(row: Int, column: Int) -> Date? ! SqlError {
-        text = self.optional_string(row, column)?
+        text = self.optional_string(row, column)!
         text? {
             // Postgres may give a timestamp where a date is expected.
             day = text.slice(0, 10)
@@ -186,11 +189,11 @@ class Rows {
     }
 
     fun instant(row: Int, column: Int) -> Instant ! SqlError {
-        self.optional_instant(row, column)? ?? fail self.failure(row, column, "an Instant")
+        self.optional_instant(row, column)! ?? fail self.failure(row, column, "an Instant")
     }
 
     fun optional_instant(row: Int, column: Int) -> Instant? ! SqlError {
-        text = self.optional_string(row, column)?
+        text = self.optional_string(row, column)!
         text? {
             return match instant_of(text) {
                 Failure(error) => fail SqlError(
@@ -306,7 +309,7 @@ private fun instant_of(text: String) -> Instant ! TimeError {
             return Instant.parse(text)
         }
     }
-    moment = DateTime.parse(text)?
+    moment = DateTime.parse(text)!
     moment.in_zone(Zone.utc())
 }
 

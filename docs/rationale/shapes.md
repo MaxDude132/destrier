@@ -22,7 +22,7 @@ The target was "like TypeScript, but better". The type system is deliberately st
 
 ## No truthiness
 
-An `if` condition must be a `Bool`, or a value with a `to_bool()` method. There is no inferred truthiness: an empty string, `0` or `none` is not false. `?` only ever asks "is a value there?", never "is it true?" (decided 2026-12-11). This removes a whole class of bugs where `0` or `""` is taken as missing.
+An `if` condition must be a `Bool`, or a value with a `to_bool()` method. There is no inferred truthiness: an empty string, `0` or `none` is not false. `?` only ever asks "is a value there?", never "is it true?" (decided 2026-12-11), and since 2026-12-15 never "did it succeed?" either: that is `!`. This removes a whole class of bugs where `0` or `""` is taken as missing.
 
 ## Equality is opt-in
 

@@ -13,15 +13,18 @@ fun joined(items: List<String>, last: String) -> String {
 }
 
 fun build(first: String, last: String) -> String ! Problem {
-    joined([first, "{first}!"], checked(last)?)
+    joined([first, "{first}!"], checked(last)!)
 }
 
 fun count(items: List<String>, at: Int) -> Int ! Problem {
     item = items.get(at) ?? return at
-    count(items.append(item.uppercase()).take(3), at + checked(item)?.length().minimum(1))
+    count(items.append(item.uppercase()).take(3), at + checked(item)!.length().minimum(1))
 }
 
-print(build("a", "b") ?? "failed")
+print(match build("a", "b") {
+    Failure(_) => "failed"
+    succeeded => succeeded
+})
 match build("a", "") {
     Failure(problem) => print(problem.message)
     text => print(text)

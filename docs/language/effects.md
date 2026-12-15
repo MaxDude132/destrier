@@ -47,10 +47,10 @@ fun fibonacci(n: Int) -> Int {
 
 a = fibonacci(25)
 b = fibonacci(26)
-write_file("a.txt", "{a}")?
-write_file("b.txt", "{b}")?
-print("a.txt holds {read_file("a.txt")?}")
-print("b.txt holds {read_file("b.txt")?}")
+write_file("a.txt", "{a}")!
+write_file("b.txt", "{b}")!
+print("a.txt holds {read_file("a.txt")!}")
+print("b.txt holds {read_file("b.txt")!}")
 ```
 
 ```text output
@@ -83,7 +83,7 @@ top level
 
 ## Leaving early
 
-When a statement leaves the function (`?` on a failure, `return`, `fail`, `panic`):
+When a statement leaves the function (`!` on a failure, `?` on `none`, `return`, `fail`, `panic`):
 
 - Effects written **before** it always happen, so a `print` above a failing line always appears.
 - Effects written **after** it that have not started are cancelled.
@@ -106,10 +106,13 @@ from files import append_file, read_file
 
 paths = ["one.txt", "two.txt", "one.txt"]
 for path in paths {
-    append_file(path, "{path}!") ?? ()   // one.txt and two.txt change at the same time
+    match append_file(path, "{path}!") {
+        Failure(_) => ()
+        _ => ()
+    }   // one.txt and two.txt change at the same time
 }
-print(read_file("one.txt")?)
-print(read_file("two.txt")?)
+print(read_file("one.txt")!)
+print(read_file("two.txt")!)
 ```
 
 ```text output

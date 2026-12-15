@@ -42,7 +42,7 @@ port = (environment("PORT") ?? "8000").to_int() ?? 8000
 host = environment("HOST") ?? "127.0.0.1"
 cert = environment("TLS_CERT")
 tls = cert ? Tls(cert, environment("TLS_KEY") ?? "key.pem") : none
-app.serve(port = port, host = host, tls = tls)?
+app.serve(port = port, host = host, tls = tls)!
 ```
 
 **Settings.** [`environment(name)`](library/system.md) reads a variable, or `none` when it is not set, so `??` gives the default used on a developer's machine. Keep passwords and keys out of the source: a Postgres URL with its password, an API token, the TLS key's path all come from the environment. The variables this page uses:

@@ -4,7 +4,7 @@
 from http import get, post, put, delete, send, Request, Response, HttpError
 ```
 
-The `http` module makes web requests. Every request gives `Response ! HttpError`. A status of 400 or more is a failure too, and the error keeps the status and the body the server sent, so `?` stops at a 404 just as it does at a network error.
+The `http` module makes web requests. Every request gives `Response ! HttpError`. A status of 400 or more is a failure too, and the error keeps the status and the body the server sent, so `!` stops at a 404 just as it does at a network error.
 
 ## Functions
 
@@ -31,10 +31,10 @@ class Package {
     info: Info
 }
 
-page = get("https://pypi.org/pypi/requests/json")?
+page = get("https://pypi.org/pypi/requests/json")!
 print(page.status)
 print(page.header("Content-Type") ?? "unknown")
-package = parse<Package>(page.body)?
+package = parse<Package>(page.body)!
 print(package.info.name)
 ```
 
@@ -81,7 +81,7 @@ request = Request.post("https://example.com/notes", "\{\"text\": \"hello\"}")
     .with_header("Content-Type", "application/json")
     .with_header("Authorization", "Bearer my-token")
     .with(timeout = Duration.of_seconds(5))
-saved = send(request)?
+saved = send(request)!
 print("{saved.status} {saved.reason}")
 ```
 
@@ -131,8 +131,8 @@ Each URL, exactly as written and query included, is a target:
 from http import get
 
 // Both requests start at once; the prints still come out in this order.
-first = get("https://example.com/a")?
-second = get("https://example.com/b")?
+first = get("https://example.com/a")!
+second = get("https://example.com/b")!
 print(first.body.length())
 print(second.body.length())
 ```

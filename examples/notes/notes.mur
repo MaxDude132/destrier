@@ -28,8 +28,14 @@ class NotFound {
 }
 
 fun saved() -> Notes {
-    text = read_file("notes.json") ?? "\{\"items\": []}"
-    parse<Notes>(text) ?? Notes()
+    text = match read_file("notes.json") {
+        Failure(_) => "\{\"items\": []}"
+        succeeded => succeeded
+    }
+    match parse<Notes>(text) {
+        Failure(_) => Notes()
+        succeeded => succeeded
+    }
 }
 
 @app.get("/api/notes")
@@ -46,7 +52,10 @@ fun add(note: NewNote) -> Note ! Rejected {
     notes = saved()
     next = notes.items.map(note_id).fold(0, larger) + 1
     added = Note(next, text)
-    write_file("notes.json", to_json(Notes(notes.items.append(added)))) ?? ()
+    match write_file("notes.json", to_json(Notes(notes.items.append(added)))) {
+        Failure(_) => ()
+        _ => ()
+    }
     added
 }
 
@@ -57,7 +66,10 @@ fun remove(id: Int) -> List<Note> ! NotFound {
     if kept.length() == notes.items.length() {
         fail NotFound("no note {id}")
     }
-    write_file("notes.json", to_json(Notes(kept))) ?? ()
+    match write_file("notes.json", to_json(Notes(kept))) {
+        Failure(_) => ()
+        _ => ()
+    }
     kept
 }
 
@@ -76,4 +88,4 @@ fun fun_other(id: Int) -> (Note) -> Bool {
     other
 }
 
-app.serve(port = 8000)?
+app.serve(port = 8000)!

@@ -393,7 +393,7 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::Call { .. }
         | ExpressionKind::Field { .. }
         | ExpressionKind::Index { .. }
-        | ExpressionKind::PassUp(_)
+        | ExpressionKind::PassUp(_, _)
         | ExpressionKind::Partial { .. } => level::POSTFIX,
         ExpressionKind::Presence { .. }
         | ExpressionKind::If { .. }
@@ -1281,18 +1281,21 @@ impl Formatter<'_> {
                 self.expression(index),
                 text("]"),
             ]),
-            ExpressionKind::PassUp(inner) => {
-                concat(vec![self.expression_at(inner, level::POSTFIX), text("?")])
-            }
+            ExpressionKind::PassUp(inner, operator) => concat(vec![
+                self.expression_at(inner, level::POSTFIX),
+                text(operator.symbol()),
+            ]),
             ExpressionKind::Presence {
                 subject,
+                test,
                 then_block,
                 else_block,
+                ..
             } => {
                 let broken = else_block.is_some() && self.is_multiline(expression.span);
                 let mut parts = vec![
                     self.expression_at(subject, level::POSTFIX),
-                    text("? "),
+                    text(format!("{} ", test.symbol())),
                     self.block_in(then_block, broken),
                 ];
                 if let Some(block) = else_block {
@@ -1303,13 +1306,15 @@ impl Formatter<'_> {
             }
             ExpressionKind::Choose {
                 subject,
+                test,
                 when_present,
                 when_absent,
+                ..
             } => group(concat(vec![
                 self.expression_at(subject, level::OR),
                 nest(concat(vec![
                     Doc::Line,
-                    text("? "),
+                    text(format!("{} ", test.symbol())),
                     self.expression_at(when_present, level::OR),
                     Doc::Line,
                     text(": "),

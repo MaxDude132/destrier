@@ -2,10 +2,10 @@
 // folder does not.
 from files import write_file, append_file, delete_file, file_exists, list_folder, create_folder
 
-create_folder("logs")?
-append_file("logs/today.txt", "started")?
-names = list_folder("logs")?
+create_folder("logs")!
+append_file("logs/today.txt", "started")!
+names = list_folder("logs")!
 there = file_exists("logs/today.txt")
-delete_file("logs/today.txt")?
-write_file("other/notes.txt", "notes")?
+delete_file("logs/today.txt")!
+write_file("other/notes.txt", "notes")!
 print(names.length())

@@ -8,6 +8,6 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run(limit: String) -> Unit ! SqlError {
-    User.filter(User.age == "old").all()?
-    Shop.query("SELECT name FROM user WHERE age > {limit}")?
+    User.filter(User.age == "old").all()!
+    Shop.query("SELECT name FROM user WHERE age > {limit}")!
 }

@@ -18,8 +18,8 @@ fun first<T>(items: List<T>) -> T? {
     items.first()
 }
 
-shape = parse<Shape>("\{}")?
+shape = parse<Shape>("\{}")!
 print(to_json(twice))
-scores = parse<Scores>("\{}")?
+scores = parse<Scores>("\{}")!
 both = parse<Int, String>("1")?
 other = first<Int>([1])

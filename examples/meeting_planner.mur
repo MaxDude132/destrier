@@ -10,7 +10,7 @@ class Office {
 }
 
 fun office(city: String, zone_name: String) -> Office ! TimeError {
-    Office(city, Zone.named(zone_name)?)
+    Office(city, Zone.named(zone_name)!)
 }
 
 fun is_working_day(date: Date) -> Bool {
@@ -29,23 +29,23 @@ fun working_days_between(start: Date, end: Date) -> Int {
         .count(is_working_day)
 }
 
-paris = office("Paris", "Europe/Paris")?
+paris = office("Paris", "Europe/Paris")!
 offices = [
     paris,
-    office("Montréal", "America/Toronto")?,
-    office("Tokyo", "Asia/Tokyo")?,
-    office("Sydney", "Australia/Sydney")?,
+    office("Montréal", "America/Toronto")!,
+    office("Tokyo", "Asia/Tokyo")!,
+    office("Sydney", "Australia/Sydney")!,
 ]
 
 // The meeting is set in Paris local time.
-meeting = DateTime.parse("2027-03-30T16:00:00")?.in_zone(paris.zone)
+meeting = DateTime.parse("2027-03-30T16:00:00")!.in_zone(paris.zone)
 print("Meeting at {meeting} (UTC)")
 for place in offices {
     local = meeting.in_zone(place.zone)
     print("  {place.city}: {local.date().weekday()} {local.time()}")
 }
 
-today = Date.of(2026, 12, 14)?
-deadline = Date.of(2027, 1, 15)?
+today = Date.of(2026, 12, 14)!
+deadline = Date.of(2027, 1, 15)!
 print("{working_days_between(today, deadline)} working days from {today} to {deadline}")
 print("The deadline is a {deadline.weekday()}")

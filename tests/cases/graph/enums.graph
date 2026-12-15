@@ -12,11 +12,11 @@ fun go
 top level
   effects: console, file <computed>
   16: job = Job.Print(text = "hi")
-  17: job.run()?
+  17: job.run()!
       effects: console, file <computed>
       after: 16 (job)
       may leave early
-  18: go(Job.Save(path = "enums.txt", text = "x"))?
+  18: go(Job.Save(path = "enums.txt", text = "x"))!
       effects: console, file <computed>
       after: 17 (console, maybe file <computed>)
       may leave early

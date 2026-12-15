@@ -1,4 +1,4 @@
-// Optional values, failures, `?`, `??`, presence blocks and narrowing.
+// Optional values, failures, `?`, `!`, `??`, presence blocks and narrowing.
 class User {
     name: String
     age: Int
@@ -13,14 +13,14 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 fun total_age() -> Int ! String {
-    first = parse_age("42")?
-    second = parse_age("7")?
+    first = parse_age("42")!
+    second = parse_age("7")!
     first + second
 }
 
 fun broken_total() -> Int ! String {
-    first = parse_age("42")?
-    second = parse_age("seven")?
+    first = parse_age("42")!
+    second = parse_age("seven")!
     first + second
 }
 
@@ -56,15 +56,30 @@ print(greeting(2))
 print(first_name(1) ?? "no name")
 print(first_name(3) ?? "no name")
 age = parse_age("x")
-print(age ? age.to_string() : "invalid")
-print(parse_age("20") ?? 0 > 18)
-print(total_age() ?? -1)
-print(broken_total() ?? -1)
+print(age ! age.to_string() : "invalid")
+print(
+    (match parse_age("20") {
+        Failure(_) => 0
+        succeeded => succeeded
+    }) >
+        18,
+)
+print(match total_age() {
+    Failure(_) => -1
+    succeeded => succeeded
+})
+print(match broken_total() {
+    Failure(_) => -1
+    succeeded => succeeded
+})
 match broken_total() {
     Failure(message) => print("failed: {message}")
     total => print("total: {total}")
 }
-print(name_or_fail(1) ?? "?")
+print(match name_or_fail(1) {
+    Failure(_) => "?"
+    succeeded => succeeded
+})
 match name_or_fail(5) {
     Failure(message) => print(message)
     name => print(name)
@@ -73,5 +88,5 @@ maybe = if 2 > 1 { "yes" }
 print(maybe ?? "no")
 never = if 1 > 2 { "yes" }
 print(never ?? "no")
-total = total_age()?
+total = total_age()!
 print("total is {total}")

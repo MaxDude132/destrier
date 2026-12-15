@@ -12,6 +12,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Structural types checked at compile time, stricter than TypeScript | 2026-12-11 | run-time duck typing | [rationale](rationale/shapes.md) |
 | `T?` and `T ! E` with no visible wrappers; `fail error`; `Failure(e)` only in patterns | 2026-12-11 | `Option`/`Result` wrappers, exceptions | [rationale](rationale/absence-and-failure.md) |
 | `?` is only a presence check; `if` needs a `Bool` or `to_bool()` | 2026-12-11 | truthiness | [rationale](rationale/shapes.md#no-truthiness) |
+| `?` for absence, `!` for failure (`value!`, `value! { }`, `value ! a : b`); both at once written `!?`; `??` only for `none` | 2026-12-15 | one `?` for both, a deprecation period, `!!` fallback for failures | [rationale](rationale/absence-and-failure.md#why--and-not--for-failures) |
 | Braces, no semicolons; full words except `fun`, `Int`, `Bool` | 2026-12-11 | | [rationale](rationale/syntax.md) |
 | Python-style classes, composition only | 2026-12-11 | inheritance | [rationale](rationale/objects.md) |
 | Partial failure across targets accepted for V1 | 2026-12-11 | | [rationale](rationale/effects.md#what-is-not-guaranteed) |

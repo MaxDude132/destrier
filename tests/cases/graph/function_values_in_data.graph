@@ -19,7 +19,7 @@ fun press
 
 fun call_first
   effects: effects of <actions[]>
-  24: actions[0]?("first")
+  24: actions[0]!("first")
       effects: effects of <actions[]>
       may leave early
 
@@ -50,10 +50,10 @@ top level
   37: quiet_handlers = [quiet, quiet]
   38: for action in quiet_handlers { …
       after: 37 (quiet_handlers)
-  41: call_first(quiet_handlers)?
+  41: call_first(quiet_handlers)!
       after: 37 (quiet_handlers)
       may leave early
-  42: call_first([quiet, shout])?
+  42: call_first([quiet, shout])!
       effects: console
       after: 36 (console)
       may leave early

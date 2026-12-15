@@ -135,15 +135,17 @@ report(
 // Inside a failing atomic block: given to the server, never delivered.
 fun dropped(mailer: Mailer) -> Unit ! String {
     atomic {
-        mailer.send(
+        match mailer.send(
             Message(
                 sender = "site@example.com",
                 to = ["dropped@example.com"],
                 subject = "dropped",
                 text = "x",
             ),
-        ) ??
-            fail "not given to the server"
+        ) {
+            Failure(_) => fail "not given to the server"
+            succeeded => succeeded
+        }
         fail "the block fails"
     }
 }
@@ -159,7 +161,7 @@ fun held(mailer: Mailer) -> Unit ! MailError {
                 subject = "held",
                 text = "x",
             ),
-        )?
+        )!
         report(
             "held unknown",
             mailer.send(
@@ -184,7 +186,7 @@ fun refused_late(mailer: Mailer) -> Unit ! MailError {
                 subject = "late",
                 text = "REFUSE-AT-END",
             ),
-        )?
+        )!
     }
 }
 

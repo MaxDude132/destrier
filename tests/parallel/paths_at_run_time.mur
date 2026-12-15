@@ -12,14 +12,14 @@ fun file_name(n: Int) -> String {
 }
 
 fun write_twice(first: String, second: String) -> Unit ! FileError {
-    write_file(first, "{fibonacci(30)}")?
-    write_file(second, "{fibonacci(29)}")?
+    write_file(first, "{fibonacci(30)}")!
+    write_file(second, "{fibonacci(29)}")!
 }
 
 first = file_name(1)
 second = file_name(2)
-write_file(first, "{fibonacci(32)}")?
-write_file(second, "{fibonacci(32)}")?
-print(read_file(first)? + " " + read_file(second)?)
-write_twice("same.txt", "./same.txt")?
-print(read_file("same.txt")?)
+write_file(first, "{fibonacci(32)}")!
+write_file(second, "{fibonacci(32)}")!
+print(read_file(first)! + " " + read_file(second)!)
+write_twice("same.txt", "./same.txt")!
+print(read_file("same.txt")!)

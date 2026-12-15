@@ -624,7 +624,7 @@ fn a_server_serves_the_page_it_was_built_with() {
     // Any free port: the server says which.
     let program = std::fs::read_to_string(work.join("notes.mur"))
         .unwrap()
-        .replace("app.serve(port = 8000)?", "app.serve(port = 0)?");
+        .replace("app.serve(port = 8000)!", "app.serve(port = 0)!");
     std::fs::write(work.join("notes.mur"), program).unwrap();
     std::fs::write(
         work.join("notes.json"),
@@ -945,7 +945,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
     );
     std::fs::write(
         work.join("site.mur"),
-        "from server import Server\n\napp = Server(frontend = \"web/blog.mur\")\n\n@app.get(\"/api/posts/{slug}\")\nfun post(slug: String) -> String {\n    \"the text of {slug}\"\n}\n\napp.serve(port = 0)?\n",
+        "from server import Server\n\napp = Server(frontend = \"web/blog.mur\")\n\n@app.get(\"/api/posts/{slug}\")\nfun post(slug: String) -> String {\n    \"the text of {slug}\"\n}\n\napp.serve(port = 0)!\n",
     )
     .unwrap();
     let built = mur(&work, &["build", "site.mur"]);
@@ -1005,7 +1005,7 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     );
     std::fs::write(
         work.join("site.mur"),
-        "from server import Server\n\napp = Server(frontend = \"web/routes.mur\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)?\n",
+        "from server import Server\n\napp = Server(frontend = \"web/routes.mur\")\n\n@app.get(\"/api/hello\")\nfun hello() -> String {\n    \"hi\"\n}\n\napp.serve(port = 0)!\n",
     )
     .unwrap();
     let built = mur(&work, &["build", "site.mur"]);

@@ -28,8 +28,8 @@ fun count_items(sum: Int, order: Order) -> Int {
 
 orders = (for n in 0..2000 { order(n) }).to_list()
 text = to_json(orders)
-back = parse<List<Order>>(text)?
-value = parse(text)?
+back = parse<List<Order>>(text)!
+value = parse(text)!
 again = to_json(back)
 print(text.length() + back.fold(0, count_items) + again.length())
 print(value.at(1999).get("items").at(19).get("name").as_text() ?? "?")

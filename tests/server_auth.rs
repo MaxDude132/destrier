@@ -64,11 +64,14 @@ class Photo {
 
 @app.post("/photos")
 fun photo(form: Form<Photo>) -> String {
-    form.file.save("saved.bin") ?? ()
+    match form.file.save("saved.bin") {
+        Failure(_) => ()
+        _ => ()
+    }
     "{form.title}: {form.file.file_name} {form.file.size} bytes"
 }
 
-app.serve(port = 0)?
+app.serve(port = 0)!
 "#;
 
 struct Served {

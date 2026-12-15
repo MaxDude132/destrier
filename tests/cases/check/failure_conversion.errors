@@ -1,7 +1,7 @@
-error: `?` would pass up a `Low`, but the function fails with `High`
+error: `!` would pass up a `Low`, but the function fails with `High`
   --> check/failure_conversion.mur:14:5
    |
-14 |     risky()?
+14 |     risky()!
    |     ^^^^^^^^ incompatible error type
    = help: `Low` has no field `text`
    = help: to convert it, give `High` a `fun from(error: Low) -> High`, or use `.map_failure(change)`

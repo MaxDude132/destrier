@@ -41,7 +41,7 @@ fun first_word() -> String? {
     }
 }
 
-age = check(30)?
+age = check(30)!
 countdown(3)
 even = is_even(4)
 word = first_word()
