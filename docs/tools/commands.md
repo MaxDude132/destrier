@@ -80,3 +80,4 @@ For `mur` itself:
 | Variable | Effect |
 | --- | --- |
 | `CC` | The C compiler used to link programs |
+| `MURMUR_CACHE=path` | Where `mur` keeps the compiled runtime between builds (default: `$XDG_CACHE_HOME/murmur`, `~/Library/Caches/murmur` on macOS, `~/.cache/murmur`); `off` compiles it for every build |
