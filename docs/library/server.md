@@ -1,6 +1,6 @@
 # Web servers
 
-`from server import Server, Router, Header, Cookie, Query, Form, Upload, depends, Invalid, Reply, Tls, publish, ServerError`
+`from server import Server, Router, Header, Cookie, Query, Form, Upload, Image, megabytes, kilobytes, depends, Invalid, Reply, Tls, publish, ServerError`
 
 `from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, client_address`
 
@@ -64,6 +64,9 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `routers` | list of routers | none | The routers whose routes the app serves (see [Routers](#routers)) |
 | `middleware` | list of middleware | none | Middleware around every request, such as `[cors(), sessions(...)]` (see [Ready-made middleware](#ready-made-middleware)) |
 | `body_limit` | `Int` | `33554432` (32 MB) | The largest request body taken, in bytes: a larger one gets a 413 |
+| `upload_limit` | `Int` | `10485760` (10 MB) | The largest file a form takes, in bytes: a larger one is a 422 for its field (see [Limits](#limits)) |
+| `image_pixels` | `Int` | `40000000` | The most pixels of an `Image` a form takes (see [Limits](#limits)) |
+| `media` | `String` | `"media"` | The folder `upload.store(...)` saves into, served at `/media/`; `""` turns it off (see [Storing files](#storing-files)) |
 | `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
@@ -265,7 +268,7 @@ ada@example.com, 36, true, ["math", "engines"]
 {"detail":[{"location":"body","field":"age","message":"expected a whole number, found text"}]}
 ```
 
-A file of a multipart form is an `Upload`: its `file_name` on the client, its `media_type`, its `size` in bytes, and the `path` of a temporary file that holds it. The temporary file is deleted once the request is answered, so a handler that keeps the file saves it with `upload.save(path)`, which copies its bytes as they are, whatever the file holds:
+A file of a multipart form is an `Upload`: its `file_name` on the client, its `size` in bytes, the `path` of a temporary file that holds it, and what it is. What it is comes from its bytes, never from the file name or the media type the client sent, which anyone can fake: `kind` is `"png"`, `"jpeg"`, `"gif"`, `"webp"`, `"avif"`, `"heic"`, `"bmp"`, `"svg"`, `"pdf"`, `"zip"`, `"gz"`, `"mp4"`, `"mov"`, `"m4a"`, `"webm"`, `"mkv"`, `"mp3"`, `"wav"`, `"ogg"`, `"flac"` or `"txt"` (UTF-8 text), or `""` when the bytes are none of these, and `media_type` goes with it (`application/octet-stream` for `""`). The temporary file is deleted once the request is answered, so a handler that keeps the file stores it (below) or saves it with `upload.save(path)`, which copies its bytes as they are:
 
 ```murmur
 from server import Server, Form, Upload
@@ -273,15 +276,15 @@ from http import Request
 
 app = Server()
 
-class Photo {
+class Note {
     title: String
     file: Upload
 }
 
-@app.post("/photos")
-fun add(form: Form<Photo>) -> String {
-    form.file.save("photo.png") ?? ()
-    "{form.title}: {form.file.file_name}, {form.file.media_type}, {form.file.size} bytes"
+@app.post("/notes")
+fun add(form: Form<Note>) -> String {
+    form.file.save("note.txt") ?? ()
+    "{form.title}: {form.file.file_name}, {form.file.kind}, {form.file.media_type}, {form.file.size} bytes"
 }
 
 body = "--edge
@@ -295,15 +298,143 @@ content-type: image/png
 not really a picture
 --edge--
 "
-answer = app.test(Request.post("/photos", body).with_header("content-type", "multipart/form-data; boundary=edge"))
+answer = app.test(Request.post("/notes", body).with_header("content-type", "multipart/form-data; boundary=edge"))
 print(answer.body)
 ```
 
 ```text output
-Sunset: sunset.png, image/png, 20 bytes
+Sunset: sunset.png, txt, text/plain, 20 bytes
 ```
 
-Uploads count toward the server's `body_limit`.
+### Images
+
+A field of the class `Image` takes only a picture: a PNG, JPEG, GIF, WebP or AVIF file, as its bytes say. Anything else, an SVG included (it can hold scripts), is a 422 for that field. An `Image` has what an `Upload` has, and its `width` and `height` in pixels, read from the file's header without decoding it:
+
+```murmur
+from server import Server, Form, Image
+from http import Request
+
+app = Server()
+
+class Post {
+    photo: Image
+}
+
+@app.post("/posts")
+fun add(form: Form<Post>) -> String {
+    "{form.photo.kind}, {form.photo.width} × {form.photo.height}"
+}
+
+fun post(file: String) -> String {
+    body = "--edge
+content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
+
+{file}
+--edge--
+"
+    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body
+}
+
+print(post("GIF89a \t \t"))
+print(post("<svg onload=\"alert(1)\"></svg>"))
+```
+
+```text output
+gif, 2336 × 2336
+{"detail":[{"location":"body","field":"photo","message":"expected an image (PNG, JPEG, GIF, WebP or AVIF), found svg"}]}
+```
+
+### Limits
+
+Every file of a form is checked before the handler runs, against two settings of the server:
+
+| Setting | Default | |
+|---|---|---|
+| `upload_limit` | `megabytes(10)` | the largest file a form takes, in bytes |
+| `image_pixels` | `40000000` | the most pixels (width × height) of an `Image`: a small file can claim a huge picture, made to fill the memory of whatever opens it |
+
+A file over either is a 422 for its field, listed with the form's other problems: `"the file is larger than 10 MB"`, `"the image is larger than 40000000 pixels (20000 × 20000)"`. `megabytes(n)` and `kilobytes(n)` give sizes in bytes. Uploads also count toward the server's `body_limit`, which is checked first, for the whole body.
+
+A class's `validate` can ask for less, field by field, with two methods that give the file back or an `Invalid` naming its field:
+
+- `only(kinds)`: the file is one of these kinds, `self.file.only(["pdf", "zip"])?`
+- `limit(...)`: at most `max_size` bytes, and for an `Image` also `min_width`, `max_width`, `min_height`, `max_height` in pixels, each optional
+
+```murmur
+from server import Server, Form, Upload, Image, Invalid, megabytes
+from http import Request
+
+app = Server(upload_limit = megabytes(20))
+
+class Application {
+    resume: Upload
+    portrait: Image
+
+    fun validate() -> Application ! Invalid {
+        self.resume.only(["pdf"])?.limit(max_size = megabytes(5))?
+        self.portrait.only(["png", "jpeg"])?.limit(max_width = 2000)?
+        self
+    }
+}
+
+@app.post("/apply")
+fun apply(form: Form<Application>) -> String {
+    "thanks"
+}
+
+body = "--edge
+content-disposition: form-data; name=\"resume\"; filename=\"resume.pdf\"
+
+%PDF-1.7 a resume
+--edge
+content-disposition: form-data; name=\"portrait\"; filename=\"me.gif\"
+
+GIF89a \t \t
+--edge--
+"
+print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+```
+
+```text output
+{"detail":[{"location":"body","field":"portrait","message":"expected a png or jpeg file, found gif"}]}
+```
+
+### Storing files
+
+`upload.store(folder)` keeps a file in the server's media folder: in `folder` inside it, under a new random name with the extension of its kind, never the client's name (`photos/k3Zq...Xw.png`). It gives that path, to keep in the database, and the server serves the file at `/media/` and that path. The media folder is the setting `media`, `"media"` by default, relative to the folder the server runs in; `media = ""` turns it off. A `folder` that leaves the media folder (`..`, an absolute path) is a `FileError`.
+
+```murmur
+from server import Server, Form, Image
+from http import Request
+
+app = Server(media = "uploads")
+
+class Post {
+    photo: Image
+}
+
+@app.post("/posts")
+fun add(form: Form<Post>) -> String {
+    stored = form.photo.store("photos") ?? panic("could not store the photo")
+    if stored.starts_with("photos/") && stored.ends_with(".gif") { "stored" } else { stored }
+}
+
+body = "--edge
+content-disposition: form-data; name=\"photo\"; filename=\"../../etc/cron.d/x\"
+
+GIF89a \t \t
+--edge--
+"
+print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+```
+
+```text output
+stored
+```
+
+Files are stored as they were sent, metadata (a photo's GPS position, say) included. Served files have `x-content-type-options: nosniff`, so a browser takes a file for what its extension says, and an SVG file (one that `only(["svg"])` let through) is served with a content security policy that runs no script in it. `upload.safe_name()` gives the client's file name cut to letters, digits, `.`, `-` and `_`, with no folders and no leading dot, to show or to offer as a download name.
+
+In the API docs, an `Image` field is a binary string with the media type `image/*`.
 
 ## Signing in
 

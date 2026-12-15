@@ -17,7 +17,7 @@
 from http import Request, Response
 from json import to_json, JsonError
 from time import Duration, now
-from files import read_file, write_file
+from files import read_file, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
 
@@ -39,6 +39,16 @@ class Server {
     middleware: List<(Request, (Request) -> Response) -> Response> = []
     // The largest request body taken, in bytes; larger ones get a 413.
     body_limit: Int = 33554432
+    // The largest file a form takes, in bytes (`megabytes(10)`): a larger
+    // one is a 422 for its field.
+    upload_limit: Int = 10485760
+    // The most pixels (width times height) of an `Image` a form takes:
+    // forty million by default, which stops pictures made to fill the
+    // memory of whatever opens them.
+    image_pixels: Int = 40000000
+    // The folder where `upload.store(...)` saves files, served at
+    // `/media/`. Relative to the folder the server runs in.
+    media: String = "media"
     // A page program built with the server and served at `/`:
     // `frontend = "web/app.mur"`, from this file's folder. Its files
     // (`/index.html`, `/murmur.js`, `/<name>.wasm`) are kept in the program.
@@ -81,21 +91,147 @@ class Form<T> {
 }
 
 // A file sent in a multipart form, kept in a temporary file until the
-// request is answered: `save` it to keep it.
+// request is answered: `store` or `save` it to keep it.
+//
+// What it is comes from its bytes, never from the client's file name or
+// media type: `kind` is "pdf", "zip", "png", "txt"... ("" when the bytes say
+// nothing known), and `media_type` goes with it. A form takes a file of any
+// kind, up to the server's `upload_limit`; a class's `validate` can ask for
+// less with `only` and `limit`.
 class Upload {
-    // Its name on the client's computer.
+    // Its name on the client's computer, as sent: show it, but never use it
+    // as a path (`safe_name` gives one that can be).
     file_name: String
+    // Read from its bytes: "application/octet-stream" when they say nothing
+    // known.
     media_type: String
     // In bytes.
     size: Int
     // The temporary file holding it.
     path: String
+    // What its bytes are: "png", "jpeg", "gif", "webp", "avif", "heic",
+    // "bmp", "svg", "pdf", "zip", "gz", "mp4", "mov", "m4a", "webm", "mkv",
+    // "mp3", "wav", "ogg", "flac", "txt", or "".
+    kind: String = ""
+    // The form field it came in, named by the 422s of `only` and `limit`.
+    field: String = ""
+    // The server's media folder, where `store` puts it.
+    media: String = "media"
+
+    // Saves the file in the server's media folder, in `folder` inside it,
+    // under a new random name with the extension of its kind
+    // (`photos/Xc2...9a.png`), and gives that path, to keep in the database
+    // and serve at `/media/<path>`.
+    fun store(folder: String = "") -> String ! FileError {
+        store_upload(self.path, self.media, folder, self.kind)
+    }
 
     // Copies the file to `path`. Its bytes are copied as they are, so any
     // file works, not only text.
     fun save(path: String) -> () ! FileError {
         write_file(path, read_file(self.path)?)?
     }
+
+    // The client's file name, cut to what is safe in a path: no folders,
+    // letters, digits, `.`, `-` and `_` only, never starting with a dot.
+    fun safe_name() -> String {
+        safe_file_name(self.file_name)
+    }
+
+    // The upload, or an `Invalid` naming its field when its kind is not one
+    // of `kinds`: `self.file.only(["pdf"])?`.
+    fun only(kinds: List<String>) -> Upload ! Invalid {
+        check_kind(self.kind, kinds, self.field)?
+        self
+    }
+
+    // The upload, or an `Invalid` naming its field when it is larger than
+    // `max_size` bytes: `self.file.limit(max_size = megabytes(2))?`.
+    fun limit(max_size: Int? = none) -> Upload ! Invalid {
+        check_size(self.size, max_size, self.field)?
+        self
+    }
+}
+
+// An image sent in a multipart form: a PNG, JPEG, GIF, WebP or AVIF file,
+// as its bytes say. A form field of this class takes nothing else (SVG
+// neither, since it can hold scripts), and no image over the server's
+// `image_pixels`. Otherwise like `Upload`.
+class Image {
+    file_name: String
+    media_type: String
+    // In bytes.
+    size: Int
+    path: String
+    // "png", "jpeg", "gif", "webp" or "avif".
+    kind: String = ""
+    // In pixels, as the file says.
+    width: Int = 0
+    height: Int = 0
+    field: String = ""
+    media: String = "media"
+
+    fun store(folder: String = "") -> String ! FileError {
+        store_upload(self.path, self.media, folder, self.kind)
+    }
+
+    fun save(path: String) -> () ! FileError {
+        write_file(path, read_file(self.path)?)?
+    }
+
+    fun safe_name() -> String {
+        safe_file_name(self.file_name)
+    }
+
+    // The image, or an `Invalid` naming its field when its kind is not one
+    // of `kinds`: `self.photo.only(["png", "jpeg"])?`.
+    fun only(kinds: List<String>) -> Image ! Invalid {
+        check_kind(self.kind, kinds, self.field)?
+        self
+    }
+
+    // The image, or an `Invalid` naming its field when it is outside these
+    // bounds: `self.photo.limit(max_size = megabytes(2), max_width = 4000)?`.
+    fun limit(
+        max_size: Int? = none,
+        min_width: Int? = none,
+        max_width: Int? = none,
+        min_height: Int? = none,
+        max_height: Int? = none,
+    ) -> Image ! Invalid {
+        check_size(self.size, max_size, self.field)?
+        field = self.field
+        min_width? {
+            if self.width < min_width {
+                fail Invalid("the image must be at least {min_width} pixels wide", field = field)
+            }
+        }
+        max_width? {
+            if self.width > max_width {
+                fail Invalid("the image must be at most {max_width} pixels wide", field = field)
+            }
+        }
+        min_height? {
+            if self.height < min_height {
+                fail Invalid("the image must be at least {min_height} pixels high", field = field)
+            }
+        }
+        max_height? {
+            if self.height > max_height {
+                fail Invalid("the image must be at most {max_height} pixels high", field = field)
+            }
+        }
+        self
+    }
+}
+
+// Sizes in bytes, for `upload_limit` and `limit(max_size = ...)`.
+fun kilobytes(count: Int) -> Int {
+    count * 1024
+}
+
+fun megabytes(count: Int) -> Int {
+    count * 1048576
 }
 
 // Who is signed in, as a handler's parameter: `user_id: SignedIn<Int>` is
@@ -244,6 +380,10 @@ class Context {
     query: Map<String, List<String>>
     // The server's `translations` setting.
     translations: Translations? = none
+    // The server's settings for uploads.
+    upload_limit: Int = 10485760
+    image_pixels: Int = 40000000
+    media: String = "media"
 }
 
 // A route's answer when it cannot run the handler: a 422 for problems
@@ -305,7 +445,14 @@ class App {
         }
         certificate = tls ? tls.certificate : ""
         key = tls ? tls.key : ""
-        mounts = self.settings.files.entries().map(mount).join("")
+        // The media folder, unless it is turned off with `media = ""`.
+        no_media: Map<String, String> = Map()
+        media = if self.settings.media.is_empty() {
+            no_media
+        } else {
+            Map("/media" -> self.settings.media)
+        }
+        mounts = media.with_all(self.settings.files).entries().map(mount).join("")
         socket_paths = self.sockets.map(socket_path).join("")
         problem = server_run(
             host,
@@ -370,7 +517,17 @@ class App {
         given = context.request.with(
             attributes = context.request.attributes.with("languages", spoken),
         )
-        response = self.through(context.with(translations = translations), 0, given)
+        settings = self.settings
+        response = self.through(
+            context.with(
+                translations = translations,
+                upload_limit = settings.upload_limit,
+                image_pixels = settings.image_pixels,
+                media = settings.media,
+            ),
+            0,
+            given,
+        )
         if response.headers.contains_key("x-murmur-sign-in") ||
             response.headers.contains_key("x-murmur-sign-out") {
             panic(
@@ -1110,7 +1267,10 @@ fun form_json(context: Context, kinds: String) -> String {
         kind = kind_of.slice(colon + 1, kind_of.length())
         values = texts.get(name) ?? []
         first = values.get(0)
-        uploads = (files.get(name) ?? []).map(upload_json)
+        fun as_json(text: String) -> String {
+            upload_json(text, name, context.media, kind == "image" || kind == "images")
+        }
+        uploads = (files.get(name) ?? []).map(as_json)
         written = if kind == "string" {
             first? { to_json(first) } else { "" }
         } else if kind == "number" {
@@ -1129,7 +1289,7 @@ fun form_json(context: Context, kinds: String) -> String {
                 if bool_of(text) ?? false { "true" } else { "false" }
             }
             "[{values.map(one).join(",")}]"
-        } else if kind == "upload" {
+        } else if kind == "upload" || kind == "image" {
             uploads.get(0) ?? ""
         } else {
             "[{uploads.join(",")}]"
@@ -1165,11 +1325,182 @@ private fun part_texts(items: List<String>, kind: String) -> Map<String, List<St
     items.with_index().fold(empty, add)
 }
 
-// An upload's fields as the runtime gives them, as the JSON of `Upload`.
-private fun upload_json(text: String) -> String {
+// An upload's fields as the runtime gives them (the client's name, media
+// type, size, temporary file, and the kind, media type, width and height its
+// bytes say), as the JSON of `Upload` or `Image`.
+private fun upload_json(text: String, field: String, media: String, image: Bool) -> String {
     parts = fields(text)
     size = (parts.get(2) ?? "0").to_int() ?? 0
-    to_json(Upload(parts.get(0) ?? "", parts.get(1) ?? "", size, parts.get(3) ?? ""))
+    file_name = parts.get(0) ?? ""
+    path = parts.get(3) ?? ""
+    kind = parts.get(4) ?? ""
+    media_type = parts.get(5) ?? "application/octet-stream"
+    if image {
+        width = (parts.get(6) ?? "0").to_int() ?? 0
+        height = (parts.get(7) ?? "0").to_int() ?? 0
+        to_json(Image(file_name, media_type, size, path, kind, width, height, field, media))
+    } else {
+        to_json(Upload(file_name, media_type, size, path, kind, field, media))
+    }
+}
+
+// The problems with a form's files, before it is read: each file larger
+// than the server's `upload_limit`, each `Image` field's file that is not an
+// image or has more than `image_pixels` pixels.
+fun form_problems(context: Context, kinds: String) -> List<Problem> {
+    multipart = context.request.attributes.get("form") ?? return []
+    files = part_texts(fields(multipart), "file")
+    fun of_field(kind_of: String) -> List<Problem> {
+        colon = kind_of.index_of(":") ?? return []
+        name = kind_of.slice(0, colon)
+        kind = kind_of.slice(colon + 1, kind_of.length())
+        if kind != "upload" && kind != "uploads" && kind != "image" && kind != "images" {
+            return []
+        }
+        image = kind == "image" || kind == "images"
+        fun add(found_problems: List<Problem>, text: String) -> List<Problem> {
+            parts = fields(text)
+            size = (parts.get(2) ?? "0").to_int() ?? 0
+            found = parts.get(4) ?? ""
+            width = (parts.get(6) ?? "0").to_int() ?? 0
+            height = (parts.get(7) ?? "0").to_int() ?? 0
+            message = if size > context.upload_limit {
+                "the file is larger than {size_text(context.upload_limit)}"
+            } else if image && !image_kinds().contains(found) {
+                "expected an image (PNG, JPEG, GIF, WebP or AVIF){found_text(found)}"
+            } else if image && width * height > context.image_pixels {
+                "the image is larger than {context.image_pixels} pixels ({width} × {height})"
+            } else {
+                ""
+            }
+            if message.is_empty() {
+                found_problems
+            } else {
+                found_problems.append(Problem("body", name, message))
+            }
+        }
+        empty: List<Problem> = []
+        (files.get(name) ?? []).fold(empty, add)
+    }
+    fun gather(found: List<Problem>, kind_of: String) -> List<Problem> {
+        found.append_all(of_field(kind_of))
+    }
+    none_yet: List<Problem> = []
+    kinds.split(",").fold(none_yet, gather)
+}
+
+// The form's value, or every problem found with it: those of its files,
+// then those of reading it.
+fun form_checked<T>(value: T ! Problem, problems: List<Problem>) -> T ! Problem {
+    first = problems.get(0) ?? return value
+    rest = problems.slice(1, problems.length())
+    match value {
+        Failure(problem) => {
+            fail Problem(
+                first.location,
+                first.field,
+                first.message,
+                also = rest
+                    .append(Problem(problem.location, problem.field, problem.message))
+                    .append_all(problem.also),
+            )
+        }
+        _ => fail Problem(first.location, first.field, first.message, also = rest)
+    }
+}
+
+// The kinds an `Image` takes.
+private fun image_kinds() -> List<String> {
+    ["png", "jpeg", "gif", "webp", "avif"]
+}
+
+private fun found_text(kind: String) -> String {
+    if kind.is_empty() { "" } else { ", found {kind}" }
+}
+
+// A size for people: "10 MB", "512 KB", "300 bytes".
+private fun size_text(bytes: Int) -> String {
+    if bytes >= 1048576 && bytes % 1048576 == 0 {
+        "{bytes / 1048576} MB"
+    } else if bytes >= 1024 && bytes % 1024 == 0 {
+        "{bytes / 1024} KB"
+    } else {
+        "{bytes} bytes"
+    }
+}
+
+private fun check_kind(kind: String, kinds: List<String>, field: String) -> () ! Invalid {
+    if !kinds.contains(kind) {
+        last = kinds.get(kinds.length() - 1) ?? ""
+        expected = if kinds.length() > 1 {
+            "{kinds.slice(0, kinds.length() - 1).join(", ")} or {last}"
+        } else {
+            last
+        }
+        fail Invalid("expected a {expected} file{found_text(kind)}", field = field)
+    }
+}
+
+private fun check_size(size: Int, max_size: Int?, field: String) -> () ! Invalid {
+    max_size? {
+        if size > max_size {
+            fail Invalid("the file is larger than {size_text(max_size)}", field = field)
+        }
+    }
+}
+
+// Saves an upload's temporary file as `<media>/<folder>/<random>.<kind>`;
+// gives the path inside the media folder.
+private fun store_upload(
+    from: String,
+    media: String,
+    folder: String,
+    kind: String,
+) -> String ! FileError {
+    fun named(part: String) -> Bool {
+        !part.is_empty() && part != "."
+    }
+    parts = folder.split("/").filter(named)
+    fun unsafe(part: String) -> Bool {
+        part == ".." || part.contains("\\") || part.contains(":")
+    }
+    if media.is_empty() {
+        fail FileError(folder, "the server has no media folder")
+    }
+    if folder.starts_with("/") || parts.any(unsafe) {
+        fail FileError(folder, "not a folder inside the media folder")
+    }
+    extension = if kind.is_empty() { "bin" } else { kind }
+    name = "{random_token(18)}.{extension}"
+    inside = parts.append(name).join("/")
+    target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
+    create_folder(target_folder)?
+    write_file("{media}/{inside}", read_file(from)?)?
+    inside
+}
+
+// A client's file name cut to what is safe in a path.
+private fun safe_file_name(name: String) -> String {
+    slash = name.replace("\\", "/").split("/")
+    last = slash.get(slash.length() - 1) ?? ""
+    fun safe(character: String) -> String {
+        if "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_".contains(character) {
+            character
+        } else {
+            "_"
+        }
+    }
+    cleaned = last.characters().map(safe).join("")
+    fun dot(text: String) -> String {
+        if text.starts_with(".") { dot(text.slice(1, text.length())) } else { text }
+    }
+    trimmed = dot(cleaned)
+    short = if trimmed.length() > 100 {
+        trimmed.slice(trimmed.length() - 100, trimmed.length())
+    } else {
+        trimmed
+    }
+    if short.is_empty() { "file" } else { short }
 }
 
 private fun unauthorized(message: String, challenge: String) -> Failed {
