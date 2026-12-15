@@ -1,17 +1,22 @@
 // A routed blog page for tests/browser.rs: each post comes from the server,
-// so a deep link rendered by the server must hold its text.
-from browser import Page, Html, Step, Fetched, Location, div, h1, p, text, fetch, title, set_meta, link_to, url_for
+// so a deep link rendered by the server must hold its text. A post the
+// server does not have answers 404; one it moved redirects.
+from browser import Page, Html, Step, Fetched, Location, div, h1, p, text, fetch, title, set_meta, link_to, url_for, status, replace
 
 enum Msg {
     Opened { at: Location }
     Loaded { reply: Fetched }
+    // For `/plain/{slug}`, which sets no status itself.
+    Plain { reply: Fetched }
 }
 
 class Blog {
     body: String = ""
+    found: Bool = true
 }
 
-app = Page(Blog(), missing, update, opened = Msg.Opened)
+// A static build (`--api`, `--data`) renders the posts `/api/paths` lists.
+app = Page(Blog(), missing, update, opened = Msg.Opened, paths_from = ["/api/paths"])
 
 @app.route("/")
 fun home(blog: Blog) -> Html<Msg> {
@@ -20,7 +25,17 @@ fun home(blog: Blog) -> Html<Msg> {
 
 @app.route("/blog/{slug}")
 fun post(blog: Blog, slug: String) -> Html<Msg> {
-    div([], [h1([], [text("Post {slug}")]), p([], [text(blog.body)])])
+    if blog.found {
+        div([], [h1([], [text("Post {slug}")]), p([], [text(blog.body)])])
+    } else {
+        missing(blog)
+    }
+}
+
+// A post read without `status`: a fetch's 404 still makes the render a 404.
+@app.route("/plain/{slug}")
+fun plain(blog: Blog, slug: String) -> Html<Msg> {
+    if blog.found { p([], [text(blog.body)]) } else { missing(blog) }
 }
 
 fun missing(blog: Blog) -> Html<Msg> {
@@ -31,9 +46,21 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
     match message {
         Msg.Opened { at } => match at.params.get("slug") {
             none => Step(blog.with(body = ""))
-            slug => Step(blog, [fetch("/api/posts/{slug}", Msg.Loaded)])
+            slug => if at.route.starts_with("/plain") {
+                Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Plain)])
+            } else {
+                Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Loaded)])
+            }
         }
-        Msg.Loaded { reply } => Step(blog.with(body = reply.body), [title("Post: {reply.body}"), set_meta("description", reply.body)])
+        Msg.Plain { reply } => Step(blog.with(body = reply.body, found = reply.ok()))
+        Msg.Loaded { reply } => if reply.status == 404 {
+            Step(blog.with(found = false), [status(404), title("Not found")])
+        } else if reply.body.starts_with("moved:") {
+            // A renamed post: its new address follows.
+            Step(blog, [status(301), replace(reply.body.slice(6, reply.body.length()))])
+        } else {
+            Step(blog.with(body = reply.body, found = true), [title("Post: {reply.body}"), set_meta("description", reply.body)])
+        }
     }
 }
 

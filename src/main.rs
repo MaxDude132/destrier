@@ -12,7 +12,8 @@ const USAGE: &str = "\
 Usage: mur <command> <file.mur>
        mur run <file.mur> [arguments for the program]...
        mur migrations make [--name label] <file.mur>
-       mur build --target web <file.mur>
+       mur build --target web [--api <url> | --data <folder> [--copy-data]]
+                [--site <url>] <file.mur>
        mur dev [--port 8000] <file.mur>
        mur admin user add <file.mur> <name>
        mur format [--check] <file.mur or folder>...
@@ -27,7 +28,11 @@ Commands:
   tokens   Print the tokens of the file
   build    Compile the file to a native program, named after the file;
            with --target web, to a page: a folder `<name>-web` holding
-           index.html, <name>.wasm and murmur.js (see docs/library/browser.md)
+           index.html, <name>.wasm and murmur.js (see docs/library/browser.md);
+           --api <url> or --data <folder> answers the pages' fetches while
+           they are rendered, so each path's HTML holds its content;
+           --copy-data copies the data folder into the site; --site gives
+           the site's address, for absolute canonical links on redirects
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved
   run      Compile the file and run it
@@ -126,10 +131,13 @@ fn ask_password() -> Option<String> {
 }
 
 /// `mur build --target web app.mur`: the page in `app-web/`.
-fn build_page(path: &str) -> ExitCode {
+fn build_page(path: &str, options: murmur::frontend::StaticOptions) -> ExitCode {
     let folder = murmur::frontend::default_folder(path);
-    match murmur::frontend::build(path, &folder, None) {
-        Ok(_) => {
+    match murmur::frontend::build_static(path, &folder, options) {
+        Ok(built) => {
+            for note in &built.notes {
+                eprintln!("{note}");
+            }
             println!("built {}", folder.display());
             ExitCode::SUCCESS
         }
@@ -160,14 +168,57 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         && let Some(at) = arguments.iter().position(|argument| argument == "--target")
     {
         let target = arguments.get(at + 1).map(String::as_str);
-        let rest: Vec<&String> = arguments[1..]
+        let mut rest: Vec<&String> = arguments[1..]
             .iter()
             .enumerate()
             .filter(|(index, _)| *index + 1 != at && *index + 1 != at + 1)
             .map(|(_, argument)| argument)
             .collect();
+        // Where the pages' fetches are answered while they are rendered.
+        let mut source = None;
+        while let Some(found) = rest
+            .iter()
+            .position(|argument| *argument == "--api" || *argument == "--data")
+        {
+            let Some(value) = rest.get(found + 1) else {
+                eprintln!("error: `{}` needs a value", rest[found]);
+                return ExitCode::from(2);
+            };
+            if source.is_some() {
+                eprintln!("error: give either `--api <url>` or `--data <folder>`, once");
+                return ExitCode::from(2);
+            }
+            source = Some(if rest[found] == "--api" {
+                murmur::frontend::Source::Api(value.to_string())
+            } else {
+                murmur::frontend::Source::Data(value.into())
+            });
+            rest.drain(found..found + 2);
+        }
+        let mut site = None;
+        if let Some(found) = rest.iter().position(|argument| *argument == "--site") {
+            let Some(value) = rest.get(found + 1) else {
+                eprintln!("error: `--site` needs a value");
+                return ExitCode::from(2);
+            };
+            site = Some(value.to_string());
+            rest.drain(found..found + 2);
+        }
+        let copy_data = rest.iter().any(|argument| *argument == "--copy-data");
+        rest.retain(|argument| *argument != "--copy-data");
+        if (source.is_some() || site.is_some() || copy_data) && target != Some("web") {
+            eprintln!(
+                "error: `--api`, `--data`, `--copy-data` and `--site` are for `--target web`"
+            );
+            return ExitCode::from(2);
+        }
+        let options = murmur::frontend::StaticOptions {
+            source,
+            site,
+            copy_data,
+        };
         match (target, rest.as_slice()) {
-            (Some("web"), [path]) => return build_page(path),
+            (Some("web"), [path]) => return build_page(path, options),
             (Some("native"), [path]) => {
                 let forwarded = vec!["build".to_string(), path.to_string()];
                 return run_with(forwarded);

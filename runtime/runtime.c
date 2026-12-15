@@ -5969,7 +5969,10 @@ void murmur_browser_next(Closure *handler, Adapter1 adapter) {
         const char *base = getenv("MURMUR_PAGE_BASE");
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
-            text = strdup("paths");
+            // With the server `paths_from` URLs are fetched from.
+            size_t room = (base != NULL ? strlen(base) : 0) + 16;
+            text = malloc(room);
+            snprintf(text, room, "paths\n%s", base != NULL ? base : "");
         } else {
             size_t room = strlen(wanted) + (base != NULL ? strlen(base) : 0) + 16;
             text = malloc(room);
