@@ -4,7 +4,7 @@
 cargo test
 ```
 
-runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler.
+runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `MURMUR_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres too when `MURMUR_POSTGRES_URL` is set, as in CI.
 
 ## Case files
 
@@ -37,6 +37,10 @@ cargo test --test cases -- match           # run only the cases whose path conta
 | `tests/format.rs` | Formatting keeps the syntax tree and comments of every case, and formatting twice changes nothing |
 | `tests/lsp.rs` | The language server, driven as an editor would |
 | `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `MURMUR_POSTGRES_URL` set, the SQL cases run on Postgres too |
-| `tests/server.rs`, `tests/server_auth.rs`, `tests/http.rs` | The web server and the HTTP client, against local servers |
+| `tests/server.rs`, `tests/server_auth.rs`, `tests/uploads.rs`, `tests/http.rs` | The web server (upload validation included) and the HTTP client, against local servers |
+| `tests/browser.rs` | Pages built for the browser, run in Node with a small DOM (`tests/browser/page.mjs`): events, commands, routes, forms, the head, pages rendered ahead, and servers carrying a page. Needs `node`, a clang that targets WebAssembly and wasi-libc |
+| `tests/admin.rs` | The admin: its API, mistakes in its settings, accounts added with `mur admin user add`, and its page served at `/admin` |
+| `tests/mail.rs` | The `mail` module against a small SMTP server the test starts (`tests/mail/fake_smtp.py`); needs `python3` and `openssl` |
+| `tests/fix.rs` | `mur fix` rewriting `?` and `??` on failures with the types in hand |
 
 Benchmarks live in `benchmarks/`, with their own README.

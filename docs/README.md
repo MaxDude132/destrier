@@ -24,12 +24,12 @@ The rest of the language follows from making that safe and pleasant:
 - **Types are shapes.** A type is the fields and methods a value must have, checked when the program is compiled. Any value with that shape fits, whatever class made it.
 - **No null, no exceptions.** A value that may be missing is a `T?`; a value that may have failed is a `T ! E`. The compiler makes you handle both, and there are no wrappers to write: a present value is just the value.
 - **Functional and object-oriented.** Classes with methods, enums whose variants are classes, generics, `match` that must cover every case, functions as values.
-- **Native and batteries included.** `mur` compiles through LLVM to a native program. The standard library has files, JSON, HTTP, time, SQLite and Postgres with migrations, and a web server in the style of FastAPI, with sign-in and websockets.
+- **Native and batteries included.** `mur` compiles through LLVM to a native program. The standard library has files, JSON, HTTP, time, SQLite and Postgres with migrations, many-to-many relations and translated columns, a web server in the style of FastAPI with sign-in, uploads and websockets, pages compiled to WebAssembly with routes, an admin generated from the database, email and translations.
 
 ## Where to start
 
 - New to Murmur: [install it](getting-started/installing.md), write [your first program](getting-started/first-program.md), then take [the tour](tutorial.md).
-- Looking something up: the [standard library](library/README.md), [databases](library/sql.md), [web servers](library/server.md) and [the `mur` command](tools/commands.md).
+- Looking something up: the [standard library](library/README.md), [databases](library/sql.md), [web servers](library/server.md), [pages in the browser](library/browser.md), [the admin](library/admin.md) and [the `mur` command](tools/commands.md).
 - Wondering why Murmur works the way it does: the [design rationale](rationale/README.md) explains each principle and the alternatives that were turned down, and the [decision log](decisions.md) lists every decision.
 - Working on the compiler: [how the compiler works](contributing/compiler.md) and [its tests](contributing/tests.md).
 

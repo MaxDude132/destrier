@@ -9,6 +9,8 @@
 3. **Expansions written as Murmur.** Several features are implemented by writing ordinary Murmur code before type checking, with names containing `#` that source files cannot write:
    - `src/sql/` turns each `database` block into row classes and model functions, and rewrites conditions and raw SQL into calls taking SQL text and bound values; `src/sql/migrate.rs` replays migrations.
    - `src/web/` expands annotations into chains of wrapper functions, collects routes, and writes one function per route that decodes the request, calls the handler inside `atomic` and encodes the answer, plus the OpenAPI document (`openapi.rs`).
+   - `src/web/pages.rs` turns a page's `@app.route` views into functions reading a `Location`, and checks `url_for`; `src/web/forms.rs` writes the reader of each `on_submit_form`'s class; `src/web/admin.rs` writes the admin's API from the database and its `@admin.table` classes, and `src/admin_page.rs` the admin's page program.
+   - `src/failures.rs` writes `map_failure` and `!` converting a failure through `from`; `src/values.rs` wraps built-in functions and methods used as values (`items.map(print)`).
    - `src/defaults.rs` writes a helper for each call that leaves default arguments out; `src/json.rs` writes JSON readers and writers for classes; `src/lift.rs` moves local functions to the top level with what they capture as extra parameters.
 4. **Type checking** (`src/checker.rs`, `src/types.rs`). Declarations, the structural "fits" relation between shapes, narrowing, `match` coverage, unhandled failures, generics. It records the type of every expression for the later steps.
 5. **Effects and the dependency graph** (`src/graph.rs`). Infers which targets each copy of each function acts on, and builds, for every block, what each statement waits for: data edges, target edges, `maybe` edges for targets known only at run time. `mur graph` prints it, and `tests/graph_properties.rs` checks it against the ordering rule.
@@ -17,11 +19,11 @@
 
 ## The runtime
 
-`runtime/runtime.c` is linked into every program: reference counting, strings, lists, generators, maps, the console and files, atomic blocks, and the work-stealing thread pool. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) and `runtime/security.c` with `runtime/argon2.c`. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `mur` carries.
+`runtime/runtime.c` is linked into every program: reference counting, strings, lists, generators, maps, the console and files, atomic blocks, and the work-stealing thread pool. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) `runtime/security.c` with `runtime/argon2.c`, and `runtime/mail.c` (the SMTP client). For the browser, the same runtime is compiled to `wasm32-wasi` with `runtime/web.h` standing in for threads and signals, and `runtime/murmur.js` is the page's script that runs it and changes the page. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `mur` carries.
 
 ## Tools
 
-`src/format.rs` is the formatter (`mur format`), printing the syntax tree back with its comments. `src/server.rs` is the language server (`mur lsp`). `editors/vscode` is the VS Code extension. `src/main.rs` is the command line.
+`src/format.rs` is the formatter (`mur format`), printing the syntax tree back with its comments. `src/server.rs` is the language server (`mur lsp`). `src/fix.rs` is `mur fix`, which applies the fixes the compiler's diagnostics carry, such as `?` to `!` on a value that can fail. `src/frontend.rs` builds pages for the browser (`mur build --target web`, a server's `frontend`), reading their head at build time with `src/head.rs`, and `src/dev.rs` is `mur dev`. `editors/vscode` is the VS Code extension. `src/main.rs` is the command line.
 
 ## Where decisions are recorded
 

@@ -52,7 +52,7 @@ fun parse_age(text: String) -> Int ! String {
 
 a = fibonacci(30)          // these two run at the same time
 b = fibonacci(31)
-max = User(name = "Max", age = parse_age("30")!)   // `?` passes a failure up
+max = User(name = "Max", age = parse_age("30")!)   // `!` passes a failure up
 print(max.greeting())
 print(describe(max))
 print("fibonacci sum: {a + b}")

@@ -114,7 +114,7 @@ fun parse_age(text: String) -> Int ! String {
 
 a = fibonacci(30)          // these two run at the same time
 b = fibonacci(31)
-max = User(name = "Max", age = parse_age("30")!)   // `?` passes a failure up
+max = User(name = "Max", age = parse_age("30")!)   // `!` passes a failure up
 print(max.greeting())
 print(describe(max))
 print("fibonacci sum: {a + b}")
@@ -258,7 +258,12 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `time` | `now`, `sleep`, `Instant`, `Duration`, `Date`, `Time`, `DateTime`, `Zone`, `ZonedDateTime`, `Weekday`, `TimeError` |
 | `random` | `Random` (`seeded`, `from_system`, `int_between`, `float`, `bool`, `pick`, `shuffled`), `Draw` |
 | `sql` | `sqlite`, `postgres`, `SqlError`, with `database` declarations |
-| `server` | `Server`, `Router`, `Header`, `Cookie`, `Query`, `depends`, `Invalid`, `Reply`, `Tls`, `publish`, `ServerError`: web APIs from annotated functions (`@app.get("/users/{id}")`), see [docs/library/server.md](docs/library/server.md), and [docs/deployment.md](docs/deployment.md) to deploy one (Dockerfile in [deploy/](deploy)) |
+| `server` | `Server`, `Router`, `Header`, `Cookie`, `Query`, `depends`, `Invalid`, `Reply`, `Tls`, `publish`, `Upload`, `Image`, `megabytes`, `languages`, `ServerError`: web APIs from annotated functions (`@app.get("/users/{id}")`), see [docs/library/server.md](docs/library/server.md), and [docs/deployment.md](docs/deployment.md) to deploy one (Dockerfile in [deploy/](deploy)) |
+| `browser` | `Page`, `Html`, `Step`, `Attribute`, the HTML and SVG element helpers (`div`, `img`, `form`, `svg`...), `on_click`, `on_submit_form`, `fetch`, `upload`, `go`, `url_for`, `Head`, `unsafe_html`, `PageTest`: pages compiled to WebAssembly |
+| `admin` | `Admin`, `admin.table`, `Administrator`: pages at `/admin` that edit every table of a database |
+| `security` | `hash_password`, `verify_password`, `random_token`, `seal`, `unseal`, `sign`, `encode_jwt`, `decode_jwt`, `same_text`, `TokenError` |
+| `mail` | `Mailer`, `Message`, `Security`, `MailError`: email over SMTP |
+| `i18n` | `read_translations`, `parse_po`, `Catalog`, `Translations`, `fill`, `date_names`, `DateNames`: `.po` translations, plurals, dates in English, French and Norwegian |
 
 ```murmur
 from files import append_file, list_folder, create_folder

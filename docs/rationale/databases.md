@@ -41,3 +41,22 @@ Each table is an effect target: reads of a table overlap, writes are ordered. `a
 - **No long locks.** Changes that would lock or rewrite a table are split by the generator into expand, backfill and contract migrations, each short.
 - **One schema per program.** A running program accepts exactly its own schema; a database migrated by a newer program fails with a `SqlError`.
 - **Applied migrations are known by name only**, with no checksum: once applied, a file may change without complaint.
+
+## Many-to-many relations
+
+Designed with Maxime on 2026-12-15, for a site whose projects have technologies and whose posts have tags ([item 102](../spec-questions.md#item-102)).
+
+- **A list field.** `technologies: List<Technology>` in a table declares the relation, and the compiler makes the link table. A declared table can carry data on each link instead: `technologies: List<Technology> through Role`. Rejected: a made link table only (no data on links), and a link table always written by hand.
+- **Read as a query, as in Django.** `project.technologies` is a query of the related rows (`all`, `filter`, `count`...) that also changes the links (`add`, `remove`, `set`, `clear`), so a long list is never fetched just to count it. Rejected: a fetched list like `order.user`, with generated `add_technology` functions.
+- **The other side only when named.** `back projects` gives `technology.projects`; a name made up by adding an `s` was rejected, since English plurals are not that regular.
+- **Conditions follow the relation like a reference.** `Project.filter(Project.technologies.name == "Rust")` means "some technology is named Rust", and several comparisons in one `filter` are about the same related row, as in Django. Rejected: an `any(condition)` method, which was my pick.
+
+## Translated columns
+
+Designed with Maxime on 2026-12-15, for a site translated with Django's modeltranslation ([item 103](../spec-questions.md#item-103)).
+
+- **A type.** `title: Translated<String>`, with the languages listed once on the database, the default first. Rejected: a `translated` word after the type like `unique` (my pick), and a list of languages on each field.
+- **A translation table per table**, one row per row and language, so adding a language needs no migration. Rejected: a column per language (my pick) and a JSON column.
+- **Every language on each row, or one asked for.** `post.title.in(lang)` works on any row, with every language read in one more query per list of rows; `Post.language(lang)` reads only one. Rejected: either alone.
+- **A missing language falls back to the default one**, which every row must have; `exactly(lang)` gives a `T?` without the fallback.
+- **Conditions and order name the language**: a bare translated column in a condition is an error, rather than quietly using some current language.

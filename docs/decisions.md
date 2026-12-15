@@ -12,7 +12,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Structural types checked at compile time, stricter than TypeScript | 2026-12-11 | run-time duck typing | [rationale](rationale/shapes.md) |
 | `T?` and `T ! E` with no visible wrappers; `fail error`; `Failure(e)` only in patterns | 2026-12-11 | `Option`/`Result` wrappers, exceptions | [rationale](rationale/absence-and-failure.md) |
 | `?` is only a presence check; `if` needs a `Bool` or `to_bool()` | 2026-12-11 | truthiness | [rationale](rationale/shapes.md#no-truthiness) |
-| `?` for absence, `!` for failure (`value!`, `value! { }`, `value ! a : b`); both at once written `!?`; `??` only for `none` | 2026-12-15 | one `?` for both, a deprecation period, `!!` fallback for failures | [rationale](rationale/absence-and-failure.md#why--and-not--for-failures) |
+| `?` for absence, `!` for failure (`value!`, `value! { }`, `value ! a : b`); both at once written `!?`; `??` only for `none` | 2026-12-15 | one `?` for both, a deprecation period, `!!` fallback for failures | [item 100](spec-questions.md#item-100), [rationale](rationale/absence-and-failure.md#why--and-not--for-failures) |
 | Braces, no semicolons; full words except `fun`, `Int`, `Bool` | 2026-12-11 | | [rationale](rationale/syntax.md) |
 | Python-style classes, composition only | 2026-12-11 | inheritance | [rationale](rationale/objects.md) |
 | Partial failure across targets accepted for V1 | 2026-12-11 | | [rationale](rationale/effects.md#what-is-not-guaranteed) |
@@ -102,16 +102,19 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Annotations and the FastAPI-style `server` module | 2026-12-14 | [item 84](spec-questions.md#item-84) |
 | Deployment: Dockerfile on `debian:bookworm-slim` | 2026-12-14 | [item 85](spec-questions.md#item-85) |
 | Sessions, sign-in, Argon2id, forms, CORS, rate limits | 2026-12-14 | [item 87](spec-questions.md#item-87) |
-| `map_failure` plus `?` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
+| `map_failure` plus `!` converting through `from`; enums as JSON names or tagged objects and as columns | 2026-12-14 | [item 88](spec-questions.md#item-88) |
 | Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `mur dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
 | SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
 | A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
+| HTML the program trusts: `unsafe_html(tag, attributes, markup)`, never escaped, named so the risk shows | 2026-12-14 | [item 92](spec-questions.md#item-92) |
 | `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 93](spec-questions.md#item-93) |
 | `Date` and `Instant` database columns (DATE/TIMESTAMPTZ in Postgres, text in SQLite); dates as ISO text in JSON | 2026-12-14 | [item 94](spec-questions.md#item-94) |
 | Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 95](spec-questions.md#item-95) |
+| Dates in Norwegian (Bokmål and Nynorsk), and in any language a program brings with `with_dates` | 2026-12-14 | [item 98](spec-questions.md#item-98) |
 | Pages rendered ahead for search engines: at build time and per request on the server, one native renderer, fetch answers replayed | 2026-12-14 | [item 96](spec-questions.md#item-96) |
 | Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 97](spec-questions.md#item-97) |
 | Upload validation: `Image` and file kinds read from bytes, 10 MB and 40 MP defaults, `only`/`limit` in `validate`, `store` into a served media folder | 2026-12-15 | [item 99](spec-questions.md#item-99) |
+| HTML element helpers (`img`, `nav`, `textarea`, `select`...); `on_submit_form` reads a form's fields into a class | 2026-12-15 | [item 101](spec-questions.md#item-101) |
 | Many-to-many relations: `List<Table>` fields with optional `through` and `back`, read as a query that adds and removes links, conditions through them about one related row per `filter` | 2026-12-15 | [item 102](spec-questions.md#item-102) |
 | Translated columns: `Translated<T>` with `languages [...]` on the database, a translation table, `in(lang)` falling back to the default language, `.language(lang)` queries, JSON by fetch, migrations keeping text as the default language's | 2026-12-15 | [item 103](spec-questions.md#item-103) |
 | The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 104](spec-questions.md#item-104) |
