@@ -7,7 +7,7 @@ and on the same app written with FastAPI (server_app.py).
 
 PYTHON must have fastapi, uvicorn, uvloop and httptools installed. Each
 FastAPI worker count in --workers is its own row (uvicorn --workers N: N
-processes). Scenarios are those of benchmarks/server/run.py; prints the run
+processes; --workers '' runs the Destrier app alone). Scenarios are those of benchmarks/server/run.py; prints the run
 with the median rate of N runs. Linux only.
 """
 
@@ -73,7 +73,7 @@ def main():
         )
         bodies = server.write_bodies(folder)
         apps = [("destrier", [os.path.join(folder, "app")], {})]
-        for workers in arguments.workers.split(","):
+        for workers in filter(None, arguments.workers.split(",")):
             command = [arguments.python, "-c",
                        "import sys, os; sys.path.insert(0, sys.argv[1]);"
                        " import server_app, uvicorn; server_app.fill('bench.db');"
