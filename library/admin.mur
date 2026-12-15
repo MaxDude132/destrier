@@ -913,7 +913,10 @@ fun text_of(json: Json) -> String {
         Json.Null => ""
         Json.Boolean { value } => if value { "true" } else { "false" }
         Json.Number { value } => {
-            whole = value.to_int() ?? 0
+            whole = match value.to_int() {
+                Failure(_) => 0
+                succeeded => succeeded
+            }
             if whole.to_float() == value { "{whole}" } else { "{value}" }
         }
         Json.Text { value } => value

@@ -31,7 +31,7 @@ app = Server(
     admin = admin,
     middleware = [sessions(environment("SECRET") ?? "change this secret, 32 characters or more")],
 )
-app.serve()?
+app.serve()!
 ```
 
 `mur dev blog.mur` (or the built program) then answers at `http://localhost:8000/admin`. The settings of `Admin`, read when the program is built, so each is a plain value:
@@ -174,7 +174,10 @@ app = Server(admin = admin, middleware = [sessions("change this secret, 32 chara
 @admin.table(Author)
 class AuthorAdmin {
     fun view_name(author: Author) -> Html<Message> {
-        found = Author.all() ?? []
+        found = match Author.all() {
+            Failure(_) => []
+            succeeded => succeeded
+        }
         text("{author.name} of {found.length()}")
     }
 }
@@ -182,10 +185,10 @@ class AuthorAdmin {
 
 ```text output
 error: the database is not available in the admin's page
-  --> example.mur:18:17
+  --> example.mur:18:23
    |
-18 |         found = Author.all() ?? []
-   |                 ^^^^^^^^^^ used by a view
+18 |         found = match Author.all() {
+   |                       ^^^^^^^^^^ used by a view
    = help: `view_...` methods run in the browser: they get the row and may use its fields only
 
 1 error found in example.mur

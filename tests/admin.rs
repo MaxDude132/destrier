@@ -86,11 +86,11 @@ class PostAdmin {
 {rest}"#;
 
 const API: &str = r#"atomic {
-    ann = Author.create(name = "Ann")?
-    Post.create(title = "Hello", author_id = ann.id)?
-    Post.create(title = "World", published = true, author_id = ann.id)?
-    Post.create(title = "Third", author_id = ann.id, day = Date.parse("2026-12-01")?, status = Status.Live)?
-    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())?
+    ann = Author.create(name = "Ann")!
+    Post.create(title = "Hello", author_id = ann.id)!
+    Post.create(title = "World", published = true, author_id = ann.id)!
+    Post.create(title = "Third", author_id = ann.id, day = Date.parse("2026-12-01")!, status = Status.Live)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
 }
 
 fun line(name: String, answer: http.Response) -> () {
@@ -284,9 +284,9 @@ fn mistakes_in_the_settings_are_reported() {
 #[test]
 fn a_view_may_not_use_the_database() {
     let work = work("view");
-    let program = blog(":memory:", "app.serve()?\n").replace(
+    let program = blog(":memory:", "app.serve()!\n").replace(
         "        text(post.title.uppercase())",
-        "        found = Author.all() ?? []\n        text(\"{found.length()}\")",
+        "        found = match Author.all() {\n            Failure(_) => []\n            succeeded => succeeded\n        }\n        text(\"{found.length()}\")",
     );
     std::fs::write(work.join("blog.mur"), program).unwrap();
     let built = mur(&work, &["build", "blog.mur"]);
@@ -301,7 +301,7 @@ fn a_view_may_not_use_the_database() {
 #[test]
 fn accounts_are_added_from_the_command_line() {
     let work = work("accounts");
-    let rest = r#"found = AdminUser.filter(AdminUser.name == "ana").first()?
+    let rest = r#"found = AdminUser.filter(AdminUser.name == "ana").first()!
 found? {
     print("found {found.name} {found.password.starts_with("$argon2id$")}")
 } else {
@@ -501,7 +501,7 @@ fn the_page_is_served_at_admin() {
     let port = 18000 + (std::process::id() % 2000) as u16;
     std::fs::write(
         work.join("blog.mur"),
-        blog(":memory:", &format!("app.serve(port = {port})?\n")),
+        blog(":memory:", &format!("app.serve(port = {port})!\n")),
     )
     .unwrap();
     let built = mur(&work, &["build", "blog.mur"]);

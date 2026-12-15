@@ -1157,7 +1157,7 @@ class admin#Stored {{
 }}
 
 fun admin#who(session: admin#Session) -> {administrator} ! admin#Problem {{
-    found = {accounts}.filter({accounts}.id == session.admin).first()?
+    found = {accounts}.filter({accounts}.id == session.admin).first()!
     account = found ?? fail admin#Problem("signed out", "", 401)
     {administrator}(account.id, account.name)
 }}
@@ -1168,7 +1168,7 @@ fun admin#refused(error: {sql_error}) -> admin#Problem {{
 
 @{server}.post("/admin/api/sign-in", docs = false)
 fun admin#sign_in(credentials: admin#Credentials) -> {sign_in}<admin#Session> ! admin#Problem {{
-    found = {accounts}.filter({accounts}.name == credentials.name).first()?
+    found = {accounts}.filter({accounts}.name == credentials.name).first()!
     account = found ?? fail admin#Problem("wrong name or password", "", 401)
     if !{verify}(credentials.password, account.password) {{
         fail admin#Problem("wrong name or password", "", 401)
@@ -1183,7 +1183,7 @@ fun admin#sign_out() -> {sign_out} {{
 
 @{server}.get("/admin/api/me", docs = false)
 fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Problem {{
-    admin#who(session)?
+    admin#who(session)!
 }}
 
 "#
@@ -1191,14 +1191,14 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         // Search over every table, for the page's jump box.
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/search\", docs = false)\nfun admin#search(session: {signed_in}<admin#Session>, q: String = \"\") -> List<admin#Hit> ! admin#Problem {{\n    who = admin#who(session)?\n    none#: List<admin#Hit> = []\n"
+            "@{server}.get(\"/admin/api/search\", docs = false)\nfun admin#search(session: {signed_in}<admin#Session>, q: String = \"\") -> List<admin#Hit> ! admin#Problem {{\n    who = admin#who(session)!\n    none#: List<admin#Hit> = []\n"
         );
         let mut joined = "none#".to_string();
         for (index, table) in self.spec.tables.iter().enumerate() {
             if table.search.is_empty() {
                 continue;
             }
-            let _ = writeln!(out, "    hits#{index} = admin#{}#hits(who, q)?", table.slug);
+            let _ = writeln!(out, "    hits#{index} = admin#{}#hits(who, q)!", table.slug);
             joined = format!("{joined}.append_all(hits#{index})");
         }
         let _ = write!(out, "    {joined}\n}}\n\n");
@@ -1302,14 +1302,14 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             if column.optional {
                 let _ = write!(
                     out,
-                    "    found#{count} = row.{reference}?\n    labels#{next} = found#{count} ? labels#{count}.with(\"{field}\", admin#{target_slug}#label(found#{count})) : labels#{count}\n",
+                    "    found#{count} = row.{reference}!\n    labels#{next} = found#{count} ? labels#{count}.with(\"{field}\", admin#{target_slug}#label(found#{count})) : labels#{count}\n",
                     next = count + 1,
                     field = column.field,
                 );
             } else {
                 let _ = write!(
                     out,
-                    "    found#{count} = row.{reference}?\n    labels#{next} = labels#{count}.with(\"{field}\", admin#{target_slug}#label(found#{count}))\n",
+                    "    found#{count} = row.{reference}!\n    labels#{next} = labels#{count}.with(\"{field}\", admin#{target_slug}#label(found#{count}))\n",
                     next = count + 1,
                     field = column.field,
                 );
@@ -1473,7 +1473,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .collect();
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{filter_arguments}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)?\n{body}    total = sorted#.count()?\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = sorted#.skip((at - 1) * {per_page}).limit({per_page}).all()?\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.filter(visible).map(shown).all_or_failure()?\n    {p}#Page(rows, total, at, (total + {per_page} - 1) / {per_page})\n}}\n\n"
+            "@{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{filter_arguments}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)!\n{body}    total = sorted#.count()!\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = sorted#.skip((at - 1) * {per_page}).limit({per_page}).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.filter(visible).map(shown).all_or_failure()!\n    {p}#Page(rows, total, at, (total + {per_page} - 1) / {per_page})\n}}\n\n"
         );
         let _ = parameters;
 
@@ -1486,7 +1486,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
                 .collect();
             let _ = write!(
                 out,
-                "fun {p}#hits(who: {administrator}, q: String) -> List<admin#Hit> ! {sql_error} {{\n    found = {class}.filter({}).order_by({}).limit(5).all()?\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun hit(row: {class}) -> admin#Hit {{\n        admin#Hit(\"{slug}\", row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(hit)\n}}\n\n",
+                "fun {p}#hits(who: {administrator}, q: String) -> List<admin#Hit> ! {sql_error} {{\n    found = {class}.filter({}).order_by({}).limit(5).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun hit(row: {class}) -> admin#Hit {{\n        admin#Hit(\"{slug}\", row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(hit)\n}}\n\n",
                 conditions.join(" || "),
                 order_of(&table.order),
             );
@@ -1508,15 +1508,15 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         };
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/{slug}/choices\", docs = false)\nfun {p}#choices(session: {signed_in}<admin#Session>, search: String = \"\") -> List<admin#Choice> ! admin#Problem {{\n    who = admin#who(session)?\n    picked = {search_choice}\n    found = picked.order_by({}).limit(20).all()?\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun choice(row: {class}) -> admin#Choice {{\n        admin#Choice(row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(choice)\n}}\n\n",
+            "@{server}.get(\"/admin/api/{slug}/choices\", docs = false)\nfun {p}#choices(session: {signed_in}<admin#Session>, search: String = \"\") -> List<admin#Choice> ! admin#Problem {{\n    who = admin#who(session)!\n    picked = {search_choice}\n    found = picked.order_by({}).limit(20).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun choice(row: {class}) -> admin#Choice {{\n        admin#Choice(row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(choice)\n}}\n\n",
             order_of(&table.order),
         );
 
         // One row.
         let _ = write!(
             out,
-            "fun {p}#find(who: {administrator}, id: Int) -> {class} ! admin#Problem {{\n    found = {class}.filter({class}.id == id).first()?\n    row = found ?? fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    if !{p}#can_view(who, row) {{\n        fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    }}\n    row\n}}\n\n\
-             @{server}.get(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#get(session: {signed_in}<admin#Session>, id: Int) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)?\n    row = {p}#find(who, id)?\n    {p}#shown(who, row)?\n}}\n\n",
+            "fun {p}#find(who: {administrator}, id: Int) -> {class} ! admin#Problem {{\n    found = {class}.filter({class}.id == id).first()!\n    row = found ?? fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    if !{p}#can_view(who, row) {{\n        fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    }}\n    row\n}}\n\n\
+             @{server}.get(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#get(session: {signed_in}<admin#Session>, id: Int) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {p}#find(who, id)!\n    {p}#shown(who, row)!\n}}\n\n",
             short = table.short,
         );
 
@@ -1562,7 +1562,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .collect();
         let _ = write!(
             out,
-            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)?\n    row = {class}(id = 0, {all})\n    checked = {p}#checked(row)?\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)?\n    {p}#shown(who, made)?\n}}\n\n",
+            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#shown(who, made)!\n}}\n\n",
             all = all_fields.join(", "),
             created = created_fields.join(", "),
         );
@@ -1573,8 +1573,8 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         };
         let _ = write!(
             out,
-            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)?\n    found = {p}#find(who, id)?\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})?\n    saved = checked.save().map_failure(admin#refused)?\n    {p}#shown(who, saved)?\n}}\n\n\
-             @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)?\n    found = {p}#find(who, id)?\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    gone = found.delete().map_failure(admin#refused)?\n    admin#Deleted(gone)\n}}\n\n"
+            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})!\n    saved = checked.save().map_failure(admin#refused)!\n    {p}#shown(who, saved)!\n}}\n\n\
+             @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    gone = found.delete().map_failure(admin#refused)!\n    admin#Deleted(gone)\n}}\n\n"
         );
 
         // Files and pictures, stored in the server's media folder under the
@@ -1594,7 +1594,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let _ = write!(
                 out,
                 "class {p}#File#{field} {{\n    file: {kind}\n}}\n\n\
-                 @{server}.post(\"/admin/api/{slug}/files/{field}\", status = 200, docs = false)\nfun {p}#file#{field}(session: {signed_in}<admin#Session>, form: {form}<{p}#File#{field}>) -> admin#Stored ! admin#Problem {{\n    admin#who(session)?\n    stored = match form.file.store(\"{slug}\") {{\n        Failure(error) => fail admin#Problem(error.message, \"{field}\", 500)\n        done => done\n    }}\n    admin#Stored(stored)\n}}\n\n"
+                 @{server}.post(\"/admin/api/{slug}/files/{field}\", status = 200, docs = false)\nfun {p}#file#{field}(session: {signed_in}<admin#Session>, form: {form}<{p}#File#{field}>) -> admin#Stored ! admin#Problem {{\n    admin#who(session)!\n    stored = match form.file.store(\"{slug}\") {{\n        Failure(error) => fail admin#Problem(error.message, \"{field}\", 500)\n        done => done\n    }}\n    admin#Stored(stored)\n}}\n\n"
             );
         }
 
@@ -1615,7 +1615,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             };
             let _ = write!(
                 out,
-                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)?\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()?\n{run}    admin#Done(message)\n}}\n\n"
+                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)!\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()!\n{run}    admin#Done(message)\n}}\n\n"
             );
         }
         self.source.push_str(&out);
