@@ -1,0 +1,13 @@
+// Built by tests/profiling.rs, which looks at its symbols and code.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun lines(prefix: String, count: Int) -> String {
+    (for n in 0..count { "{prefix} {n}" }).to_list().join("\n")
+}
+
+a = fibonacci(20)
+b = lines("x", 3)
+print(a)
+print(b)

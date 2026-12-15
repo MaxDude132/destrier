@@ -9,6 +9,10 @@ python3 benchmarks/run.py                 # every benchmark, 1 thread and all co
 python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 ```
 
+To see where a benchmark spends its time, build it and run it under perf
+(see [docs/tools/profiling.md](../docs/tools/profiling.md)):
+`mur build benchmarks/effects.mur && perf record -g ./effects && perf report`.
+
 | Benchmark | What it stresses |
 | --- | --- |
 | `fan_out` | independent slow calls, a parallel `map`, a loop whose pure line runs ahead |
@@ -185,3 +189,46 @@ in at the same rate for less CPU: with 4 threads instead of 16 the app takes
 a smaller share of the 4 cores it shares with the load client. The p99 of
 the small requests is a little higher: an answer now and then waits for a
 thread that is answering another connection.
+
+## Build settings: optimization level, LTO, PGO
+
+How programs are built was measured on the benchmarks above and those in
+`versus_python/` (4-core container, median of 3 to 5 runs, each setting
+built and run side by side; single-function benchmarks such as `recursion`
+move by up to 10% from code layout alone). Ratios are against today's
+build, LLVM `default<O2>` for the program and `cc -O2` (gcc 13) for the
+runtime; below 1 is faster.
+
+| Setting | Geometric mean | Best | Worst |
+| --- | ---: | --- | --- |
+| `-O3` for both (and `mur build` 1.3x slower) | 1.01 | `strings` 0.90 | `maps` 1.27 |
+| runtime with clang instead of gcc | 1.01 to 1.02 | `loops` 0.95 | `parallel` 1.15 |
+| LTO (program bitcode + runtime, `clang -flto` and lld) | 0.94 to 0.99 | `loops` 0.54, `small_tasks` 0.68 | `lists` 1.31, `recursion` 1.28, `parallel` 1.13 |
+| LTO, LLVM's `lto<O2>` in `mur` itself (no lld) | 1.01 to 1.06 | `loops` 0.90 | `parallel` 1.33 |
+| PGO of the runtime (clang, trained on `benchmarks/` and `tests/cases/run`) | 0.96 | `loops` 0.82 | `parallel` 1.04 |
+| PGO + LTO | 0.92 | `loops` 0.41 | `lists` 1.16, `parallel` 1.14 |
+
+Nothing here is adopted: `-O3` gains nothing and builds slower, and the
+LTO and PGO gains need clang and lld on the machine that runs `mur` (or a
+runtime shipped as LLVM bitcode with a profile tied to one LLVM version),
+for a few percent overall and losses on the scheduler-bound benchmarks.
+The one large gain is in `loops`: with LTO the runtime's integer helpers
+(`murmur_int_remainder`, 37% of its time, and `murmur_int_compare`) are
+inlined into the program. Inlining those fast paths in the generated code
+gets that without LTO.
+
+What changed instead is the build time. Compiling the runtime took 1.6 of
+the 1.7 seconds of `mur build` for a small program, and it is the same
+for most programs, so `mur` now keeps the compiled runtime in a cache
+folder (`MURMUR_CACHE`, see `docs/tools/commands.md`), named after its
+source, flags and the C compiler's version. The runtime is compiled with
+the same compiler and flags as before, so programs run as before.
+
+| `mur build` | Before | First build | Next builds |
+| --- | ---: | ---: | ---: |
+| `loops` | 1.69 s | 1.76 s | 0.05 s |
+| `json_data` | 1.91 s | 1.95 s | 0.31 s |
+| `sqlite` (runtime with its SQL part, SQLite linked) | 2.67 s | 2.72 s | 0.43 s |
+
+`mur run` gains the same, and the test suite went from 4 min 43 s to
+3 min 39 s once the cache was warm.
