@@ -13,6 +13,7 @@ const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish,
 from system import environment
 from files import append_file, write_file
 from http import Request, Response
+from time import sleep, Duration
 
 app = Server(title = "Live", files = Map("/static" -> "public"))
 
@@ -66,6 +67,13 @@ fun show(id: Int) -> User ! NotFound {
 @app.get("/count", media_type = "text/plain")
 fun count(to: Int = 5) -> Generator<String> {
     for n in 1..=to { "{n}\n" }
+}
+
+// Waits, the way a handler waiting on a database or another service does.
+@app.get("/slow")
+fun slow(ms: Int) -> String {
+    sleep(Duration.of_milliseconds(ms))
+    "slept {ms}"
 }
 
 @app.get("/boom")
@@ -430,6 +438,86 @@ fn concurrent_writes_to_one_file_are_all_kept() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 40, "{log}");
+}
+
+#[test]
+fn slow_handlers_and_slow_clients_hold_nobody_up() {
+    let served = Served::start("event-loop", false);
+    // A client that sends half a request, and many that send nothing.
+    let mut halfway = served.connect();
+    halfway
+        .write_all(b"GET /hello/half HTTP/1.1\r\nHo")
+        .unwrap();
+    let quiet: Vec<TcpStream> = (0..300).map(|_| served.connect()).collect();
+    assert_eq!(served.get("/hello/a").body, "hello a");
+    // Waiting connections hold no thread of the server.
+    #[cfg(target_os = "linux")]
+    {
+        let status =
+            std::fs::read_to_string(format!("/proc/{}/status", served.child.id())).unwrap();
+        let threads: usize = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap();
+        assert!(
+            threads < 100,
+            "{threads} threads for 301 waiting connections"
+        );
+    }
+    // Handlers that wait get threads standing in for theirs: 24 of them
+    // waiting a second each end in about a second, not one per core at a time.
+    let port = served.port;
+    let started = std::time::Instant::now();
+    let slow: Vec<_> = (0..24)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                stream
+                    .write_all(
+                        b"GET /slow?ms=1000 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut answer = String::new();
+                let _ = stream.read_to_string(&mut answer);
+                Answer::parse(&answer.replace("\r\n", "\n")).body
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    // Meanwhile, other requests are answered at once.
+    let quick = std::time::Instant::now();
+    assert_eq!(served.get("/hello/b").body, "hello b");
+    assert!(
+        quick.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        quick.elapsed()
+    );
+    for thread in slow {
+        assert_eq!(thread.join().unwrap(), "slept 1000");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // The half request is answered once the rest of it comes.
+    halfway
+        .write_all(b"st: test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    let _ = halfway.read_to_string(&mut answer);
+    assert_eq!(
+        Answer::parse(&answer.replace("\r\n", "\n")).body,
+        "hello half"
+    );
+    drop(quiet);
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    assert!(!printed.contains("leak"), "{printed}");
 }
 
 // ----- Websockets ---------------------------------------------------------------
