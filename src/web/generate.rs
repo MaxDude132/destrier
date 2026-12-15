@@ -1031,10 +1031,13 @@ impl Generator {
                     let parse = self.name("json.parse");
                     let problem = self.server("body_problem");
                     let form = self.server("form_json");
+                    let checked = self.server("form_checked");
+                    let problems = self.server("form_problems");
                     let ty = self.type_text(&input.type_expression);
+                    let kinds = escape(kinds);
+                    // The files' problems (size, kind) come first.
                     let read = format!(
-                        "{problem}({parse}<{ty}>({form}(context, \"{}\")))",
-                        escape(kinds)
+                        "{checked}({problem}({parse}<{ty}>({form}(context, \"{kinds}\"))), {problems}(context, \"{kinds}\"))"
                     );
                     let class = type_text(&input.type_expression);
                     if self.has_method(&class, "validate") {
@@ -1193,6 +1196,8 @@ impl Generator {
                 "List<Bool>" => "bools",
                 "server.Upload" => "upload",
                 "List<server.Upload>" => "uploads",
+                "server.Image" => "image",
+                "List<server.Image>" => "images",
                 _ => {
                     self.error(
                         Diagnostic::error(
@@ -1201,7 +1206,7 @@ impl Generator {
                         )
                         .with_label("not a form value")
                         .with_related(span, "read as a form here")
-                        .with_help("a form gives texts, numbers, true or false, lists of them, and `Upload` files"),
+                        .with_help("a form gives texts, numbers, true or false, lists of them, and `Upload` or `Image` files"),
                     );
                     return None;
                 }
