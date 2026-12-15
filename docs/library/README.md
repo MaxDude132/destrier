@@ -18,6 +18,7 @@ Murmur's standard library comes in two parts.
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Murmur, raw SQL the compiler reads, transactions).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
+- [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English and French; with the server's `languages()` middleware, each request's language).
 
 A file of your project with the same name as a library module (`json.mur`, `path.mur`) makes the import an error until one of them is renamed.
 

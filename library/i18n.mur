@@ -1,0 +1,1125 @@
+// Translations: gettext `.po` files, their plural rules, and the names of
+// months and days in each language. Everything here is a plain value: a
+// program reads its `.po` text the way it reads any text (`read_file` on a
+// server, `fetch` in a browser page) and gives it to `parse_po`, or reads a
+// whole folder with `read_translations`.
+
+from files import read_file, list_folder, file_exists
+from path import join
+from time import Date, Time, DateTime, Weekday
+
+// ----- .po files --------------------------------------------------------------
+
+// Where and why a `.po` text could not be read.
+class PoError {
+    // The line, from 1; 0 for the plural rule of the header.
+    line: Int
+    message: String
+
+    fun to_string() -> String {
+        if self.line == 0 { self.message } else { "line {self.line}: {self.message}" }
+    }
+}
+
+// The translations of one `.po` file: one language.
+class Catalog {
+    // From the header's `Language:` line; empty when it has none.
+    language: String
+    plural_rule: PluralRule
+    // Each message's translations, the plural forms in order, by `key`.
+    messages: Map<String, List<String>>
+
+    // A catalog with no message, for the language the program is written in.
+    fun empty(language: String) -> Catalog {
+        Catalog(
+            language = language,
+            plural_rule = PluralRule.for_language(language),
+            messages = Map(),
+        )
+    }
+
+    // The translation of `text`, or `text` itself when the catalog has none.
+    fun text(text: String) -> String {
+        find(self, none, text, 0) ?? text
+    }
+
+    // The translation of `text` in a context (`msgctxt`), which tells apart
+    // two messages with the same English text.
+    fun text_in(context: String, text: String) -> String {
+        find(self, context, text, 0) ?? text
+    }
+
+    // The form of `one` (`msgid`) and `many` (`msgid_plural`) that fits
+    // `count`, with `{n}` (and Django's `%(count)d`) replaced by the count.
+    // With no translation, `one` for a count of 1 and `many` otherwise, as
+    // English does: `t.plural("one apple", "\{n} apples", 3)`.
+    fun plural(one: String, many: String, count: Int) -> String {
+        chosen = find(self, none, one, self.plural_rule.form(count)) ??
+            (if count == 1 { one } else { many })
+        fill(chosen, ["n" -> "{count}", "count" -> "{count}"])
+    }
+
+    fun plural_in(context: String, one: String, many: String, count: Int) -> String {
+        chosen = find(self, context, one, self.plural_rule.form(count)) ??
+            (if count == 1 { one } else { many })
+        fill(chosen, ["n" -> "{count}", "count" -> "{count}"])
+    }
+
+    // A date in this catalog's language: a style ("full", "long",
+    // "medium", "short"), or an ICU pattern such as "d MMMM y" when
+    // `pattern` is given. `t.date(day)` is "Dec 14, 2026" in English and
+    // "14 déc. 2026" in French.
+    fun date(value: Date, pattern: String = "", style: String = "medium") -> String {
+        names = names_for(self.language)
+        chosen = if pattern.is_empty() { date_style(names, style) } else { pattern }
+        format(chosen, value, Time(hour = 0, minute = 0, second = 0, nanosecond = 0), names)
+    }
+
+    // A time of day: styles "medium" (with seconds) and "short", or a
+    // pattern such as "HH:mm".
+    fun time(value: Time, pattern: String = "", style: String = "short") -> String {
+        names = names_for(self.language)
+        chosen = if pattern.is_empty() { time_style(names, style) } else { pattern }
+        format(chosen, Date(year = 1970, month = 1, day = 1), value, names)
+    }
+
+    // A date and a time: the date's style and the time's, joined as the
+    // language does, or one pattern for both.
+    fun date_time(
+        value: DateTime,
+        pattern: String = "",
+        style: String = "medium",
+        time_style: String = "short",
+    ) -> String {
+        names = names_for(self.language)
+        chosen = if pattern.is_empty() {
+            names
+                .joined
+                .replace("\{date}", date_style(names, style))
+                .replace("\{time}", time_style_of(names, time_style))
+        } else {
+            pattern
+        }
+        format(chosen, value.date, value.time, names)
+    }
+
+    // A month's name, from 1 for January: "décembre", or "déc." when
+    // `short`.
+    fun month_name(month: Int, short: Bool = false) -> String {
+        names = names_for(self.language)
+        (if short { names.short_months } else { names.months }).get(month - 1) ?? ""
+    }
+
+    // A day's name: "lundi", or "lun." when `short`.
+    fun weekday_name(day: Weekday, short: Bool = false) -> String {
+        names = names_for(self.language)
+        (if short { names.short_weekdays } else { names.weekdays }).get(weekday_index(day)) ?? ""
+    }
+
+    // Whether the catalog translates `text` (empty translations count as
+    // missing).
+    fun has(text: String) -> Bool {
+        !(find(self, none, text, 0) is none)
+    }
+
+    // This catalog's messages with `other`'s added; `other`'s win. The
+    // header (language and plural rule) stays this catalog's.
+    fun merged(other: Catalog) -> Catalog {
+        Catalog(
+            language = self.language,
+            plural_rule = self.plural_rule,
+            messages = self.messages.with_all(other.messages),
+        )
+    }
+}
+
+// A translation, when the catalog has a non-empty one.
+private fun find(catalog: Catalog, context: String?, text: String, form: Int) -> String? {
+    forms = catalog.messages.get(key(context, text)) ?? return none
+    found = forms.get(form) ?? return none
+    if found.is_empty() { none } else { found }
+}
+
+// The key of a message in `Catalog.messages`: messages without a context
+// and messages with one never share a key.
+private fun key(context: String?, text: String) -> String {
+    match context {
+        none => "-{text}"
+        given => "{given.length()}:{given}{text}"
+    }
+}
+
+// The catalog in the text of a `.po` file. Entries marked `#, fuzzy` and
+// entries with no translation are left out, as `msgfmt` does; obsolete
+// entries (`#~`) are comments.
+fun parse_po(text: String) -> Catalog ! PoError {
+    entries = read_lines(text.lines(), 0, Entry(), [])?
+    header = match entries.find(is_header) {
+        none => ""
+        entry => entry.forms.first() ?? ""
+    }
+    plural_rule = match header_field(header, "Plural-Forms") {
+        none => PluralRule.for_language(header_field(header, "Language") ?? "")
+        forms => PluralRule.parse(forms)?
+    }
+    Catalog(
+        language = header_field(header, "Language") ?? "",
+        plural_rule = plural_rule,
+        messages = entries.filter(is_message).map(message_of).to_map(),
+    )
+}
+
+// A field of the header entry (`msgid ""`): `Language: fr\n` gives "fr".
+private fun header_field(header: String, name: String) -> String? {
+    line = header.lines().find(starts_field(name)) ?? return none
+    value = line.slice(name.length() + 1, line.length()).trim()
+    if value.is_empty() { none } else { value }
+}
+
+private fun starts_field(name: String) -> (String) -> Bool {
+    fun test(line: String) -> Bool {
+        line.trim_start().lowercase().starts_with("{name.lowercase()}:")
+    }
+    test
+}
+
+// The entry being read. `field` is the keyword the last string went to, so
+// that a continuation line (`"..."` alone) is added to it.
+private class Entry {
+    context: String? = none
+    id: String? = none
+    plural_id: String? = none
+    forms: List<String> = []
+    fuzzy: Bool = false
+    field: String = ""
+    line: Int = 0
+}
+
+private fun read_lines(
+    lines: List<String>,
+    at: Int,
+    entry: Entry,
+    messages: List<Entry>,
+) -> List<Entry> ! PoError {
+    raw = lines.get(at) ?? return finish(entry, messages)
+    line = raw.trim()
+    number = at + 1
+    if line.is_empty() {
+        return read_lines(lines, at + 1, Entry(), add(entry, messages))
+    }
+    if line.starts_with("#") {
+        // A comment after a translation starts the next entry.
+        current = if entry.field.starts_with("msgstr") { Entry() } else { entry }
+        done = if entry.field.starts_with("msgstr") { add(entry, messages) } else { messages }
+        fuzzy = line.starts_with("#,") && line.contains("fuzzy")
+        next = Entry(
+            context = current.context,
+            id = current.id,
+            plural_id = current.plural_id,
+            forms = current.forms,
+            fuzzy = current.fuzzy || fuzzy,
+            field = current.field,
+            line = current.line,
+        )
+        return read_lines(lines, at + 1, next, done)
+    }
+    if line.starts_with("\"") {
+        piece = quoted(line, number)?
+        return read_lines(lines, at + 1, continued(entry, piece, number)?, messages)
+    }
+    space = line.index_of(" ") ??
+        fail PoError(line = number, message = "expected a keyword and a string, found `{line}`")
+    keyword = line.slice(0, space)
+    piece = quoted(line.slice(space + 1, line.length()).trim(), number)?
+    // A new msgctxt or msgid after a translation starts the next entry.
+    starts = keyword == "msgctxt" || keyword == "msgid"
+    current = if starts && entry.field.starts_with("msgstr") {
+        Entry(fuzzy = false, line = number)
+    } else {
+        entry
+    }
+    done = if starts && entry.field.starts_with("msgstr") { add(entry, messages) } else { messages }
+    start = if current.line == 0 { number } else { current.line }
+    next = match keyword {
+        "msgctxt" => Entry(context = piece, fuzzy = current.fuzzy, field = keyword, line = start)
+        "msgid" => Entry(
+            context = current.context,
+            id = piece,
+            fuzzy = current.fuzzy,
+            field = keyword,
+            line = start,
+        )
+        "msgid_plural" => Entry(
+            context = current.context,
+            id = current.id,
+            plural_id = piece,
+            fuzzy = current.fuzzy,
+            field = keyword,
+            line = start,
+        )
+        _ => {
+            index = form_index(keyword) ??
+                fail PoError(line = number, message = "unknown keyword `{keyword}`")
+            plural = !(current.plural_id is none)
+            if plural && keyword == "msgstr" {
+                fail PoError(
+                    line = number,
+                    message = "an entry with msgid_plural needs msgstr[0], msgstr[1]...",
+                )
+            }
+            if !plural && keyword != "msgstr" {
+                fail PoError(line = number, message = "`{keyword}` needs a msgid_plural before it")
+            }
+            if index != current.forms.length() {
+                fail PoError(
+                    line = number,
+                    message = "`{keyword}` is out of order: expected msgstr[{current.forms.length()}]",
+                )
+            }
+            Entry(
+                context = current.context,
+                id = current.id,
+                plural_id = current.plural_id,
+                forms = current.forms.append(piece),
+                fuzzy = current.fuzzy,
+                field = keyword,
+                line = start,
+            )
+        }
+    }
+    if next.field.starts_with("msgstr") && next.id is none {
+        fail PoError(line = number, message = "`{keyword}` before any msgid")
+    }
+    read_lines(lines, at + 1, next, done)
+}
+
+// The position of a translation keyword: `msgstr` is 0, `msgstr[2]` is 2.
+private fun form_index(keyword: String) -> Int? {
+    if keyword == "msgstr" {
+        return 0
+    }
+    if !keyword.starts_with("msgstr[") || !keyword.ends_with("]") {
+        return none
+    }
+    keyword.slice(7, keyword.length() - 1).to_int()
+}
+
+// The entry with a continuation string added to its last field.
+private fun continued(entry: Entry, piece: String, number: Int) -> Entry ! PoError {
+    match entry.field {
+        "" => fail PoError(line = number, message = "a string with no keyword before it")
+        "msgctxt" => Entry(
+            context = "{entry.context ?? ""}{piece}",
+            fuzzy = entry.fuzzy,
+            field = entry.field,
+            line = entry.line,
+        )
+        "msgid" => Entry(
+            context = entry.context,
+            id = "{entry.id ?? ""}{piece}",
+            fuzzy = entry.fuzzy,
+            field = entry.field,
+            line = entry.line,
+        )
+        "msgid_plural" => Entry(
+            context = entry.context,
+            id = entry.id,
+            plural_id = "{entry.plural_id ?? ""}{piece}",
+            fuzzy = entry.fuzzy,
+            field = entry.field,
+            line = entry.line,
+        )
+        _ => {
+            last = entry.forms.last() ?? ""
+            Entry(
+                context = entry.context,
+                id = entry.id,
+                plural_id = entry.plural_id,
+                forms = entry.forms.take(entry.forms.length() - 1).append("{last}{piece}"),
+                fuzzy = entry.fuzzy,
+                field = entry.field,
+                line = entry.line,
+            )
+        }
+    }
+}
+
+// The entries with a finished one added (an entry with no msgid, such as
+// comments alone, is dropped).
+private fun add(entry: Entry, entries: List<Entry>) -> List<Entry> {
+    if entry.id is none { entries } else { entries.append(entry) }
+}
+
+private fun is_header(entry: Entry) -> Bool {
+    entry.id ?? "x" == "" && entry.context is none
+}
+
+// Whether an entry is a translated message: not the header, not fuzzy,
+// with at least one translation.
+private fun is_message(entry: Entry) -> Bool {
+    !is_header(entry) && !entry.fuzzy && entry.forms.any(has_text)
+}
+
+private fun has_text(text: String) -> Bool {
+    !text.is_empty()
+}
+
+private fun message_of(entry: Entry) -> Pair<String, List<String>> {
+    key(entry.context, entry.id ?? "") -> entry.forms
+}
+
+private fun finish(entry: Entry, entries: List<Entry>) -> List<Entry> ! PoError {
+    if entry.field != "" && !entry.field.starts_with("msgstr") {
+        fail PoError(line = entry.line, message = "an entry with no msgstr")
+    }
+    add(entry, entries)
+}
+
+// The text of a quoted string: `"Bonjour\n"` gives "Bonjour" and a line
+// break. The escapes are \n, \t, \", \\ and \r (dropped).
+private fun quoted(text: String, number: Int) -> String ! PoError {
+    if text.length() < 2 || !text.starts_with("\"") || !text.ends_with("\"") {
+        fail PoError(line = number, message = "expected a string in double quotes, found `{text}`")
+    }
+    unescape(text.slice(1, text.length() - 1).characters(), 0, [], number)
+}
+
+private fun unescape(
+    characters: List<String>,
+    at: Int,
+    pieces: List<String>,
+    number: Int,
+) -> String ! PoError {
+    character = characters.get(at) ?? return pieces.join("")
+    if character == "\"" {
+        fail PoError(line = number, message = "a `\"` inside a string must be written `\\\"`")
+    }
+    if character != "\\" {
+        return unescape(characters, at + 1, pieces.append(character), number)
+    }
+    escaped = characters.get(at + 1) ??
+        fail PoError(line = number, message = "a string ends with `\\`")
+    plain = match escaped {
+        "n" => "\n"
+        "t" => "\t"
+        "\"" => "\""
+        "\\" => "\\"
+        "r" => ""
+        _ => fail PoError(line = number, message = "unknown escape `\\{escaped}`")
+    }
+    unescape(characters, at + 2, pieces.append(plain), number)
+}
+
+// ----- Languages -------------------------------------------------------------
+
+// The catalogs of every language a program speaks, and the one it is
+// written in.
+class Translations {
+    // The language of the program's own texts (the msgids): "en".
+    default: String
+    catalogs: List<Catalog> = []
+
+    // The catalogs, each under the language its header names.
+    fun of(default: String, catalogs: List<Catalog>) -> Translations {
+        Translations(default = default, catalogs = catalogs)
+    }
+
+    // The languages there is something for: the default, then each
+    // catalog's, in order.
+    fun languages() -> List<String> {
+        [self.default].append_all(self.catalogs.map(language_of).filter(other_than(self.default)))
+    }
+
+    // The catalog for a language: its own, or the one of its base language
+    // ("fr" for "fr-CA"), or an empty catalog that gives the texts as
+    // written.
+    fun language(language: String) -> Catalog {
+        wanted = language_code(language)
+        exact = self.catalogs.find(speaks(wanted))
+        if !(exact is none) {
+            return exact ?? Catalog.empty(wanted)
+        }
+        base = self.catalogs.find(speaks(base_language(wanted)))
+        base ?? Catalog.empty(self.default)
+    }
+
+    // The language to answer in, given an `Accept-Language` header:
+    // the first of the header's languages (by their `q` weight) that
+    // `languages()` has, by exact match then by base language; the default
+    // when none fits.
+    fun negotiate(accept: String) -> String {
+        best_language(accept, self.languages()) ?? self.default
+    }
+}
+
+// Where and why a folder of translations could not be read.
+class TranslationsError {
+    path: String
+    message: String
+
+    fun to_string() -> String {
+        "{self.path}: {self.message}"
+    }
+}
+
+// Every language in a folder of `.po` files, laid out as Django and gettext
+// do (`locale/fr/LC_MESSAGES/django.po`, every `.po` file of a language
+// merged in name order) or flat (`locale/fr.po`). A catalog whose header
+// names no language takes it from its folder or file name.
+fun read_translations(folder: String, default: String) -> Translations ! TranslationsError {
+    names = list_folder(folder) ??
+        fail TranslationsError(path = folder, message = "cannot list the folder")
+    catalogs = names.map(catalog_in(folder)).all_or_failure()?.present()
+    Translations.of(default, catalogs)
+}
+
+private fun catalog_in(folder: String) -> (String) -> Catalog? ! TranslationsError {
+    fun read(name: String) -> Catalog? ! TranslationsError {
+        if name.ends_with(".po") {
+            file = join(folder, name)
+            return read_catalog([file], name.slice(0, name.length() - 3))?
+        }
+        messages = join(join(folder, name), "LC_MESSAGES")
+        if !file_exists(messages) {
+            return none
+        }
+        files = list_folder(messages) ?? []
+        po_files = files.filter(is_po).map(joined_to(messages))
+        if po_files.is_empty() {
+            return none
+        }
+        read_catalog(po_files, name)?
+    }
+    read
+}
+
+private fun is_po(name: String) -> Bool {
+    name.ends_with(".po")
+}
+
+private fun joined_to(folder: String) -> (String) -> String {
+    fun joined(name: String) -> String {
+        join(folder, name)
+    }
+    joined
+}
+
+private fun read_catalog(files: List<String>, language: String) -> Catalog ! TranslationsError {
+    fun one(file: String) -> Catalog ! TranslationsError {
+        text = read_file(file) ??
+            fail TranslationsError(path = file, message = "cannot read the file")
+        match parse_po(text) {
+            Failure(error) => fail TranslationsError(path = file, message = error.to_string())
+            catalog => catalog
+        }
+    }
+    catalogs = files.map(one).all_or_failure()?
+    first = catalogs.first() ?? Catalog.empty(language)
+    all = catalogs.skip(1).fold(first, merge_two)
+    if all.language.is_empty() {
+        Catalog(language = language, plural_rule = all.plural_rule, messages = all.messages)
+    } else {
+        all
+    }
+}
+
+private fun merge_two(catalog: Catalog, other: Catalog) -> Catalog {
+    catalog.merged(other)
+}
+
+private fun language_of(catalog: Catalog) -> String {
+    language_code(catalog.language)
+}
+
+private fun other_than(language: String) -> (String) -> Bool {
+    wanted = language_code(language)
+    fun test(other: String) -> Bool {
+        other != wanted
+    }
+    test
+}
+
+private fun speaks(language: String) -> (Catalog) -> Bool {
+    fun test(catalog: Catalog) -> Bool {
+        language_code(catalog.language) == language
+    }
+    test
+}
+
+// A language tag in one spelling: lowercase, `-` between its parts
+// ("fr_CA" and "FR-ca" both give "fr-ca").
+fun language_code(language: String) -> String {
+    language.trim().lowercase().replace("_", "-")
+}
+
+// The language part of a tag: "fr" for "fr-ca".
+fun base_language(language: String) -> String {
+    language_code(language).split("-").first() ?? ""
+}
+
+// The best of `supported` for an `Accept-Language` header such as
+// `fr-CA,fr;q=0.9,en;q=0.8`: languages are tried by weight (then in the
+// order written), each by exact match and then by base language. `*`
+// matches the first supported language; a weight of 0 means "not this".
+// None when nothing fits.
+fun best_language(accept: String, supported: List<String>) -> String? {
+    wanted = accept.split(",").map(weighted).filter(is_wanted).sorted_by_descending(weight_of)
+    found = wanted.map(match_in(supported)).present()
+    found.first()
+}
+
+private class Weighted {
+    language: String
+    weight: Float
+}
+
+private fun weighted(part: String) -> Weighted {
+    pieces = part.split(";")
+    language = language_code(pieces.first() ?? "")
+    weight_text = pieces.skip(1).map(trimmed).find(is_weight) ?? "q=1"
+    weight = weight_text.slice(2, weight_text.length()).to_float() ?? 0.0
+    Weighted(language = language, weight = weight)
+}
+
+private fun is_weight(piece: String) -> Bool {
+    piece.starts_with("q=")
+}
+
+private fun is_wanted(item: Weighted) -> Bool {
+    item.weight > 0.0 && !item.language.is_empty()
+}
+
+private fun weight_of(item: Weighted) -> Float {
+    item.weight
+}
+
+private fun match_in(supported: List<String>) -> (Weighted) -> String? {
+    fun find_match(item: Weighted) -> String? {
+        if item.language == "*" {
+            return supported.first()
+        }
+        exact = supported.find(same_code(item.language))
+        if !(exact is none) {
+            return exact
+        }
+        base = base_language(item.language)
+        supported.find(same_code(base)) ?? supported.find(same_base(base))
+    }
+    find_match
+}
+
+private fun same_code(language: String) -> (String) -> Bool {
+    fun test(other: String) -> Bool {
+        language_code(other) == language
+    }
+    test
+}
+
+private fun same_base(language: String) -> (String) -> Bool {
+    fun test(other: String) -> Bool {
+        base_language(other) == language
+    }
+    test
+}
+
+// ----- Filling in -----------------------------------------------------------
+
+// A translated text with its placeholders filled in: `{name}` and, for
+// catalogs made for Python and Django, `%(name)s` and `%(name)d`.
+// `fill(t.text("Hello {name}"), ["name" -> user.name])`.
+fun fill(text: String, values: List<Pair<String, String>>) -> String {
+    values.fold(text, fill_one)
+}
+
+private fun fill_one(text: String, value: Pair<String, String>) -> String {
+    name = value.first
+    text
+        .replace("\{{name}}", value.second)
+        .replace("%({name})s", value.second)
+        .replace("%({name})d", value.second)
+}
+
+// ----- Plural rules -------------------------------------------------------------
+
+// Which plural form fits a count: the `plural=` expression of a `.po`
+// header's `Plural-Forms`, a small piece of C over `n`.
+class PluralRule {
+    // How many forms the language has (`nplurals`).
+    count: Int
+    expression: PluralExpression
+
+    // The rule in a `Plural-Forms` value:
+    // `nplurals=2; plural=(n > 1);`.
+    fun parse(forms: String) -> PluralRule ! PoError {
+        parts = forms.split(";").map(trimmed)
+        count_text = setting(parts, "nplurals") ??
+            fail PoError(line = 0, message = "Plural-Forms has no nplurals: `{forms}`")
+        count = count_text.to_int() ??
+            fail PoError(line = 0, message = "nplurals is not a number: `{count_text}`")
+        if count < 1 {
+            fail PoError(line = 0, message = "nplurals must be at least 1, found {count}")
+        }
+        text = setting(parts, "plural") ??
+            fail PoError(line = 0, message = "Plural-Forms has no plural expression: `{forms}`")
+        tokens = plural_tokens(text.characters(), 0, [])?
+        parsed = choice_at(tokens, 0)?
+        if parsed.next < tokens.length() {
+            fail PoError(
+                line = 0,
+                message = "unexpected `{tokens.get(parsed.next) ?? ""}` in the plural expression `{text}`",
+            )
+        }
+        PluralRule(count = count, expression = parsed.value)
+    }
+
+    // The usual rule of a language, for a catalog whose header has none:
+    // one form for Chinese, Japanese, Korean, Thai, Vietnamese and
+    // Indonesian, French's `n > 1`, and English's `n != 1` for the rest.
+    fun for_language(language: String) -> PluralRule {
+        base = language.lowercase().replace("-", "_").split("_").first() ?? ""
+        if ["zh", "ja", "ko", "th", "vi", "id"].contains(base) {
+            return PluralRule(count = 1, expression = PluralExpression.Number(0))
+        }
+        if ["fr", "pt_br"].contains(base) {
+            return PluralRule(
+                count = 2,
+                expression = PluralExpression.Binary(
+                    ">",
+                    PluralExpression.Count,
+                    PluralExpression.Number(1),
+                ),
+            )
+        }
+        PluralRule(
+            count = 2,
+            expression = PluralExpression.Binary(
+                "!=",
+                PluralExpression.Count,
+                PluralExpression.Number(1),
+            ),
+        )
+    }
+
+    // The form for `count`, from 0; a result outside 0..count gives 0.
+    fun form(count: Int) -> Int {
+        form = self.expression.evaluate(count)
+        if form < 0 || form >= self.count { 0 } else { form }
+    }
+}
+
+private fun trimmed(text: String) -> String {
+    text.trim()
+}
+
+// The value of `name=value` among the parts of a Plural-Forms value.
+private fun setting(parts: List<String>, name: String) -> String? {
+    part = parts.find(sets(name)) ?? return none
+    at = part.index_of("=") ?? return none
+    part.slice(at + 1, part.length()).trim()
+}
+
+private fun sets(name: String) -> (String) -> Bool {
+    fun test(part: String) -> Bool {
+        at = part.index_of("=") ?? return false
+        part.slice(0, at).trim() == name
+    }
+    test
+}
+
+// A plural expression: C's integer arithmetic, comparisons, `!`, `&&`,
+// `||` and `? :` over the count `n`. Comparisons give 1 or 0.
+enum PluralExpression {
+    Count
+    Number { value: Int }
+    Not { inner: PluralExpression }
+    Binary { operator: String, left: PluralExpression, right: PluralExpression }
+    Choice { test: PluralExpression, yes: PluralExpression, no: PluralExpression }
+
+    fun evaluate(n: Int) -> Int {
+        match self {
+            PluralExpression.Count => n
+            PluralExpression.Number { value } => value
+            PluralExpression.Not { inner } => if inner.evaluate(n) == 0 { 1 } else { 0 }
+            PluralExpression.Choice { test, yes, no } => if test.evaluate(n) != 0 {
+                yes.evaluate(n)
+            } else {
+                no.evaluate(n)
+            }
+            PluralExpression.Binary { operator, left, right } => {
+                a = left.evaluate(n)
+                // && and || look at the right side only when needed.
+                if operator == "&&" {
+                    return if a != 0 && right.evaluate(n) != 0 { 1 } else { 0 }
+                }
+                if operator == "||" {
+                    return if a != 0 || right.evaluate(n) != 0 { 1 } else { 0 }
+                }
+                b = right.evaluate(n)
+                match operator {
+                    "==" => truth(a == b)
+                    "!=" => truth(a != b)
+                    "<" => truth(a < b)
+                    "<=" => truth(a <= b)
+                    ">" => truth(a > b)
+                    ">=" => truth(a >= b)
+                    "+" => a + b
+                    "-" => a - b
+                    "*" => a * b
+                    "/" => a / b ?? 0
+                    _ => a % b ?? 0
+                }
+            }
+        }
+    }
+}
+
+private fun truth(test: Bool) -> Int {
+    if test { 1 } else { 0 }
+}
+
+private class Parsed<T> {
+    value: T
+    next: Int
+}
+
+private fun plural_tokens(
+    characters: List<String>,
+    at: Int,
+    tokens: List<String>,
+) -> List<String> ! PoError {
+    character = characters.get(at) ?? return tokens
+    if character == " " || character == "\t" {
+        return plural_tokens(characters, at + 1, tokens)
+    }
+    if "0123456789".contains(character) {
+        end = digits_end(characters, at)
+        return plural_tokens(characters, end, tokens.append(characters.slice(at, end).join("")))
+    }
+    pair = characters.slice(at, at + 2).join("")
+    if ["==", "!=", "<=", ">=", "&&", "||"].contains(pair) {
+        return plural_tokens(characters, at + 2, tokens.append(pair))
+    }
+    if "n()?:!<>+-*/%".contains(character) {
+        return plural_tokens(characters, at + 1, tokens.append(character))
+    }
+    fail PoError(line = 0, message = "unexpected `{character}` in a plural expression")
+}
+
+private fun digits_end(characters: List<String>, at: Int) -> Int {
+    character = characters.get(at) ?? return at
+    if "0123456789".contains(character) { digits_end(characters, at + 1) } else { at }
+}
+
+private fun expected(tokens: List<String>, at: Int, what: String) -> PoError {
+    found = match tokens.get(at) {
+        none => "the end"
+        token => "`{token}`"
+    }
+    PoError(line = 0, message = "expected {what} in the plural expression, found {found}")
+}
+
+// test ? yes : no, right to left.
+private fun choice_at(tokens: List<String>, at: Int) -> Parsed<PluralExpression> ! PoError {
+    test = binary_at(tokens, at, 0)?
+    if tokens.get(test.next) ?? "" != "?" {
+        return test
+    }
+    yes = choice_at(tokens, test.next + 1)?
+    if tokens.get(yes.next) ?? "" != ":" {
+        fail expected(tokens, yes.next, "`:`")
+    }
+    no = choice_at(tokens, yes.next + 1)?
+    Parsed(value = PluralExpression.Choice(test.value, yes.value, no.value), next = no.next)
+}
+
+// C's binary operators, loosest first.
+private fun levels() -> List<List<String>> {
+    [["||"], ["&&"], ["==", "!="], ["<", "<=", ">", ">="], ["+", "-"], ["*", "/", "%"]]
+}
+
+private fun binary_at(
+    tokens: List<String>,
+    at: Int,
+    level: Int,
+) -> Parsed<PluralExpression> ! PoError {
+    operators = levels().get(level) ?? return unary_at(tokens, at)
+    left = binary_at(tokens, at, level + 1)?
+    more_at(tokens, left, level, operators)
+}
+
+// Left to right: a - b - c is (a - b) - c.
+private fun more_at(
+    tokens: List<String>,
+    left: Parsed<PluralExpression>,
+    level: Int,
+    operators: List<String>,
+) -> Parsed<PluralExpression> ! PoError {
+    operator = tokens.get(left.next) ?? return left
+    if !operators.contains(operator) {
+        return left
+    }
+    right = binary_at(tokens, left.next + 1, level + 1)?
+    joined = Parsed(
+        value = PluralExpression.Binary(operator, left.value, right.value),
+        next = right.next,
+    )
+    more_at(tokens, joined, level, operators)
+}
+
+private fun unary_at(tokens: List<String>, at: Int) -> Parsed<PluralExpression> ! PoError {
+    token = tokens.get(at) ?? fail expected(tokens, at, "a value")
+    if token == "!" {
+        inner = unary_at(tokens, at + 1)?
+        return Parsed(value = PluralExpression.Not(inner.value), next = inner.next)
+    }
+    if token == "n" {
+        return Parsed(value = PluralExpression.Count, next = at + 1)
+    }
+    if token == "(" {
+        inner = choice_at(tokens, at + 1)?
+        if tokens.get(inner.next) ?? "" != ")" {
+            fail expected(tokens, inner.next, "`)`")
+        }
+        return Parsed(value = inner.value, next = inner.next + 1)
+    }
+    number = token.to_int() ?? fail expected(tokens, at, "a value")
+    Parsed(value = PluralExpression.Number(number), next = at + 1)
+}
+
+// ----- Dates --------------------------------------------------------------------
+
+// What a language calls months and days, and how it writes dates. English
+// is used for languages it has nothing for.
+class DateNames {
+    months: List<String>
+    short_months: List<String>
+    // From Monday.
+    weekdays: List<String>
+    short_weekdays: List<String>
+    am: String
+    pm: String
+    // The patterns of the styles full, long, medium and short.
+    date_styles: List<String>
+    // The patterns of the time styles medium and short.
+    time_styles: List<String>
+    // How a date and a time are joined: "{date} {time}".
+    joined: String
+}
+
+// The names and styles of a language ("fr", "fr-CA"...): those of its base
+// language, English when there are none.
+fun names_for(language: String) -> DateNames {
+    match base_language(language) {
+        "fr" => DateNames(
+            months = [
+                "janvier",
+                "février",
+                "mars",
+                "avril",
+                "mai",
+                "juin",
+                "juillet",
+                "août",
+                "septembre",
+                "octobre",
+                "novembre",
+                "décembre",
+            ],
+            short_months = [
+                "janv.",
+                "févr.",
+                "mars",
+                "avr.",
+                "mai",
+                "juin",
+                "juil.",
+                "août",
+                "sept.",
+                "oct.",
+                "nov.",
+                "déc.",
+            ],
+            weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"],
+            short_weekdays = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."],
+            am = "AM",
+            pm = "PM",
+            date_styles = ["EEEE d MMMM y", "d MMMM y", "d MMM y", "dd/MM/y"],
+            time_styles = ["HH:mm:ss", "HH:mm"],
+            joined = "\{date} \{time}",
+        )
+        _ => DateNames(
+            months = [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ],
+            short_months = [
+                "Jan",
+                "Feb",
+                "Mar",
+                "Apr",
+                "May",
+                "Jun",
+                "Jul",
+                "Aug",
+                "Sep",
+                "Oct",
+                "Nov",
+                "Dec",
+            ],
+            weekdays = [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ],
+            short_weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            am = "AM",
+            pm = "PM",
+            date_styles = ["EEEE, MMMM d, y", "MMMM d, y", "MMM d, y", "M/d/yy"],
+            time_styles = ["h:mm:ss a", "h:mm a"],
+            joined = "\{date}, \{time}",
+        )
+    }
+}
+
+private fun date_style(names: DateNames, style: String) -> String {
+    index = match style {
+        "full" => 0
+        "long" => 1
+        "short" => 3
+        _ => 2
+    }
+    names.date_styles.get(index) ?? ""
+}
+
+private fun time_style(names: DateNames, style: String) -> String {
+    time_style_of(names, style)
+}
+
+private fun time_style_of(names: DateNames, style: String) -> String {
+    names.time_styles.get(if style == "medium" { 0 } else { 1 }) ?? ""
+}
+
+private fun weekday_index(day: Weekday) -> Int {
+    match day {
+        Weekday.Monday => 0
+        Weekday.Tuesday => 1
+        Weekday.Wednesday => 2
+        Weekday.Thursday => 3
+        Weekday.Friday => 4
+        Weekday.Saturday => 5
+        Weekday.Sunday => 6
+    }
+}
+
+// An ICU date pattern written out. Letters stand for fields, repeated for
+// longer forms: y (year; yy for two digits), M or L (month: M 1, MM 01, MMM
+// "Dec", MMMM "December"), d (day), E (weekday: E to EEE "Mon", EEEE
+// "Monday"), H (hour 0-23), h (hour 1-12), m (minute), s (second), a
+// (AM/PM). Text in single quotes is written as it is, '' is a quote, and
+// other characters that are not letters stand for themselves.
+fun format(pattern: String, date: Date, time: Time, names: DateNames) -> String {
+    write_pattern(pattern.characters(), 0, date, time, names, [])
+}
+
+private fun is_letter(character: String) -> Bool {
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(character)
+}
+
+private fun run_end(characters: List<String>, at: Int, letter: String) -> Int {
+    character = characters.get(at) ?? return at
+    if character == letter { run_end(characters, at + 1, letter) } else { at }
+}
+
+private fun quote_end(characters: List<String>, at: Int) -> Int {
+    character = characters.get(at) ?? return at
+    if character != "'" {
+        return quote_end(characters, at + 1)
+    }
+    // '' inside quotes is a quote.
+    if characters.get(at + 1) ?? "" == "'" { quote_end(characters, at + 2) } else { at }
+}
+
+private fun write_pattern(
+    characters: List<String>,
+    at: Int,
+    date: Date,
+    time: Time,
+    names: DateNames,
+    pieces: List<String>,
+) -> String {
+    character = characters.get(at) ?? return pieces.join("")
+    if character == "'" {
+        if characters.get(at + 1) ?? "" == "'" {
+            return write_pattern(characters, at + 2, date, time, names, pieces.append("'"))
+        }
+        end = quote_end(characters, at + 1)
+        quoted = characters.slice(at + 1, end).join("").replace("''", "'")
+        return write_pattern(characters, end + 1, date, time, names, pieces.append(quoted))
+    }
+    if !is_letter(character) {
+        return write_pattern(characters, at + 1, date, time, names, pieces.append(character))
+    }
+    end = run_end(characters, at, character)
+    field = field_text(character, end - at, date, time, names)
+    write_pattern(characters, end, date, time, names, pieces.append(field))
+}
+
+private fun padded(value: Int, width: Int) -> String {
+    "{value}".pad_start(width, "0")
+}
+
+private fun field_text(
+    letter: String,
+    count: Int,
+    date: Date,
+    time: Time,
+    names: DateNames,
+) -> String {
+    match letter {
+        "y" => if count == 2 { padded(date.year % 100, 2) } else { padded(date.year, count) }
+        "M" => month_text(date.month, count, names)
+        "L" => month_text(date.month, count, names)
+        "d" => padded(date.day, count)
+        "E" => {
+            index = weekday_index(date.weekday())
+            if count >= 4 {
+                names.weekdays.get(index) ?? ""
+            } else {
+                names.short_weekdays.get(index) ?? ""
+            }
+        }
+        "H" => padded(time.hour, count)
+        "h" => {
+            twelve = time.hour % 12
+            padded(if twelve == 0 { 12 } else { twelve }, count)
+        }
+        "m" => padded(time.minute, count)
+        "s" => padded(time.second, count)
+        "a" => if time.hour < 12 { names.am } else { names.pm }
+        _ => letter.repeat(count)
+    }
+}
+
+private fun month_text(month: Int, count: Int, names: DateNames) -> String {
+    if count >= 4 {
+        return names.months.get(month - 1) ?? ""
+    }
+    if count == 3 {
+        return names.short_months.get(month - 1) ?? ""
+    }
+    padded(month, count)
+}

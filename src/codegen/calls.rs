@@ -47,12 +47,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let ordered = order_arguments(names, arguments, span)?;
         let mut values: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
         let mut never = false;
+        // The arguments already evaluated are held in a scope of their own
+        // while the next ones are: an early exit inside a later argument
+        // (`f(items, read()?)`) then releases them with the other locals.
+        // The call takes them over, so the scope ends without releasing.
+        self.push_scope();
         for (slot, expression) in ordered {
             let value =
                 self.lower_with_hint(expression, hints.get(slot).and_then(|hint| hint.as_ref()))?;
             never |= value.ty == CType::Never;
+            if value.ty != CType::Never {
+                self.bind("", value.value, value.ty.clone(), true);
+            }
             values[slot] = Some(value);
         }
+        self.state().scopes.pop();
         if never {
             return Ok(None);
         }

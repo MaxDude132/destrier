@@ -64,6 +64,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `routers` | list of routers | none | The routers whose routes the app serves (see [Routers](#routers)) |
 | `middleware` | list of middleware | none | Middleware around every request, such as `[cors(), sessions(...)]` (see [Ready-made middleware](#ready-made-middleware)) |
 | `body_limit` | `Int` | `33554432` (32 MB) | The largest request body taken, in bytes: a larger one gets a 413 |
+| `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
 
@@ -94,6 +95,8 @@ Each parameter of a handler is read from the request, by its name and its type:
 | `SignedIn<T>` | who is signed in (see [Signing in](#signing-in)) |
 | `Bearer` | the token of an `authorization: Bearer ...` header, as a `String` |
 | `server.Basic` | the user name and password of HTTP basic authentication |
+| `Language` | the request's language, as a `String`, picked by the `languages()` middleware (see [Translations](i18n.md#on-a-server)) |
+| `Translation` | that language's `i18n.Catalog`, from the server's `translations` setting |
 | `http.Request` | the whole request |
 | `= depends(function)` | what `function` gives (see [Dependencies](#dependencies)) |
 
@@ -464,7 +467,7 @@ A handler that sets other cookies answers a `Response` with `with_cookie(name, v
 
 ## Ready-made middleware
 
-The server's `middleware` setting takes a list of middleware, which runs around every request in order, the first outermost, before the functions annotated with `@app.middleware`. The module has four:
+The server's `middleware` setting takes a list of middleware, which runs around every request in order, the first outermost, before the functions annotated with `@app.middleware`. The module has five: the four below, and `languages()`, which picks each request's language (see [Translations](i18n.md#on-a-server)).
 
 ```murmur check
 from server import Server, sessions, cors, rate_limit, security_headers

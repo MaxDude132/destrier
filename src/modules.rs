@@ -37,9 +37,10 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 9] = [
+const LIBRARY: [(&str, &str); 10] = [
     ("browser", include_str!("../library/browser.mur")),
     ("http", include_str!("../library/http.mur")),
+    ("i18n", include_str!("../library/i18n.mur")),
     ("json", include_str!("../library/json.mur")),
     ("path", include_str!("../library/path.mur")),
     ("random", include_str!("../library/random.mur")),

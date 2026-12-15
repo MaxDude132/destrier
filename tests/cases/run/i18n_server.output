@@ -1,0 +1,9 @@
+200 en: Hello, 2 projects, December 14, 2026 | en | accept-language, cookie | -
+200 fr: Salut, 2 projets, 14 décembre 2026 | fr | accept-language, cookie | -
+200 fr: Salut, 2 projets, 14 décembre 2026 | fr | accept-language, cookie | -
+200 en: Hello, 2 projects, December 14, 2026 | en | accept-language, cookie | -
+200 fr: Salut, 2 projets, 14 décembre 2026 | fr | accept-language, cookie | language=fr; Path=/; Max-Age=31536000; SameSite=Lax
+200 fr: Salut, 2 projets, 14 décembre 2026 | fr | accept-language, cookie | -
+fr
+en
+500 {"detail":"a handler reads a Language, but the server has no `languages(...)` middleware"}
