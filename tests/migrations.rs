@@ -380,6 +380,99 @@ fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: 
     assert_eq!(succeeds(work, &["run", "app.mur"], ""), again);
 }
 
+/// Date and Instant columns: created, added, filled and turned into text
+/// by generated migrations.
+fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    clear();
+    // The database in a file of its own, which the programs import.
+    let declare = |columns: &str| {
+        write(
+            work,
+            "shop.mur",
+            &program(
+                &format!(
+                    "from sql import LOCATION_FUNCTION, SqlError\nfrom time import Date, Instant\n\n\
+                     database Shop on LOCATION {{\n    table Sale {{\n        name: String\n{columns}    }}\n}}\n"
+                ),
+                function,
+                location,
+            ),
+        );
+    };
+    let script = |file: &str, source: &str| {
+        write(
+            work,
+            file,
+            &format!("from shop import Sale\nfrom time import Date, Instant\n\n{source}"),
+        );
+    };
+    script(
+        "app.mur",
+        "for sale in Sale.order_by(Sale.name).all()? {\n    print(\"{sale.name} {sale.day}\")\n}\n",
+    );
+    declare("        day: Date\n");
+    succeeds(work, &["migrations", "make", "shop.mur"], "");
+    assert!(read(work, "migrations/Shop/0001_initial.mur").contains("day: Date"));
+    succeeds(work, &["migrate", "app.mur"], "");
+    script(
+        "seed.mur",
+        "Sale.create(\"Ana\", Date.of(2024, 2, 29) ?? panic(\"day\"))?\n\
+         Sale.create(\"Ben\", Date.of(1999, 12, 31) ?? panic(\"day\"))?\n",
+    );
+    succeeds(work, &["run", "seed.mur"], "");
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "Ana 2024-02-29\nBen 1999-12-31\n"
+    );
+
+    // A new Instant column: added optional, filled, then required.
+    declare("        day: Date\n        seen: Instant\n");
+    succeeds(work, &["migrations", "make", "shop.mur"], "");
+    let backfill = "migrations/Shop/0003_add_sale_seen_backfill.mur";
+    let text = read(work, backfill);
+    assert!(text.contains("update(seen = TODO_seen)"), "{text}");
+    write(
+        work,
+        backfill,
+        &format!(
+            "from time import Instant\n\n{}",
+            text.replace("TODO_seen", "Instant.of_unix_seconds(1700000000)")
+        ),
+    );
+    succeeds(work, &["migrate", "app.mur"], "");
+    script(
+        "check.mur",
+        "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()? {\n    \
+         print(\"seen {sale.seen}\")\n}\n",
+    );
+    assert_eq!(
+        succeeds(work, &["run", "check.mur"], ""),
+        "seen 2023-11-14T22:13:20Z\nseen 2023-11-14T22:13:20Z\n"
+    );
+
+    // A Date column becoming a String is converted row by row.
+    declare("        day: String\n        seen: Instant\n");
+    succeeds(work, &["migrations", "make", "shop.mur"], "");
+    let generated = std::fs::read_dir(work.join("migrations/Shop"))
+        .expect("the folder")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .find(|name| name.starts_with("0006"))
+        .expect("a backfill file");
+    let text = read(work, &format!("migrations/Shop/{generated}"));
+    assert!(text.contains("row.day.to_string()"), "{text}");
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "Ana 2024-02-29\nBen 1999-12-31\n"
+    );
+}
+
 /// Steps that throw data away must say so.
 #[test]
 fn destructive_steps_are_marked() {
@@ -444,10 +537,14 @@ fn sqlite() {
         },
         true,
     );
+    let dated = self::work("sqlite-dates");
+    dates(&dated, "sqlite", "sqlite(\"shop.db\")", &|| {
+        let _ = std::fs::remove_file(dated.join("shop.db"));
+    });
     // A database in memory is new each run.
     let memory = self::work("sqlite-memory");
     on_open(&memory, "sqlite", "sqlite(\":memory:\")", &|| {}, false);
-    for work in [work, failing, open, memory] {
+    for work in [work, failing, open, memory, dated] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
@@ -477,8 +574,10 @@ fn postgres() {
     failing_migration(&failing, "postgres", &location, &clear);
     let open = self::work("postgres-open");
     on_open(&open, "postgres", &location, &clear, true);
+    let dated = self::work("postgres-dates");
+    dates(&dated, "postgres", &location, &clear);
     clear();
-    for work in [reset_work, work, failing, open] {
+    for work in [reset_work, work, failing, open, dated] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }

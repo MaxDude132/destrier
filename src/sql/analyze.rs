@@ -18,6 +18,11 @@ pub enum Kind {
     Float,
     String,
     Bool,
+    /// A `time.Date`: `DATE` in Postgres, `YYYY-MM-DD` text in SQLite.
+    Date,
+    /// A `time.Instant`: `TIMESTAMPTZ` in Postgres, UTC text
+    /// `YYYY-MM-DD HH:MM:SS.ffffff` in SQLite.
+    Instant,
 }
 
 impl Kind {
@@ -27,6 +32,8 @@ impl Kind {
             Kind::Float => "Float",
             Kind::String => "String",
             Kind::Bool => "Bool",
+            Kind::Date => "Date",
+            Kind::Instant => "Instant",
         }
     }
 }
@@ -1525,10 +1532,20 @@ impl Parser<'_> {
             }
             "text" | "varchar" | "char" | "character" | "string" => Kind::String,
             "boolean" | "bool" => Kind::Bool,
+            "date" => Kind::Date,
+            "timestamptz" | "datetime" => Kind::Instant,
+            "timestamp" => {
+                // `TIMESTAMP WITH TIME ZONE`, `TIMESTAMP WITHOUT TIME ZONE`
+                if self.eat_keyword("with") || self.eat_keyword("without") {
+                    self.expect_keyword("time")?;
+                    self.expect_keyword("zone")?;
+                }
+                Kind::Instant
+            }
             _ => {
                 return Err(Problem {
                     message: format!(
-                        "the compiler knows the types INTEGER, REAL, TEXT and BOOLEAN, not `{}`",
+                        "the compiler knows the types INTEGER, REAL, TEXT, BOOLEAN, DATE and TIMESTAMP, not `{}`",
                         word.to_uppercase()
                     ),
                     offset: start,
@@ -1643,7 +1660,15 @@ impl Parser<'_> {
                         })
                     }
                     "case" => self.case(),
-                    "current_timestamp" | "current_date" | "current_time" => {
+                    "current_date" => {
+                        self.advance();
+                        Ok(Typed::of(Kind::Date))
+                    }
+                    "current_timestamp" => {
+                        self.advance();
+                        Ok(Typed::of(Kind::Instant))
+                    }
+                    "current_time" => {
                         self.advance();
                         Ok(Typed::of(Kind::String))
                     }
@@ -1795,6 +1820,16 @@ impl Parser<'_> {
             .any(|argument| argument.optional || argument.null);
         let typed = match function {
             "count" => Typed::of(Kind::Int),
+            "now" => Typed::of(Kind::Instant),
+            // SQLite's: `date('now')`, `datetime(created, '+1 day')`.
+            "date" => Typed {
+                optional: true,
+                ..Typed::of(Kind::Date)
+            },
+            "datetime" => Typed {
+                optional: true,
+                ..Typed::of(Kind::Instant)
+            },
             "sum" | "total" => Typed {
                 kind: first.kind.or(Some(Kind::Float)),
                 optional: function == "sum",

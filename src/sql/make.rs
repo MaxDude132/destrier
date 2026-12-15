@@ -194,7 +194,7 @@ struct Plan {
 fn conversion(value: &str, from: &str, to: &str) -> Option<String> {
     match (from, to) {
         ("Int", "Float") => Some(format!("{value}.to_float()")),
-        (_, "String") if matches!(from, "Int" | "Float" | "Bool") => {
+        (_, "String") if matches!(from, "Int" | "Float" | "Bool" | "Date" | "Instant") => {
             Some(format!("{value}.to_string()"))
         }
         ("Bool", "Int") => Some(format!("if {value} {{ 1 }} else {{ 0 }}")),

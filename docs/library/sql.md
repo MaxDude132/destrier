@@ -58,6 +58,8 @@ database Name on location {
 | `Float` | `REAL` | `DOUBLE PRECISION` |
 | `String` | `TEXT` | `TEXT` |
 | `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
+| `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` |
+| `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
 
@@ -66,6 +68,7 @@ database Name on location {
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `mur migrations make`.
+- A `Date` or `Instant` column compares, orders and updates as dates and instants do: `Post.filter(Post.published >= start).order_by(Post.edited.descending())`, `.update(archived = today)`. An instant is kept to the microsecond (Postgres's precision; the nanoseconds below are dropped), on both databases. SQLite holds both as fixed-width text, so they sort right for years 1 to 9999; its own `CURRENT_DATE` and `CURRENT_TIMESTAMP` write the same forms. A default that is not a literal (`created: Instant = now()`) is given by `create`, like any other. In JSON, a row's dates are written as text (`"2026-12-14"`, `"2026-12-14T09:30:00.25Z"`), see [json](json.md).
 - A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...).
 
 **References.** A field whose type is another table of the same database refers to one of its rows: `user: User` makes the column `user_id`, and the row's field `user_id: Int`. What happens to the referring rows when the row referred to is deleted is written after the type:
@@ -323,7 +326,7 @@ Tolkien: 2 books, 675 pages
 ```
 
 - The SQL must be a string literal: the compiler reads it. Like any string, it may span lines. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
-- `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there.
+- `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there. A `Date` or `Instant` column gives a `Date` or an `Instant`, and so do `CURRENT_DATE` (a `Date`), `CURRENT_TIMESTAMP` and `now()` (an `Instant`), SQLite's `date(...)` and `datetime(...)` (optional), and `CAST(x AS DATE)` or `AS TIMESTAMP`.
 - `execute` gives the number of rows changed.
 - The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
 
