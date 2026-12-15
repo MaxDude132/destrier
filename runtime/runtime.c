@@ -4361,6 +4361,113 @@ static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t 
     return compare_keys(map, key, node->entry);
 }
 
+// ----- Interned keys -----
+//
+// A string key compares equal to itself without reading its bytes
+// (`string_order` checks the pointers first), so a lookup whose key is the
+// very string stored in the map skips the byte compare at the node it
+// finds; for long keys that compare reads the stored key, often a cache
+// miss. The program's string literals are one constant each (the compiler
+// shares equal literals), and the compiler hands the long ones (more than 8
+// bytes: shorter keys never read their bytes, see `compare_to_node`) to
+// `murmur_intern_literals` before the script starts. A map storing a new
+// long key equal to one of them stores the literal instead, and replacing
+// the value of a literal key keeps the literal, so `map.get("customer_name")`
+// finds its node by pointer even when the map was built from parsed or
+// computed text. Equal strings cannot be told apart, so the program sees no
+// change. Only new keys pay for the check (a hash of the key, skipped when
+// no literal has its length).
+static const String **literal_table;
+static uint64_t literal_mask;
+// Bit n is set when some literal has n bytes (n < 63), bit 63 for longer.
+static uint64_t literal_lengths;
+
+static inline uint64_t length_bit(int64_t length) {
+    return (uint64_t)1 << (length < 63 ? length : 63);
+}
+
+static inline uint64_t text_hash(const char *bytes, int64_t length) {
+    // FNV-1a.
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+void murmur_intern_literals(const String **literals, int64_t count) {
+    if (count == 0) {
+        return;
+    }
+    uint64_t size = 16;
+    while (size < (uint64_t)count * 2) {
+        size *= 2;
+    }
+    const String **table = calloc(size, sizeof(String *));
+    if (table == NULL) {
+        out_of_memory();
+    }
+    for (int64_t index = 0; index < count; index++) {
+        const String *literal = literals[index];
+        uint64_t slot = text_hash(literal->bytes, literal->length) & (size - 1);
+        while (table[slot] != NULL) {
+            slot = (slot + 1) & (size - 1);
+        }
+        table[slot] = literal;
+        literal_lengths |= length_bit(literal->length);
+    }
+    literal_mask = size - 1;
+    literal_table = table;
+}
+
+// The literal with these bytes, or NULL.
+static const String *find_literal(const char *bytes, int64_t length) {
+    if (length <= 8 || (literal_lengths & length_bit(length)) == 0) {
+        return NULL;
+    }
+    uint64_t slot = text_hash(bytes, length) & literal_mask;
+    for (const String *literal; (literal = literal_table[slot]) != NULL;
+         slot = (slot + 1) & literal_mask) {
+        if (literal->length == length && memcmp(literal->bytes, bytes, (size_t)length) == 0) {
+            return literal;
+        }
+    }
+    return NULL;
+}
+
+// Swaps the owned string key at the start of `entry` for the equal literal,
+// if there is one.
+static inline void intern_key(const Map *map, char *entry) {
+    if (literal_lengths == 0 || !string_keys(map)) {
+        return;
+    }
+    String *key = *(String **)entry;
+    if (key->length <= 8 || (literal_lengths & length_bit(key->length)) == 0 ||
+        atomic_load_explicit(&key->header.count, memory_order_relaxed) < 0) {
+        return;
+    }
+    const String *literal = find_literal(key->bytes, key->length);
+    if (literal != NULL) {
+        murmur_release(key);
+        *(const String **)entry = literal;
+    }
+}
+
+// A new entry replacing the one of `node`, with the same key: when the
+// stored key is a literal (interned), it stays, and the new, equal key is
+// released. Short keys are never interned, and are not read here.
+static inline void keep_stored_key(const Map *map, char *entry, const MapNode *node) {
+    if (!string_keys(map) || node->key_length <= 8) {
+        return;
+    }
+    String *key = *(String **)entry;
+    String *kept = *(String *const *)node->entry;
+    if (key != kept && atomic_load_explicit(&kept->header.count, memory_order_relaxed) < 0) {
+        *(String **)entry = kept;
+        murmur_release(key);
+    }
+}
+
 static inline MapNode *share(MapNode *node) {
     if (node != NULL) {
         murmur_retain(node);
@@ -4430,6 +4537,7 @@ static MapNode *map_insert(const Map *map, MapNode *node, char *entry, uint64_t 
                            bool *added) {
     if (node == NULL) {
         *added = true;
+        intern_key(map, entry);
         return build(map, NULL, NULL, entry, false);
     }
     int64_t order = compare_to_node(map, entry, prefix, node);
@@ -4442,6 +4550,7 @@ static MapNode *map_insert(const Map *map, MapNode *node, char *entry, uint64_t 
                        node->entry, true);
     }
     *added = false;
+    keep_stored_key(map, entry, node);
     return build(map, share(node->left), share(node->right), entry, false);
 }
 
@@ -4616,6 +4725,7 @@ static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uin
                                  bool *added) {
     if (node == NULL) {
         *added = true;
+        intern_key(map, entry);
         return build(map, NULL, NULL, entry, false);
     }
     node = own_node(map, node);
@@ -4626,6 +4736,7 @@ static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uin
         node->right = map_insert_owned(map, node->right, entry, prefix, added);
     } else {
         *added = false;
+        keep_stored_key(map, entry, node);
         release_entry(map->key_type, map->value_type, node->entry);
         memcpy(node->entry, entry, (size_t)entry_size(map->key_type, map->value_type));
         return node;

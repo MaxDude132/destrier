@@ -1,0 +1,55 @@
+// A map storing a new string key longer than 8 bytes that equals one of the
+// program's literals stores the literal instead, and replacing the value of
+// a literal key keeps the literal (runtime.c, "Interned keys"), so lookups
+// by literal find their node by pointer. Equal strings cannot be told apart:
+// every map here must read exactly as if the keys were kept as given.
+from json import parse
+
+fun add(map: Map<String, Int>, key: String) -> Map<String, Int> {
+    map.with(key, key.length())
+}
+
+fun computed(name: String) -> String {
+    "customer_{name}"
+}
+
+empty: Map<String, Int> = Map()
+
+// Keys made at run time, then read by literal and by computed text.
+built = ["name", "email", "phone", "city", "nom_é"].map(computed).fold(empty, add)
+print(built)
+print(built.get("customer_name") ?? -1)
+print(built.get("customer_email") ?? -1)
+print(built.get("customer_nom_é") ?? -1)
+print(built.get(computed("phone")) ?? -1)
+print(built.get("customer_zzz") ?? -1)
+
+// Replacing values: by literal over a computed key, by computed text over a
+// literal key, in place and in a copy that leaves the first map as it was.
+replaced = built.with("customer_name", 1).with(computed("email"), 2)
+copy = replaced.with(computed("name"), 3)
+print(replaced)
+print(copy)
+print(replaced.keys().join(",") == copy.keys().join(","))
+
+// Removing a literal key by computed text, and a computed one by literal.
+fewer = copy.without(computed("name")).without("customer_city")
+print(fewer)
+print(fewer.get("customer_name") ?? -1)
+print(fewer.length())
+
+// Short keys, never interned, next to long ones.
+mixed = ["a", "customer", "customer_", "customer_name", "customer_names"].fold(empty, add)
+print(mixed)
+print(mixed.get("customer_name") ?? -1)
+
+// Sets of strings, and keys read from JSON.
+no_tags: Set<String> = Set()
+tags = no_tags.with(computed("phone")).with("customer_phone").with("customer_city")
+print(tags)
+print(tags.contains("customer_phone"))
+
+record = parse("\{\"customer_name\": \"Ada\", \"customer_city\": \"Lyon\", \"short\": 1}")!
+print(record.get("customer_name").as_text() ?? "?")
+print(record.get("customer_city").as_text() ?? "?")
+print(record.get("short").as_int() ?? -1)

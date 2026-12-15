@@ -1,0 +1,20 @@
+// Small maps kept shared: 200,000 times, a 12-key base map gets one key
+// changed and one added while the base stays in use.
+fun field(n: Int) -> String {
+    "field_{n}"
+}
+
+fun add(map: Map<String, Int>, n: Int) -> Map<String, Int> {
+    map.with(field(n), n)
+}
+
+fun run(base: Map<String, Int>) -> Int {
+    fun one(total: Int, n: Int) -> Int {
+        changed = base.with(field(n % 12), n).with("extra", n)
+        total + (changed.get("field_3") ?? 0) + (changed.get(field(n % 12)) ?? 0) + changed.length()
+    }
+    (0..200000).fold(0, one)
+}
+
+empty: Map<String, Int> = Map()
+print(run((0..12).fold(empty, add)))

@@ -618,6 +618,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         );
         let entry = self.context.append_basic_block(main, "entry");
         self.builder.position_at_end(entry);
+        self.intern_literals()?;
         let argument_count = main.get_nth_param(0).expect("argc");
         let arguments = main.get_nth_param(1).expect("argv");
         let code = self.call_runtime_value(
@@ -1372,6 +1373,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "murmur_finish" => self.context.i32_type().fn_type(&[], false),
+            "murmur_intern_literals" => void.fn_type(&[pointer, i64_type], false),
             "murmur_main" => self
                 .context
                 .i32_type()
@@ -1623,6 +1625,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let pointer = global.as_pointer_value();
         self.strings.insert(text.to_string(), pointer);
         pointer
+    }
+
+    /// Hands the runtime the string literals longer than 8 bytes, so that
+    /// maps store these literals in place of equal keys (runtime.c,
+    /// "Interned keys").
+    fn intern_literals(&mut self) -> Result<()> {
+        let mut long: Vec<(&String, &PointerValue<'ctx>)> = self
+            .strings
+            .iter()
+            .filter(|(text, _)| text.len() > 8)
+            .collect();
+        if long.is_empty() {
+            return Ok(());
+        }
+        long.sort_by(|a, b| a.0.cmp(b.0));
+        let pointer = self.pointer_type();
+        let values: Vec<PointerValue<'ctx>> = long.iter().map(|(_, value)| **value).collect();
+        let array = pointer.const_array(&values);
+        let global = self
+            .module
+            .add_global(array.get_type(), None, "murmur.literals");
+        global.set_initializer(&array);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        let count = self
+            .context
+            .i64_type()
+            .const_int(values.len() as u64, false);
+        self.call_runtime(
+            "murmur_intern_literals",
+            &[global.as_pointer_value().into(), count.into()],
+        )?;
+        Ok(())
     }
 
     /// Allocates a heap object of the given layout, with its count at one.

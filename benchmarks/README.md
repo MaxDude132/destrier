@@ -22,6 +22,11 @@ To see where a benchmark spends its time, build it and run it under perf
 | `library_json` | `to_json` and `parse` / `parse<T>` on 40,000 objects |
 | `short_lived` | small objects and local functions that never leave the function making them (stack objects, spec item 116) |
 | `split_calls` | recursions written as one statement (`f(n - 1) + f(n - 2)`), whose calls the compiler splits |
+| `map_big_unshared` | a 20,000-key map nothing else holds, updated 500,000 times in place, then read |
+| `map_big_shared` | the same map keeping the version before each update alive, so each `with` copies its path |
+| `map_small_unshared` | 200,000 maps of 12 string keys built one key at a time |
+| `map_small_shared` | a 12-key map changed 200,000 times while it stays in use |
+| `map_literal_keys` | lookups by literal long keys in a map built from computed text (interned keys, spec item 118) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.

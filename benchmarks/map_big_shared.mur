@@ -1,0 +1,29 @@
+// Big map kept shared: each update keeps the version before it (like an undo
+// step), so every `with` copies the path to the key.
+class Versions {
+    current: Map<String, Int>
+    previous: Map<String, Int>
+}
+
+fun word(n: Int) -> String {
+    "w{n * 7919 % 20000}"
+}
+
+fun count(versions: Versions, n: Int) -> Versions {
+    key = word(n)
+    counts = versions.current
+    Versions(counts.with(key, (counts.get(key) ?? 0) + 1), counts)
+}
+
+empty: Map<String, Int> = Map()
+versions = (0..500000).fold(Versions(empty, empty), count)
+
+fun read_back(counts: Map<String, Int>) -> Int {
+    fun look(total: Int, n: Int) -> Int {
+        total + (counts.get(word(n)) ?? 0)
+    }
+    (0..500000).fold(0, look)
+}
+
+print(versions.current.length() + versions.previous.length())
+print(read_back(versions.current))
