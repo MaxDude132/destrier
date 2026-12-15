@@ -131,7 +131,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .context
             .void_type()
             .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
-        let name = self.fresh("for.prepare");
+        let name = self.fresh_inside("for.prepare");
         let prepare =
             self.module
                 .add_function(&name, prepare_type, Some(inkwell::module::Linkage::Private));
@@ -447,7 +447,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .context
             .void_type()
             .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
-        let name = self.fresh("for.item");
+        let name = self.fresh_inside("for.item");
         let function =
             self.module
                 .add_function(&name, body_type, Some(inkwell::module::Linkage::Private));

@@ -13,6 +13,7 @@ fn main() {
         .include("runtime/mimalloc/include")
         .opt_level(3)
         .debug(false)
+        .force_frame_pointer(true)
         .warnings(false)
         .cargo_metadata(false)
         .define("MI_DEBUG", "0")
@@ -34,6 +35,9 @@ fn main() {
         .include("runtime/mbedtls/library")
         .opt_level(2)
         .debug(false)
+        // So profilers can walk the stack through SQLite and Mbed TLS (see
+        // docs/profiling.md), as through the rest of the runtime.
+        .force_frame_pointer(true)
         .warnings(false)
         .cargo_metadata(false)
         // Double-quoted strings are names only, as in Postgres.
