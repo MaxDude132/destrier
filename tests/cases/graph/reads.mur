@@ -2,8 +2,8 @@
 // read and write of that file.
 from files import read_file, write_file
 
-first = read_file("data.txt")?
-second = read_file("data.txt")?             // may run with the first read
-write_file("data.txt", first + second)?     // waits for both reads
-third = read_file("data.txt")?              // waits for the write only
-fourth = read_file("other.txt")?            // another file: waits for nothing
+first = read_file("data.txt")!
+second = read_file("data.txt")!             // may run with the first read
+write_file("data.txt", first + second)!     // waits for both reads
+third = read_file("data.txt")!              // waits for the write only
+fourth = read_file("other.txt")!            // another file: waits for nothing

@@ -18,13 +18,13 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 fun total_age() -> Int ! String {
-    first = parse_age("42")?              // on failure, total_age() fails with it
-    second = parse_age("7")?
+    first = parse_age("42")!              // on failure, total_age() fails with it
+    second = parse_age("7")!
     first + second                        // a plain value is a success
 }
 
 age = parse_age(input)
-shown = age ? age.to_string() : "invalid"
+shown = age ! age.to_string() : "invalid"
 
 match age {
     Failure(message) => print(message)

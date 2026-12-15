@@ -40,10 +40,10 @@ error: the type of `nothing` cannot be worked out from an empty collection
   = help: write the type: `nothing: Map<String, Int> = Map()`
 
 error: expected `String`, found `Int`
-  --> check/errors/maps.mur:11:12
+  --> check/errors/maps.mur:11:16
    |
-11 | print(ages[1] ?? 0)
-   |            ^ the map's keys
+11 | print(ages.get(1) ?? 0)
+   |                ^ argument `key`
 
 error: `.to_map` needs a list of pairs, but the list holds `Int`
   --> check/errors/maps.mur:12:14

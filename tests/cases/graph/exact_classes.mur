@@ -17,15 +17,15 @@ class NullSaver {
 }
 
 fun backup(saver: Saver) -> Unit ! FileError {
-    saver.save("backup.txt")?               // decided by the caller's class
+    saver.save("backup.txt")!               // decided by the caller's class
 }
 
 fun backup_twice(saver: Saver) -> Unit ! FileError {
-    backup(saver)?
-    backup(saver)?
+    backup(saver)!
+    backup(saver)!
 }
 
-backup(DiskSaver())?                        // file "backup.txt"
-backup(NullSaver())?                        // pure
+backup(DiskSaver())!                        // file "backup.txt"
+backup(NullSaver())!                        // pure
 disk = DiskSaver()
-backup_twice(disk)?                         // through two calls: still exact
+backup_twice(disk)!                         // through two calls: still exact

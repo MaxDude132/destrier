@@ -22,7 +22,7 @@ mailer.send(Message(
     to = ["me@example.com"],
     subject = "Hello",
     text = "Sent from Murmur.",
-))?
+))!
 ```
 
 A `Mailer`'s settings, all optional but the host:

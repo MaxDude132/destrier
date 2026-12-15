@@ -487,7 +487,7 @@ The tools for an optional value:
 | `value?` | In a function returning `U?`, return `none` at once when the value is missing |
 | `value is none` | `true` when it is missing |
 
-`?` always asks "is it there?", never "is it true?". A `Bool` is chosen on with `if`.
+`?` always asks "is it there?", never "is it true?" and never "did it succeed?": failures have their own operator, `!` (next section). A `Bool` is chosen on with `if`.
 
 `==` and `!=` compare an optional with a value of its type, or with another optional: a missing value equals only another missing one.
 
@@ -541,13 +541,19 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 fun total_age(first: String, second: String) -> Int ! String {
-    a = parse_age(first)?                 // on failure, total_age fails too
-    b = parse_age(second)?
+    a = parse_age(first)!                 // on failure, total_age fails too
+    b = parse_age(second)!
     a + b
 }
 
-print(total_age("30", "12") ?? 0)
-print(total_age("30", "twelve") ?? 0)
+print(match total_age("30", "12") {
+    Failure(_) => 0
+    succeeded => succeeded
+})
+print(match total_age("30", "twelve") {
+    Failure(_) => 0
+    succeeded => succeeded
+})
 
 match parse_age("-5") {
     Failure(message) => print("failed: {message}")
@@ -561,7 +567,18 @@ match parse_age("-5") {
 failed: negative age: -5
 ```
 
-Handle a failure the same ways as a missing value: `?` passes it up to the caller, `??` gives a fallback, `value ? a : b` chooses, and `match` with a `Failure(error)` arm reads the error. Ignoring a value that may have failed is a compile error, so a failure can never be dropped by accident:
+A failure has the same tools as a missing value, spelled with `!` where a missing value uses `?`:
+
+| Write | Meaning |
+| --- | --- |
+| `value!` | In a function that can fail, fail at once with the same error (`value?` is only for `T?`) |
+| `value! { ... } else { ... }` | Run the block when the value succeeded; inside it the name has the plain type |
+| `value ! a : b` | `a` when the value succeeded (narrowed inside `a`), else `b` |
+| `match` with a `Failure(error)` arm | Read the error |
+
+The two kinds never mix: `?` on a value that can fail, or `!` on a `T?`, is a compile error that names the right operator, and `mur fix` rewrites it. There is no fallback operator for failures: `??` only replaces `none`, because a fallback would hide which failure happened. A list item that may be missing is read with `items.get(index) ?? fallback` instead of `items[index]`. `value!` after a value never means "surely there" as in Kotlin or TypeScript: it always passes a failure up.
+
+Ignoring a value that may have failed is a compile error, so a failure can never be dropped by accident:
 
 ```murmur error
 fun parse_age(text: String) -> Int ! String {
@@ -577,7 +594,7 @@ error: this can fail, but the failure is ignored
   |
 5 | parse_age("30")
   | ^^^^^^^^^^^^^^^ this is `Int ! String`
-  = help: pass it up with `?`, give a fallback with `??`, or handle it with `match`
+  = help: pass it up with `!`, or handle it with `match` or `value! { } else { }`
 
 1 error found in example.mur
 ```
@@ -615,7 +632,7 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 print("before")
-age = parse_age("abc")?
+age = parse_age("abc")!
 print("age {age}")
 ```
 
@@ -627,15 +644,18 @@ A few built-in operations can fail too. `items[5]` is a `T ! IndexError`, `map[k
 
 ```murmur
 items = [10, 20, 30]
-print(items[1]?)
-print(items[5] ?? -1)
+print(items[1]!)
+print(items.get(5) ?? -1)
 print(items.get(5) ?? -1)
 
 fun average(numbers: List<Int>) -> Int ! DivisionByZero {
-    (numbers.sum() / numbers.length())?
+    (numbers.sum() / numbers.length())!
 }
 
-print(average([1, 2, 6]) ?? 0)
+print(match average([1, 2, 6]) {
+    Failure(_) => 0
+    succeeded => succeeded
+})
 empty: List<Int> = []
 print(match average(empty) {
     Failure(error) => error.to_string()
@@ -651,7 +671,7 @@ print(match average(empty) {
 division by zero
 ```
 
-A function fails with one error type, so a failure of another type has to be changed before `?` passes it up. `.map_failure(change)` changes it with a function, and `?` changes it by itself when the function's error class has a static `from` taking the failure:
+A function fails with one error type, so a failure of another type has to be changed before `!` passes it up. `.map_failure(change)` changes it with a function, and `!` changes it by itself when the function's error class has a static `from` taking the failure:
 
 ```murmur
 class DiskError {
@@ -672,14 +692,14 @@ fun read_size(name: String) -> Int ! DiskError {
 }
 
 fun size(name: String) -> Int ! Unavailable {
-    read_size(name)?                      // through Unavailable.from
+    read_size(name)!                      // through Unavailable.from
 }
 
 fun size_or_text(name: String) -> Int ! String {
     fun text(error: DiskError) -> String {
         "could not read {name}: {error.message}"
     }
-    read_size(name).map_failure(text)?
+    read_size(name).map_failure(text)!
 }
 
 print(match size("") {
@@ -699,7 +719,7 @@ could not read : no name
 
 Real bugs stop the program with a panic instead: `panic("message")`, recursion deeper than the stack, running out of memory. A panic prints `panic:` and the message and exits with code 101. It cannot be caught.
 
-For many values that may fail, the first failure wins in two ways. A `for` expression consumed at once with `.to_list()` may use `?`, which leaves the function as it would in a `for` statement, and `all_or_failure()` turns a `List<T ! E>` into a `List<T> ! E`:
+For many values that may fail, the first failure wins in two ways. A `for` expression consumed at once with `.to_list()` may use `!`, which leaves the function as it would in a `for` statement, and `all_or_failure()` turns a `List<T ! E>` into a `List<T> ! E`:
 
 ```murmur
 fun parse_all(texts: List<String>) -> List<Int> ! String {
@@ -712,7 +732,7 @@ fun parse_one(text: String) -> Int ! String {
     text.to_int() ?? fail "not a number: {text}"
 }
 
-print(parse_all(["1", "2"])?.sum())
+print(parse_all(["1", "2"])!.sum())
 print(match ["3", "x", "y"].map(parse_one).all_or_failure() {
     Failure(message) => message
     numbers => "{numbers.sum()}"
@@ -722,6 +742,46 @@ print(match ["3", "x", "y"].map(parse_one).all_or_failure() {
 ```text output
 3
 not a number: x
+```
+
+### Both at once: `T? ! E`
+
+A value can be both: a lookup that may fail, and may find nothing, is a `T? ! E`. `?` and `!` stay separate there too, and doing both is always written out with `!?`: `value!?` passes the failure up and then `none`, `value!? { }` runs when it succeeded with a value, and `value !? a : b` chooses on both.
+
+```murmur
+fun find(id: Int) -> String? {
+    if id == 1 { "Max" }
+}
+
+fun load(id: Int) -> String? ! String {
+    if id < 0 { fail "negative id {id}" }
+    find(id)
+}
+
+fun shout(id: Int) -> String? ! String {
+    name = load(id)!?           // fails, or gives none, like load
+    name.uppercase()
+}
+
+fun describe(id: Int) -> String {
+    loaded = load(id)
+    loaded!? { "found {loaded}" } else { loaded ! "nobody" : "failed" }
+}
+
+print(describe(1))
+print(describe(2))
+print(describe(-1))
+print(load(1) !? "yes" : "no")
+shouted = shout(1)
+print(shouted !? shouted : "-")
+```
+
+```text output
+found Max
+nobody
+failed
+yes
+MAX
 ```
 
 ## Automatic concurrency
@@ -762,10 +822,10 @@ fun fibonacci(n: Int) -> Int {
 
 a = fibonacci(25)
 b = fibonacci(26)
-write_file("a.txt", "{a}")?          // waits for a only
-write_file("b.txt", "{b}")?          // waits for b only, alongside a.txt
-print("a.txt holds {read_file("a.txt")?}")   // waits for the write of a.txt
-print("b.txt holds {read_file("b.txt")?}")   // and the print before it
+write_file("a.txt", "{a}")!          // waits for a only
+write_file("b.txt", "{b}")!          // waits for b only, alongside a.txt
+print("a.txt holds {read_file("a.txt")!}")   // waits for the write of a.txt
+print("b.txt holds {read_file("b.txt")!}")   // and the print before it
 ```
 
 ```text output
@@ -804,7 +864,7 @@ top level
 
 Some details worth knowing:
 
-- When a statement leaves early (a `?` that fails, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after it may already have run.
+- When a statement leaves early (a `!` that fails, a `?` on `none`, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after it may already have run.
 - Loops use the pool too: `map` and `filter` with a function that has no effects compute many items at once, and the output is still that of a one-thread run.
 - The items of `map` and of a `for` statement over a list also run together when they have effects on different targets. `urls.map(fetch)` sends every request at once when the URLs differ, and `for path in paths { append_file(path, "!") ?? () }` changes different files at the same time, while two items that name the same file keep their order. A body that prints runs its items one after the other, since every item shares the console.
 - `MURMUR_THREADS=1` runs a program on one thread; by default there is one thread per core. `MURMUR_STATS=1` prints how much ran in parallel.
@@ -818,19 +878,28 @@ from files import write_file, read_file, file_exists
 
 fun save_pair(first: String, second: String, fail_halfway: Bool) -> Unit ! String {
     atomic {
-        write_file("one.txt", first) ?? fail "cannot write one.txt"
+        match write_file("one.txt", first) {
+            Failure(_) => fail "cannot write one.txt"
+            succeeded => succeeded
+        }
         if fail_halfway {
             fail "stopped halfway"
         }
-        write_file("two.txt", second) ?? fail "cannot write two.txt"
+        match write_file("two.txt", second) {
+            Failure(_) => fail "cannot write two.txt"
+            succeeded => succeeded
+        }
         print("saved both")
     }
 }
 
-save_pair("1", "2", true) ?? print("first try failed")
+match save_pair("1", "2", true) {
+    Failure(_) => print("first try failed")
+    succeeded => succeeded
+}
 print(file_exists("one.txt"))
-save_pair("1", "2", false)?
-print(read_file("one.txt")? + read_file("two.txt")?)
+save_pair("1", "2", false)!
+print(read_file("one.txt")! + read_file("two.txt")!)
 ```
 
 ```text output
@@ -840,7 +909,7 @@ saved both
 12
 ```
 
-The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back. Email is held instead: a message is delivered only when the block succeeds (see [Mail](library/mail.md#in-atomic-blocks-and-server-handlers)).
+The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `!`, `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back. Email is held instead: a message is delivered only when the block succeeds (see [Mail](library/mail.md#in-atomic-blocks-and-server-handlers)).
 
 ## Annotations
 

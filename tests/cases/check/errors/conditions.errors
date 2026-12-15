@@ -9,7 +9,7 @@ error: `value ? a : b` tests presence, but `Int` is always present
  --> check/errors/conditions.mur:7:5
   |
 7 | b = 3 ? "yes" : "no"
-  |     ^ never absent
+  |     ^ is always present
 
 error: `>` cannot compare `Int?` with `Int`
  --> check/errors/conditions.mur:9:5

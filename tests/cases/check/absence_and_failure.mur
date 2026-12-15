@@ -12,8 +12,8 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 fun total_age() -> Int ! String {
-    first = parse_age("42")?
-    second = parse_age("7")?
+    first = parse_age("42")!
+    second = parse_age("7")!
     first + second
 }
 
@@ -36,6 +36,9 @@ name = user ? user.name : "nobody"
 guest = User(name = "Guest", age = 0)
 fallback = find_user(2) ?? guest
 age = parse_age("x")
-shown = age ? age.to_string() : "invalid"
-adult = parse_age("20") ?? 0 > 18
-total = total_age()?
+shown = age ! age.to_string() : "invalid"
+adult = (match parse_age("20") {
+    Failure(_) => 0
+    succeeded => succeeded
+}) > 18
+total = total_age()!

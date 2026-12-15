@@ -10,6 +10,6 @@ fun lookup() -> Int? {
     none
 }
 
-value = risky()?
+value = risky()!
 other = lookup()?
 fail Problem(code = 2)

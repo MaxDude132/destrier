@@ -1,19 +1,19 @@
 top level
   effects: file "data.txt" (read), file "data.txt", file "other.txt" (read)
-  5: first = read_file("data.txt")?
+  5: first = read_file("data.txt")!
      effects: file "data.txt" (read)
      may leave early
-  6: second = read_file("data.txt")?
+  6: second = read_file("data.txt")!
      effects: file "data.txt" (read)
      may leave early
-  7: write_file("data.txt", first + second)?
+  7: write_file("data.txt", first + second)!
      effects: file "data.txt"
      after: 5 (first, file "data.txt"), 6 (second, file "data.txt")
      may leave early
-  8: third = read_file("data.txt")?
+  8: third = read_file("data.txt")!
      effects: file "data.txt" (read)
      after: 7 (file "data.txt" (read))
      may leave early
-  9: fourth = read_file("other.txt")?
+  9: fourth = read_file("other.txt")!
      effects: file "other.txt" (read)
      may leave early

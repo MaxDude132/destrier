@@ -189,20 +189,20 @@ A `ZonedDateTime` prints with its offset: `2026-07-01T14:00:00+02:00`. A wall cl
 ```murmur
 from time import Instant, Duration, Date, Time, DateTime, Zone, Weekday
 
-paris = Zone.named("Europe/Paris")?
-moment = Instant.parse("2026-07-01T12:00:00Z")?
+paris = Zone.named("Europe/Paris")!
+moment = Instant.parse("2026-07-01T12:00:00Z")!
 print(moment.in_zone(paris))
 print(moment.in_zone(paris).time())
 print(moment.plus(Duration.of_hours(36)))
-print(moment.since(Instant.parse("2026-07-01T09:30:00Z")?))
+print(moment.since(Instant.parse("2026-07-01T09:30:00Z")!))
 
-leap = Date.of(2024, 2, 29)?
+leap = Date.of(2024, 2, 29)!
 print(leap.plus_years(1))
 print(leap.plus_days(366))
 print(leap.weekday() is Weekday.Thursday)
-print(leap.days_until(Date.of(2025, 1, 1)?))
-print(leap.at(Time.of(9, 30, 0)?))
-print(DateTime.parse("2026-12-24 18:00")?.in_zone(paris))
+print(leap.days_until(Date.of(2025, 1, 1)!))
+print(leap.at(Time.of(9, 30, 0)!))
+print(DateTime.parse("2026-12-24 18:00")!.in_zone(paris))
 print(Duration.of_seconds(3725).plus(Duration.of_milliseconds(500)))
 
 print(match Date.of(2026, 2, 30) {

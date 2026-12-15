@@ -26,7 +26,7 @@ Function continuation(numbers: List<Int>) -> Int
             Integer 2
         Name guest
   Binding chosen
-    Choose
+    Choose ?
       Call
         Name find_user
         Argument

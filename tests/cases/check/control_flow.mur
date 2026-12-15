@@ -35,7 +35,7 @@ for word in ["a", "b"] {
 }
 counter = Counter.zero().increment()
 active = if counter { "active" } else { "idle" }
-first = squares[0] ?? 0
+first = squares.get(0) ?? 0
 maybe_first = squares.get(0)
 size = squares.length()
 ratio = 3.0 / 2.0

@@ -7,5 +7,5 @@ fun shout() -> Unit {
 
 pair = 1 -> shout
 action = pair.second
-write_file("a.txt", "x")?
+write_file("a.txt", "x")!
 action()

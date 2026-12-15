@@ -978,10 +978,10 @@ impl Generator {
                         )
                         .unwrap();
                     } else {
-                        writeln!(out, "    signed{} = {reader}(context)?", index + 1).unwrap();
+                        writeln!(out, "    signed{} = {reader}(context)!", index + 1).unwrap();
                         writeln!(
                             out,
-                            "    {binding} = {check}({parse}<{value_type}>(signed{}))?",
+                            "    {binding} = {check}({parse}<{value_type}>(signed{}))!",
                             index + 1
                         )
                         .unwrap();
@@ -998,7 +998,7 @@ impl Generator {
                         writeln!(out, "    {binding} = {reader}(context)").unwrap();
                     } else {
                         let reader = self.server(&format!("read_{kind}"));
-                        writeln!(out, "    {binding} = {reader}(context)?").unwrap();
+                        writeln!(out, "    {binding} = {reader}(context)!").unwrap();
                     }
                 }
                 Source::Language | Source::Translation => {
@@ -1007,7 +1007,7 @@ impl Generator {
                     } else {
                         self.server("read_translation")
                     };
-                    writeln!(out, "    {binding} = {reader}(context)?").unwrap();
+                    writeln!(out, "    {binding} = {reader}(context)!").unwrap();
                 }
                 _ => {}
             }
@@ -1126,7 +1126,7 @@ impl Generator {
             // comes from the check.
             writeln!(
                 out,
-                "    ready = {}({}([{}]))?",
+                "    ready = {}({}([{}]))!",
                 self.server("ready"),
                 self.server("all_problems"),
                 lists.join(", ")
@@ -1136,7 +1136,7 @@ impl Generator {
         for (index, input) in inputs.iter().enumerate() {
             if let Source::Dependency(function) = &input.source {
                 let reader = self.dependency_reader(function);
-                writeln!(out, "    parameter{} = {reader}(context)?", index + 1).unwrap();
+                writeln!(out, "    parameter{} = {reader}(context)!", index + 1).unwrap();
             }
         }
         passed
@@ -1394,7 +1394,7 @@ impl Generator {
                 .return_type
                 .as_ref()
                 .map_or(String::new(), |ty| format!(" -> {}", self.type_text(ty)));
-            let pass = if error.is_some() { "?" } else { "" };
+            let pass = if error.is_some() { "!" } else { "" };
             writeln!(
                 self.source,
                 "fun {call}({}){result} {{\n    atomic {{\n        {handler}({}){pass}\n    }}\n}}\n",

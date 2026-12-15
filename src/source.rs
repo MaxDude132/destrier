@@ -19,6 +19,10 @@ impl Span {
         Span::new(position, position)
     }
 
+    pub fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
     /// The smallest span covering both `self` and `other`.
     pub fn to(self, other: Span) -> Span {
         Span::new(self.start.min(other.start), self.end.max(other.end))

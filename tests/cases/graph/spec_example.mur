@@ -10,10 +10,10 @@ fun save_all() -> Unit ! FileError {
     a = fibonacci(35)                          // pure: starts immediately
     b = fibonacci(36)                          // pure: in parallel with a
     print("computing...")                      // console: runs immediately
-    write_file("a.txt", "{a}")?                // file a.txt: waits for a only
-    write_file("b.txt", "{b}")?                // file b.txt: runs alongside a.txt
-    settings = read_file("settings.txt")?      // file settings.txt: starts immediately
+    write_file("a.txt", "{a}")!                // file a.txt: waits for a only
+    write_file("b.txt", "{b}")!                // file b.txt: runs alongside a.txt
+    settings = read_file("settings.txt")!      // file settings.txt: starts immediately
     print("settings: {settings}")              // console: after the first print and settings
 }
 
-save_all()?
+save_all()!

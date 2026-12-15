@@ -64,7 +64,7 @@ fun describe(entry: Pair<String, Int>) -> String {
 }
 
 ages = Map("Zoé" -> 30, "Ada" -> 36, "Bo" -> 9)
-print(ages["Ada"]?)
+print(ages["Ada"]!)
 print(ages.get("Eve") ?? 0)
 print(match ages["Eve"] {
     Failure(error) => error.to_string()
@@ -101,7 +101,7 @@ fun by_id(user: User) -> Pair<Int, User> { user.id -> user }
 
 users = [User(7, "Ada"), User(3, "Bo")]
 index = users.map(by_id).to_map()
-print(index[7]?.name)
+print(index[7]!.name)
 print(index.keys().length())
 ```
 

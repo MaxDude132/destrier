@@ -12,7 +12,13 @@ Names are full words: `square_root`, not `sqrt`; `minimum`, not `min`. The accep
 
 ## `?` asks one question
 
-`?` always means "is a value there?" (or "did it succeed?"), never "is it true?" (decided 2026-12-11). `value?` passes absence up, `value ?? fallback` gives a fallback, `value ? a : b` chooses on presence, and `value? { }` runs a block when it is there. Choosing on a `Bool` is always `if`. `??` binds tighter than comparisons, so `age ?? 0 > 18` means `(age ?? 0) > 18`.
+`?` always means "is a value there?", never "is it true?" (decided 2026-12-11). `value?` passes absence up, `value ?? fallback` gives a fallback, `value ? a : b` chooses on presence, and `value? { }` runs a block when it is there.
+
+## `!` is for failure
+
+Since 2026-12-15, failures have their own operator, matching their type `T ! E`: `value!` passes a failure up, `value! { }` runs a block on success, and `value ! a : b` chooses on success. Before, `?` did both jobs, so `parse(text)?` and `find(id)?` looked the same although one could fail and the other only be absent. Doing both on a `T? ! E` is written out: `value!?`, `value!? { }`, `value !? a : b` (Maxime: "keep them separate for real, and make it explicit when we want both behaviours at once"). Using one on the other kind is a compile error with a fix that `mur fix` and the editor apply.
+
+`value!` looks like Kotlin's, Swift's or TypeScript's "surely not null" operator, and means something else: it never claims a value is there, it passes the failure to the caller. The error messages say so when `!` is used on a `T?`. `!=` and `!ready` keep their meaning: a postfix `!` touches the value before it, a choice's `!` has spaces around it, and `!` before a value is "not". Choosing on a `Bool` is always `if`. `??` binds tighter than comparisons, so `age ?? 0 > 18` means `(age ?? 0) > 18`.
 
 ## No anonymous functions, for now
 

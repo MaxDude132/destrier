@@ -38,20 +38,20 @@ fun points(size: Size?) -> String {
 }
 
 fun run() -> Unit ! SqlError {
-    Task.create("door")?
-    Task.create("roof", status = Status.Taken, size = Size.Custom(points = 8))?
-    Task.create("sink", size = Size.Small)?
-    Task.filter(Task.title == "door").update(status = Status.Done)?
-    for task in Task.order_by(Task.title).all()? {
+    Task.create("door")!
+    Task.create("roof", status = Status.Taken, size = Size.Custom(points = 8))!
+    Task.create("sink", size = Size.Small)!
+    Task.filter(Task.title == "door").update(status = Status.Done)!
+    for task in Task.order_by(Task.title).all()! {
         print("{task.title}: {name(task.status)}, {points(task.size)}")
     }
-    done = Task.filter(Task.status == Status.Done).count()?
+    done = Task.filter(Task.status == Status.Done).count()!
     print("done: {done}")
-    open = Task.filter(Task.status != Status.Done).all()?
+    open = Task.filter(Task.status != Status.Done).all()!
     print(open.map(fun_title).join(", "))
-    roof = Task.get(Task.title == "roof")?
-    roof.with(status = Status.Open).save()?
-    print(Board.query("SELECT title, status, size FROM task ORDER BY id")?.map(raw).join("; "))
+    roof = Task.get(Task.title == "roof")!
+    roof.with(status = Status.Open).save()!
+    print(Board.query("SELECT title, status, size FROM task ORDER BY id")!.map(raw).join("; "))
 }
 
 fun fun_title(task: Task) -> String {
@@ -62,4 +62,4 @@ fun raw(row: { title: String, status: String, size: String? }) -> String {
     "{row.title} {row.status} {row.size ?? "null"}"
 }
 
-run()?
+run()!

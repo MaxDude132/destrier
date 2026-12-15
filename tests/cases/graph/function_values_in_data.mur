@@ -21,7 +21,7 @@ fun press(button: Button) -> Unit {
 }
 
 fun call_first(actions: List<(String) -> Unit>) -> Unit ! IndexError {
-    actions[0]?("first")
+    actions[0]!("first")
 }
 
 loud = Button("loud", shout)
@@ -38,5 +38,5 @@ quiet_handlers = [quiet, quiet]
 for action in quiet_handlers {              // pure
     action("x")
 }
-call_first(quiet_handlers)?                 // pure
-call_first([quiet, shout])?                 // either: console
+call_first(quiet_handlers)!                 // pure
+call_first([quiet, shout])!                 // either: console

@@ -1,21 +1,21 @@
-error: `?` would pass a failure up, but the function returns `Int`
+error: `!` would pass a failure up, but the function returns `Int`
  --> check/errors/pass_up.mur:6:5
   |
-6 |     parse_age("1")?
+6 |     parse_age("1")!
   |     ^^^^^^^^^^^^^^^ this is `Int ! String`
-  = help: declare that the function can fail: `-> Int ! String`, or handle the failure with `??` or `match`
+  = help: declare that the function can fail: `-> Int ! String`, or handle the failure with `match` or `value! { } else { }`
 
 error: `?` would pass `none` up, but the function returns `Int ! String`
   --> check/errors/pass_up.mur:10:5
    |
 10 |     "12".to_int()?
    |     ^^^^^^^^^^^^^^ this is `Int?`
-   = help: turn absence into a failure with `?? fail error`, or give a fallback with `??`
+   = help: make the function return `Int? ! String`, turn absence into a failure with `?? fail error`, or give a fallback with `??`
 
-error: `?` would pass up a `String`, but the function fails with `Int`
+error: `!` would pass up a `String`, but the function fails with `Int`
   --> check/errors/pass_up.mur:14:5
    |
-14 |     parse_age("1")?
+14 |     parse_age("1")!
    |     ^^^^^^^^^^^^^^^ incompatible error type
 
 error: expected `String`, found `Int`

@@ -3,9 +3,9 @@ from files import write_file
 // The default file name is followed into the helper, so the two calls
 // that leave it out are ordered by "log.txt" and the other one is not.
 fun log(message: String, file: String = "log.txt") -> Unit ! FileError {
-    write_file(file, message)?
+    write_file(file, message)!
 }
 
-log("one")?
-log("two", file = "other.txt")?
-log("three")?
+log("one")!
+log("two", file = "other.txt")!
+log("three")!

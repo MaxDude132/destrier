@@ -19,15 +19,15 @@ fun open_tasks() -> Task.Query {
 }
 
 fun run() -> Unit ! SqlError {
-    Task.create("write")?
-    Task.create("test")?
-    Chore.create("sweep")?
-    print(open_tasks().count()?)
-    print(open_tasks().filter(Task.title == "write").update(done = true)?)
+    Task.create("write")!
+    Task.create("test")!
+    Chore.create("sweep")!
+    print(open_tasks().count()!)
+    print(open_tasks().filter(Task.title == "write").update(done = true)!)
     pending = open_tasks()
-    print(pending.update(done = true)?)
-    print(open_tasks().exists()?)
-    print(Chore.exclude(Chore.done).count()?)
+    print(pending.update(done = true)!)
+    print(open_tasks().exists()!)
+    print(Chore.exclude(Chore.done).count()!)
 }
 
-run()?
+run()!

@@ -1,8 +1,8 @@
 // Requests to one URL keep their order, but GET and HEAD may overlap.
 from http import get, post, send, Request
 
-a = get("https://example.com/a")?
-b = get("https://example.com/a")?
-c = post("https://example.com/a", "x")?
-d = get("https://example.com/b")?
-e = send(Request.get("https://example.com/c"))?
+a = get("https://example.com/a")!
+b = get("https://example.com/a")!
+c = post("https://example.com/a", "x")!
+d = get("https://example.com/b")!
+e = send(Request.get("https://example.com/c"))!

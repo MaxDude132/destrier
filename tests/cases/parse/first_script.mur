@@ -26,7 +26,7 @@ fun parse_age(text: String) -> Int ! String {
 
 a = fibonacci(30)
 b = fibonacci(31)
-max = User(name = "Max", age = parse_age("30")?)
+max = User(name = "Max", age = parse_age("30")!)
 print(max.greeting())
 print(describe(max))
 print("fibonacci sum: {a + b}")

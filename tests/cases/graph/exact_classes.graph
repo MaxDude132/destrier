@@ -9,29 +9,29 @@ fun NullSaver.save
 
 fun backup
   effects: effects of <saver>.save
-  20: saver.save("backup.txt")?
+  20: saver.save("backup.txt")!
       effects: effects of <saver>.save
       may leave early
 
 fun backup_twice
   effects: effects of <saver>.save
-  24: backup(saver)?
+  24: backup(saver)!
       effects: effects of <saver>.save
       may leave early
-  25: backup(saver)?
+  25: backup(saver)!
       effects: effects of <saver>.save
       after: 24 (maybe effects of <saver>.save)
       may leave early
 
 top level
   effects: file "backup.txt"
-  28: backup(DiskSaver())?
+  28: backup(DiskSaver())!
       effects: file "backup.txt"
       may leave early
-  29: backup(NullSaver())?
+  29: backup(NullSaver())!
       may leave early
   30: disk = DiskSaver()
-  31: backup_twice(disk)?
+  31: backup_twice(disk)!
       effects: file "backup.txt"
       after: 28 (file "backup.txt"), 30 (disk)
       may leave early

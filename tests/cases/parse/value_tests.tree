@@ -1,0 +1,67 @@
+Binding a
+  Presence ?
+    Name user
+    Then
+      Field .name
+        Name user
+    Else
+      String "nobody"
+Binding b
+  Presence !
+    Name parsed
+    Then
+      Binary +
+        Name parsed
+        Integer 1
+    Else
+      Integer 0
+Binding c
+  Presence !?
+    Name loaded
+    Then
+      Field .name
+        Name loaded
+    Else
+      String "missing"
+Binding d
+  Choose ?
+    Name user
+    Present
+      Field .name
+        Name user
+    Absent
+      String "nobody"
+Binding e
+  Choose !
+    Name parsed
+    Present
+      Binary +
+        Name parsed
+        Integer 1
+    Absent
+      Integer 0
+Binding f
+  Choose !?
+    Name loaded
+    Present
+      Field .name
+        Name loaded
+    Absent
+      String "missing"
+Binding g
+  Choose ?
+    PassUp !
+      Name parsed
+    Present
+      Integer 1
+    Absent
+      Integer 2
+If
+  Condition
+    PassUp !
+      Name parsed
+  Then
+    Call
+      Name print
+      Argument
+        String "an if on a passed-up Bool"

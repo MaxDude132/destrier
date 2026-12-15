@@ -1,0 +1,11 @@
+// Blocks and choices test presence (`?`), success (`!`) or both (`!?`).
+a = user? { user.name } else { "nobody" }
+b = parsed! { parsed + 1 } else { 0 }
+c = loaded!? { loaded.name } else { "missing" }
+d = user ? user.name : "nobody"
+e = parsed ! parsed + 1 : 0
+f = loaded !? loaded.name : "missing"
+g = (parsed!) ? 1 : 2
+if parsed! {
+    print("an if on a passed-up Bool")
+}

@@ -29,7 +29,10 @@ print("map: {sizes.sum()} characters, together: {took < 1200}")
 
 begin = now()
 for url in urls {
-    answer = post(url, "x") ?? panic("no answer")
+    answer = match post(url, "x") {
+        Failure(_) => panic("no answer")
+        succeeded => succeeded
+    }
 }
 spent = now().since(begin).whole_milliseconds()
 print("for: together: {spent < 1200}")

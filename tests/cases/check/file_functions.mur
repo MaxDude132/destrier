@@ -9,5 +9,5 @@ message = match contents {
     Failure(error) => describe(error)
     text => text
 }
-write_file("copy.txt", read_file("settings.txt")?)?
+write_file("copy.txt", read_file("settings.txt")!)!
 print(message)
