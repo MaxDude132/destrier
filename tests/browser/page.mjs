@@ -1,7 +1,9 @@
 // Runs a page built with `mur build --target web` in Node, with just enough
 // of a DOM for runtime/murmur.js, then follows a script of steps given as
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
-// `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
+// `{"fill": ["field name", "text"]}` (an input or textarea; for a select,
+// the value or list of values to choose), `{"tick": "field name"}` (a
+// checkbox), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
@@ -114,6 +116,19 @@ class Element extends Node {
     this.value = "";
     this.checked = false;
     this.disabled = false;
+    this.selected = false;
+    if (tag === "select") {
+      // A select's value is its first chosen option's; setting it chooses.
+      Object.defineProperty(this, "value", {
+        get: () => {
+          const chosen = this.getElementsByTagName("option").find((option) => option.selected);
+          return chosen ? (chosen.value || chosen.textContent) : "";
+        },
+        set: (value) => {
+          for (const option of this.getElementsByTagName("option")) option.selected = (option.value || option.textContent) === value;
+        },
+      });
+    }
   }
   get type() {
     return this.attributes.get("type") ?? "";
@@ -186,12 +201,18 @@ class Element extends Node {
   }
   get html() {
     const attributes = [...this.attributes].map(([name, value]) => ` ${name}="${value}"`).join("");
-    const properties = this.tagName === "input" ? ` value="${this.value}"${this.checked ? " checked" : ""}` : "";
+    const properties =
+      this.tagName === "input" || this.tagName === "textarea" || this.tagName === "select"
+        ? ` value="${this.value}"${this.checked ? " checked" : ""}`
+        : this.tagName === "option" && this.selected
+          ? " selected"
+          : "";
+    const optionValue = this.tagName === "option" && this.value ? ` value="${this.value}"` : "";
     // Like XMLSerializer: an element in another namespace than its parent's
     // says which, so a test sees where the page made it.
     const parent = this.parentNode?.namespaceURI ?? HTML;
     const namespace = this.namespaceURI !== parent ? ` xmlns="${this.namespaceURI}"` : "";
-    return `<${this.tagName}${namespace}${attributes}${properties}>${this.childNodes.map((child) => child.html).join("")}</${this.tagName}>`;
+    return `<${this.tagName}${namespace}${attributes}${optionValue}${properties}>${this.childNodes.map((child) => child.html).join("")}</${this.tagName}>`;
   }
 }
 
@@ -328,6 +349,8 @@ await settle();
 
 const all = (node, tag) =>
   node.childNodes.flatMap((child) => (child instanceof Element ? [...(child.tagName === tag ? [child] : []), ...all(child, tag)] : []));
+const named = (node, field) =>
+  ["input", "textarea", "select"].flatMap((tag) => all(node, tag)).find((each) => each.getAttribute("name") === field);
 const shown = () => root.childNodes.map((child) => child.html).join("");
 console.log(shown());
 for (const step of JSON.parse(stepsText)) {
@@ -339,6 +362,23 @@ for (const step of JSON.parse(stepsText)) {
     const input = all(root, "input")[index];
     input.value = text;
     input.dispatch("input");
+  } else if (step.fill !== undefined) {
+    const [field, text] = step.fill;
+    const found = named(root, field);
+    if (found.tagName === "select") {
+      const chosen = Array.isArray(text) ? text : [text];
+      for (const option of all(found, "option")) {
+        option.selected = chosen.includes(option.getAttribute("value") ?? option.textContent);
+      }
+      found.dispatch("change");
+    } else {
+      found.value = text;
+      found.dispatch("input");
+    }
+  } else if (step.tick !== undefined) {
+    const found = named(root, step.tick);
+    found.checked = !found.checked;
+    found.dispatch("change");
   } else if (step.submit !== undefined) {
     all(root, "form")[step.submit].dispatch("submit");
   } else if (step.head !== undefined) {
