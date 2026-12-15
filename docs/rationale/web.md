@@ -35,6 +35,21 @@ A websocket is an annotated class whose state is passed along, never changed, El
 
 Sessions hold only who is signed in, and handlers stay pure: a handler answers `SignIn(user.id)` or `SignOut()`, and a `SignedIn<T>` parameter reads who is signed in. General session data was rejected; a cart belongs in the database. The session lives in an encrypted cookie by default, with an optional server-side store so that signing out takes effect at once. Passwords are hashed with Argon2id, written natively in the runtime and checked against the RFC's test vectors. CORS, rate limits and security headers are ready-made middleware listed on the server.
 
+## Uploads are checked by their bytes
+
+Decided with Maxime on 2026-12-15 ([item 99](../spec-questions.md#item-99)). A form field typed `Image` takes only a picture, recognized from the file's first bytes rather than the media type the client sends, and never SVG, which can hold scripts. Any other file is an `Upload` whose `kind` also comes from its bytes, narrowed in `validate` with `only([...])`. Limits are on by default (10 MB a file, 40 million pixels an image, against images made to fill memory when decoded) and changed per field with `limit(...)`. Files are stored under random names in a media folder the server serves. Rejected: annotations on fields (new syntax), checks in `validate` only (an admin could not tell a field is an image), and removing photo metadata, which Maxime chose to keep as sent.
+
+## The admin
+
+Decided with Maxime on 2026-12-15 ([item 104](../spec-questions.md#item-104)), who asked for an admin that "should represent data from the database automatically, but allow customization. It should feel modern and fast by default."
+
+- **A server setting**: `Server(admin = Admin(Blog))` serves every table at `/admin`. Rejected: an app value mounted on the server, and generated source files to edit (a scaffold that drifts from the schema).
+- **An annotated class per table**, like Django's `ModelAdmin`: `@admin.table(Post) class PostAdmin { ... }` holds settings and methods. Rejected: settings inside `Admin(...)`, which was my pick, and hints in the `database` block.
+- **Its own accounts**, an `AdminUser` table with Argon2id hashes and `mur admin user add`, so an app without sign-in still gets a safe admin.
+- **Settings plus view code**: `view_<column>` methods run in the browser, compiled into the admin's page, so a column can be shown any way a page can draw it.
+- **A list with a side panel**, a search that runs as you type and `Ctrl+K` to jump anywhere, styled with Tailwind classes like Maxime's own site. Rejected: a spreadsheet grid, a separate form page, and a built-in stylesheet (my pick).
+- **Every account may do everything**, narrowed per table and row by `can_view`, `can_edit` and `can_delete` methods, rather than Django's permission tables.
+
 ## API docs and deployment
 
 `/openapi.json` is written by the compiler from the handlers' types, and `/docs` serves Swagger UI; `mur openapi` prints the document. For deployment, the provided Dockerfile's runtime stage is `debian:bookworm-slim`: distroless was rejected because it has no shell, no `curl` for health checks and no libcurl for the `http` module.

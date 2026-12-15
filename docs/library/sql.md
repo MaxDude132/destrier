@@ -614,7 +614,7 @@ A migration lists steps, then may end with a `data` block:
 
 **Destructive steps.** A step that loses data is marked `destructive`; one that is not marked is a compile error. `mur migrations make` writes the word itself: it is there so that a reviewer sees what goes.
 
-**Data.** A `data { }` block is Murmur code that runs after the steps, in the same transaction. It sees the tables as they are at that point of the history, not as they are declared now, so an old migration keeps compiling when the schema moves on. It may use the table functions and raw SQL of its database (`Shop.query`, `Shop.execute`), and gives up the migration with a `SqlError` passed up by `?`.
+**Data.** A `data { }` block is Murmur code that runs after the steps, in the same transaction. It sees the tables as they are at that point of the history, not as they are declared now, so an old migration keeps compiling when the schema moves on. It may use the table functions and raw SQL of its database (`Shop.query`, `Shop.execute`), and gives up the migration with a `SqlError` passed up by `!`.
 
 **Expand, then contract.** Changing a column that has rows can lock the table for a long time, or fail on rows that do not fit. So `mur migrations make` splits such a change into small files that run one after the other:
 
@@ -706,7 +706,7 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 ## Not in this version
 
 - Undoing a migration: a mistake is fixed by a new migration.
-- Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
+- Column types beyond those in the table above (times of day, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
 - Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.

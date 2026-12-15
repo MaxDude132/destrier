@@ -111,7 +111,7 @@ class Conflict {
     }
 }
 
-// The database failing is the server's problem, not the client's. `?`
+// The database failing is the server's problem, not the client's. `!`
 // turns a `SqlError` into it through `from`, in a function failing with
 // `Unavailable`; elsewhere `.map_failure(Unavailable.from)` does.
 class Unavailable {
