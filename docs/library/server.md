@@ -50,7 +50,7 @@ print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}"))
 {"detail":[{"location":"body","field":"price","message":"a price cannot be negative"}]}
 ```
 
-To serve it, end the program with `app.serve(port = 8000)?` and open `http://127.0.0.1:8000/docs`.
+To serve it, end the program with `app.serve(port = 8000)!` and open `http://127.0.0.1:8000/docs`.
 
 ## Apps and routes
 
@@ -283,7 +283,10 @@ class Note {
 
 @app.post("/notes")
 fun add(form: Form<Note>) -> String {
-    form.file.save("note.txt") ?? ()
+    match form.file.save("note.txt") {
+        Failure(_) => ()
+        _ => ()
+    }
     "{form.title}: {form.file.file_name}, {form.file.kind}, {form.file.media_type}, {form.file.size} bytes"
 }
 
@@ -371,8 +374,8 @@ class Application {
     portrait: Image
 
     fun validate() -> Application ! Invalid {
-        self.resume.only(["pdf"])?.limit(max_size = megabytes(5))?
-        self.portrait.only(["png", "jpeg"])?.limit(max_width = 2000)?
+        self.resume.only(["pdf"])!.limit(max_size = megabytes(5))!
+        self.portrait.only(["png", "jpeg"])!.limit(max_width = 2000)!
         self
     }
 }
@@ -415,7 +418,10 @@ class Post {
 
 @app.post("/posts")
 fun add(form: Form<Post>) -> String {
-    stored = form.photo.store("photos") ?? panic("could not store the photo")
+    stored = match form.photo.store("photos") {
+        Failure(_) => panic("could not store the photo")
+        succeeded => succeeded
+    }
     if stored.starts_with("photos/") && stored.ends_with(".gif") { "stored" } else { stored }
 }
 
@@ -531,16 +537,25 @@ database Sessions on sqlite("sessions.db") {
 }
 
 fun load(token: String) -> String? {
-    found = Session.filter(Session.token == token && Session.expires > now().unix_seconds()).first() ?? none
+    found = match Session.filter(Session.token == token && Session.expires > now().unix_seconds()).first() {
+        Failure(_) => none
+        succeeded => succeeded
+    }
     found? { found.value } else { none }
 }
 
 fun save(token: String, value: String, expires: Int) {
-    Session.create(token, value, expires) ?? panic("cannot save the session")
+    match Session.create(token, value, expires) {
+        Failure(_) => panic("cannot save the session")
+        succeeded => succeeded
+    }
 }
 
 fun forget(token: String) {
-    Session.filter(Session.token == token).delete() ?? panic("cannot forget the session")
+    match Session.filter(Session.token == token).delete() {
+        Failure(_) => panic("cannot forget the session")
+        succeeded => succeeded
+    }
 }
 
 app = Server(middleware = [sessions(environment("SESSION_SECRET") ?? "", store = SessionStore(load, save, forget))])
@@ -745,7 +760,7 @@ class Chat {
     }
 }
 
-app.serve(port = 8000)?
+app.serve(port = 8000)!
 ```
 
 `on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic` and `depends(function)` (it has no body or form, and does not read `SignedIn<T>` yet: sessions are read by the session middleware, which does not run for websockets). When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
@@ -780,7 +795,7 @@ class Room {
     }
 }
 
-app.serve(port = 8000)?
+app.serve(port = 8000)!
 ```
 
 An HTTP handler publishes to a topic with `app.publish(topic, text)` (or `publish(topic, text)`); since handlers are atomic, the message goes out only once the handler succeeded.

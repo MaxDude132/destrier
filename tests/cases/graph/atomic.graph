@@ -4,7 +4,7 @@ fun save
      effects: console, file "a.txt"
      may leave early
      atomic:
-       5: write_file("a.txt", text)?
+       5: write_file("a.txt", text)!
           effects: file "a.txt"
           may leave early
        6: print("saved")
@@ -12,12 +12,12 @@ fun save
   8: print("after")
      effects: console
      after: 4 (console)
-  9: write_file("b.txt", text)?
+  9: write_file("b.txt", text)!
      effects: file "b.txt"
      may leave early
 
 top level
   effects: console, file "a.txt", file "b.txt"
-  12: save("x")?
+  12: save("x")!
       effects: console, file "a.txt", file "b.txt"
       may leave early

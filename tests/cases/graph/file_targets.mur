@@ -2,34 +2,34 @@
 from files import read_file, write_file
 
 fun save(path: String, text: String) -> Unit ! FileError {
-    write_file(path, text)?
+    write_file(path, text)!
     print("saved {path}")
 }
 
 fun copy(from: String, to: String) -> Unit ! FileError {
-    text = read_file(from)?
-    write_file(to, text)?
+    text = read_file(from)!
+    write_file(to, text)!
 }
 
 fun log_twice(path: String) -> Unit ! FileError {
-    write_file(path, "one")?
-    write_file(path, "two")?                // the same parameter: surely the same file
+    write_file(path, "one")!
+    write_file(path, "two")!                // the same parameter: surely the same file
 }
 
 fun log_both(first: String, second: String) -> Unit ! FileError {
-    write_file(first, "one")?
-    write_file(second, "two")?              // maybe the same file: known at run time
+    write_file(first, "one")!
+    write_file(second, "two")!              // maybe the same file: known at run time
 }
 
-save("out/a.txt", "a")?
-save("./out/../out/a.txt", "again")?        // the same file once normalized
-save("b.txt", "b")?
-copy("b.txt", "c.txt")?
+save("out/a.txt", "a")!
+save("./out/../out/a.txt", "again")!        // the same file once normalized
+save("b.txt", "b")!
+copy("b.txt", "c.txt")!
 name = "d.txt"
-write_file(name, "d")?                      // a binding holding a literal
+write_file(name, "d")!                      // a binding holding a literal
 computed = "{name}.bak"
-write_file(computed, "e")?                  // known at run time: may be any earlier file
-write_file("out/a.txt", "f")?               // waits for the computed path and for line 23
-write_file("/tmp/murmur-graph.txt", "g")?  // absolute: may be any relative path
-log_twice("x.log")?
-log_both("y.log", "z.log")?
+write_file(computed, "e")!                  // known at run time: may be any earlier file
+write_file("out/a.txt", "f")!               // waits for the computed path and for line 23
+write_file("/tmp/murmur-graph.txt", "g")!  // absolute: may be any relative path
+log_twice("x.log")!
+log_both("y.log", "z.log")!

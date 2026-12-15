@@ -12,6 +12,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Structural types checked at compile time, stricter than TypeScript | 2026-12-11 | run-time duck typing | [rationale](rationale/shapes.md) |
 | `T?` and `T ! E` with no visible wrappers; `fail error`; `Failure(e)` only in patterns | 2026-12-11 | `Option`/`Result` wrappers, exceptions | [rationale](rationale/absence-and-failure.md) |
 | `?` is only a presence check; `if` needs a `Bool` or `to_bool()` | 2026-12-11 | truthiness | [rationale](rationale/shapes.md#no-truthiness) |
+| `?` for absence, `!` for failure (`value!`, `value! { }`, `value ! a : b`); both at once written `!?`; `??` only for `none` | 2026-12-15 | one `?` for both, a deprecation period, `!!` fallback for failures | [rationale](rationale/absence-and-failure.md#why--and-not--for-failures) |
 | Braces, no semicolons; full words except `fun`, `Int`, `Bool` | 2026-12-11 | | [rationale](rationale/syntax.md) |
 | Python-style classes, composition only | 2026-12-11 | inheritance | [rationale](rationale/objects.md) |
 | Partial failure across targets accepted for V1 | 2026-12-11 | | [rationale](rationale/effects.md#what-is-not-guaranteed) |
@@ -111,6 +112,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Pages rendered ahead for search engines: at build time and per request on the server, one native renderer, fetch answers replayed | 2026-12-14 | [item 96](spec-questions.md#item-96) |
 | Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 97](spec-questions.md#item-97) |
 | Upload validation: `Image` and file kinds read from bytes, 10 MB and 40 MP defaults, `only`/`limit` in `validate`, `store` into a served media folder | 2026-12-15 | [item 99](spec-questions.md#item-99) |
-| The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 100](spec-questions.md#item-100) |
+| The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 101](spec-questions.md#item-101) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

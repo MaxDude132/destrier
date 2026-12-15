@@ -129,7 +129,7 @@ class Upload {
     // Copies the file to `path`. Its bytes are copied as they are, so any
     // file works, not only text.
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)?)?
+        write_file(path, read_file(self.path)!)!
     }
 
     // The client's file name, cut to what is safe in a path: no folders,
@@ -141,14 +141,14 @@ class Upload {
     // The upload, or an `Invalid` naming its field when its kind is not one
     // of `kinds`: `self.file.only(["pdf"])?`.
     fun only(kinds: List<String>) -> Upload ! Invalid {
-        check_kind(self.kind, kinds, self.field)?
+        check_kind(self.kind, kinds, self.field)!
         self
     }
 
     // The upload, or an `Invalid` naming its field when it is larger than
     // `max_size` bytes: `self.file.limit(max_size = megabytes(2))?`.
     fun limit(max_size: Int? = none) -> Upload ! Invalid {
-        check_size(self.size, max_size, self.field)?
+        check_size(self.size, max_size, self.field)!
         self
     }
 }
@@ -176,7 +176,7 @@ class Image {
     }
 
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)?)?
+        write_file(path, read_file(self.path)!)!
     }
 
     fun safe_name() -> String {
@@ -186,7 +186,7 @@ class Image {
     // The image, or an `Invalid` naming its field when its kind is not one
     // of `kinds`: `self.photo.only(["png", "jpeg"])?`.
     fun only(kinds: List<String>) -> Image ! Invalid {
-        check_kind(self.kind, kinds, self.field)?
+        check_kind(self.kind, kinds, self.field)!
         self
     }
 
@@ -199,7 +199,7 @@ class Image {
         min_height: Int? = none,
         max_height: Int? = none,
     ) -> Image ! Invalid {
-        check_size(self.size, max_size, self.field)?
+        check_size(self.size, max_size, self.field)!
         field = self.field
         min_width? {
             if self.width < min_width {
@@ -882,7 +882,7 @@ fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
 
 // Runs a body's `validate` method (`check` calls it).
 fun validated<T>(value: T ! Problem, check: (T) -> T ! Invalid) -> T ! Problem {
-    body = value?
+    body = value!
     match check(body) {
         Failure(invalid) => {
             location = if invalid.location.is_empty() { "body" } else { invalid.location }
@@ -1220,7 +1220,7 @@ private fun is_named(text: String) -> Bool {
 // The catalog of the language the `languages(...)` middleware picked, for a
 // `Translation` parameter.
 fun read_translation(context: Context) -> Catalog ! Failed {
-    language = read_language(context)?
+    language = read_language(context)!
     translations = context.translations ??
         fail Failed(
             response = problem(
@@ -1474,8 +1474,8 @@ private fun store_upload(
     name = "{random_token(18)}.{extension}"
     inside = parts.append(name).join("/")
     target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
-    create_folder(target_folder)?
-    write_file("{media}/{inside}", read_file(from)?)?
+    create_folder(target_folder)!
+    write_file("{media}/{inside}", read_file(from)!)!
     inside
 }
 

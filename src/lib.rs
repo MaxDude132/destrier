@@ -16,6 +16,7 @@ pub mod diagnostic;
 pub mod driver;
 pub mod enums;
 pub mod failures;
+pub mod fix;
 pub mod format;
 pub mod frontend;
 pub mod graph;

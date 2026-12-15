@@ -34,7 +34,7 @@ class User {
 }
 
 text = "\{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"admin\"], \"address\": \{\"city\": \"London\", \"country\": \"UK\"}, \"extra\": true}"
-user = parse<User>(text)?
+user = parse<User>(text)!
 print(user.address.city)
 print(user.email ?? "no email")
 print(to_json(user.with(age = 37)))
@@ -147,7 +147,7 @@ from json import parse, Json
 
 fun key_of(field: Pair<String, Json>) -> String { field.first }
 
-data = parse("\{\"name\": \"Ada\", \"langs\": [\"en\", \"fr\"], \"address\": \{\"city\": \"London\"}}")?
+data = parse("\{\"name\": \"Ada\", \"langs\": [\"en\", \"fr\"], \"address\": \{\"city\": \"London\"}}")!
 print(data.get("address").get("city").as_text() ?? "unknown")
 print(data.get("address").get("zip").as_text() ?? "unknown")
 print(data.get("langs").at(1).as_text() ?? "")

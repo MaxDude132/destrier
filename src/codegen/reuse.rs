@@ -120,7 +120,7 @@ fn expression(expression_: &Expression, after: &Live, found: &mut HashSet<Span>)
             children.extend(arguments.iter().map(|argument| &argument.value));
             together(&children, after, found);
         }
-        ExpressionKind::PassUp(inner) => expression(inner, after, found),
+        ExpressionKind::PassUp(inner, _) => expression(inner, after, found),
         // Nothing runs after these but the function's exit.
         ExpressionKind::Return(Some(value)) | ExpressionKind::Fail(value) => {
             expression(value, &Live::default(), found)

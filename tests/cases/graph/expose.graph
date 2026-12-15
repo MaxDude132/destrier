@@ -15,7 +15,7 @@ fun announce
 
 fun run
   effects: effects of <service>.log, effects of <service>.shout
-  20: service.log("a")?
+  20: service.log("a")!
       effects: effects of <service>.log
       may leave early
   21: service.shout("b")
@@ -28,7 +28,7 @@ fun run
 top level
   effects: console, file <computed>
   25: service = Service(logger = Logger(path = "service.log"), name = "svc")
-  26: run(service)?
+  26: run(service)!
       effects: console, file <computed>
       after: 25 (service)
       may leave early

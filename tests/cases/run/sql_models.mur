@@ -24,30 +24,30 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    alice = User.create("Alice", "a@x.com", 31)?
-    bob = User.create("Bob", "b@x.com", 17, nickname = "bobby")?
-    carol = User.create("Carol", "c@x.com", 45, active = false)?
-    names = User.order_by(User.name.descending()).all()?
+    alice = User.create("Alice", "a@x.com", 31)!
+    bob = User.create("Bob", "b@x.com", 17, nickname = "bobby")!
+    carol = User.create("Carol", "c@x.com", 45, active = false)!
+    names = User.order_by(User.name.descending()).all()!
     print(names.map(name_of).join(", "))
-    print(User.filter(User.name.starts_with("A") || User.age > 40).count()?)
-    print(User.exclude(User.nickname == none).count()?)
-    print(User.filter(User.active).exclude(User.age < 18).count()?)
-    Order.create(alice.id, 150.0)?
-    Order.create(alice.id, 20.0)?
-    Order.create(bob.id, 300.0)?
-    print(Order.filter(Order.user.name == "Alice").count()?)
-    changed = User.filter(User.age < 20).update(active = false)?
+    print(User.filter(User.name.starts_with("A") || User.age > 40).count()!)
+    print(User.exclude(User.nickname == none).count()!)
+    print(User.filter(User.active).exclude(User.age < 18).count()!)
+    Order.create(alice.id, 150.0)!
+    Order.create(alice.id, 20.0)!
+    Order.create(bob.id, 300.0)!
+    print(Order.filter(Order.user.name == "Alice").count()!)
+    changed = User.filter(User.age < 20).update(active = false)!
     print("updated {changed}")
-    older = carol.with(age = 46).save()?
+    older = carol.with(age = 46).save()!
     print(older.age)
-    big = Shop.query("SELECT id, total FROM big_order ORDER BY total")?
+    big = Shop.query("SELECT id, total FROM big_order ORDER BY total")!
     print(big.length())
-    audits = Shop.query("SELECT count(*) AS n FROM audit")?
+    audits = Shop.query("SELECT count(*) AS n FROM audit")!
     first_audit = audits.first()
     print(first_audit ? first_audit.n : 0)
-    gone = User.filter(User.id == alice.id).delete()?
-    print("deleted {gone}, orders left {Order.count()?}")
-    second = User.order_by(User.age).limit(1).skip(1).first()?
+    gone = User.filter(User.id == alice.id).delete()!
+    print("deleted {gone}, orders left {Order.count()!}")
+    second = User.order_by(User.age).limit(1).skip(1).first()!
     print(second ? second.name : "nobody")
 }
 
@@ -55,4 +55,4 @@ fun name_of(user: User) -> String {
     user.name
 }
 
-run()?
+run()!

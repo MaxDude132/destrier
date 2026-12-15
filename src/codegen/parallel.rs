@@ -55,7 +55,7 @@ pub struct BlockPlan {
 
 pub struct PlanNode {
     pub span: Span,
-    /// The statement may leave the function (`?`, `return`, `fail`).
+    /// The statement may leave the function (`?`, `!`, `return`, `fail`).
     pub may_exit: bool,
     /// The statement acts on no target.
     pub pure: bool,
@@ -1220,7 +1220,7 @@ pub(super) fn may_leave(expression: &Expression) -> bool {
     visit(expression, &mut |expression| {
         if matches!(
             expression.kind,
-            ExpressionKind::PassUp(_) | ExpressionKind::Return(_) | ExpressionKind::Fail(_)
+            ExpressionKind::PassUp(_, _) | ExpressionKind::Return(_) | ExpressionKind::Fail(_)
         ) {
             found = true;
         }
@@ -1265,13 +1265,14 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             visit(object, f);
             visit(index, f);
         }
-        ExpressionKind::PassUp(inner)
+        ExpressionKind::PassUp(inner, _)
         | ExpressionKind::Fail(inner)
         | ExpressionKind::Spread(inner) => visit(inner, f),
         ExpressionKind::Presence {
             subject,
             then_block,
             else_block,
+            ..
         } => {
             visit(subject, f);
             block(then_block, f);
@@ -1283,6 +1284,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             subject,
             when_present,
             when_absent,
+            ..
         } => {
             visit(subject, f);
             visit(when_present, f);

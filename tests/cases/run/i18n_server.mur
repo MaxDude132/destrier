@@ -7,26 +7,31 @@ from time import Date
 from files import write_file, create_folder
 
 // The settings are read when the app is first used, after this.
-create_folder("/tmp/murmur-i18n-server/fr/LC_MESSAGES")?
+create_folder("/tmp/murmur-i18n-server/fr/LC_MESSAGES")!
 write_file(
     "/tmp/murmur-i18n-server/fr/LC_MESSAGES/django.po",
     "# French translations of the i18n test.\n#, fuzzy\nmsgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: site\\n\"\n\"Language: fr\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Plural-Forms: nplurals=2; plural=(n > 1);\\n\"\n\n#: templates/home.html:3\nmsgid \"Hello\"\nmsgstr \"Bonjour\"\n\nmsgctxt \"month\"\nmsgid \"May\"\nmsgstr \"Mai\"\n\nmsgid \"May\"\nmsgstr \"Peut-être\"\n\n#, fuzzy\nmsgid \"Old\"\nmsgstr \"Vieux\"\n\nmsgid \"Untranslated\"\nmsgstr \"\"\n\n#, python-format\nmsgid \"Hello %(name)s\"\nmsgstr \"Bonjour %(name)s\"\n\nmsgid \"one project\"\nmsgid_plural \"\{n} projects\"\nmsgstr[0] \"\{n} projet\"\nmsgstr[1] \"\{n} projets\"\n\nmsgid \"\"\n\"A long text \"\n\"on two lines\"\nmsgstr \"\"\n\"Un long texte \"\n\"sur deux lignes, \\\"cité\\\"\\n\"\n\"et\\tune tabulation\"\n\n#~ msgid \"Gone\"\n#~ msgstr \"Parti\"\n",
-)?
+)!
 write_file(
     "/tmp/murmur-i18n-server/fr/LC_MESSAGES/extra.po",
     "msgid \"\"\nmsgstr \"Language: fr\\n\"\n\nmsgid \"Blog\"\nmsgstr \"Blogue\"\n\nmsgid \"Hello\"\nmsgstr \"Salut\"\n",
-)?
+)!
 
 app = Server(
     title = "Site",
-    translations = read_translations("/tmp/murmur-i18n-server", "en") ??
-        panic("cannot read the translations"),
+    translations = match read_translations("/tmp/murmur-i18n-server", "en") {
+        Failure(_) => panic("cannot read the translations")
+        succeeded => succeeded
+    },
     middleware = [languages()],
 )
 
 @app.get("/")
 fun home(lang: Language, t: Translation) -> String {
-    day = Date.of(2026, 12, 14) ?? Date(year = 2026, month = 12, day = 14)
+    day = match Date.of(2026, 12, 14) {
+        Failure(_) => Date(year = 2026, month = 12, day = 14)
+        succeeded => succeeded
+    }
     "{lang}: {t.text("Hello")}, {t.plural("one project", "\{n} projects", 2)}, {t.date(day, style = "long")}"
 }
 

@@ -406,7 +406,7 @@ pub fn plan(
                             "// The rows that exist all get the same {name}, in one statement.\n\
                              // For a value of each row's own, compute it from its columns\n\
                              // (`{name} = {table}.other + 1`) or save the rows one by one.\n\
-                             {table}.filter({table}.{name} == none).update({name} = TODO_{name})?"
+                             {table}.filter({table}.{name} == none).update({name} = TODO_{name})!"
                         ));
                         plan.todo = true;
                         plan.contract.push(format!(
@@ -451,8 +451,8 @@ pub fn plan(
                             format!("TODO_{name}_as_{}", base.to_lowercase())
                         });
                         plan.backfill.push(format!(
-                            "// Gives every {table} row its {name} as {base}.\nfor row in {table}.all()? {{\n\
-                             row.with({temporary} = {converted}).save()?\n}}"
+                            "// Gives every {table} row its {name} as {base}.\nfor row in {table}.all()! {{\n\
+                             row.with({temporary} = {converted}).save()!\n}}"
                         ));
                         plan.contract
                             .push(format!("destructive drop {table}.{name}"));

@@ -2,11 +2,11 @@ from files import write_file
 
 fun save(text: String) -> Unit ! FileError {
     atomic {
-        write_file("a.txt", text)?
+        write_file("a.txt", text)!
         print("saved")
     }
     print("after")
-    write_file("b.txt", text)?
+    write_file("b.txt", text)!
 }
 
-save("x")?
+save("x")!

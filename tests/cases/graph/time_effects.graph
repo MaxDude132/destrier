@@ -10,7 +10,7 @@ top level
   12: finish = now()
       effects: clock
       after: 10 (clock), 11 (clock)
-  13: paris = Zone.named("Europe/Paris")?
+  13: paris = Zone.named("Europe/Paris")!
       effects: file <computed> (read)
       may leave early
   14: print(finish.since(start))

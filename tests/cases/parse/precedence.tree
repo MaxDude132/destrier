@@ -19,7 +19,7 @@ Binding either
       Name c
       Name d
 Binding picked
-  Choose
+  Choose ?
     Name maybe
     Present
       Binary +

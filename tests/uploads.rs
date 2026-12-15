@@ -19,14 +19,17 @@ class Post {
     photo: Image
 
     fun validate() -> Post ! Invalid {
-        self.photo.limit(min_width = 2, max_width = 1000)?
+        self.photo.limit(min_width = 2, max_width = 1000)!
         self
     }
 }
 
 @app.post("/posts")
 fun post(form: Form<Post>) -> String {
-    stored = form.photo.store("photos") ?? panic("not stored")
+    stored = match form.photo.store("photos") {
+        Failure(_) => panic("not stored")
+        succeeded => succeeded
+    }
     "{form.photo.kind} {form.photo.media_type} {form.photo.width}x{form.photo.height} {stored}"
 }
 
@@ -34,7 +37,7 @@ class Document {
     file: Upload
 
     fun validate() -> Document ! Invalid {
-        self.file.only(["pdf", "zip"])?.limit(max_size = kilobytes(1))?
+        self.file.only(["pdf", "zip"])!.limit(max_size = kilobytes(1))!
         self
     }
 }
@@ -58,7 +61,7 @@ fun gallery(form: Form<Gallery>) -> String {
     "{form.pictures.map(describe).join(", ")}; {attached}"
 }
 
-app.serve(port = 0)?
+app.serve(port = 0)!
 "#;
 
 struct Served {

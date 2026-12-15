@@ -2,7 +2,7 @@
 from files import read_file, write_file
 
 fun save(path: String, text: String) -> Unit ! FileError {
-    write_file(path, text)?
+    write_file(path, text)!
     print("saved {path}")
 }
 
@@ -12,15 +12,15 @@ fun load(path: String) -> String ! FileError {
 
 path = "/tmp/murmur-files-and-effects.txt"
 print("first")
-save(path, "hello\nfile")?
-contents = load(path)?
+save(path, "hello\nfile")!
+contents = load(path)!
 print("read: {contents}")
 match load("/tmp/murmur-no-such-dir/missing.txt") {
     Failure(error) => print("failed: {error.path} ({error.message})")
     text => print(text)
 }
 missing = read_file("/tmp/murmur-no-such-dir/missing.txt")
-print(missing ? "found" : "missing")
+print(missing ! "found" : "missing")
 print(match write_file("/tmp/murmur-no-such-dir/out.txt", "x") {
     Failure(error) => error.to_string()
     _ => "written"

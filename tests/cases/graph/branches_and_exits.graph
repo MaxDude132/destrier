@@ -61,7 +61,7 @@ fun first_word
 
 top level
   effects: console
-  44: age = check(30)?
+  44: age = check(30)!
       effects: console
       may leave early
   45: countdown(3)

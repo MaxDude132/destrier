@@ -31,7 +31,7 @@ fun row(entry: Pair<String, Int>) -> String {
 given = arguments()
 path = given.get(0) ?? "examples/data/poem.txt"
 top = (given.get(1) ?? "5").to_int() ?? 5
-text = read_file(path)?
+text = read_file(path)!
 words = words_of(text)
 empty: Map<String, Int> = Map()
 counts = words.fold(empty, count)

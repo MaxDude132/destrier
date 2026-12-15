@@ -20,6 +20,7 @@
 | --- | --- |
 | `mur check file.mur` | Type checks the program and prints the type inferred for every binding and the signature of every declaration. Exits with code 1 on errors |
 | `mur graph file.mur` | Prints each function's effects and the dependency graph of every block: what each statement acts on and what it waits for (see [Effects and concurrency in depth](../language/effects.md#seeing-the-graph)) |
+| `mur fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.mur` and `.md` file in it, and in Markdown the code of each `murmur` block is fixed |
 | `mur format [--check] files or folders` | Rewrites files in the one Murmur style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
 | `mur lsp` | The language server, for editors (see [Editors](editors.md)) |
 

@@ -8,7 +8,7 @@ error: `(Int) -> Int` cannot be read from or written as JSON
 error: `Scores` cannot be read from or written as JSON
   --> check/errors/json_types.mur:23:16
    |
-23 | scores = parse<Scores>("\{}")?
+23 | scores = parse<Scores>("\{}")!
    |                ^^^^^^ not JSON
    = help: field `by_player`: JSON object keys are text, so a map needs `String` keys, not `Int`
 

@@ -17,11 +17,11 @@ type Shouter = { fun shout(text: String) -> Unit, name: String }
 fun announce(thing: Shouter) -> Unit { thing.shout(thing.name) }
 
 fun run(service: Service) -> Unit ! FileError {
-    service.log("a")?
+    service.log("a")!
     service.shout("b")
     announce(service)
 }
 
 service = Service(logger = Logger(path = "service.log"), name = "svc")
-run(service)?
+run(service)!
 announce(service)

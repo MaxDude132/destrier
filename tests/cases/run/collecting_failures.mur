@@ -18,7 +18,7 @@ fun firsts(lists: List<List<Int>>) -> List<Int>? {
 
 fun read_all(paths: List<String>) -> List<String> ! FileError {
     (for path in paths {
-        read_file(path)?
+        read_file(path)!
     }).to_list()
 }
 
@@ -31,7 +31,7 @@ fun squares(limit: Int) -> List<Int> ! String {
     }).to_list()
 }
 
-print(double_all(["1", "2", "3"])?.length())
+print(double_all(["1", "2", "3"])!.length())
 print(match double_all(["1", "x", "3"]) {
     Failure(message) => message
     numbers => "{numbers.length()}"
@@ -39,14 +39,14 @@ print(match double_all(["1", "x", "3"]) {
 print(firsts([[1], [2, 3]]) ? "present" : "absent")
 none_here: List<Int> = []
 print(firsts([[1], none_here]) ? "present" : "absent")
-write_file("/tmp/murmur-case-eager-a.txt", "A")?
-write_file("/tmp/murmur-case-eager-b.txt", "B")?
-print(read_all(["/tmp/murmur-case-eager-a.txt", "/tmp/murmur-case-eager-b.txt"])?.join(""))
+write_file("/tmp/murmur-case-eager-a.txt", "A")!
+write_file("/tmp/murmur-case-eager-b.txt", "B")!
+print(read_all(["/tmp/murmur-case-eager-a.txt", "/tmp/murmur-case-eager-b.txt"])!.join(""))
 print(match read_all(["/tmp/murmur-case-eager-a.txt", "/tmp/nope/x.txt"]) {
     Failure(error) => "failed: {error.path}"
     texts => texts.join("")
 })
-print(squares(4)?.length())
+print(squares(4)!.length())
 print(match squares(10) {
     Failure(message) => message
     numbers => "{numbers.length()}"
@@ -82,10 +82,10 @@ fun maybe_number(number: Int) -> Int? ! String {
 }
 
 fun checked_total(numbers: List<Int>) -> Int ! Problem {
-    numbers.map(check).all_or_failure()?.sum()
+    numbers.map(check).all_or_failure()!.sum()
 }
 
-print(checked_total([1, 2, 3])?)
+print(checked_total([1, 2, 3])!)
 print(match checked_total([1, -2, -3]) {
     Failure(problem) => problem.message
     sum => "{sum}"
@@ -98,15 +98,15 @@ print(match [5, 500].map(maybe_number).all_or_failure() {
     Failure(message) => message
     items => "{items.length()}"
 })
-write_file("/tmp/murmur-case-all-a.txt", "A")?
-texts = ["/tmp/murmur-case-all-a.txt", "/tmp/murmur-case-all-a.txt"].map(load).all_or_failure()?
+write_file("/tmp/murmur-case-all-a.txt", "A")!
+texts = ["/tmp/murmur-case-all-a.txt", "/tmp/murmur-case-all-a.txt"].map(load).all_or_failure()!
 print(texts.join("+"))
 print(match ["/tmp/murmur-case-all-a.txt", "/tmp/nope/b.txt"].map(load).all_or_failure() {
     Failure(error) => error.to_string()
     loaded => loaded.join("+")
 })
 empty: List<Int> = []
-print(empty.map(check).all_or_failure()?.length())
+print(empty.map(check).all_or_failure()!.length())
 
 fun labels(limit: Int, stop: Int) -> List<String> ! String {
     (for number in 0..limit {
@@ -116,7 +116,7 @@ fun labels(limit: Int, stop: Int) -> List<String> ! String {
         "item {number}"
     }).to_list()
 }
-all = labels(1000, -1)?
+all = labels(1000, -1)!
 print("{all.length()} {all.get(999) ?? ""}")
 print(match labels(1000, 37) {
     Failure(message) => message

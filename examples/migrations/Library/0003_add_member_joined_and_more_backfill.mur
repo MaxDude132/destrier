@@ -5,6 +5,6 @@ migration Library {
     data {
         // The year joined was first kept in 2024: members from before count
         // from then.
-        Member.filter(Member.joined == none).update(joined = 2024)?
+        Member.filter(Member.joined == none).update(joined = 2024)!
     }
 }

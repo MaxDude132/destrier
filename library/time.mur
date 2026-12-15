@@ -132,7 +132,7 @@ class Instant {
 
     // "2026-12-13T15:04:01Z", "2026-12-13T15:04:01.5+01:00", ...
     fun parse(text: String) -> Instant ! TimeError {
-        zoned = parse_offset_date_time(text)?
+        zoned = parse_offset_date_time(text)!
         zoned.to_instant()
     }
 
@@ -232,9 +232,9 @@ class Date {
         if pieces.length() != 3 || pieces.get(1) ?? "" == "" {
             fail TimeError(message = "`{text}` is not a date like 2026-12-13")
         }
-        year = number(pieces.get(0) ?? "", text)?
-        month = number(pieces.get(1) ?? "", text)?
-        day = number(pieces.get(2) ?? "", text)?
+        year = number(pieces.get(0) ?? "", text)!
+        month = number(pieces.get(1) ?? "", text)!
+        day = number(pieces.get(2) ?? "", text)!
         Date.of(year, month, day)
     }
 
@@ -340,16 +340,16 @@ class Time {
         if pieces.length() < 2 || pieces.length() > 3 {
             fail TimeError(message = "`{text}` is not a time like 15:04:01")
         }
-        hour = number(pieces.get(0) ?? "", text)?
-        minute = number(pieces.get(1) ?? "", text)?
+        hour = number(pieces.get(0) ?? "", text)!
+        minute = number(pieces.get(1) ?? "", text)!
         seconds = (pieces.get(2) ?? "0").split(".")
-        second = number(seconds.get(0) ?? "", text)?
+        second = number(seconds.get(0) ?? "", text)!
         fraction = seconds.get(1) ?? "0"
         if seconds.length() > 2 || fraction.length() > 9 {
             fail TimeError(message = "`{text}` is not a time like 15:04:01")
         }
-        nanosecond = number(fraction + "0".repeat(9 - fraction.length()), text)?
-        time = Time.of(hour, minute, second)?
+        nanosecond = number(fraction + "0".repeat(9 - fraction.length()), text)!
+        time = Time.of(hour, minute, second)!
         time.with(nanosecond = nanosecond)
     }
 
@@ -388,8 +388,8 @@ class DateTime {
         if pieces.length() != 2 {
             fail TimeError(message = "`{text}` is not a date and time like 2026-12-13T15:04:01")
         }
-        date = Date.parse(pieces.get(0) ?? "")?
-        time = Time.parse(pieces.get(1) ?? "")?
+        date = Date.parse(pieces.get(0) ?? "")!
+        time = Time.parse(pieces.get(1) ?? "")!
         DateTime(date = date, time = time)
     }
 
@@ -541,7 +541,7 @@ private fun last_change_before(changes: List<Int>, seconds: Int, low: Int, high:
 
 private fun parse_offset_date_time(text: String) -> ZonedDateTime ! TimeError {
     if text.ends_with("Z") || text.ends_with("z") {
-        date_time = DateTime.parse(text.slice(0, text.length() - 1))?
+        date_time = DateTime.parse(text.slice(0, text.length() - 1))!
         return ZonedDateTime(
             date_time = date_time,
             offset = Duration.of_seconds(0),
@@ -553,9 +553,9 @@ private fun parse_offset_date_time(text: String) -> ZonedDateTime ! TimeError {
     if sign_at < 10 || sign != "+" && sign != "-" || text.slice(sign_at + 3, sign_at + 4) != ":" {
         fail TimeError(message = "`{text}` has no offset like Z or +01:00")
     }
-    date_time = DateTime.parse(text.slice(0, sign_at))?
-    hours = number(text.slice(sign_at + 1, sign_at + 3), text)?
-    minutes = number(text.slice(sign_at + 4, sign_at + 6), text)?
+    date_time = DateTime.parse(text.slice(0, sign_at))!
+    hours = number(text.slice(sign_at + 1, sign_at + 3), text)!
+    minutes = number(text.slice(sign_at + 4, sign_at + 6), text)!
     magnitude = hours * 3600 + minutes * 60
     offset = Duration.of_seconds(if sign == "-" { -magnitude } else { magnitude })
     ZonedDateTime(date_time = date_time, offset = offset, zone = Zone.fixed(offset))

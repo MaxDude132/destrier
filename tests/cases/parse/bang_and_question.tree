@@ -1,0 +1,72 @@
+Function nickname(id: Int) -> (String? ! String)
+  Binding user
+    PassUp ?
+      PassUp !
+        Call
+          Name find
+          Argument
+            Name id
+  Binding same
+    Binary !=
+      Field .name
+        Name user
+      String "nobody"
+  Binding not_same
+    Binary !=
+      Field .name
+        Name user
+      Field .nick
+        Name user
+  Binding negated
+    Unary !
+      Name ready
+  Binding both
+    Binary &&
+      Unary !
+        PassUp !
+          Call
+            Name ready
+            Argument
+              Name id
+      Unary !
+        Call
+          Name other
+  Binding picked
+    Choose ?
+      PassUp !
+        Call
+          Name maybe
+          Argument
+            Name id
+      Present
+        String "yes"
+      Absent
+        String "no"
+  Binding checked
+    Binary ==
+      PassUp !
+        Call
+          Name load
+          Argument
+            Name id
+      Integer 3
+  Binding fallback
+    Binary ??
+      PassUp !
+        Call
+          Name load
+          Argument
+            Name id
+      Integer 0
+  Binding choose
+    Choose ?
+      Name user
+      Present
+        Unary !
+          Name same
+      Absent
+        Name same
+  PassUp !
+    Index
+      Name items
+      Integer 0
