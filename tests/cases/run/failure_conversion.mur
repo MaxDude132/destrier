@@ -38,9 +38,9 @@ fun total(a: Int, b: Int) -> Int ! High {
     fun coded(error: Other) -> High {
         High("code {error.code} after {a}")
     }
-    first = risky(a)?
-    second = other(b).map_failure(coded)?
-    nothing(a == 0)?
+    first = risky(a)!
+    second = other(b).map_failure(coded)!
+    nothing(a == 0)!
     first + second
 }
 

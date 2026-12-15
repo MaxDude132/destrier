@@ -405,13 +405,17 @@ impl Printer {
                     printer.expression(index);
                 });
             }
-            ExpressionKind::PassUp(inner) => self.labelled("PassUp ?", inner),
+            ExpressionKind::PassUp(inner, operator) => {
+                self.labelled(&format!("PassUp {}", operator.symbol()), inner)
+            }
             ExpressionKind::Presence {
                 subject,
+                test,
                 then_block,
                 else_block,
+                ..
             } => {
-                self.line("Presence");
+                self.line(format!("Presence {}", test.symbol()));
                 self.nested(|printer| {
                     printer.expression(subject);
                     printer.block("Then", then_block);
@@ -422,10 +426,12 @@ impl Printer {
             }
             ExpressionKind::Choose {
                 subject,
+                test,
                 when_present,
                 when_absent,
+                ..
             } => {
-                self.line("Choose");
+                self.line(format!("Choose {}", test.symbol()));
                 self.nested(|printer| {
                     printer.expression(subject);
                     printer.labelled("Present", when_present);

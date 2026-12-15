@@ -317,7 +317,7 @@ pub struct Node {
     /// For a binding: the targets acted on later, when the bound value is
     /// called (a function value) or consumed (a generator).
     pub deferred: Targets,
-    /// The statement can leave the function: `?`, `return`, `fail`, `panic`.
+    /// The statement can leave the function: `?`, `!`, `return`, `fail`, `panic`.
     pub may_exit: bool,
     /// The earlier nodes of the same block this one waits for, in order.
     pub after: Vec<Edge>,
@@ -1268,7 +1268,7 @@ impl<'a> Analyzer<'a> {
                 value.effects.extend(self.expression(index, true).effects);
                 value.value = self.with_type(list.value.element(), expression);
             }
-            ExpressionKind::PassUp(inner) => {
+            ExpressionKind::PassUp(inner, _) => {
                 value = self.expression(inner, true);
                 self.mark_exit();
             }
@@ -1276,6 +1276,7 @@ impl<'a> Analyzer<'a> {
                 subject,
                 then_block,
                 else_block,
+                ..
             } => {
                 value.effects = self.expression(subject, true).effects;
                 let mut branching = Branching {
@@ -1306,6 +1307,7 @@ impl<'a> Analyzer<'a> {
                 subject,
                 when_present,
                 when_absent,
+                ..
             } => {
                 value.effects = self.expression(subject, true).effects;
                 let present = self.expression(when_present, used);
@@ -2823,13 +2825,14 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             expression_names(object, names);
             expression_names(index, names);
         }
-        ExpressionKind::PassUp(inner)
+        ExpressionKind::PassUp(inner, _)
         | ExpressionKind::Fail(inner)
         | ExpressionKind::Spread(inner) => expression_names(inner, names),
         ExpressionKind::Presence {
             subject,
             then_block,
             else_block,
+            ..
         } => {
             expression_names(subject, names);
             block_names(then_block, names);
@@ -2841,6 +2844,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             subject,
             when_present,
             when_absent,
+            ..
         } => {
             expression_names(subject, names);
             expression_names(when_present, names);

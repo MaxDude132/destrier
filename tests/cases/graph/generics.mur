@@ -26,4 +26,4 @@ fun first<T>(items: List<T>) -> T? {
 box = Box(3)
 print(box.get())
 print(read(Holder(Box(4))))
-write_file("out.txt", "{first([1]) ?? 0}")?
+write_file("out.txt", "{first([1]) ?? 0}")!

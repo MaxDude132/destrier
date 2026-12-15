@@ -16,7 +16,10 @@ database Blog on sqlite(":memory:") {
 }
 
 fun day(year: Int, month: Int, day: Int) -> Date {
-    Date.of(year, month, day) ?? panic("not a day")
+    match Date.of(year, month, day) {
+        Failure(_) => panic("not a day")
+        succeeded => succeeded
+    }
 }
 
 fun titles(posts: List<Post>) -> String {
@@ -29,47 +32,57 @@ fun title_of(post: Post) -> String {
 
 fun run() -> Unit ! SqlError {
     start = now()
-    noon = Instant.parse("2024-03-09T12:00:00Z") ?? panic("not an instant")
+    noon = match Instant.parse("2024-03-09T12:00:00Z") {
+        Failure(_) => panic("not an instant")
+        succeeded => succeeded
+    }
     // Nanoseconds are kept to the microsecond, as Postgres keeps them.
     precise = noon.plus(Duration.of_nanoseconds(123456789))
-    Post.create("Leap", day(2024, 2, 29), precise)?
-    Post.create("Spring", day(2024, 3, 20), noon.plus(Duration.of_days(30)))?
+    Post.create("Leap", day(2024, 2, 29), precise)!
+    Post.create("Spring", day(2024, 3, 20), noon.plus(Duration.of_days(30)))!
     Post.create(
         "Winter",
         day(1999, 12, 31),
         noon.minus(Duration.of_days(9000)),
         archived = day(2020, 1, 1),
-    )?
-    Post.create("Before epoch", day(1969, 7, 20), Instant.parse("1969-07-20T20:17:40Z") ?? noon)?
+    )!
+    Post.create(
+        "Before epoch",
+        day(1969, 7, 20),
+        match Instant.parse("1969-07-20T20:17:40Z") {
+            Failure(_) => noon
+            succeeded => succeeded
+        },
+    )!
 
-    print(titles(Post.order_by(Post.published).all()?))
-    print(titles(Post.order_by(Post.edited.descending()).all()?))
+    print(titles(Post.order_by(Post.published).all()!))
+    print(titles(Post.order_by(Post.edited.descending()).all()!))
     cutoff = day(2024, 3, 1)
     print(
-        titles(Post.filter(Post.published >= cutoff || Post.published == day(1999, 12, 31)).all()?),
+        titles(Post.filter(Post.published >= cutoff || Post.published == day(1999, 12, 31)).all()!),
     )
-    print(titles(Post.filter(Post.edited < noon && Post.archived == none).all()?))
-    leap = Post.get(Post.published == day(2024, 2, 29))?
+    print(titles(Post.filter(Post.edited < noon && Post.archived == none).all()!))
+    leap = Post.get(Post.published == day(2024, 2, 29))!
     print("{leap.published} {leap.edited}")
     print(if leap.created.is_before(start) { "created too early" } else { "created when made" })
 
-    changed = Post.filter(Post.published < day(2000, 1, 1)).update(archived = day(2024, 12, 14))?
+    changed = Post.filter(Post.published < day(2000, 1, 1)).update(archived = day(2024, 12, 14))!
     print("archived {changed}")
-    print(titles(Post.exclude(Post.archived == none).order_by(Post.archived, Post.title).all()?))
+    print(titles(Post.exclude(Post.archived == none).order_by(Post.archived, Post.title).all()!))
 
     rows = Blog.query(
         "SELECT title, published, edited FROM post WHERE published BETWEEN {day(2024, 1, 1)} AND {day(2024, 12, 31)} ORDER BY edited",
-    )?
+    )!
     for row in rows {
         print("{row.title}: {row.published}, {row.edited}")
     }
-    newest = Blog.query("SELECT max(published) AS last, min(edited) AS first FROM post")?
+    newest = Blog.query("SELECT max(published) AS last, min(edited) AS first FROM post")!
     for row in newest {
         print("newest {row.last ?? cutoff}, first edit {row.first ?? noon}")
     }
     later = Blog.query(
         "SELECT count(*) AS posts FROM post WHERE published < CURRENT_DATE AND edited < CURRENT_TIMESTAMP",
-    )?
+    )!
     for row in later {
         print("{row.posts} in the past")
     }
@@ -77,4 +90,4 @@ fun run() -> Unit ! SqlError {
     print(to_json(leap.with(created = noon)))
 }
 
-run()?
+run()!

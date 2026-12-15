@@ -22,6 +22,6 @@ top level
   28: print(read(Holder(Box(4))))
       effects: console
       after: 27 (console)
-  29: write_file("out.txt", "{first([1]) ?? 0}")?
+  29: write_file("out.txt", "{first([1]) ?? 0}")!
       effects: file "out.txt"
       may leave early

@@ -1,0 +1,14 @@
+// `!` after a value passes a failure up, `?` passes absence up, and `!?`
+// does both. None of them may clash with `!=`, `!value` or `a ? b : c`.
+fun nickname(id: Int) -> String? ! String {
+    user = find(id)!?
+    same = user.name != "nobody"
+    not_same = user.name!=user.nick
+    negated = !ready
+    both = !ready(id)! && !other()
+    picked = maybe(id)! ? "yes" : "no"
+    checked = load(id)! == 3
+    fallback = load(id)! ?? 0
+    choose = user ? !same : same
+    items[0]!
+}

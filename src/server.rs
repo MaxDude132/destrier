@@ -48,6 +48,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "definitionProvider": true,
         "documentSymbolProvider": true,
         "documentFormattingProvider": true,
+        "codeActionProvider": { "codeActionKinds": ["quickfix"] },
     });
     let parameters = connection.initialize(capabilities)?;
     let mut server = Server::new(&parameters);
@@ -162,6 +163,7 @@ impl Server {
             "textDocument/hover" => self.hover(&uri, position),
             "textDocument/definition" => self.definition(&uri, position),
             "textDocument/documentSymbol" => self.symbols(&uri),
+            "textDocument/codeAction" => self.code_actions(&uri, parameters),
             _ => {
                 return Response::new_err(
                     request.id.clone(),
@@ -302,6 +304,65 @@ impl Server {
             }]),
             _ => json!([]),
         }
+    }
+
+    /// Quick fixes for the errors in the requested range that come with a
+    /// fix, such as `?` to `!` on a value that can fail.
+    fn code_actions(&self, uri: &str, parameters: &Value) -> Value {
+        let Some(analysis) = self.analyze(uri, false) else {
+            return json!([]);
+        };
+        let Some(file) = analysis.document_file() else {
+            return json!([]);
+        };
+        let point = |key: &str| {
+            let position = &parameters["range"][key];
+            offset_of(
+                &file.text,
+                (
+                    position["line"].as_u64().unwrap_or(0) as usize,
+                    position["character"].as_u64().unwrap_or(0) as usize,
+                ),
+            )
+        };
+        let (start, end) = (file.base + point("start"), file.base + point("end"));
+        let inside =
+            |span: &Span| span.start >= file.base && span.end <= file.base + file.text.len();
+        let actions: Vec<Value> = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                !diagnostic.fixes().is_empty()
+                    && diagnostic.fixes().iter().all(|(span, _)| inside(span))
+                    && diagnostic.span.start <= end
+                    && diagnostic.span.end >= start
+            })
+            .map(|diagnostic| {
+                let edits: Vec<Value> = diagnostic
+                    .fixes()
+                    .iter()
+                    .map(|(span, text)| {
+                        let local = Span::new(span.start - file.base, span.end - file.base);
+                        json!({ "range": range_json(&file.text, local), "newText": text })
+                    })
+                    .collect();
+                let title = if diagnostic.label.is_empty() {
+                    diagnostic.message.clone()
+                } else {
+                    let mut title = diagnostic.label.clone();
+                    title[..1].make_ascii_uppercase();
+                    title
+                };
+                json!({
+                    "title": title,
+                    "kind": "quickfix",
+                    "isPreferred": true,
+                    "diagnostics": [diagnostic_json(diagnostic, &analysis.sources)],
+                    "edit": { "changes": { uri: edits } },
+                })
+            })
+            .collect();
+        json!(actions)
     }
 
     fn hover(&self, uri: &str, position: (usize, usize)) -> Value {
@@ -943,13 +1004,14 @@ impl<'p> Index<'p> {
                 self.expression(object, scope);
                 self.expression(index, scope);
             }
-            ExpressionKind::PassUp(inner)
+            ExpressionKind::PassUp(inner, _)
             | ExpressionKind::Fail(inner)
             | ExpressionKind::Spread(inner) => self.expression(inner, scope),
             ExpressionKind::Presence {
                 subject,
                 then_block,
                 else_block,
+                ..
             } => {
                 self.expression(subject, scope);
                 self.block(then_block, scope);
@@ -961,6 +1023,7 @@ impl<'p> Index<'p> {
                 subject,
                 when_present,
                 when_absent,
+                ..
             } => {
                 self.expression(subject, scope);
                 self.expression(when_present, scope);
@@ -1216,7 +1279,7 @@ fn diagnostic_json(diagnostic: &Diagnostic, sources: &SourceMap) -> Value {
         message.push_str(&format!("\nhelp: {help}"));
     }
     let related: Vec<Value> = diagnostic
-        .related
+        .related()
         .iter()
         .filter(|(span, _)| !is_made_up(&sources.file(span.start).name))
         .map(|(span, label)| {

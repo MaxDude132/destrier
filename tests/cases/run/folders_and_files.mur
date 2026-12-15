@@ -5,24 +5,24 @@ from path import join
 
 folder = "/tmp/murmur-folders-and-files"
 if file_exists(folder) {
-    for name in list_folder(folder)? {
+    for name in list_folder(folder)! {
         if name.ends_with(".txt") {
-            delete_file(join(folder, name))?
+            delete_file(join(folder, name))!
         }
     }
 }
-create_folder(join(folder, "inner/deeper"))?
-create_folder(folder)?
+create_folder(join(folder, "inner/deeper"))!
+create_folder(folder)!
 print(file_exists(join(folder, "inner")))
 
 notes = join(folder, "notes.txt")
-append_file(notes, "one\n")?
-append_file(notes, "two\n")?
-print(read_file(notes)?)
-write_file(join(folder, "b.txt"), "b")?
-print(list_folder(folder)?.join(", "))
+append_file(notes, "one\n")!
+append_file(notes, "two\n")!
+print(read_file(notes)!)
+write_file(join(folder, "b.txt"), "b")!
+print(list_folder(folder)!.join(", "))
 
-delete_file(join(folder, "b.txt"))?
+delete_file(join(folder, "b.txt"))!
 print(file_exists(join(folder, "b.txt")))
 print(match delete_file(join(folder, "b.txt")) {
     Failure(error) => "cannot delete: {error.message}"
@@ -41,21 +41,21 @@ print(match create_folder(notes) {
 // it fails.
 fun change(folder: String, notes: String) -> Unit ! FileError {
     atomic {
-        append_file(notes, "three\n")?
-        delete_file(notes)?
+        append_file(notes, "three\n")!
+        delete_file(notes)!
         print(file_exists(notes))
-        write_file(join(folder, "c.txt"), "c")?
-        create_folder(join(folder, "made"))?
-        print(list_folder(folder)?.join(", "))
-        read_file(join(folder, "missing.txt"))?
+        write_file(join(folder, "c.txt"), "c")!
+        create_folder(join(folder, "made"))!
+        print(list_folder(folder)!.join(", "))
+        read_file(join(folder, "missing.txt"))!
     }
 }
 print(match change(folder, notes) {
     Failure(error) => "group failed: {error.message}"
     _ => "group done"
 })
-print(list_folder(folder)?.join(", "))
-print(read_file(notes)?)
+print(list_folder(folder)!.join(", "))
+print(read_file(notes)!)
 
 print(match delete_file(join(folder, "inner")) {
     Failure(error) => "cannot delete: {error.message}"
@@ -66,13 +66,13 @@ atomic {
         Failure(error) => "cannot delete: {error.message}"
         _ => "deleted"
     })
-    append_file(notes, "three\n")?
-    write_file(join(folder, "d.txt"), "d")?
-    delete_file(join(folder, "d.txt"))?
-    write_file(join(folder, "e.txt"), "e")?
+    append_file(notes, "three\n")!
+    write_file(join(folder, "d.txt"), "d")!
+    delete_file(join(folder, "d.txt"))!
+    write_file(join(folder, "e.txt"), "e")!
     print(file_exists(join(folder, "d.txt")))
-    print(list_folder(folder)?.join(", "))
-    print(read_file(notes)?)
+    print(list_folder(folder)!.join(", "))
+    print(read_file(notes)!)
 }
-print(list_folder(folder)?.join(", "))
-print(read_file(notes)?)
+print(list_folder(folder)!.join(", "))
+print(read_file(notes)!)

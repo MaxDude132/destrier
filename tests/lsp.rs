@@ -285,9 +285,9 @@ fun greet(name: String, greeting: String = \"Hello\") -> String {
     \"{greeting} {name}\"
 }
 
-adults = User.filter(User.age > 18).all()?
-for order in Order.all()? {
-    print(order.user?.name)
+adults = User.filter(User.age > 18).all()!
+for order in Order.all()! {
+    print(order.user!.name)
 }
 print(greet(\"Ann\"))
 ";
@@ -379,8 +379,8 @@ fn databases_and_default_values() {
     let two = SHOP.replace(
         "fun greet",
         "database Logs on sqlite(\"logs.db\") {\n    table Entry {\n        text: String\n    }\n}\n\n\
-         fun both() -> Unit ! sql.SqlError {\n    atomic {\n        User.create(\"x\")?\n        \
-         Entry.create(\"y\")?\n    }\n}\n\nfun greet",
+         fun both() -> Unit ! sql.SqlError {\n    atomic {\n        User.create(\"x\")!\n        \
+         Entry.create(\"y\")!\n    }\n}\n\nfun greet",
     );
     client.change(&main, &two);
     let diagnostics = client.diagnostics_for(&main);
@@ -415,8 +415,8 @@ const SECOND: &str = "\
 migration Shop {
     add User.nickname: String?
     data {
-        for user in User.all()? {
-            user.with(age = user.age + 1).save()?
+        for user in User.all()! {
+            user.with(age = user.age + 1).save()!
         }
     }
 }
@@ -487,4 +487,54 @@ fn migration_files() {
     );
     assert_eq!(symbols[0]["name"], "migration Shop");
     assert_eq!(symbols[0]["children"][1]["name"], "Order");
+}
+
+#[test]
+fn quick_fix_for_pass_up_operators() {
+    let text = "\
+fun parse(text: String) -> Int ! String {
+    text.to_int() ?? fail \"not a number\"
+}
+
+fun double(text: String) -> Int ! String {
+    parse(text)? * 2
+}
+";
+    let root = project("quick-fix", &[("main.mur", text)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.mur"));
+    client.open(&main, text);
+    let diagnostics = client.diagnostics_for(&main);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let actions = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": main },
+            "range": { "start": { "line": 5, "character": 0 }, "end": { "line": 5, "character": 20 } },
+            "context": { "diagnostics": diagnostics },
+        }),
+    );
+    assert_eq!(actions.as_array().map(Vec::len), Some(1), "{actions}");
+    assert_eq!(actions[0]["kind"], "quickfix");
+    assert_eq!(actions[0]["title"], "Write `!` to pass the failure up");
+    assert_eq!(
+        actions[0]["edit"]["changes"][main.as_str()],
+        json!([{
+            "range": {
+                "start": { "line": 5, "character": 15 },
+                "end": { "line": 5, "character": 16 },
+            },
+            "newText": "!",
+        }])
+    );
+    // Nothing to fix elsewhere.
+    let none = client.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": main },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+            "context": { "diagnostics": [] },
+        }),
+    );
+    assert_eq!(none, json!([]));
 }

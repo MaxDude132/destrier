@@ -14,7 +14,7 @@ fun describe(entry: Pair<String, Int>) -> String {
 }
 
 fun lookup(ages: Map<String, Int>, name: String) -> Int ! KeyError {
-    ages[name]?
+    ages[name]!
 }
 
 // Pairs
@@ -29,7 +29,7 @@ print(ages.length())
 print(ages.get("Ada") ?? 0)
 print(ages.get("Bob") ?? -1)
 print(ages.contains_key("Max"))
-print(ages["Zoé"] ?? 0)
+print(ages.get("Zoé") ?? 0)
 older = ages.with("Max", 13).with("Bob", 50)
 print(older.keys().join(", "))
 print(older.values().map(text).join(", "))

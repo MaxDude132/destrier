@@ -26,13 +26,13 @@ Rust's `Option` and `Result` are safe but wordy: `Some(x)`, `Ok(x)`, `Err(e)`, `
 | `let Some(x) = maybe else { return Err(e) };` | `x = maybe ?? fail e` |
 | `match maybe { Some(u) => a, None => b }` | `maybe ? a : b` |
 
-The same tools work on both kinds: `?` passes absence or failure up, `??` gives a fallback, `value ? a : b` chooses, and `match` reads a failure with a `Failure(error)` pattern. The type checker narrows names, so after `if user is none { return 0 }`, `user` is a plain `User`; paths of fields narrow the same way (decided 2026-12-14), since nothing can change between two reads.
+Each kind has the same tools, spelled with its own symbol (decided 2026-12-15): `?` for absence and `!` for failure. `value?` passes `none` up and `value!` a failure; `value? { }` and `value! { }` run a block when there is a value; `value ? a : b` and `value ! a : b` choose. For a `T? ! E`, both at once is written `value!?`, `value!? { }` and `value !? a : b`. `match` reads a failure with a `Failure(error)` pattern. `??` gives a fallback for `none` only: a fallback for a failure would hide which failure happened, and Maxime did not want it to become the way errors are handled (decided 2026-12-15). The type checker narrows names, so after `if user is none { return 0 }`, `user` is a plain `User`; paths of fields narrow the same way (decided 2026-12-14), since nothing can change between two reads.
 
 `if` without `else` gives a `T?` (decided 2026-12-11), which makes "the value or nothing" short to write.
 
 ## Ignoring a failure is an error
 
-A statement whose value can fail, and a binding holding a `T ! E` that is never read, are compile errors. The fix is always one of `?`, `??` or `match`, and the message says so. A failure can therefore never be dropped by accident, which is the most common way exceptions and error codes go wrong.
+A statement whose value can fail, and a binding holding a `T ! E` that is never read, are compile errors. The fix is always one of `!`, `match` or `value! { } else { }`, and the message says so. A failure can therefore never be dropped by accident, which is the most common way exceptions and error codes go wrong.
 
 ## Panics mean bugs
 
@@ -47,8 +47,12 @@ What still panics: `panic(message)`, running out of memory, recursion deeper tha
 
 ## Many values, first failure wins
 
-Two ways to handle a list of possible failures were both kept (decided 2026-12-14): a `for` expression consumed at once with `.to_list()` may use `?`, and `all_or_failure()` turns a `List<T ! E>` into a `List<T> ! E`.
+Two ways to handle a list of possible failures were both kept (decided 2026-12-14): a `for` expression consumed at once with `.to_list()` may use `!`, and `all_or_failure()` turns a `List<T ! E>` into a `List<T> ! E`.
 
 ## Not yet: optional chaining
 
 `a.get(1)?.name` giving a `String?` (as in Swift or TypeScript) was left out for now (2026-12-14), because `?.` already means "pass the absence up, then read the field", and having one spelling mean two things would be confusing.
+
+## Why `!` and not `?` for failures
+
+Until 2026-12-15, `?` passed both absence and failure up, as Rust's `?` does for `Option` and `Result`. Maxime chose to split them so each symbol says what can happen, matching the types: `T?` uses `?`, `T ! E` uses `!`. Rejected: keeping one operator (a reader cannot tell from `x?` whether the line can fail), and a deprecation period for the old `?` (no outside code exists yet, and `mur fix` converts everything with the types in hand).

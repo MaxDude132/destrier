@@ -51,7 +51,7 @@ pub struct Checked {
     /// Built-in functions and methods used as values, for which wrapper
     /// functions are generated (see [`crate::values`]).
     pub value_requests: Vec<ValueRequest>,
-    /// `.map_failure(f)` calls and `?` that convert a failure through the
+    /// `.map_failure(f)` calls and `!` that convert a failure through the
     /// target class's `from`, rewritten to calls of a helper (see
     /// [`crate::failures`]).
     pub failure_requests: Vec<FailureRequest>,
@@ -60,7 +60,7 @@ pub struct Checked {
     /// failure are taken off the field's value.
     pub narrowed_fields: HashMap<Span, (bool, bool)>,
     /// `for` expressions consumed at once by `.to_list()` whose body may
-    /// leave the function (`?`, `return`, `fail`), by span. They run as a
+    /// leave the function (`?`, `!`, `return`, `fail`), by span. They run as a
     /// loop in place instead of as a generator.
     pub eager_fors: HashSet<Span>,
     /// Reads of a reference of a database row (`order.user`), by the span
@@ -105,7 +105,7 @@ pub enum FailureRequest {
     /// `value.map_failure(change)`, by the span of the whole call.
     Map(Span),
     /// `value?` in a function failing with a class whose static
-    /// `from(error)` takes the value's failure: by the span of the `?`
+    /// `from(error)` takes the value's failure: by the span of the `!`
     /// expression, with the class's full name.
     Convert(Span, String),
     /// A plain value given where a `sql.Translated<T>` of its type is
@@ -454,7 +454,7 @@ struct Checker {
     /// How many loop bodies enclose the code being checked.
     loop_depth: usize,
     /// For each `for` expression being checked whose value is used: the
-    /// `return`, `fail` and `?` found in its body. They are errors if the
+    /// `return`, `fail` `?` and `!` found in its body. They are errors if the
     /// `for` turns out to be a lazy generator.
     lazy_exits: Vec<Vec<(Span, &'static str)>>,
     /// `for` expressions consumed at once by `.to_list()`, by span: their
@@ -2108,7 +2108,7 @@ impl Checker {
                 Diagnostic::error(format!("the possible failure in `{name}` is never handled"), span)
                     .with_label(format!("`{name}` is `{}`", self.display(&ty)))
                     .with_help(format!(
-                        "use it: pass it up with `{name}?`, give a fallback with `{name} ?? value`, or check it with `match`"
+                        "use it: pass it up with `{name}!`, or check it with `{name}! {{ }} else {{ }}` or `match`"
                     )),
             );
         }
@@ -2437,7 +2437,7 @@ impl Checker {
                 Diagnostic::error("this can fail, but the failure is ignored", span)
                     .with_label(format!("this is `{}`", self.display(ty)))
                     .with_help(
-                        "pass it up with `?`, give a fallback with `??`, or handle it with `match`",
+                        "pass it up with `!`, or handle it with `match` or `value! { } else { }`",
                     ),
             );
         }
@@ -2599,14 +2599,17 @@ impl Checker {
                     }
                 }
             }
-            ExpressionKind::PassUp(inner) => self.pass_up(inner, span),
+            ExpressionKind::PassUp(inner, operator) => self.pass_up(inner, *operator, span),
             ExpressionKind::Presence {
                 subject,
+                test,
+                test_span,
                 then_block,
                 else_block,
             } => {
                 let subject_type = self.expression(subject, true);
-                let success = self.presence_subject(&subject_type, subject.span, "`value? { }`");
+                let success =
+                    self.presence_subject(&subject_type, subject.span, *test, *test_span, true);
                 let success_type = success.clone();
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
@@ -2639,11 +2642,14 @@ impl Checker {
             }
             ExpressionKind::Choose {
                 subject,
+                test,
+                test_span,
                 when_present,
                 when_absent,
             } => {
                 let subject_type = self.expression(subject, true);
-                let success = self.presence_subject(&subject_type, subject.span, "`value ? a : b`");
+                let success =
+                    self.presence_subject(&subject_type, subject.span, *test, *test_span, false);
                 self.push_scope();
                 if let Some(name) = self.path_key(subject) {
                     self.narrow(&name, success);
@@ -2782,7 +2788,7 @@ impl Checker {
                                     exit_span,
                                 )
                                 .with_label("the body runs later, when the generator is consumed")
-                                .with_help("consume it at once with `.to_list()`, use a `for` statement, or handle absence and failure inside the body, for example with `??`"),
+                                .with_help("consume it at once with `.to_list()`, use a `for` statement, or handle absence and failure inside the body, for example with `??` or `match`"),
                             );
                         }
                     } else if let Some(outer) = self.lazy_exits.last_mut() {
@@ -3273,7 +3279,7 @@ impl Checker {
                     || matches!(right_type, Type::Optional(_) | Type::Fallible(..))
                 {
                     diagnostic = diagnostic.with_help(
-                        "handle absence or failure first, for example with `value ?? fallback`",
+                        "handle absence first with `value ?? fallback`, or a failure with `match` or `!`",
                     );
                 }
                 self.error(diagnostic);
@@ -3405,11 +3411,16 @@ impl Checker {
         }
         let success = match &left_type {
             Type::Optional(inner) => (**inner).clone(),
-            Type::Fallible(success, _) => (**success).clone(),
+            Type::Fallible(success, _) => {
+                // `??` is only for absence: a fallback would hide which
+                // failure happened (decided 2026-12-15).
+                self.error(self.default_on_failure(left, right, &left_type));
+                (**success).clone()
+            }
             Type::None => Type::Never,
             other => {
                 let message = format!(
-                    "`??` needs an optional or a failure on its left, but this is `{}`",
+                    "`??` needs an optional on its left, but this is `{}`",
                     self.display(other)
                 );
                 self.error(
@@ -3438,6 +3449,45 @@ impl Checker {
         }
     }
 
+    /// The error for `value ?? fallback` on a value that can fail, with a
+    /// fix that keeps what the program did: `items.get(i) ?? d` for an
+    /// index, `value ! value : d` for a name, a `match` otherwise.
+    fn default_on_failure(&self, left: &Expression, right: &Expression, ty: &Type) -> Diagnostic {
+        let between = Span::new(left.span.end, right.span.start);
+        let mut diagnostic = Diagnostic::error(
+            format!(
+                "`??` gives a fallback for `none`, but this value can fail: it is `{}`",
+                self.display(ty)
+            ),
+            left.span,
+        )
+        .with_label("can fail")
+        .with_help(
+            "a fallback would hide which failure happened: handle it with `match` and a `Failure(error)` arm, `value! { } else { }`, `value ! a : b`, or pass it up with `!`",
+        );
+        match &left.kind {
+            ExpressionKind::Index { object, index } => {
+                diagnostic = diagnostic
+                    .with_help("to read an item that may be missing, use `.get(index)`, which gives a `T?`")
+                    .with_fix(Span::new(object.span.end, index.span.start), ".get(")
+                    .with_fix(Span::new(index.span.end, left.span.end), ")");
+            }
+            ExpressionKind::Name(name) => {
+                diagnostic = diagnostic
+                    .with_fix(Span::at(left.span.start), "(")
+                    .with_fix(between, format!(" ! {name} : "))
+                    .with_fix(Span::at(right.span.end), ")");
+            }
+            _ => {
+                diagnostic = diagnostic
+                    .with_fix(Span::at(left.span.start), "(match ")
+                    .with_fix(between, " {\nFailure(_) => ")
+                    .with_fix(Span::at(right.span.end), "\nsucceeded => succeeded\n})");
+            }
+        }
+        diagnostic
+    }
+
     /// `value?`
     /// Records a way out of the function, in case it is inside the body of
     /// a lazy `for` expression.
@@ -3447,20 +3497,42 @@ impl Checker {
         }
     }
 
-    fn pass_up(&mut self, inner: &Expression, span: Span) -> Type {
+    fn pass_up(&mut self, inner: &Expression, operator: PassUpOperator, span: Span) -> Type {
         let ty = self.expression(inner, true);
+        let symbol = operator.symbol();
+        // The `?` or `!` itself, which touches the value. (The end of `span`
+        // is not it when the whole is in parentheses.)
+        let operator_span = Span::new(inner.span.end, inner.span.end + 1);
         if matches!(ty, Type::Optional(_) | Type::Fallible(..)) {
-            self.note_lazy_exit(span, "`?`");
+            self.note_lazy_exit(
+                span,
+                match operator {
+                    PassUpOperator::Absence => "`?`",
+                    PassUpOperator::Failure => "`!`",
+                },
+            );
         }
         let return_type = self.context().return_type.clone();
         let is_script = self.context().is_script;
-        match &ty {
-            Type::Error => Type::Error,
-            Type::Optional(success) => {
-                if !matches!(return_type, Type::Optional(_)) {
-                    let help = if is_script || matches!(return_type, Type::Fallible(..)) {
+        match (&ty, operator) {
+            (Type::Error, _) => Type::Error,
+            (Type::Optional(success), PassUpOperator::Absence) => {
+                // A `T? ! E` function can leave with `none` too.
+                let can_be_absent = match &return_type {
+                    Type::Optional(_) => true,
+                    Type::Fallible(success, _) => matches!(success.as_ref(), Type::Optional(_)),
+                    _ => false,
+                };
+                if !can_be_absent {
+                    let help = if is_script {
                         "turn absence into a failure with `?? fail error`, or give a fallback with `??`"
                             .to_string()
+                    } else if let Type::Fallible(success, error) = &return_type {
+                        format!(
+                            "make the function return `{}? ! {}`, turn absence into a failure with `?? fail error`, or give a fallback with `??`",
+                            self.display(success),
+                            self.display(error)
+                        )
                     } else {
                         format!(
                             "make the function return `{}?`, or give a fallback with `??`",
@@ -3483,72 +3555,63 @@ impl Checker {
                 }
                 (**success).clone()
             }
-            Type::Fallible(success, error) => {
-                match &return_type {
-                    Type::Fallible(_, expected) => {
-                        if !self.types.fits(error, expected)
-                            && let Some(class) = self.converts_through_from(error, expected)
-                        {
-                            self.failure_requests
-                                .push(FailureRequest::Convert(span, class));
-                        } else if !self.types.fits(error, expected) {
-                            let message = if is_script {
-                                format!(
-                                    "`?` would end the script with a `{}`, which cannot be printed",
-                                    self.display(error)
-                                )
-                            } else {
-                                format!(
-                                    "`?` would pass up a `{}`, but the function fails with `{}`",
-                                    self.display(error),
-                                    self.display(expected)
-                                )
-                            };
-                            let mut diagnostic = Diagnostic::error(message, span)
-                                .with_label("incompatible error type");
-                            if let Some(reason) = self.types.missing_member(error, expected) {
-                                diagnostic = diagnostic.with_help(reason);
-                            }
-                            if matches!(expected.as_ref(), Type::Class(_)) && !is_script {
-                                diagnostic = diagnostic.with_help(format!(
-                                    "to convert it, give `{expected_name}` a `fun from(error: {error_name}) -> {expected_name}`, or use `.map_failure(change)`",
-                                    expected_name = self.display(expected),
-                                    error_name = self.display(error)
-                                ));
-                            }
-                            self.error(diagnostic);
-                        }
-                    }
-                    other => {
-                        let help = format!(
-                            "declare that the function can fail: `-> {} ! {}`, or handle the failure with `??` or `match`",
-                            self.display(other),
-                            self.display(error)
-                        );
-                        self.error(
-                            Diagnostic::error(
-                                format!(
-                                    "`?` would pass a failure up, but the function returns `{}`",
-                                    self.display(other)
-                                ),
-                                span,
-                            )
-                            .with_label(format!("this is `{}`", self.display(&ty)))
-                            .with_help(help),
-                        );
-                    }
+            (Type::Fallible(success, _), PassUpOperator::Absence) => {
+                // `?` is only about absence: a failure goes up with `!`.
+                let both = matches!(success.as_ref(), Type::Optional(_));
+                let mut diagnostic = Diagnostic::error(
+                    format!(
+                        "`?` passes `none` up, but this value can fail: it is `{}`",
+                        self.display(&ty)
+                    ),
+                    operator_span,
+                )
+                .with_label("write `!` to pass the failure up")
+                .with_help("`?` is for absence (`T?`), `!` is for failure (`T ! E`)");
+                if both {
+                    diagnostic = diagnostic
+                        .with_help("to pass up both the failure and then `none`, write `value!?`");
                 }
+                self.error(diagnostic.with_fix(operator_span, "!"));
                 (**success).clone()
             }
-            other => {
+            (Type::Fallible(success, _), PassUpOperator::Failure) => {
+                self.pass_failure_up(&ty, span, is_script, &return_type);
+                (**success).clone()
+            }
+            (Type::Optional(success), PassUpOperator::Failure) => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "`!` passes a failure up, but `{}` cannot fail: it can only be absent",
+                            self.display(&ty)
+                        ),
+                        operator_span,
+                    )
+                    .with_label("write `?` to pass `none` up")
+                    .with_help("`!` is for failure (`T ! E`), `?` is for absence (`T?`)")
+                    .with_help(
+                        "`!` after a value never means \"surely present\": to stop when it is absent, write `value ?? panic(\"...\")`",
+                    )
+                    .with_fix(operator_span, "?"),
+                );
+                (**success).clone()
+            }
+            (other, _) => {
+                let (needs, help) = match operator {
+                    PassUpOperator::Absence => ("an optional (`T?`)", "remove the `?`"),
+                    PassUpOperator::Failure => (
+                        "a value that can fail (`T ! E`)",
+                        "remove the `!`; for \"not\", put it before the value: `!ready`",
+                    ),
+                };
                 let message = format!(
-                    "`?` needs an optional or a failure, but this is `{}`",
+                    "`{symbol}` needs {needs}, but this is `{}`",
                     self.display(other)
                 );
                 self.error(
                     Diagnostic::error(message, span)
                         .with_label("nothing to pass up")
-                        .with_help("remove the `?`"),
+                        .with_help(help),
                 );
                 ty
             }
@@ -3571,7 +3634,69 @@ impl Checker {
             .then_some(matches!(inner, Type::Optional(_)))
     }
 
-    /// The class `?` converts a failure to: `expected` when it is a class
+    /// The checks of `value!` on a `T ! E`: the function must be able to
+    /// fail with `E`, or convert it with `from`.
+    fn pass_failure_up(&mut self, ty: &Type, span: Span, is_script: bool, return_type: &Type) {
+        let Type::Fallible(_, error) = ty else {
+            return;
+        };
+        match return_type {
+            Type::Fallible(_, expected) => {
+                if !self.types.fits(error, expected)
+                    && let Some(class) = self.converts_through_from(error, expected)
+                {
+                    self.failure_requests
+                        .push(FailureRequest::Convert(span, class));
+                } else if !self.types.fits(error, expected) {
+                    let message = if is_script {
+                        format!(
+                            "`!` would end the script with a `{}`, which cannot be printed",
+                            self.display(error)
+                        )
+                    } else {
+                        format!(
+                            "`!` would pass up a `{}`, but the function fails with `{}`",
+                            self.display(error),
+                            self.display(expected)
+                        )
+                    };
+                    let mut diagnostic =
+                        Diagnostic::error(message, span).with_label("incompatible error type");
+                    if let Some(reason) = self.types.missing_member(error, expected) {
+                        diagnostic = diagnostic.with_help(reason);
+                    }
+                    if matches!(expected.as_ref(), Type::Class(_)) && !is_script {
+                        diagnostic = diagnostic.with_help(format!(
+                            "to convert it, give `{expected_name}` a `fun from(error: {error_name}) -> {expected_name}`, or use `.map_failure(change)`",
+                            expected_name = self.display(expected),
+                            error_name = self.display(error)
+                        ));
+                    }
+                    self.error(diagnostic);
+                }
+            }
+            other => {
+                let help = format!(
+                    "declare that the function can fail: `-> {} ! {}`, or handle the failure with `match` or `value! {{ }} else {{ }}`",
+                    self.display(other),
+                    self.display(error)
+                );
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "`!` would pass a failure up, but the function returns `{}`",
+                            self.display(other)
+                        ),
+                        span,
+                    )
+                    .with_label(format!("this is `{}`", self.display(ty)))
+                    .with_help(help),
+                );
+            }
+        }
+    }
+
+    /// The class `!` converts a failure to: `expected` when it is a class
     /// with a static `fun from(error: E) -> C` that takes `error`.
     fn converts_through_from(&self, error: &Type, expected: &Type) -> Option<String> {
         let Type::Class(class) = expected else {
@@ -3593,20 +3718,105 @@ impl Checker {
     }
 
     /// The present (or successful) type of the subject of `value? { }` or `value ? a : b`.
-    fn presence_subject(&mut self, ty: &Type, span: Span, construct: &str) -> Type {
-        match ty {
-            Type::Optional(inner) => (**inner).clone(),
-            Type::Fallible(success, _) => (**success).clone(),
-            Type::Error | Type::Never | Type::None => Type::Error,
-            other => {
+    /// The type of the subject of `value? { }` or `value ? a : b` (and their
+    /// `!` and `!?` forms) inside the branch that has the value.
+    fn presence_subject(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        test: ValueTest,
+        test_span: Span,
+        block: bool,
+    ) -> Type {
+        let symbol = test.symbol();
+        let construct = if block {
+            format!("`value{symbol} {{ }}`")
+        } else {
+            format!("`value {symbol} a : b`")
+        };
+        let spelled = |symbol: &str| {
+            if block {
+                format!("`value{symbol} {{ }}`")
+            } else {
+                format!("`value {symbol} a : b`")
+            }
+        };
+        match (ty, test) {
+            (Type::Error | Type::Never | Type::None, _) => Type::Error,
+            (Type::Optional(inner), ValueTest::Absence) => (**inner).clone(),
+            (Type::Fallible(success, _), ValueTest::Failure) => (**success).clone(),
+            (Type::Fallible(success, _), ValueTest::Both) => match success.as_ref() {
+                Type::Optional(inner) => (**inner).clone(),
+                _ => {
+                    self.error(
+                        Diagnostic::error(
+                            format!(
+                                "{construct} tests failure and absence, but `{}` cannot be absent",
+                                self.display(ty)
+                            ),
+                            test_span,
+                        )
+                        .with_label("write `!` to test only for failure")
+                        .with_help(format!("{} runs on success", spelled("!")))
+                        .with_fix(test_span, "!"),
+                    );
+                    (**success).clone()
+                }
+            },
+            (Type::Fallible(success, _), ValueTest::Absence) => {
+                let mut diagnostic = Diagnostic::error(
+                    format!(
+                        "{construct} tests absence, but this value can fail: it is `{}`",
+                        self.display(ty)
+                    ),
+                    test_span,
+                )
+                .with_label("write `!` to test for failure")
+                .with_help(format!(
+                    "`?` is for absence (`T?`), `!` is for failure (`T ! E`): {} runs on success",
+                    spelled("!")
+                ));
+                if matches!(success.as_ref(), Type::Optional(_)) {
+                    diagnostic = diagnostic.with_help(format!(
+                        "to test for both success and a value, write {}",
+                        spelled("!?")
+                    ));
+                }
+                self.error(diagnostic.with_fix(test_span, "!"));
+                (**success).clone()
+            }
+            (Type::Optional(inner), ValueTest::Failure | ValueTest::Both) => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "{construct} tests for failure, but `{}` cannot fail: it can only be absent",
+                            self.display(ty)
+                        ),
+                        test_span,
+                    )
+                    .with_label("write `?` to test for absence")
+                    .with_help(format!(
+                        "`!` is for failure (`T ! E`), `?` is for absence (`T?`): {} runs when there is a value",
+                        spelled("?")
+                    ))
+                    .with_fix(test_span, "?"),
+                );
+                (**inner).clone()
+            }
+            (other, _) => {
+                let (what, never) = match test {
+                    ValueTest::Absence => ("presence", "is always present"),
+                    ValueTest::Failure => ("success", "cannot fail"),
+                    ValueTest::Both => ("success and presence", "cannot fail or be absent"),
+                };
                 let message = format!(
-                    "{construct} tests presence, but `{}` is always present",
+                    "{construct} tests {what}, but `{}` {never}",
                     self.display(other)
                 );
-                let mut diagnostic = Diagnostic::error(message, span).with_label("never absent");
+                let mut diagnostic = Diagnostic::error(message, span).with_label(never);
                 if *other == Type::Bool {
                     diagnostic = diagnostic
-                        .with_help("`?` is never about truth: choose on a `Bool` with `if condition { a } else { b }`");
+                        .with_help(format!("`{symbol}` is never about truth: choose on a `Bool` with `if condition {{ a }} else {{ b }}`"));
                 }
                 self.error(diagnostic);
                 Type::Error
@@ -3660,7 +3870,7 @@ impl Checker {
                 diagnostic.with_help("it may be absent: use `value ?? fallback` first")
             }
             Type::Fallible(..) => diagnostic
-                .with_help("it may be a failure: handle it with `?`, `??` or `match` first"),
+                .with_help("it may be a failure: handle it with `!` or `match` first"),
             Type::List(_) | Type::Set(_) | Type::Map(..) => diagnostic.with_help(
                 "a list, map or set prints when every item has a `fun to_string() -> String` method",
             ),
@@ -3711,7 +3921,7 @@ impl Checker {
                     .to_string(),
             ),
             Type::Fallible(success, _) if self.types.fits(success, expected) => help.push(
-                "the value may be a failure: pass it up with `?`, give a fallback with `??`, or use `match`"
+                "the value may be a failure: pass it up with `!`, or handle it with `match` or `value! { } else { }`"
                     .to_string(),
             ),
             Type::Generator(element)
@@ -3899,7 +4109,7 @@ impl Checker {
                     .with_label(format!("the value is `{}`", self.display(object_type)))
                     .with_related(object_span, "may be a failure")
                     .with_help(
-                        "handle the failure first: `value?`, `value ?? fallback`, or `match`",
+                        "handle the failure first: `value!`, `value! { } else { }`, or `match`",
                     ),
                 );
                 return None;

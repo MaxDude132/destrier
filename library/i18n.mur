@@ -174,14 +174,14 @@ private fun key(context: String?, text: String) -> String {
 // entries with no translation are left out, as `msgfmt` does; obsolete
 // entries (`#~`) are comments.
 fun parse_po(text: String) -> Catalog ! PoError {
-    entries = read_lines(text.lines(), 0, Entry(), [])?
+    entries = read_lines(text.lines(), 0, Entry(), [])!
     header = match entries.find(is_header) {
         none => ""
         entry => entry.forms.first() ?? ""
     }
     plural_rule = match header_field(header, "Plural-Forms") {
         none => PluralRule.for_language(header_field(header, "Language") ?? "")
-        forms => PluralRule.parse(forms)?
+        forms => PluralRule.parse(forms)!
     }
     Catalog(
         language = header_field(header, "Language") ?? "",
@@ -245,13 +245,13 @@ private fun read_lines(
         return read_lines(lines, at + 1, next, done)
     }
     if line.starts_with("\"") {
-        piece = quoted(line, number)?
-        return read_lines(lines, at + 1, continued(entry, piece, number)?, messages)
+        piece = quoted(line, number)!
+        return read_lines(lines, at + 1, continued(entry, piece, number)!, messages)
     }
     space = line.index_of(" ") ??
         fail PoError(line = number, message = "expected a keyword and a string, found `{line}`")
     keyword = line.slice(0, space)
-    piece = quoted(line.slice(space + 1, line.length()).trim(), number)?
+    piece = quoted(line.slice(space + 1, line.length()).trim(), number)!
     // A new msgctxt or msgid after a translation starts the next entry.
     starts = keyword == "msgctxt" || keyword == "msgid"
     current = if starts && entry.field.starts_with("msgstr") {
@@ -522,9 +522,11 @@ class TranslationsError {
 // merged in name order) or flat (`locale/fr.po`). A catalog whose header
 // names no language takes it from its folder or file name.
 fun read_translations(folder: String, default: String) -> Translations ! TranslationsError {
-    names = list_folder(folder) ??
-        fail TranslationsError(path = folder, message = "cannot list the folder")
-    catalogs = names.map(catalog_in(folder)).all_or_failure()?.present()
+    names = match list_folder(folder) {
+        Failure(_) => fail TranslationsError(path = folder, message = "cannot list the folder")
+        succeeded => succeeded
+    }
+    catalogs = names.map(catalog_in(folder)).all_or_failure()!.present()
     Translations.of(default, catalogs)
 }
 
@@ -532,18 +534,21 @@ private fun catalog_in(folder: String) -> (String) -> Catalog? ! TranslationsErr
     fun read(name: String) -> Catalog? ! TranslationsError {
         if name.ends_with(".po") {
             file = join(folder, name)
-            return read_catalog([file], name.slice(0, name.length() - 3))?
+            return read_catalog([file], name.slice(0, name.length() - 3))!
         }
         messages = join(join(folder, name), "LC_MESSAGES")
         if !file_exists(messages) {
             return none
         }
-        files = list_folder(messages) ?? []
+        files = match list_folder(messages) {
+            Failure(_) => []
+            succeeded => succeeded
+        }
         po_files = files.filter(is_po).map(joined_to(messages))
         if po_files.is_empty() {
             return none
         }
-        read_catalog(po_files, name)?
+        read_catalog(po_files, name)!
     }
     read
 }
@@ -561,14 +566,16 @@ private fun joined_to(folder: String) -> (String) -> String {
 
 private fun read_catalog(files: List<String>, language: String) -> Catalog ! TranslationsError {
     fun one(file: String) -> Catalog ! TranslationsError {
-        text = read_file(file) ??
-            fail TranslationsError(path = file, message = "cannot read the file")
+        text = match read_file(file) {
+            Failure(_) => fail TranslationsError(path = file, message = "cannot read the file")
+            succeeded => succeeded
+        }
         match parse_po(text) {
             Failure(error) => fail TranslationsError(path = file, message = error.to_string())
             catalog => catalog
         }
     }
-    catalogs = files.map(one).all_or_failure()?
+    catalogs = files.map(one).all_or_failure()!
     first = catalogs.first() ?? Catalog.empty(language)
     all = catalogs.skip(1).fold(first, merge_two)
     if all.language.is_empty() {
@@ -716,8 +723,8 @@ class PluralRule {
         }
         text = setting(parts, "plural") ??
             fail PoError(line = 0, message = "Plural-Forms has no plural expression: `{forms}`")
-        tokens = plural_tokens(text.characters(), 0, [])?
-        parsed = choice_at(tokens, 0)?
+        tokens = plural_tokens(text.characters(), 0, [])!
+        parsed = choice_at(tokens, 0)!
         if parsed.next < tokens.length() {
             fail PoError(
                 line = 0,
@@ -822,8 +829,14 @@ enum PluralExpression {
                     "+" => a + b
                     "-" => a - b
                     "*" => a * b
-                    "/" => a / b ?? 0
-                    _ => a % b ?? 0
+                    "/" => match a / b {
+                        Failure(_) => 0
+                        succeeded => succeeded
+                    }
+                    _ => match a % b {
+                        Failure(_) => 0
+                        succeeded => succeeded
+                    }
                 }
             }
         }
@@ -877,15 +890,15 @@ private fun expected(tokens: List<String>, at: Int, what: String) -> PoError {
 
 // test ? yes : no, right to left.
 private fun choice_at(tokens: List<String>, at: Int) -> Parsed<PluralExpression> ! PoError {
-    test = binary_at(tokens, at, 0)?
+    test = binary_at(tokens, at, 0)!
     if tokens.get(test.next) ?? "" != "?" {
         return test
     }
-    yes = choice_at(tokens, test.next + 1)?
+    yes = choice_at(tokens, test.next + 1)!
     if tokens.get(yes.next) ?? "" != ":" {
         fail expected(tokens, yes.next, "`:`")
     }
-    no = choice_at(tokens, yes.next + 1)?
+    no = choice_at(tokens, yes.next + 1)!
     Parsed(value = PluralExpression.Choice(test.value, yes.value, no.value), next = no.next)
 }
 
@@ -900,7 +913,7 @@ private fun binary_at(
     level: Int,
 ) -> Parsed<PluralExpression> ! PoError {
     operators = levels().get(level) ?? return unary_at(tokens, at)
-    left = binary_at(tokens, at, level + 1)?
+    left = binary_at(tokens, at, level + 1)!
     more_at(tokens, left, level, operators)
 }
 
@@ -915,7 +928,7 @@ private fun more_at(
     if !operators.contains(operator) {
         return left
     }
-    right = binary_at(tokens, left.next + 1, level + 1)?
+    right = binary_at(tokens, left.next + 1, level + 1)!
     joined = Parsed(
         value = PluralExpression.Binary(operator, left.value, right.value),
         next = right.next,
@@ -926,14 +939,14 @@ private fun more_at(
 private fun unary_at(tokens: List<String>, at: Int) -> Parsed<PluralExpression> ! PoError {
     token = tokens.get(at) ?? fail expected(tokens, at, "a value")
     if token == "!" {
-        inner = unary_at(tokens, at + 1)?
+        inner = unary_at(tokens, at + 1)!
         return Parsed(value = PluralExpression.Not(inner.value), next = inner.next)
     }
     if token == "n" {
         return Parsed(value = PluralExpression.Count, next = at + 1)
     }
     if token == "(" {
-        inner = choice_at(tokens, at + 1)?
+        inner = choice_at(tokens, at + 1)!
         if tokens.get(inner.next) ?? "" != ")" {
             fail expected(tokens, inner.next, "`)`")
         }

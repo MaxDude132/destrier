@@ -283,13 +283,14 @@ pub fn walk_expression<V: Visitor + ?Sized>(visitor: &mut V, expression: &mut Ex
             visitor.expression(object);
             visitor.expression(index);
         }
-        ExpressionKind::PassUp(inner)
+        ExpressionKind::PassUp(inner, _)
         | ExpressionKind::Fail(inner)
         | ExpressionKind::Spread(inner) => visitor.expression(inner),
         ExpressionKind::Presence {
             subject,
             then_block,
             else_block,
+            ..
         } => {
             visitor.expression(subject);
             visitor.block(then_block);
@@ -301,6 +302,7 @@ pub fn walk_expression<V: Visitor + ?Sized>(visitor: &mut V, expression: &mut Ex
             subject,
             when_present,
             when_absent,
+            ..
         } => {
             visitor.expression(subject);
             visitor.expression(when_present);

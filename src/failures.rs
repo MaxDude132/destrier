@@ -1,4 +1,4 @@
-//! `value.map_failure(change)` and `?` converting a failure through the
+//! `value.map_failure(change)` and `!` converting a failure through the
 //! target class's `from` (spec-questions item 86).
 //!
 //! The type checker records each such use. This module writes one generic

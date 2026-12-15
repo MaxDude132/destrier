@@ -306,7 +306,7 @@ pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<Expr
                 class,
                 spans: [call, name, from, class_name],
             },
-            ExpressionKind::PassUp(inner),
+            ExpressionKind::PassUp(inner, operator),
         ) => {
             let change = Expression {
                 kind: ExpressionKind::Field {
@@ -321,25 +321,28 @@ pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<Expr
                 },
                 span: *from,
             };
-            Some(ExpressionKind::PassUp(Box::new(Expression {
-                kind: ExpressionKind::Call {
-                    callee: Box::new(Expression {
-                        kind: ExpressionKind::Name(helper.clone()),
-                        span: *name,
-                    }),
-                    arguments: vec![
-                        Argument {
-                            name: None,
-                            value: (**inner).clone(),
-                        },
-                        Argument {
-                            name: None,
-                            value: change,
-                        },
-                    ],
-                },
-                span: *call,
-            })))
+            Some(ExpressionKind::PassUp(
+                Box::new(Expression {
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(Expression {
+                            kind: ExpressionKind::Name(helper.clone()),
+                            span: *name,
+                        }),
+                        arguments: vec![
+                            Argument {
+                                name: None,
+                                value: (**inner).clone(),
+                            },
+                            Argument {
+                                name: None,
+                                value: change,
+                            },
+                        ],
+                    },
+                    span: *call,
+                }),
+                *operator,
+            ))
         }
         _ => None,
     }

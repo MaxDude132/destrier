@@ -4,15 +4,24 @@
 from files import read_file, write_file, append_file, create_folder
 
 fun stamp(path: String) -> String {
-    before = read_file(path) ?? ""
+    before = match read_file(path) {
+        Failure(_) => ""
+        succeeded => succeeded
+    }
     match write_file(path, "{before}+") {
         Failure(error) => "failed"
-        done => read_file(path) ?? "missing"
+        done => match read_file(path) {
+            Failure(_) => "missing"
+            succeeded => succeeded
+        }
     }
 }
 
 folder = "/tmp/murmur-keyed-items"
-create_folder(folder) ?? ()
+match create_folder(folder) {
+    Failure(_) => ()
+    _ => ()
+}
 paths = ["a", "b", "a", "c", "a", "b"].map(fun_path(folder))
 distinct = ["a", "b", "c"].map(fun_path(folder))
 
@@ -24,7 +33,10 @@ fun fun_path(folder: String) -> (String) -> String {
 }
 
 for path in distinct {
-    write_file(path, "") ?? ()
+    match write_file(path, "") {
+        Failure(_) => ()
+        _ => ()
+    }
 }
 print(paths.map(stamp).map(short).join(" "))
 
@@ -33,16 +45,28 @@ fun short(text: String) -> String {
 }
 
 for path in paths {
-    append_file(path, "!") ?? ()
-    append_file(path, "?") ?? ()
+    match append_file(path, "!") {
+        Failure(_) => ()
+        _ => ()
+    }
+    match append_file(path, "?") {
+        Failure(_) => ()
+        _ => ()
+    }
 }
 for path in distinct {
-    print(read_file(path) ?? "missing")
+    print(match read_file(path) {
+        Failure(_) => "missing"
+        succeeded => succeeded
+    })
 }
 
 // An item that panics: the items before it still finish.
 fun check(path: String) -> Int {
-    text = read_file(path) ?? ""
+    text = match read_file(path) {
+        Failure(_) => ""
+        succeeded => succeeded
+    }
     if path.ends_with("c.txt") { panic("stop at {path.length()}") } else { text.length() }
 }
 print(paths.map(check).sum())

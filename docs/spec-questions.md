@@ -338,7 +338,7 @@ Build step 5 (the thread pool) needed these.
 
     ```murmur
     ages = Map("Ada" -> 36, "Max" -> 12)
-    print(ages["Ada"]?)              // Int ! KeyError
+    print(ages["Ada"]!)              // Int ! KeyError
     print(ages.get("Bob") ?? 0)      // Int?
     older = ages.with("Max", 13)
     colors = Set("red", "green")
@@ -359,8 +359,8 @@ Build step 5 (the thread pool) needed these.
     from files import read_file, append_file, list_folder
     from path import join, extension
 
-    append_file(join("logs", "today.txt"), "started\n")?
-    names = list_folder("logs")?       // List<String> ! FileError, sorted
+    append_file(join("logs", "today.txt"), "started\n")!
+    names = list_folder("logs")!       // List<String> ! FileError, sorted
     ```
 
     How the compiler reads the rest:
@@ -393,10 +393,10 @@ Build step 5 (the thread pool) needed these.
     ```murmur
     from time import now, sleep, Instant, Duration, Date, Zone
 
-    paris = Zone.named("Europe/Paris")?
-    meeting = Instant.parse("2026-12-13T15:00:00Z")?
+    paris = Zone.named("Europe/Paris")!
+    meeting = Instant.parse("2026-12-13T15:00:00Z")!
     print(meeting.in_zone(paris))           // 2026-12-13T16:00:00+01:00
-    print(Date.of(2024, 2, 29)?.plus_years(1))   // 2025-02-28
+    print(Date.of(2024, 2, 29)!.plus_years(1))   // 2025-02-28
     sleep(Duration.of_milliseconds(500))
     ```
 
@@ -440,9 +440,9 @@ Build step 5 (the thread pool) needed these.
         email: String?
     }
 
-    user = parse<User>(text)?          // User ! JsonError
+    user = parse<User>(text)!          // User ! JsonError
     print(to_json(user))                // {"name":"Ada","age":36,"email":null}
-    data = parse(text)?                 // Json
+    data = parse(text)!                 // Json
     print(data.get("address").get("city").as_text() ?? "unknown")
     ```
 
@@ -481,11 +481,11 @@ Build step 5 (the thread pool) needed these.
     from http import get, post, send, Request
     from time import Duration
 
-    page = get("https://example.com/")?             // Response ! HttpError
+    page = get("https://example.com/")!             // Response ! HttpError
     print("{page.status} {page.header("content-type") ?? ""}")
-    saved = post("https://example.com/notes", "hello")?
+    saved = post("https://example.com/notes", "hello")!
     request = Request.get("https://example.com/").with_header("Accept", "text/html")
-    print(send(request.with(timeout = Duration.of_seconds(5)))?.body)
+    print(send(request.with(timeout = Duration.of_seconds(5)))!.body)
     ```
 
     How the compiler reads the rest:
@@ -827,15 +827,22 @@ Build step 5 (the thread pool) needed these.
     - A program can bring a language the module lacks without changing it: `Catalog.with_dates(names)`, and `Translations.with_dates(language, names)` for every catalog of a language and its regional variants (what `languages()` handlers get). A program's names win over the built-in ones. `Catalog` has a new field `dates: DateNames? = none`, kept by `merged`.
 
 99. **Upload validation: file kinds, limits and the media folder (decided).** The admin for Maxime's site needs safe image uploads, and `Upload` (item 87) trusted the client's media type. Designed one question at a time on 2026-12-15:
-    - **Declaring what a field takes: file kind types plus `validate`** (decided). A field of the class `Image` takes only a picture, checked by its bytes; size and dimension limits go in the class's `validate`: `self.photo.limit(max_size = megabytes(2), max_width = 4000)?`. Rejected: field annotations (`@accept(...) photo: Upload`, new syntax), rules only in `validate` (the admin could not see that a field is an image), server-wide settings only (no per-field limits).
+    - **Declaring what a field takes: file kind types plus `validate`** (decided). A field of the class `Image` takes only a picture, checked by its bytes; size and dimension limits go in the class's `validate`: `self.photo.limit(max_size = megabytes(2), max_width = 4000)!`. Rejected: field annotations (`@accept(...) photo: Upload`, new syntax), rules only in `validate` (the admin could not see that a field is an image), server-wide settings only (no per-field limits).
     - **Limits when a field states none: safe defaults, changeable** (decided). Every file of a form is at most 10 MB (`Server(upload_limit = ...)`) and every `Image` at most 40 million pixels (`image_pixels`), against images made to fill memory when decoded. Rejected: no defaults (only `body_limit`), strict defaults that only `validate` can lower.
     - **Storing: a media folder, random names** (decided). `Server(media = "media")` names the folder, served at `/media/`; `upload.store("photos")` saves `photos/<random>.<kind>` there and gives that path for the database. Rejected: `store(folder)` without serving, `save(path)` plus a safe name only.
-    - **Other kinds: `Image`, and `Upload` with `only`** (decided). `Image` takes PNG, JPEG, GIF, WebP and AVIF, never SVG (it can hold scripts); any other file is an `Upload` whose `kind` comes from its bytes, narrowed in `validate` with `self.file.only(["pdf", "zip"])?`. Rejected: a type per kind (`Pdf`, `Video`...), `Image` only.
+    - **Other kinds: `Image`, and `Upload` with `only`** (decided). `Image` takes PNG, JPEG, GIF, WebP and AVIF, never SVG (it can hold scripts); any other file is an `Upload` whose `kind` comes from its bytes, narrowed in `validate` with `self.file.only(["pdf", "zip"])!`. Rejected: a type per kind (`Pdf`, `Video`...), `Image` only.
     - **Metadata: files kept as sent** (decided). A photo's EXIF data, GPS position included, is stored as it came. Rejected: removing the location (my pick) or all metadata.
     - My readings, not separately confirmed: `kind` is one of `png`, `jpeg`, `gif`, `webp`, `avif`, `heic`, `bmp`, `svg`, `pdf`, `zip`, `gz`, `mp4`, `mov`, `m4a`, `webm`, `mkv`, `mp3`, `wav`, `ogg`, `flac`, `txt` (UTF-8 text without control characters), or `""`; `media_type` is the one of the kind, no longer the client's (`application/octet-stream` for `""`); width and height come from the file's header (PNG IHDR, JPEG frame, GIF screen, WebP VP8/VP8L/VP8X, the largest AVIF `ispe`), without decoding; the files' problems (size, kind, pixels) are listed before the form's own, all in one 422; `only` and `limit` name the field the file came in; `megabytes(n)` and `kilobytes(n)` give sizes, since a library file has no top-level constants; the stored name is 18 random bytes in base64url plus the kind as extension (`bin` for `""`); a `store` folder with `..`, `\`, `:` or a leading `/` is a `FileError`, as is `store` with `media = ""`; `safe_name()` keeps the last part of the client's name, letters, digits, `.`, `-`, `_`, no leading dot, at most 100 characters, `file` when nothing is left; every static file is served with `x-content-type-options: nosniff`, and SVG files with a content security policy that runs no script; in OpenAPI an `Image` is a binary string with `contentMediaType: image/*`.
     - Not done: resizing or thumbnails (Murmur decodes no images). `store` writes with `create_folder` and `write_file`, so an atomic handler that fails later leaves no stored file.
 
-100. **Translated columns: `Translated<T>` (decided).** Porting Maxime's portfolio site, whose Django models mark some fields translated with modeltranslation (English and French), needed a column with a value per language. Designed one question at a time on 2026-12-15:
+100. **`!` passes failures up; `?` is only about absence (decided).** Maxime proposed on 2026-12-15 that the postfix operator sending a failure to the caller become `!`, so that `?` only ever concerns `none` and each symbol matches its type (`T?`, `T ! E`). Decided one question at a time:
+    - **Old `?` on a failure: a hard error with a fix** (decided), not a deprecation warning. `value?` on a `T ! E`, and `value!` on a `T?`, are compile errors that name the right operator; the diagnostic carries the replacement, which `mur fix` and the editor's quick fix apply. `!` after a value never means "surely present" as in Kotlin, Swift or TypeScript, and the error for `!` on a `T?` says so.
+    - **Keep the two apart everywhere; both at once is written out** (decided: "keep them separate for real, and make it explicit when we want both behaviours at once"). Blocks: `value? { }` (presence), `value! { }` (success), `value!? { }` (success with a value, on a `T? ! E`). Choices: `value ? a : b`, `value ! a : b`, `value !? a : b`. Pass up: `value?`, `value!`, `value!?` (the failure, then `none`). Each `else` takes no binding; the error is read with `match`. `T? ! E` is the only nesting (`(T ! E)?` is already refused), so `!?` is the only order.
+    - **`??` only for `none`** (decided). A fallback for a failure would hide which failure happened, and Maxime does not want it to become the way errors are handled, so `value ?? fallback` on a `T ! E` is an error pointing to `match`, `value! { } else { }`, `value ! a : b` or `!`. No `!!`. `items[i] ?? d` becomes `items.get(i) ?? d`.
+    - My readings, not separately confirmed: a postfix `!` must touch the value (`x!`), a choice's `!` has a space before it (`x ! a : b`), and a `!` before a value is "not" (`!ready`), so `!=`, `!x` and `a && !b` keep their meaning; `x!=y` is still "not equal". `x! {` outside an `if`/`match`/`for` head is a success block; in a head, `if parsed! {` passes the failure up as before. A `T? ! E` function may leave with `none` through `?`.
+    - Migration: `mur fix <files or folders>` checks each `.mur` file (and the murmur blocks of `.md` files) and applies the fixes until none is left: `?` to `!`, block and choice operators, and `??` on failures to `items.get(i) ?? d`, `x ! x : d` for a name, or a `match` with a `Failure(_)` arm otherwise (formatted when the file was). It needs the types, because `?` on an optional stays `?`, so it is not a text search. Branches written before this change run `mur fix` once after merging main.
+
+101. **Translated columns: `Translated<T>` (decided).** Porting Maxime's portfolio site, whose Django models mark some fields translated with modeltranslation (English and French), needed a column with a value per language. Designed one question at a time on 2026-12-15:
     - **Declared as a type, `title: Translated<String>`, with the languages listed once on the database, the default first** (decided). Rejected: a `translated` word after the type, like `unique` (my pick); a list of languages on each field. My reading: the list is a member of the block, `languages ["en", "fr"]`, like `migrate on open`.
     - **Stored in a translation table per table** (decided): `post_translation` with `id`, `row_id` (deleted with its row), `language` and one nullable column per translated column, `row_id` and `language` unique together. Rejected: a column per language (`title_en`, my pick); one JSON column.
     - **Rows hold every language, and a query can ask for one** (decided, both): `post.title.in(lang)` on any row, every language read in one more query per list of rows (never one per row, also for rows fetched ahead through references), and `Post.language(lang)` (or `query.language(lang)`) reading only that language and the default one. Rejected: either alone.

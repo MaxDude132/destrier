@@ -10,7 +10,7 @@ fun busy(n: Int) -> Int {
 start = now()
 work = busy(10)
 finish = now()
-paris = Zone.named("Europe/Paris")?
+paris = Zone.named("Europe/Paris")!
 print(finish.since(start))
 sleep(Duration.of_seconds(1))
 after = busy(20)

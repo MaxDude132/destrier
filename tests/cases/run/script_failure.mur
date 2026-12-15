@@ -4,5 +4,5 @@ fun parse_age(text: String) -> Int ! String {
 }
 
 print("before")
-age = parse_age("thirty")?
+age = parse_age("thirty")!
 print("never printed {age}")

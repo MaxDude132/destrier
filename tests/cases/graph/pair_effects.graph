@@ -9,7 +9,7 @@ top level
   9: action = pair.second
      when called or consumed: console
      after: 8 (pair)
-  10: write_file("a.txt", "x")?
+  10: write_file("a.txt", "x")!
       effects: file "a.txt"
       may leave early
   11: action()

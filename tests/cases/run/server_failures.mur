@@ -44,7 +44,7 @@ fun find(id: Int) -> String ! ApiError {
 
 @app.get("/notes/{id}")
 fun show(id: Int, who: String = depends(signed_in)) -> String ! ApiError {
-    "{find(id)?} for {who}"
+    "{find(id)!} for {who}"
 }
 
 @app.post("/notes")

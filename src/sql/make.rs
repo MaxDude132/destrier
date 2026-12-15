@@ -435,7 +435,7 @@ pub fn plan(
                         };
                         plan.backfill.push(format!(
                             "// Every {table} row that exists needs its {name} in {default_language}.\n\
-                             {database}.execute({}CAST({{TODO_{name}}} AS {sql_type}){})?",
+                             {database}.execute({}CAST({{TODO_{name}}} AS {sql_type}){})!",
                             &text[..text.len() - 1],
                             &rest[1..]
                         ));
@@ -488,7 +488,7 @@ pub fn plan(
                         format!("Gives each {table} row its {name} in {default_language}.")
                     };
                     plan.backfill.push(format!(
-                        "// {what}\n{database}.execute({})?",
+                        "// {what}\n{database}.execute({})!",
                         string_literal(&statement)
                     ));
                     plan.contract
@@ -534,7 +534,7 @@ pub fn plan(
                             "// The rows that exist all get the same {name}, in one statement.\n\
                              // For a value of each row's own, compute it from its columns\n\
                              // (`{name} = {table}.other + 1`) or save the rows one by one.\n\
-                             {table}.filter({table}.{name} == none).update({name} = TODO_{name})?"
+                             {table}.filter({table}.{name} == none).update({name} = TODO_{name})!"
                         ));
                         plan.todo = true;
                         plan.contract.push(format!(
@@ -579,8 +579,8 @@ pub fn plan(
                             format!("TODO_{name}_as_{}", base.to_lowercase())
                         });
                         plan.backfill.push(format!(
-                            "// Gives every {table} row its {name} as {base}.\nfor row in {table}.all()? {{\n\
-                             row.with({temporary} = {converted}).save()?\n}}"
+                            "// Gives every {table} row its {name} as {base}.\nfor row in {table}.all()! {{\n\
+                             row.with({temporary} = {converted}).save()!\n}}"
                         ));
                         plan.contract
                             .push(format!("destructive drop {table}.{name}"));

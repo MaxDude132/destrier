@@ -307,13 +307,14 @@ impl Lifter<'_> {
                 self.expression(object, outer);
                 self.expression(index, outer);
             }
-            ExpressionKind::PassUp(inner)
+            ExpressionKind::PassUp(inner, _)
             | ExpressionKind::Fail(inner)
             | ExpressionKind::Spread(inner) => self.expression(inner, outer),
             ExpressionKind::Presence {
                 subject,
                 then_block,
                 else_block,
+                ..
             } => {
                 self.expression(subject, outer);
                 self.block(then_block, outer);
@@ -325,6 +326,7 @@ impl Lifter<'_> {
                 subject,
                 when_present,
                 when_absent,
+                ..
             } => {
                 self.expression(subject, outer);
                 self.expression(when_present, outer);

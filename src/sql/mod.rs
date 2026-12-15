@@ -556,10 +556,10 @@ impl Generator<'_> {
                 &history.first,
             ]),
         );
-        let mut body = format!("        {start}?\n");
+        let mut body = format!("        {start}!\n");
         for (position, file) in history.files.iter().enumerate() {
             let begin = self.run(index, MIGRATE, &literal("begin"), &list(&[&file.name]));
-            let _ = writeln!(body, "        go{position} = {begin}?");
+            let _ = writeln!(body, "        go{position} = {begin}!");
             let _ = writeln!(body, "        if go{position}.changed == 1 {{");
             if !file.sqlite.is_empty() || !file.postgres.is_empty() {
                 let ddl = self.run(
@@ -568,18 +568,18 @@ impl Generator<'_> {
                     &literal("ddl"),
                     &list(&[&file.sqlite.join("\x1f"), &file.postgres.join("\x1f")]),
                 );
-                let _ = writeln!(body, "            {ddl}?");
+                let _ = writeln!(body, "            {ddl}!");
             }
             if let Some(data) = &file.data {
                 let function = self.name(data);
-                let _ = writeln!(body, "            {function}()?");
+                let _ = writeln!(body, "            {function}()!");
             }
             let end = self.run(index, MIGRATE, &literal("end"), &list(&[&file.name]));
-            let _ = writeln!(body, "            {end}?");
+            let _ = writeln!(body, "            {end}!");
             let _ = writeln!(body, "        }}");
         }
         let finish = self.run(index, MIGRATE, &literal("finish"), "[]");
-        let _ = writeln!(body, "        {finish}?");
+        let _ = writeln!(body, "        {finish}!");
         format!("    fun migrate#() -> Unit ! {sql}.SqlError {{\n{body}    }}\n\n")
     }
 
@@ -603,7 +603,7 @@ impl Generator<'_> {
         {
             let migrator = self.migrator(index);
             self.source.push_str(&migrator);
-            self.top_level.push(format!("{class}.migrate#()?"));
+            self.top_level.push(format!("{class}.migrate#()!"));
         }
         let statements: Vec<usize> = (0..self.raw.len())
             .filter(|statement| self.raw[*statement].schema == index)
@@ -649,14 +649,14 @@ impl Generator<'_> {
                         .any(|table| table.class == row && !table.translated.is_empty());
                     let read = if translated {
                         format!(
-                            "found = {row_type}.read_all#(rows, 0, empty)?\n        {row_type}.translate_all#(found, none)"
+                            "found = {row_type}.read_all#(rows, 0, empty)!\n        {row_type}.translate_all#(found, none)"
                         )
                     } else {
                         format!("{row_type}.read_all#(rows, 0, empty)")
                     };
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}?\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
+                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
                         declared.join(", ")
                     );
                     rows_classes.push(row);
@@ -664,7 +664,7 @@ impl Generator<'_> {
                 None => {
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> Int ! {error} {{\n        rows = {call}?\n        rows.changed\n    }}\n",
+                        "    fun {function}({}) -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n",
                         declared.join(", ")
                     );
                 }
@@ -687,7 +687,7 @@ impl Generator<'_> {
                 self.type_text(column.kind, column.optional)
             );
             reads.push(format!(
-                "rows.{}(row, {index})?",
+                "rows.{}(row, {index})!",
                 reader(column.kind, column.optional)
             ));
         }
@@ -701,7 +701,7 @@ impl Generator<'_> {
     /// `read#` (one row) and `read_all#` (every row) for a row class.
     fn readers(&self, class: &str, sql: &str, reads: &[String]) -> String {
         format!(
-            "    fun read#(rows: {sql}.Rows, row: Int) -> {class} ! {sql}.SqlError {{\n        {class}({})\n    }}\n\n    fun read_all#(rows: {sql}.Rows, index: Int, done: List<{class}>) -> List<{class}> ! {sql}.SqlError {{\n        if index >= rows.count {{\n            return done\n        }}\n        row = {class}.read#(rows, index)?\n        {class}.read_all#(rows, index + 1, done.append(row))\n    }}\n",
+            "    fun read#(rows: {sql}.Rows, row: Int) -> {class} ! {sql}.SqlError {{\n        {class}({})\n    }}\n\n    fun read_all#(rows: {sql}.Rows, index: Int, done: List<{class}>) -> List<{class}> ! {sql}.SqlError {{\n        if index >= rows.count {{\n            return done\n        }}\n        row = {class}.read#(rows, index)!\n        {class}.read_all#(rows, index + 1, done.append(row))\n    }}\n",
             reads.join(", ")
         )
     }
@@ -801,7 +801,7 @@ impl Generator<'_> {
         let call = self.run(schema_index, &reads, &statement, &parameters);
         let _ = writeln!(
             out,
-            "    fun translate_all#(found: List<{class}>, language: String?) -> List<{class}> ! {error} {{\n        if found.is_empty() {{\n            return found\n        }}\n        ids = {class}.ids_of#(found, 0, [])\n        rows = {call}?\n        empty: Map<Int, {class}> = Map()\n        filled = {class}.fill#(rows, 0, {class}.by_ids#(found, 0, empty))?\n        {class}.finish#(found, 0, filled, language, [])\n    }}\n"
+            "    fun translate_all#(found: List<{class}>, language: String?) -> List<{class}> ! {error} {{\n        if found.is_empty() {{\n            return found\n        }}\n        ids = {class}.ids_of#(found, 0, [])\n        rows = {call}!\n        empty: Map<Int, {class}> = Map()\n        filled = {class}.fill#(rows, 0, {class}.by_ids#(found, 0, empty))!\n        {class}.finish#(found, 0, filled, language, [])\n    }}\n"
         );
         let _ = writeln!(
             out,
@@ -809,13 +809,13 @@ impl Generator<'_> {
         );
         // Each translation row into the values of its row.
         let mut fill = format!(
-            "    fun fill#(rows: {sql}.Rows, index: Int, done: Map<Int, {class}>) -> Map<Int, {class}> ! {error} {{\n        if index >= rows.count {{\n            return done\n        }}\n        id = rows.int(index, 0)?\n        language = rows.string(index, 1)?\n        row0 = done.get(id) ?? return {class}.fill#(rows, index + 1, done)\n"
+            "    fun fill#(rows: {sql}.Rows, index: Int, done: Map<Int, {class}>) -> Map<Int, {class}> ! {error} {{\n        if index >= rows.count {{\n            return done\n        }}\n        id = rows.int(index, 0)!\n        language = rows.string(index, 1)!\n        row0 = done.get(id) ?? return {class}.fill#(rows, index + 1, done)\n"
         );
         for (position, column) in table.translated.iter().enumerate() {
             let name = &column.name;
             let _ = writeln!(
                 fill,
-                "        value{position} = rows.{}(index, {})?\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
+                "        value{position} = rows.{}(index, {})!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
                 reader(column.kind, true),
                 position + 2,
                 position + 1
@@ -926,7 +926,7 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)?\n        {call}?\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
+            "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)!\n        {call}!\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
             map_parameters.join(", "),
             maps.join(", ")
         );
@@ -1007,7 +1007,7 @@ impl Generator<'_> {
             .enumerate()
             .map(|(index, column)| {
                 let read = format!(
-                    "rows.{}(row, {index})?",
+                    "rows.{}(row, {index})!",
                     reader(column.kind, column.optional)
                 );
                 match (&column.enumeration, column.optional) {
@@ -1032,7 +1032,7 @@ impl Generator<'_> {
             if table.translated.is_empty() {
                 list.to_string()
             } else {
-                format!("{class}.translate_all#({list}, {language})?")
+                format!("{class}.translate_all#({list}, {language})!")
             }
         };
         // Queries start from the table.
@@ -1141,7 +1141,7 @@ impl Generator<'_> {
         if table.translated.is_empty() {
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}?\n        {class}.read#(rows, 0)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
                 parameters.join(", ")
             );
         } else {
@@ -1153,7 +1153,7 @@ impl Generator<'_> {
             let names = names.join(", ");
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})?\n        rows = {call}?\n        created = {class}.read#(rows, 0)?\n        {class}.write_translations#(created.id, {names})?\n        {class}.by_id#(created.id)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows = {call}!\n        created = {class}.read#(rows, 0)!\n        {class}.write_translations#(created.id, {names})!\n        {class}.by_id#(created.id)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -1162,7 +1162,7 @@ impl Generator<'_> {
         let call = self.run(schema_index, &read_self, "\"\"", "[]");
         let _ = writeln!(
             out,
-            "    fun version#() -> Int ! {error} {{\n        rows = {call}?\n        rows.int(0, 0)\n    }}\n"
+            "    fun version#() -> Int ! {error} {{\n        rows = {call}!\n        rows.int(0, 0)\n    }}\n"
         );
         // A row by its id, and the rows of several ids.
         let statement = format!("SELECT {columns} FROM {table_sql} WHERE \"id\" = $1");
@@ -1174,7 +1174,7 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun by_id#(id: Int) -> {class} ! {error} {{\n        rows = {call}?\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n        }}\n        found = {class}.read#(rows, 0)?\n        translated = {}\n        translated.first() ?? fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n    }}\n",
+            "    fun by_id#(id: Int) -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n        }}\n        found = {class}.read#(rows, 0)!\n        translated = {}\n        translated.first() ?? fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n    }}\n",
             translate_all("[found]", "none")
         );
         let statement_text = format!(
@@ -1238,7 +1238,7 @@ impl Generator<'_> {
             if table.translated.is_empty() {
                 let _ = writeln!(
                     out,
-                    "    fun save() -> {class} ! {error} {{\n        rows = {call}?\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n        {class}.read#(rows, 0)\n    }}\n"
+                    "    fun save() -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n        {class}.read#(rows, 0)\n    }}\n"
                 );
             } else {
                 let names: Vec<String> = table
@@ -1250,15 +1250,15 @@ impl Generator<'_> {
                 // Without other columns, the row's existence is checked by
                 // reading it.
                 let update = if changed.is_empty() {
-                    format!("        {class}.by_id#(self.id)?\n")
+                    format!("        {class}.by_id#(self.id)!\n")
                 } else {
                     format!(
-                        "        rows = {call}?\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n"
+                        "        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{self.id}}\")\n        }}\n"
                     )
                 };
                 let _ = writeln!(
                     out,
-                    "    fun save() -> {class} ! {error} {{\n        {class}.check_translations#({names})?\n{update}        {class}.write_translations#(self.id, {names})?\n        {class}.by_id#(self.id)\n    }}\n"
+                    "    fun save() -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n{update}        {class}.write_translations#(self.id, {names})!\n        {class}.by_id#(self.id)\n    }}\n"
                 );
             }
         }
@@ -1271,7 +1271,7 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun delete() -> Int ! {error} {{\n        rows = {call}?\n        rows.changed\n    }}\n"
+            "    fun delete() -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n"
         );
 
         // One language of the row's translated columns.
@@ -1298,7 +1298,7 @@ impl Generator<'_> {
             );
             let _ = writeln!(
                 out,
-                "    fun translate({}) -> {class} ! {error} {{\n        {class}.known_language#(language)?\n        {call}?\n        {class}.by_id#(self.id)\n    }}\n",
+                "    fun translate({}) -> {class} ! {error} {{\n        {class}.known_language#(language)!\n        {call}!\n        {class}.by_id#(self.id)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -1314,12 +1314,12 @@ impl Generator<'_> {
             if column.optional {
                 let _ = writeln!(
                     out,
-                    "    fun fetch#{}() -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        {target}.by_id#(id)?\n    }}\n",
+                    "    fun fetch#{}() -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        {target}.by_id#(id)!\n    }}\n",
                     reference.name, column.name
                 );
                 let _ = writeln!(
                     out,
-                    "    fun fetched#{}(fetched: {target_fetched}) -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        fetched.find(id)?\n    }}\n",
+                    "    fun fetched#{}(fetched: {target_fetched}) -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        fetched.find(id)!\n    }}\n",
                     reference.name, column.name
                 );
                 let _ = writeln!(
@@ -1356,7 +1356,7 @@ impl Generator<'_> {
         // is not written, else each row is fetched again.
         let _ = writeln!(
             out,
-            "class {fetched} {{\n    rows: Map<Int, {class}>\n    version: Int\n\n    fun find(id: Int) -> {class} ! {error} {{\n        current = {class}.version#()?\n        if current != self.version {{\n            return {class}.by_id#(id)\n        }}\n        self.rows.get(id) ?? {class}.by_id#(id)\n    }}\n}}\n"
+            "class {fetched} {{\n    rows: Map<Int, {class}>\n    version: Int\n\n    fun find(id: Int) -> {class} ! {error} {{\n        current = {class}.version#()!\n        if current != self.version {{\n            return {class}.by_id#(id)\n        }}\n        self.rows.get(id) ?? {class}.by_id#(id)\n    }}\n}}\n"
         );
 
         // The query class.
@@ -1409,7 +1409,7 @@ impl Generator<'_> {
             .to_string();
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        self.with(where_sql = {sql}.both(self.where_sql, condition), parameters = self.parameters.append_all(values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}?\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)?\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()?\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()?\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}?\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()?\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}?\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}?\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        self.with(where_sql = {sql}.both(self.where_sql, condition), parameters = self.parameters.append_all(values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
@@ -1783,13 +1783,14 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.expression(object);
                 self.expression(index);
             }
-            ExpressionKind::PassUp(inner)
+            ExpressionKind::PassUp(inner, _)
             | ExpressionKind::Fail(inner)
             | ExpressionKind::Spread(inner) => self.expression(inner),
             ExpressionKind::Presence {
                 subject,
                 then_block,
                 else_block,
+                ..
             } => {
                 self.expression(subject);
                 self.block(then_block);
@@ -1801,6 +1802,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 subject,
                 when_present,
                 when_absent,
+                ..
             } => {
                 self.expression(subject);
                 self.expression(when_present);
@@ -3040,6 +3042,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     Expression {
                         kind: ExpressionKind::Choose {
                             subject: Box::new(value.clone()),
+                            test: ValueTest::Absence,
+                            test_span: span,
                             when_present: Box::new(field(value, "id", span)),
                             when_absent: Box::new(Expression {
                                 kind: ExpressionKind::None,

@@ -9,8 +9,8 @@ database Site on sqlite(":memory:") {
 }
 
 fun run(lang: String) -> Unit ! SqlError {
-    Post.filter(Post.title == "Hello").all()?
-    Post.filter(Post.slug.in(lang) == "x").all()?
-    Post.order_by(Post.title).all()?
-    Post.filter(Post.slug == "x").update(title = "Bye")?
+    Post.filter(Post.title == "Hello").all()!
+    Post.filter(Post.slug.in(lang) == "x").all()!
+    Post.order_by(Post.title).all()!
+    Post.filter(Post.slug == "x").update(title = "Bye")!
 }

@@ -88,7 +88,7 @@ fun seal(text: String, secret: String, expires_in: Duration? = none) -> String {
 // with `secret`, was changed or has expired.
 fun unseal(token: String, secret: String) -> String ! TokenError {
     check_secret(secret)
-    sealed = run("unseal", [secret, token])?.get(0) ?? ""
+    sealed = run("unseal", [secret, token])!.get(0) ?? ""
     colon = sealed.index_of(":") ?? fail TokenError("not a sealed token")
     expires = sealed.slice(0, colon).to_int() ?? fail TokenError("not a sealed token")
     if expires != 0 && expires <= now().unix_seconds() {
@@ -133,15 +133,15 @@ fun decode_jwt(token: String, secret: String) -> String ! TokenError {
     first = parts.get(0) ?? ""
     second = parts.get(1) ?? ""
     third = parts.get(2) ?? ""
-    header = json_of(unbase64url(first)?)?
+    header = json_of(unbase64url(first)!)!
     if header.get("alg").as_text() ?? "" != "HS256" {
         fail TokenError("the token is not signed with HS256")
     }
     if !same_text(sign("{first}.{second}", secret), third) {
         fail TokenError("the token's signature is wrong")
     }
-    body = unbase64url(second)?
-    claims = json_of(body)?
+    body = unbase64url(second)!
+    claims = json_of(body)!
     time = now().unix_seconds()
     expired = claims.get("exp").as_int() ?? time + 1 <= time
     if expired {

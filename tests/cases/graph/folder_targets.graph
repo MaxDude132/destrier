@@ -1,24 +1,24 @@
 top level
   effects: console, file "logs" (read), file "logs", file "logs/today.txt" (read), file "logs/today.txt", file "other/notes.txt"
-  5: create_folder("logs")?
+  5: create_folder("logs")!
      effects: file "logs"
      may leave early
-  6: append_file("logs/today.txt", "started")?
+  6: append_file("logs/today.txt", "started")!
      effects: file "logs/today.txt"
      after: 5 (file "logs/today.txt")
      may leave early
-  7: names = list_folder("logs")?
+  7: names = list_folder("logs")!
      effects: file "logs" (read)
      after: 5 (file "logs" (read)), 6 (file "logs" (read))
      may leave early
   8: there = file_exists("logs/today.txt")
      effects: file "logs/today.txt" (read)
      after: 6 (file "logs/today.txt" (read))
-  9: delete_file("logs/today.txt")?
+  9: delete_file("logs/today.txt")!
      effects: file "logs/today.txt"
      after: 6 (file "logs/today.txt"), 7 (file "logs/today.txt"), 8 (file "logs/today.txt")
      may leave early
-  10: write_file("other/notes.txt", "notes")?
+  10: write_file("other/notes.txt", "notes")!
       effects: file "other/notes.txt"
       may leave early
   11: print(names.length())

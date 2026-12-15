@@ -1,0 +1,59 @@
+// `?` is for absence, `!` for failure: each on the other gives an error
+// with a fix. `??` gives a fallback for absence only.
+fun find(id: Int) -> String? {
+    if id == 1 { "Max" }
+}
+
+fun parse(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun load(id: Int) -> String? ! String {
+    if id < 0 {
+        fail "negative"
+    }
+    find(id)
+}
+
+fun question_on_failure() -> Int ! String {
+    parse("1")?
+}
+
+fun bang_on_optional() -> String? {
+    find(1)!
+}
+
+fun bang_on_plain() -> Int ! String {
+    3!
+}
+
+fun question_on_both() -> String? ! String {
+    load(1)?
+}
+
+fun both() -> String? ! String {
+    load(1)!?
+}
+
+fun blocks(id: Int) -> String {
+    name = find(id)
+    parsed = parse("2")
+    loaded = load(id)
+    a = parsed? { "number" } else { "no number" }
+    b = name! { "name" } else { "no name" }
+    c = parsed!? { "both" } else { "neither" }
+    d = loaded!? { "fine: {loaded}" } else { "missing" }
+    e = parsed ? 1 : 2
+    f = name ! "yes" : "no"
+    g = name !? "yes" : "no"
+    h = 3 ! "yes" : "no"
+    "{a}{b}{c}{d}{e}{f}{g}{h}"
+}
+
+fun fallbacks(items: List<Int>) -> Int {
+    parsed = parse("3")
+    a = parse("1") ?? 0
+    b = parsed ?? 0
+    c = items[3] ?? 0
+    a + b + c
+}

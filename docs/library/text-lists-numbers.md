@@ -149,7 +149,7 @@ print(numbers.sum())
 print(numbers.fold(100, add))
 print(numbers.maximum() ?? 0)
 print(numbers.contains(8))
-print(numbers[2]?)
+print(numbers[2]!)
 print(numbers.get(10) ?? -1)
 ```
 
@@ -171,7 +171,7 @@ true
 ```
 
 The `adult = people.find(is_adult)
-print(adult ? adult.name : "nobody")` line works because the top level of a script passes `none` up like a failure; inside a function returning `T?` it does the same.
+print(adult ? adult.name : "nobody")` line works because the top level of a script can use a `T?` value directly; inside a function returning `T?` it does the same.
 
 ### Generators
 
@@ -210,7 +210,10 @@ print((-7).absolute())
 print(3.maximum(10))
 print(7 / 2)
 print(-7 % 3)
-print((10 / 0) ?? -1)
+print(match (10 / 0) {
+    Failure(_) => -1
+    succeeded => succeeded
+})
 ```
 
 ```text output
@@ -244,8 +247,11 @@ print(2.5.round())
 print((-2.5).floor())
 print(2.0.power(10.0))
 print(0.1 + 0.2)
-print(7.9.to_int()?)
-print((1.0 / 0.0).to_int() ?? 0)
+print(7.9.to_int()!)
+print(match (1.0 / 0.0).to_int() {
+    Failure(_) => 0
+    succeeded => succeeded
+})
 print(3.to_float() / 2.0)
 print((1.1 * 3.0).to_string_with(2))
 print(2.5.to_string_with(0))

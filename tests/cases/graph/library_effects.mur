@@ -18,4 +18,4 @@ numbers = [1, 2, 3]
 found = numbers.any(loud)
 tags = [Tag(name = "a")]
 has = tags.contains(Tag(name = "b"))
-write_file("out.txt", "x")?
+write_file("out.txt", "x")!

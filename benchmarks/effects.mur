@@ -18,10 +18,10 @@ for n in 0..20000 {
     text = report(n)
     print(text)
 }
-write_file("benchmark-effects-a.txt", lines("a", 50000))?
-write_file("benchmark-effects-b.txt", lines("b", 50000))?
-first = read_file("benchmark-effects-a.txt")?
-second = read_file("benchmark-effects-b.txt")?
+write_file("benchmark-effects-a.txt", lines("a", 50000))!
+write_file("benchmark-effects-b.txt", lines("b", 50000))!
+first = read_file("benchmark-effects-a.txt")!
+second = read_file("benchmark-effects-b.txt")!
 print(first.length() + second.length())
-delete_file("benchmark-effects-a.txt")?
-delete_file("benchmark-effects-b.txt")?
+delete_file("benchmark-effects-a.txt")!
+delete_file("benchmark-effects-b.txt")!

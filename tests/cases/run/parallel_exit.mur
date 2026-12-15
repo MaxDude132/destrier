@@ -10,6 +10,6 @@ fun parse(text: String) -> Int ! String {
 
 slow = fibonacci(27)
 print("slow {slow}")
-first = parse("x")?
-second = parse("y")?
+first = parse("x")!
+second = parse("y")!
 print("never {first} {second}")

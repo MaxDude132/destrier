@@ -1,0 +1,10 @@
+error: unexpected value after `!`
+ --> errors/touching_bang.mur:1:21
+  |
+1 | total = parse(text)!value
+  |                     ^^^^^ expected a new line or an operator
+  |                    ^ this `!` touches the value before it, so it passes a failure up
+  = help: to choose by success, put spaces around `!`: `value ! a : b`
+  = help: for "not", put the `!` before a value: `!ready`; for "not equal", write `!=`
+
+1 error found in errors/touching_bang.mur
