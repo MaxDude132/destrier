@@ -427,14 +427,87 @@ static int float_fewest_digits(double value) {
     return 0;
 }
 
-String *murmur_float_to_string(double value) {
-    char text[64];
+// The common case, without printf: a whole number below 10^15, or a value
+// with at most 15 significant digits, written as `m / 10^d` with whole numbers m and d, no exponent
+// (from 1e-4 up to 1e15) and not whole. Then m and 10^d are exact doubles,
+// and their quotient, rounded as IEEE division rounds, is the value exactly
+// when the decimal text reads back as the value; the fewest decimals d that
+// work give the text `%.*g` gives for the fewest digits (below 16 digits, a
+// unit in the last place is under a hundredth of the scaled value's unit,
+// so the nearest whole number is the only one that can read back).
+static bool float_exact_decimals(double value, char *text) {
+    double magnitude = fabs(value);
+    // A whole number shows all its digits, then `.0`: 40.0, -0.0.
+    if (magnitude < 1e15 && value == floor(value)) {
+        uint64_t whole = (uint64_t)magnitude;
+        char digits[24];
+        int count = 0;
+        do {
+            digits[count++] = (char)('0' + whole % 10);
+            whole /= 10;
+        } while (whole != 0);
+        size_t length = 0;
+        if (signbit(value)) {
+            text[length++] = '-';
+        }
+        while (count > 0) {
+            text[length++] = digits[--count];
+        }
+        memcpy(text + length, ".0", 3);
+        return true;
+    }
+    if (!isfinite(value) || magnitude < 1e-4 || magnitude >= 1e15 || value == floor(value)) {
+        return false;
+    }
+    double scale = 1.0;
+    for (int decimals = 1; decimals <= 15; decimals++) {
+        scale *= 10.0;
+        double scaled = round(magnitude * scale);
+        if (scaled >= 1e15) {
+            return false;
+        }
+        if (scaled / scale != magnitude) {
+            continue;
+        }
+        uint64_t whole = (uint64_t)scaled;
+        if (whole % 10 == 0) {
+            return false;
+        }
+        char digits[24];
+        int count = 0;
+        while (whole != 0 || count <= decimals) {
+            digits[count++] = (char)('0' + whole % 10);
+            whole /= 10;
+        }
+        size_t length = 0;
+        if (value < 0) {
+            text[length++] = '-';
+        }
+        while (count > decimals) {
+            text[length++] = digits[--count];
+        }
+        text[length++] = '.';
+        while (count > 0) {
+            text[length++] = digits[--count];
+        }
+        text[length] = '\0';
+        return true;
+    }
+    return false;
+}
+
+// Writes the shortest text that reads back as `value` into `text` (at least
+// 64 bytes), as `to_string` shows it.
+static void float_text(double value, char *text) {
+    if (float_exact_decimals(value, text)) {
+        return;
+    }
     int precision = float_fewest_digits(value);
     if (precision > 0) {
-        snprintf(text, sizeof text, "%.*g", precision, value);
+        snprintf(text, 64, "%.*g", precision, value);
     } else {
         for (precision = 1; precision <= 17; precision++) {
-            if (float_round_trips(value, precision, text, sizeof text)) {
+            if (float_round_trips(value, precision, text, 64)) {
                 break;
             }
         }
@@ -443,12 +516,17 @@ String *murmur_float_to_string(double value) {
     if (isfinite(value) && value != 0.0) {
         int exponent = (int)floor(log10(fabs(value)));
         if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
-            snprintf(text, sizeof text, "%.*g", exponent + 1, value);
+            snprintf(text, 64, "%.*g", exponent + 1, value);
         }
     }
     if (strpbrk(text, ".enai") == NULL) {
         strcat(text, ".0");
     }
+}
+
+String *murmur_float_to_string(double value) {
+    char text[64];
+    float_text(value, text);
     return string_from_c(text);
 }
 
