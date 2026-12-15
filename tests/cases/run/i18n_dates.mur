@@ -1,11 +1,12 @@
-// Dates, times and names in English and French.
-from i18n import Catalog, names_for, format
+// Dates, times and names in English, French and Norwegian, and names a
+// program gives for a language of its own.
+from i18n import Catalog, DateNames, Translations, names_for, format, date_languages, nynorsk_dates
 from time import Date, Time, DateTime, Weekday
 
 day = Date.of(2026, 3, 1)?
 evening = Time.of(19, 5, 3)?
 morning = Time.of(0, 30, 0)?
-for language in ["en", "fr", "fr-CA", "de"] {
+for language in ["en", "fr", "fr-CA", "nb", "nb-NO", "no", "nn", "de"] {
     t = Catalog.empty(language)
     print("--- {language}")
     for style in ["full", "long", "medium", "short"] {
@@ -26,3 +27,59 @@ for language in ["en", "fr", "fr-CA", "de"] {
 }
 print(format("yyyy-MM-dd'T'HH:mm:ss '''quoted''' a", day, evening, names_for("en")))
 print(format("h a", day, morning, names_for("en")))
+print(date_languages())
+
+// Plurals: Norwegian has one and many, like English.
+print(Catalog.empty("nb").plural("ett eple", "\{n} epler", 1))
+print(Catalog.empty("nb").plural("ett eple", "\{n} epler", 0))
+
+// A language the library has no dates for.
+swedish = DateNames(
+    months = [
+        "januari",
+        "februari",
+        "mars",
+        "april",
+        "maj",
+        "juni",
+        "juli",
+        "augusti",
+        "september",
+        "oktober",
+        "november",
+        "december",
+    ],
+    short_months = [
+        "jan.",
+        "feb.",
+        "mars",
+        "apr.",
+        "maj",
+        "juni",
+        "juli",
+        "aug.",
+        "sep.",
+        "okt.",
+        "nov.",
+        "dec.",
+    ],
+    weekdays = ["måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"],
+    short_weekdays = ["mån", "tis", "ons", "tors", "fre", "lör", "sön"],
+    am = "fm",
+    pm = "em",
+    date_styles = ["EEEE d MMMM y", "d MMMM y", "d MMM y", "y-MM-dd"],
+    time_styles = ["HH:mm:ss", "HH:mm"],
+    joined = "\{date} \{time}",
+)
+print(Catalog.empty("sv").with_dates(swedish).date(day, style = "full"))
+own = Translations.of("en", [Catalog.empty("sv")]).with_dates("sv", swedish)
+print(own.language("sv-FI").date(day, style = "long"))
+print(own.language("fr").date(day, style = "long"))
+// A program's names win over the library's.
+print(
+    Translations
+        .of("en", [Catalog.empty("nb")])
+        .with_dates("nb", nynorsk_dates())
+        .language("nb")
+        .weekday_name(Weekday.Monday),
+)

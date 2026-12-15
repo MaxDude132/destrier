@@ -28,6 +28,9 @@ class Catalog {
     plural_rule: PluralRule
     // Each message's translations, the plural forms in order, by `key`.
     messages: Map<String, List<String>>
+    // Month and day names given by the program (`with_dates`); none uses
+    // the built-in ones for `language`.
+    dates: DateNames? = none
 
     // A catalog with no message, for the language the program is written in.
     fun empty(language: String) -> Catalog {
@@ -70,7 +73,7 @@ class Catalog {
     // `pattern` is given. `t.date(day)` is "Dec 14, 2026" in English and
     // "14 déc. 2026" in French.
     fun date(value: Date, pattern: String = "", style: String = "medium") -> String {
-        names = names_for(self.language)
+        names = self.date_names()
         chosen = if pattern.is_empty() { date_style(names, style) } else { pattern }
         format(chosen, value, Time(hour = 0, minute = 0, second = 0, nanosecond = 0), names)
     }
@@ -78,7 +81,7 @@ class Catalog {
     // A time of day: styles "medium" (with seconds) and "short", or a
     // pattern such as "HH:mm".
     fun time(value: Time, pattern: String = "", style: String = "short") -> String {
-        names = names_for(self.language)
+        names = self.date_names()
         chosen = if pattern.is_empty() { time_style(names, style) } else { pattern }
         format(chosen, Date(year = 1970, month = 1, day = 1), value, names)
     }
@@ -91,7 +94,7 @@ class Catalog {
         style: String = "medium",
         time_style: String = "short",
     ) -> String {
-        names = names_for(self.language)
+        names = self.date_names()
         chosen = if pattern.is_empty() {
             names
                 .joined
@@ -106,14 +109,31 @@ class Catalog {
     // A month's name, from 1 for January: "décembre", or "déc." when
     // `short`.
     fun month_name(month: Int, short: Bool = false) -> String {
-        names = names_for(self.language)
+        names = self.date_names()
         (if short { names.short_months } else { names.months }).get(month - 1) ?? ""
     }
 
     // A day's name: "lundi", or "lun." when `short`.
     fun weekday_name(day: Weekday, short: Bool = false) -> String {
-        names = names_for(self.language)
+        names = self.date_names()
         (if short { names.short_weekdays } else { names.weekdays }).get(weekday_index(day)) ?? ""
+    }
+
+    // The names and styles its dates are written with: the program's own
+    // (`with_dates`), or the built-in ones of its language.
+    fun date_names() -> DateNames {
+        self.dates ?? names_for(self.language)
+    }
+
+    // This catalog with its dates written with `names`, for a language the
+    // library has no dates for, or to change a style.
+    fun with_dates(names: DateNames) -> Catalog {
+        Catalog(
+            language = self.language,
+            plural_rule = self.plural_rule,
+            messages = self.messages,
+            dates = names,
+        )
     }
 
     // Whether the catalog translates `text` (empty translations count as
@@ -129,6 +149,7 @@ class Catalog {
             language = self.language,
             plural_rule = self.plural_rule,
             messages = self.messages.with_all(other.messages),
+            dates = self.dates,
         )
     }
 }
@@ -418,6 +439,8 @@ class Translations {
     // The language of the program's own texts (the msgids): "en".
     default: String
     catalogs: List<Catalog> = []
+    // Dates given by the program, by language code (`with_dates`).
+    dates: List<Pair<String, DateNames>> = []
 
     // The catalogs, each under the language its header names.
     fun of(default: String, catalogs: List<Catalog>) -> Translations {
@@ -434,13 +457,20 @@ class Translations {
     // ("fr" for "fr-CA"), or an empty catalog that gives the texts as
     // written.
     fun language(language: String) -> Catalog {
-        wanted = language_code(language)
-        exact = self.catalogs.find(speaks(wanted))
-        if !(exact is none) {
-            return exact ?? Catalog.empty(wanted)
-        }
-        base = self.catalogs.find(speaks(base_language(wanted)))
-        base ?? Catalog.empty(self.default)
+        with_own_dates(self, catalog_for(self, language_code(language)))
+    }
+
+    // These translations with the dates of `language` ("sv", "de-CH")
+    // written with `names`, for a language the library has no dates for:
+    // `Translations.of("en", catalogs).with_dates("sv", swedish)`. The
+    // catalogs of `language`, and of the languages it is the base of, use
+    // them.
+    fun with_dates(language: String, names: DateNames) -> Translations {
+        Translations(
+            default = self.default,
+            catalogs = self.catalogs,
+            dates = [language_code(language) -> names].append_all(self.dates),
+        )
     }
 
     // The language to answer in, given an `Accept-Language` header:
@@ -453,6 +483,31 @@ class Translations {
 }
 
 // Where and why a folder of translations could not be read.
+private fun catalog_for(translations: Translations, wanted: String) -> Catalog {
+    exact = translations.catalogs.find(speaks(wanted))
+    if !(exact is none) {
+        return exact ?? Catalog.empty(wanted)
+    }
+    base = translations.catalogs.find(speaks(base_language(wanted)))
+    base ?? Catalog.empty(translations.default)
+}
+
+// The catalog with the program's dates for its language, or for its base
+// language, when there are some.
+private fun with_own_dates(translations: Translations, catalog: Catalog) -> Catalog {
+    code = language_code(catalog.language)
+    own = translations.dates.find(dates_of(code)) ??
+        translations.dates.find(dates_of(base_language(code))) ?? return catalog
+    catalog.with_dates(own.second)
+}
+
+private fun dates_of(code: String) -> (Pair<String, DateNames>) -> Bool {
+    fun test(entry: Pair<String, DateNames>) -> Bool {
+        entry.first == code
+    }
+    test
+}
+
 class TranslationsError {
     path: String
     message: String
@@ -674,7 +729,9 @@ class PluralRule {
 
     // The usual rule of a language, for a catalog whose header has none:
     // one form for Chinese, Japanese, Korean, Thai, Vietnamese and
-    // Indonesian, French's `n > 1`, and English's `n != 1` for the rest.
+    // Indonesian, French's `n > 1`, and English's `n != 1` for the rest
+    // (German, Spanish, Italian, Norwegian Bokmål and Nynorsk, Swedish,
+    // Danish, Dutch...).
     fun for_language(language: String) -> PluralRule {
         base = language.lowercase().replace("-", "_").split("_").first() ?? ""
         if ["zh", "ja", "ko", "th", "vi", "id"].contains(base) {
@@ -906,93 +963,195 @@ class DateNames {
     joined: String
 }
 
-// The names and styles of a language ("fr", "fr-CA"...): those of its base
-// language, English when there are none.
+// The names and styles of a language ("fr", "nb-NO"...): its own, then
+// those of its base language, then English.
 fun names_for(language: String) -> DateNames {
-    match base_language(language) {
-        "fr" => DateNames(
-            months = [
-                "janvier",
-                "février",
-                "mars",
-                "avril",
-                "mai",
-                "juin",
-                "juillet",
-                "août",
-                "septembre",
-                "octobre",
-                "novembre",
-                "décembre",
-            ],
-            short_months = [
-                "janv.",
-                "févr.",
-                "mars",
-                "avr.",
-                "mai",
-                "juin",
-                "juil.",
-                "août",
-                "sept.",
-                "oct.",
-                "nov.",
-                "déc.",
-            ],
-            weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"],
-            short_weekdays = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."],
-            am = "AM",
-            pm = "PM",
-            date_styles = ["EEEE d MMMM y", "d MMMM y", "d MMM y", "dd/MM/y"],
-            time_styles = ["HH:mm:ss", "HH:mm"],
-            joined = "\{date} \{time}",
-        )
-        _ => DateNames(
-            months = [
-                "January",
-                "February",
-                "March",
-                "April",
-                "May",
-                "June",
-                "July",
-                "August",
-                "September",
-                "October",
-                "November",
-                "December",
-            ],
-            short_months = [
-                "Jan",
-                "Feb",
-                "Mar",
-                "Apr",
-                "May",
-                "Jun",
-                "Jul",
-                "Aug",
-                "Sep",
-                "Oct",
-                "Nov",
-                "Dec",
-            ],
-            weekdays = [
-                "Monday",
-                "Tuesday",
-                "Wednesday",
-                "Thursday",
-                "Friday",
-                "Saturday",
-                "Sunday",
-            ],
-            short_weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-            am = "AM",
-            pm = "PM",
-            date_styles = ["EEEE, MMMM d, y", "MMMM d, y", "MMM d, y", "M/d/yy"],
-            time_styles = ["h:mm:ss a", "h:mm a"],
-            joined = "\{date}, \{time}",
-        )
+    date_names(language_code(language)) ?? date_names(base_language(language)) ?? english_dates()
+}
+
+// The languages that have dates of their own, by code. To add one, write
+// a function giving its `DateNames` (the values are CLDR's, at
+// https://cldr.unicode.org) next to the others below, and add a line here
+// for each code it answers to. A program can also give a catalog its own
+// names with `Catalog.with_dates`.
+fun date_names(code: String) -> DateNames? {
+    match code {
+        "en" => english_dates()
+        "fr" => french_dates()
+        // Norwegian: "no" is the language as a whole, written in Bokmål
+        // almost everywhere.
+        "nb" => bokmal_dates()
+        "no" => bokmal_dates()
+        "nn" => nynorsk_dates()
+        _ => none
     }
+}
+
+// The codes `date_names` knows.
+fun date_languages() -> List<String> {
+    ["en", "fr", "nb", "nn", "no"]
+}
+
+fun english_dates() -> DateNames {
+    DateNames(
+        months = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
+        short_months = [
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec",
+        ],
+        weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+        short_weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        am = "AM",
+        pm = "PM",
+        date_styles = ["EEEE, MMMM d, y", "MMMM d, y", "MMM d, y", "M/d/yy"],
+        time_styles = ["h:mm:ss a", "h:mm a"],
+        joined = "\{date}, \{time}",
+    )
+}
+
+fun french_dates() -> DateNames {
+    DateNames(
+        months = [
+            "janvier",
+            "février",
+            "mars",
+            "avril",
+            "mai",
+            "juin",
+            "juillet",
+            "août",
+            "septembre",
+            "octobre",
+            "novembre",
+            "décembre",
+        ],
+        short_months = [
+            "janv.",
+            "févr.",
+            "mars",
+            "avr.",
+            "mai",
+            "juin",
+            "juil.",
+            "août",
+            "sept.",
+            "oct.",
+            "nov.",
+            "déc.",
+        ],
+        weekdays = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"],
+        short_weekdays = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."],
+        am = "AM",
+        pm = "PM",
+        date_styles = ["EEEE d MMMM y", "d MMMM y", "d MMM y", "dd/MM/y"],
+        time_styles = ["HH:mm:ss", "HH:mm"],
+        joined = "\{date} \{time}",
+    )
+}
+
+// Norwegian Bokmål.
+fun bokmal_dates() -> DateNames {
+    DateNames(
+        months = [
+            "januar",
+            "februar",
+            "mars",
+            "april",
+            "mai",
+            "juni",
+            "juli",
+            "august",
+            "september",
+            "oktober",
+            "november",
+            "desember",
+        ],
+        short_months = [
+            "jan.",
+            "feb.",
+            "mars",
+            "apr.",
+            "mai",
+            "juni",
+            "juli",
+            "aug.",
+            "sep.",
+            "okt.",
+            "nov.",
+            "des.",
+        ],
+        weekdays = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"],
+        short_weekdays = ["man.", "tir.", "ons.", "tor.", "fre.", "lør.", "søn."],
+        am = "a.m.",
+        pm = "p.m.",
+        date_styles = ["EEEE d. MMMM y", "d. MMMM y", "d. MMM y", "dd.MM.y"],
+        time_styles = ["HH:mm:ss", "HH:mm"],
+        joined = "\{date}, \{time}",
+    )
+}
+
+// Norwegian Nynorsk.
+fun nynorsk_dates() -> DateNames {
+    DateNames(
+        months = [
+            "januar",
+            "februar",
+            "mars",
+            "april",
+            "mai",
+            "juni",
+            "juli",
+            "august",
+            "september",
+            "oktober",
+            "november",
+            "desember",
+        ],
+        short_months = [
+            "jan.",
+            "feb.",
+            "mars",
+            "apr.",
+            "mai",
+            "juni",
+            "juli",
+            "aug.",
+            "sep.",
+            "okt.",
+            "nov.",
+            "des.",
+        ],
+        weekdays = ["måndag", "tysdag", "onsdag", "torsdag", "fredag", "laurdag", "søndag"],
+        short_weekdays = ["må.", "ty.", "on.", "to.", "fr.", "la.", "sø."],
+        am = "f.m.",
+        pm = "e.m.",
+        date_styles = ["EEEE d. MMMM y", "d. MMMM y", "d. MMM y", "dd.MM.y"],
+        time_styles = ["HH:mm:ss", "HH:mm"],
+        joined = "\{date}, \{time}",
+    )
 }
 
 private fun date_style(names: DateNames, style: String) -> String {
