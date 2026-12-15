@@ -1,0 +1,80 @@
+name: Benchmarks
+
+# Fails when a push to main makes a benchmark more than 15% slower.
+#
+# Builds `mur` from the commit before the push and from the pushed commit,
+# then times every benchmark in benchmarks/ and benchmarks/versus_python/
+# with both, in turn on the same runner (benchmarks/regression.py). Timing
+# both on one machine is what keeps the 15% threshold quiet: GitHub's runners
+# differ from each other by more than that. The job summary has the table of
+# every benchmark; each one that got slower is also an error annotation.
+#
+# Runs on main only, never on pull requests or other branches. Run it by hand
+# (Actions > Benchmarks > Run workflow) to compare any two commits.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Commit or branch to compare against (default the commit before)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Every push gets its own check; a later push does not cancel an earlier one.
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install LLVM 18
+        run: sudo apt-get update && sudo apt-get install -y llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Choose the commit to compare against
+        id: before
+        env:
+          INPUT: ${{ github.event.inputs.before }}
+          PUSHED_BEFORE: ${{ github.event.before }}
+        run: |
+          before="$INPUT"
+          if [ -z "$before" ] && [ -n "$PUSHED_BEFORE" ] && git cat-file -e "$PUSHED_BEFORE^{commit}" 2>/dev/null; then
+            before="$PUSHED_BEFORE"
+          fi
+          # A first push or a force push has no usable "before": use the parent.
+          [ -n "$before" ] || before="HEAD^"
+          sha=$(git rev-parse --verify "$before^{commit}")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Comparing $(git rev-parse --short HEAD) against $(git rev-parse --short "$sha")"
+      - name: Build mur (this commit)
+        run: cargo build --release
+      - name: Build mur (the commit before)
+        run: |
+          git worktree add "$RUNNER_TEMP/before" "${{ steps.before.outputs.sha }}"
+          cd "$RUNNER_TEMP/before"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/before-target" cargo build --release
+      - name: Compare the benchmarks
+        run: |
+          python3 benchmarks/regression.py \
+            --before "$RUNNER_TEMP/before-target/release/mur" \
+            --after target/release/mur \
+            --before-label "$(git rev-parse --short ${{ steps.before.outputs.sha }})" \
+            --after-label "$(git rev-parse --short HEAD)" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --json benchmark-regression.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-regression
+          path: benchmark-regression.json
+          if-no-files-found: ignore

@@ -20,6 +20,26 @@ python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.
 
+## Regression guard
+
+`regression.py` compares two compilers on every benchmark here and in
+`versus_python/` (the Murmur side only). CI runs it after each push to main
+against the commit before; see "Benchmark guard on main" in
+docs/contributing/tests.md.
+
+```sh
+python3 benchmarks/regression.py --before old/mur --after target/release/mur
+python3 benchmarks/regression.py --before old/mur --after new/mur --runs 20 json_data maps
+```
+
+It builds each benchmark with both, runs the two programs in turn (`--runs`
+times each, 10 by default, on 1 thread and on all cores), and compares median
+wall times. A benchmark more than `--tolerance` (0.15) and `--min-delta`
+(0.005 s) slower is timed again with twice the runs, and fails only if it is
+still slower. Comparing main with itself on a 4-core cloud container, single
+medians moved by up to 18% and the retry cleared them; comparing main with
+the build from before PR 72 flagged `json_data`, `library_json` and `strings`.
+
 ## Results
 
 4-core cloud container, median of 3 to 5 runs, seconds of wall time. "Before"
