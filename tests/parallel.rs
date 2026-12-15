@@ -192,6 +192,31 @@ fn the_first_script_computes_both_fibonacci_numbers_at_once() {
 }
 
 #[test]
+fn the_calls_of_one_statement_overlap() {
+    let result = eventually("split_recursion", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "2178309\n");
+    // Only calls made while a thread is idle split, near the top of the
+    // recursion: not millions of tiny blocks.
+    let parallel = statistic(&result.stderr, "parallel blocks");
+    let sequential = statistic(&result.stderr, "sequential blocks");
+    assert!(
+        parallel + sequential < 100_000,
+        "{parallel} blocks used the pool and {sequential} ran in order"
+    );
+}
+
+#[test]
+fn one_thread_never_splits_a_statement() {
+    let (work, executable) = overlap_program("split_recursion");
+    let result = run(&executable, &work, 1, true);
+    assert_eq!(result.stdout, "2178309\n");
+    assert_eq!(statistic(&result.stderr, "parallel blocks"), 0);
+    assert_eq!(statistic(&result.stderr, "sequential blocks"), 0);
+}
+
+#[test]
 fn effects_on_different_targets_overlap() {
     let result = eventually("overlapping_targets", 4, |run| {
         statistic(&run.stderr, "peak busy threads") >= 2

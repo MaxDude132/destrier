@@ -263,6 +263,10 @@ pub struct ProgramGraph {
     /// Top-level functions and methods in source order, then the top-level
     /// statements as `top level`.
     pub functions: Vec<FunctionGraph>,
+    /// The calls that act on no target and give back nothing that acts on
+    /// one later, in every copy of the function they are in, by span. Code
+    /// generation may run them apart from the rest of their statement.
+    pub pure_calls: HashSet<Span>,
 }
 
 pub struct FunctionGraph {
@@ -461,7 +465,15 @@ pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
         effects,
         body,
     });
-    ProgramGraph { functions }
+    let pure_calls = analyzer
+        .calls
+        .difference(&analyzer.acting_calls)
+        .copied()
+        .collect();
+    ProgramGraph {
+        functions,
+        pure_calls,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -740,6 +752,11 @@ struct Analyzer<'a> {
     scopes: Vec<HashMap<String, Local>>,
     returns: Option<Abstract>,
     statements: Vec<StatementState>,
+    /// Every call analyzed, and those that acted on a target (or gave back
+    /// something that may act later) in some copy: see
+    /// [`ProgramGraph::pure_calls`].
+    calls: HashSet<Span>,
+    acting_calls: HashSet<Span>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -758,6 +775,8 @@ impl<'a> Analyzer<'a> {
             scopes: Vec::new(),
             returns: None,
             statements: Vec::new(),
+            calls: HashSet::new(),
+            acting_calls: HashSet::new(),
         };
         for item in &program.items {
             match item {
@@ -1258,6 +1277,10 @@ impl<'a> Analyzer<'a> {
             }
             ExpressionKind::Call { callee, arguments } => {
                 value = self.call(callee, arguments, expression);
+                self.calls.insert(expression.span);
+                if !value.effects.is_empty() || !value.value.deferred.is_empty() {
+                    self.acting_calls.insert(expression.span);
+                }
             }
             ExpressionKind::Field { object, field } => {
                 value = self.field(object, field, expression);
@@ -1663,6 +1686,10 @@ impl<'a> Analyzer<'a> {
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
         {
+            if name == crate::codegen::split::GATE {
+                // Asks the pool whether to run a split statement's parts.
+                return value;
+            }
             match crate::modules::built_in_function(name).unwrap_or("") {
                 "print" => {
                     value.effects.insert(Target::Console);

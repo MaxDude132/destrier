@@ -110,6 +110,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if let ExpressionKind::Name(name) = &callee.kind
             && self.lookup(name).is_none()
         {
+            if name == super::split::GATE {
+                return self.lower_split_gate(span);
+            }
             if let Some(value) = self.built_in_call(name, arguments, span)? {
                 return Ok(value);
             }

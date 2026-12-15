@@ -173,8 +173,42 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(None);
         }
         self.state().tail = false;
-        let value = self.emit_parallel(statements, &plan, count, used, &barriers)?;
+        let profile = self.split_profiles.get(&span).copied();
+        let value = self.emit_parallel(statements, &plan, count, used, &barriers, profile)?;
         Ok(Some(value))
+    }
+
+    /// The condition of a split statement (see [`super::split`]): whether
+    /// the block of its parts should run now, which the runtime answers
+    /// from the pool's idle threads and the block's profile. The profile is
+    /// made here and given to the block when it is compiled next. In the
+    /// plain copy of a function (see `lower_function_body_with`), `false`.
+    pub(super) fn lower_split_gate(&mut self, span: Span) -> Result<Value<'ctx>> {
+        let bool_type = self.context.bool_type();
+        if self.plain_statements {
+            return Ok(Value {
+                value: bool_type.const_zero().into(),
+                ty: CType::Bool,
+            });
+        }
+        let profile = self.new_profile();
+        if let Some(block) = self.split_gates.get(&span).copied() {
+            self.split_profiles.insert(block, profile);
+        }
+        let i32_type = self.context.i32_type();
+        let wanted = self
+            .call_runtime_value("murmur_split_wanted", &[profile.into()])?
+            .into_int_value();
+        let wanted = self.builder.build_int_compare(
+            IntPredicate::NE,
+            wanted,
+            i32_type.const_zero(),
+            "wanted",
+        )?;
+        Ok(Value {
+            value: wanted.into(),
+            ty: CType::Bool,
+        })
     }
 
     /// Edges (earlier, later) keeping a statement that may call a recursive
@@ -312,6 +346,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         count: usize,
         used: bool,
         barriers: &[(usize, usize)],
+        profile: Option<PointerValue<'ctx>>,
     ) -> Result<Value<'ctx>> {
         // The names each statement reads, and which come from around the
         // block.
@@ -602,7 +637,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         // The table the runtime reads.
-        let info = self.block_info(&block_name, &functions, &edges, count)?;
+        let info = self.block_info(&block_name, &functions, &edges, count, profile)?;
 
         // The frame, in this function's stack frame.
         let frame_array = pointer.array_type(frame_length);
@@ -812,7 +847,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let i64_type = self.context.i64_type();
         let profile_type = self
             .context
-            .struct_type(&[i64_type.into(), i64_type.into()], false);
+            .struct_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
         let name = self.fresh("profile");
         let profile = self.module.add_global(profile_type, None, &name);
         profile.set_initializer(&profile_type.const_zero());
@@ -1030,6 +1065,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         functions: &[inkwell::values::FunctionValue<'ctx>],
         edges: &[(usize, usize, bool)],
         statement_count: usize,
+        profile: Option<PointerValue<'ctx>>,
     ) -> Result<PointerValue<'ctx>> {
         let i32_type = self.context.i32_type();
         let pointer = self.pointer_type();
@@ -1088,7 +1124,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         nodes_global.set_constant(true);
         nodes_global.set_linkage(Linkage::Private);
         // Written by the runtime: how long the block's runs take.
-        let profile = self.new_profile();
+        // A split statement's gate reads the same profile.
+        let profile = match profile {
+            Some(profile) => profile,
+            None => self.new_profile(),
+        };
         let info_type = self.context.struct_type(
             &[
                 i32_type.into(),
