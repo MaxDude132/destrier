@@ -445,6 +445,11 @@ impl Writer<'_> {
                 ("String", []) => json!({ "type": "string" }),
                 ("Bool", []) => json!({ "type": "boolean" }),
                 ("server.Upload", []) => json!({ "type": "string", "format": "binary" }),
+                ("server.Image", []) => json!({
+                    "type": "string",
+                    "format": "binary",
+                    "contentMediaType": "image/*",
+                }),
                 ("List", [item]) => json!({ "type": "array", "items": self.schema(item) }),
                 ("Set", [item]) => {
                     json!({ "type": "array", "uniqueItems": true, "items": self.schema(item) })
