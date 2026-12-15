@@ -909,6 +909,7 @@ enum Command<M> {
     Replace { url: String }
     Back
     Meta { name: String, content: String }
+    Status { code: Int }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -985,6 +986,16 @@ fun back<M>() -> Command<M> {
 // or a property such as `og:title`), adding the tag if there is none.
 fun set_meta<M>(name: String, content: String) -> Command<M> {
     Command.Meta(name, content)
+}
+
+// The HTTP status of the page's HTML when a server renders it, or when
+// `mur build --target web` does: `status(404)` once a fetch says that a
+// post does not exist. In the browser it does nothing. A rendering that
+// ends with `go` or `replace` to another URL answers with a redirect
+// there: 302, or the status given here when it is one of 301, 302, 303,
+// 307 or 308.
+fun status<M>(code: Int) -> Command<M> {
+    Command.Status(code)
 }
 
 // What `update` gives: the next state, and commands for the page to run.
@@ -1803,6 +1814,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Meta { name, content } => object(
             ["do" -> text_json("meta"), "name" -> text_json(name), "content" -> text_json(content)],
         )
+        Command.Status { code } => object(
+            ["do" -> text_json("status"), "code" -> number_json(code.to_float())],
+        )
     }
 }
 
@@ -1849,6 +1863,10 @@ private class Settled<S> {
     metas: List<Pair<String, String>>
     // What the fetches gave, in order.
     replay: List<Json>
+    // The status a `status` command set; 0 when none did.
+    status: Int = 0
+    // Where the last `go` or `replace` went; empty when none did.
+    location: String = ""
 }
 
 // At most this many fetches are made for one rendering.
@@ -1884,7 +1902,21 @@ private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> St
         json = array_json(settled.replay).to_string().replace("<", "\\u003c")
         "<script type=\"application/json\" id=\"murmur-replay\">{json}</script>"
     }
-    "{head_lines}\n{head}{html_text(page_view(page, settled.state, at))}{replay}"
+    // A last `go` or `replace` elsewhere makes the answer a redirect.
+    location = settled.location.replace("\n", "")
+    moved = !location.is_empty() && location != path && location != at.url()
+    redirects = [301, 302, 303, 307, 308]
+    code = if moved {
+        if redirects.contains(settled.status) { settled.status } else { 302 }
+    } else if settled.status >= 200 && settled.status < 600 {
+        settled.status
+    } else {
+        0
+    }
+    // The first line: the head's line count, the status (0 for the
+    // server's own) and the redirect's URL.
+    shown = if moved { location } else { "" }
+    "{head_lines} {code} {shown}\n{head}{html_text(page_view(page, settled.state, at))}{replay}"
 }
 
 // `tags` with the `<meta>` tag named `meta.first` (a name, or a property
@@ -1936,6 +1968,9 @@ private fun settle<S, M>(
             Command.Meta { name, content } => found.with(
                 metas = found.metas.append(name -> content),
             )
+            Command.Status { code } => found.with(status = code)
+            Command.Go { url } => found.with(location = url)
+            Command.Replace { url } => found.with(location = url)
             Command.Fetch { method, url, body, headers, done } => {
                 if base.is_empty() || found.replay.length() >= fetch_limit() {
                     found

@@ -2350,13 +2350,36 @@ static char *web_render(const char *path, size_t *length) {
     return output.bytes;
 }
 
-// Answers a request for a path of the page with its HTML rendered now.
-// Gives false, having sent nothing, when that cannot be done.
-static bool web_page(WebConnection *connection, WebRequest *request, bool keep_alive, int status) {
+static const char *web_status_reason(int status) {
+    switch (status) {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 303: return "See Other";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 410: return "Gone";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default: return "Status";
+    }
+}
+
+// Answers a request for a path of the page with its HTML rendered now, with
+// `status` unless the rendering set its own (`status(404)`, or a redirect
+// after `go`/`replace`). Gives the status sent, or 0, having sent nothing,
+// when that cannot be done.
+static int web_page(WebConnection *connection, WebRequest *request, bool keep_alive, int status) {
     const WebEmbedded *page = web_embedded("!page");
     const WebEmbedded *title = web_embedded("!title");
     if (page == NULL || title == NULL) {
-        return false;
+        return 0;
     }
     WebText wanted = {0};
     web_add(&wanted, request->path, strlen(request->path));
@@ -2369,15 +2392,36 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
     char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, &length);
     free(wanted.bytes);
     if (rendered == NULL && !connection->head_only) {
-        return false;
+        return 0;
     }
-    // The number of the head's lines, the head, then the view.
+    // A line with the number of the head's lines, the status the page set
+    // (0 for none) and where it redirects (empty for nowhere); the head,
+    // then the view.
     const char *text = rendered != NULL ? rendered : "0\n";
     size_t text_length = rendered != NULL ? length : 2;
     const char *end = text + text_length;
-    long lines = strtol(text, NULL, 10);
+    char *after = NULL;
+    long lines = strtol(text, &after, 10);
     const char *head = memchr(text, '\n', text_length);
     head = head == NULL ? end : head + 1;
+    long set = after < head && *after == ' ' ? strtol(after + 1, &after, 10) : 0;
+    if (set >= 200 && set <= 599) {
+        status = (int)set;
+    }
+    WebText location = {0};
+    if (status >= 300 && status < 400 && after < head - 1 && *after == ' ') {
+        // Up to a control character: nothing may end the header early.
+        const char *from = after + 1;
+        const char *to = from;
+        while (to < head - 1 && (unsigned char)*to >= 0x20 && *to != 0x7f) {
+            to++;
+        }
+        web_add(&location, from, (size_t)(to - from));
+    }
+    if (status >= 300 && status < 400 && location.length == 0) {
+        // A redirect needs somewhere to go.
+        status = 200;
+    }
     const char *view = head;
     for (long line = 0; line < lines && view < end; line++) {
         const char *next = memchr(view, '\n', (size_t)(end - view));
@@ -2407,7 +2451,13 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
     web_add_format(&reply,
                    "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
                    "content-length: %lld\r\ncache-control: no-cache\r\n",
-                   status, status == 200 ? "OK" : "Not Found", (long long)body.length);
+                   status, web_status_reason(status), (long long)body.length);
+    if (location.length > 0) {
+        web_add(&reply, "location: ", 10);
+        web_add(&reply, location.bytes, location.length);
+        web_add(&reply, "\r\n", 2);
+    }
+    free(location.bytes);
     web_add_common_headers(&reply, keep_alive);
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
@@ -2416,7 +2466,7 @@ static bool web_page(WebConnection *connection, WebRequest *request, bool keep_a
         web_send(connection, body.bytes, body.length);
     }
     free(body.bytes);
-    return true;
+    return status;
 }
 
 static void web_send_embedded(WebConnection *connection, const WebEmbedded *embedded, int status,
@@ -2483,10 +2533,12 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
         at = line_end + 1;
     }
     free(path);
-    if (!web_page(connection, request, keep_alive, status)) {
+    int sent = web_page(connection, request, keep_alive, status);
+    if (sent == 0) {
         web_send_embedded(connection, page, status, keep_alive);
+        sent = status;
     }
-    return status;
+    return sent;
 }
 
 // The status of an answer the app gave.
@@ -2540,8 +2592,9 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
         const char *slash = strrchr(embedded->path, '/');
         bool page = strcmp(embedded->path, "/index.html") == 0 || strchr(slash, '.') == NULL;
-        if (page && web_page(connection, request, keep_alive, 200)) {
-            *status = 200;
+        int rendered = page ? web_page(connection, request, keep_alive, 200) : 0;
+        if (rendered != 0) {
+            *status = rendered;
             return true;
         }
         WebText head = {0};

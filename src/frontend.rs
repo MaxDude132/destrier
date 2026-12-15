@@ -35,6 +35,23 @@ pub struct ReadyPage {
     pub path: String,
     pub head: String,
     pub view: String,
+    /// The status the page set (`status(404)`), or a redirect's; 0 when
+    /// it set none.
+    pub status: u16,
+    /// Where a redirect goes (after a last `go` or `replace`).
+    pub location: Option<String>,
+}
+
+/// Where `mur build --target web` gets what the pages fetch while it
+/// renders them.
+pub enum Source {
+    /// A server (or any API) running at this address: `/api/posts` is
+    /// asked at `<url>/api/posts`.
+    Api(String),
+    /// A folder of files: `/api/posts/hello` is answered with
+    /// `<folder>/api/posts/hello.json` (or the file named exactly so, or
+    /// `<folder>/api/posts/hello/index.json`).
+    Data(PathBuf),
 }
 
 /// The folder `mur build --target web app.mur` writes: `app-web` beside it.
@@ -54,6 +71,50 @@ fn stem(path: &Path) -> String {
 /// Builds the page program at `path` into `folder`. A failure comes as the
 /// text to show (diagnostics rendered with their source).
 pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, String> {
+    build_from(path, folder, reload, None)
+}
+
+/// `mur build --target web`: builds the page into `folder`, its paths
+/// rendered with what they fetch from `source` when one is given. A
+/// fetch that fails, or a path whose page sets an error status, is then a
+/// build error naming that path.
+pub fn build_static(path: &str, folder: &Path, source: Option<Source>) -> Result<Built, String> {
+    let base = match &source {
+        None => None,
+        Some(Source::Api(url)) => {
+            let url = url.trim_end_matches('/');
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!(
+                    "error: `--api {url}` is not an address: write `http://localhost:8000`\n"
+                ));
+            }
+            Some(url.to_string())
+        }
+        Some(Source::Data(data)) => {
+            if !data.is_dir() {
+                return Err(format!(
+                    "error: `--data {}` is not a folder\n",
+                    data.display()
+                ));
+            }
+            Some(serve_data(data.clone())?)
+        }
+    };
+    let data = match &source {
+        Some(Source::Data(data)) => Some(data.as_path()),
+        _ => None,
+    };
+    build_from(path, folder, None, base.as_deref().map(|base| (base, data)))
+}
+
+/// The page build: `given` is the address the renderer's fetches go to
+/// (with the data folder behind it, for messages), when there is one.
+fn build_from(
+    path: &str,
+    folder: &Path,
+    reload: Option<u16>,
+    given: Option<(&str, Option<&Path>)>,
+) -> Result<Built, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
     let loaded = modules::load(path, text)
@@ -107,8 +168,15 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
     let work = driver::WorkDirectory::new().map_err(shown)?;
     let renderer = work.path.join("renderer");
     driver::build(&program, &checked, &renderer).map_err(shown)?;
-    let ready = render_paths(&renderer)?;
+    let ready = render_paths(&renderer, given)?;
     for page in &ready {
+        if page.status >= 400 {
+            return Err(format!(
+                "error: the page at `{}` answers with status {} (`status({})`): \
+                 a path that is built must exist; leave it out of the page's paths\n",
+                page.path, page.status, page.status
+            ));
+        }
         let depth = page.path.matches('/').count() - usize::from(page.path == "/");
         let root = if depth == 0 {
             "./".to_string()
@@ -120,16 +188,21 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
         } else {
             folder.join(&page.path[1..])
         };
-        let html = driver::page_html(
-            &name,
-            None,
-            &head,
-            &root,
-            Some(&driver::Ready {
-                head: &page.head,
-                view: &page.view,
-            }),
-        );
+        let html = match &page.location {
+            // Static files cannot answer with a redirect: the page sends
+            // the browser on, and tells search engines where it went.
+            Some(location) => redirect_html(location),
+            None => driver::page_html(
+                &name,
+                None,
+                &head,
+                &root,
+                Some(&driver::Ready {
+                    head: &page.head,
+                    view: &page.view,
+                }),
+            ),
+        };
         std::fs::create_dir_all(&place)
             .and_then(|()| std::fs::write(place.join("index.html"), html))
             .map_err(|error| {
@@ -151,13 +224,21 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
     })
 }
 
-/// Runs the page's renderer: the page's `paths`, then each one's HTML
-/// (without fetches: there is no server to ask while building).
-fn render_paths(renderer: &Path) -> Result<Vec<ReadyPage>, String> {
+/// Runs the page's renderer: the page's `paths`, then each one's HTML,
+/// with its first fetches made against `given`'s address when there is
+/// one (and none otherwise).
+fn render_paths(
+    renderer: &Path,
+    given: Option<(&str, Option<&Path>)>,
+) -> Result<Vec<ReadyPage>, String> {
     let run = |wanted: &str| -> Result<Option<String>, String> {
-        let output = std::process::Command::new(renderer)
-            .env("MURMUR_PAGE_RENDER", wanted)
-            .env_remove("MURMUR_PAGE_BASE")
+        let mut command = std::process::Command::new(renderer);
+        command.env("MURMUR_PAGE_RENDER", wanted);
+        match given {
+            Some((base, _)) => command.env("MURMUR_PAGE_BASE", base),
+            None => command.env_remove("MURMUR_PAGE_BASE"),
+        };
+        let output = command
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| format!("error: cannot run the page's renderer: {error}\n"))?;
@@ -186,9 +267,17 @@ fn render_paths(renderer: &Path) -> Result<Vec<ReadyPage>, String> {
             continue;
         }
         let answer = run(&path)?.unwrap_or_default();
-        // The number of the head's lines, the head, then the view.
-        let (count, rest) = answer.split_once('\n').unwrap_or((&answer, ""));
-        let count: usize = count.trim().parse().unwrap_or(0);
+        // A line with the number of the head's lines, the status the page
+        // set (0 for none) and where it redirects; the head, then the view.
+        let (first, rest) = answer.split_once('\n').unwrap_or((&answer, ""));
+        let mut parts = first.splitn(3, ' ');
+        let count: usize = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+        let status: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+        let location = parts
+            .next()
+            .map(str::trim)
+            .filter(|location| !location.is_empty() && (300..400).contains(&status))
+            .map(str::to_string);
         let mut head = String::new();
         let mut view = rest;
         for _ in 0..count {
@@ -197,13 +286,181 @@ fn render_paths(renderer: &Path) -> Result<Vec<ReadyPage>, String> {
             head.push('\n');
             view = after;
         }
+        if let Some((_, data)) = given {
+            failed_fetches(&path, view, data)?;
+        }
         ready.push(ReadyPage {
             path,
             head,
             view: view.to_string(),
+            status,
+            location,
         });
     }
     Ok(ready)
+}
+
+/// A build error for the first of the fetches made while rendering `path`
+/// that failed (no answer, or a status of 400 or more), as the page's
+/// replayed answers (`#murmur-replay`, at the end of `view`) record them.
+fn failed_fetches(path: &str, view: &str, data: Option<&Path>) -> Result<(), String> {
+    const MARK: &str = "<script type=\"application/json\" id=\"murmur-replay\">";
+    let Some(start) = view.rfind(MARK) else {
+        return Ok(());
+    };
+    let json = view[start + MARK.len()..].trim_end_matches("</script>");
+    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(json)
+    else {
+        return Ok(());
+    };
+    for entry in entries {
+        let text = |name: &str| entry[name].as_str().unwrap_or("").to_string();
+        let status = entry["status"].as_f64().unwrap_or(0.0) as u16;
+        if status != 0 && status < 400 {
+            continue;
+        }
+        let (method, url) = (text("method"), text("url"));
+        let what = if status == 0 {
+            format!("got no answer: {}", text("text"))
+        } else {
+            format!("answered {status}")
+        };
+        let looked = match data {
+            Some(folder) if status == 404 && url.starts_with('/') => {
+                let wanted = url.split(['?', '#']).next().unwrap_or("");
+                format!(
+                    " (no file `{}` or `{}.json` in the data folder)",
+                    folder.join(&wanted[1..]).display(),
+                    folder.join(&wanted[1..]).display()
+                )
+            }
+            _ => String::new(),
+        };
+        return Err(format!(
+            "error: while rendering `{path}`, the page's fetch `{method} {url}` {what}{looked}\n"
+        ));
+    }
+    Ok(())
+}
+
+/// The file of a path built as a redirect: it sends the browser to
+/// `location` at once, and names it as the page's canonical address.
+fn redirect_html(location: &str) -> String {
+    let at = head::escape(location);
+    format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"utf-8\">\n    \
+         <title>Moved</title>\n    <link rel=\"canonical\" href=\"{at}\">\n    \
+         <meta http-equiv=\"refresh\" content=\"0; url={at}\">\n</head>\n<body>\n    \
+         <p>This page moved to <a href=\"{at}\">{at}</a>.</p>\n</body>\n</html>\n"
+    )
+}
+
+/// Serves `folder` over HTTP on a port of this computer, for the renderer's
+/// fetches while the build runs (see [`Source::Data`]); gives its address.
+fn serve_data(folder: PathBuf) -> Result<String, String> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| format!("error: cannot serve the data folder: {error}\n"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("error: cannot serve the data folder: {error}\n"))?
+        .port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let folder = folder.clone();
+            std::thread::spawn(move || answer_data(stream, &folder));
+        }
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+/// Answers one request for a file of the data folder.
+fn answer_data(mut stream: std::net::TcpStream, folder: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(copy) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(copy);
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() {
+        return;
+    }
+    // The rest of the request's head.
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let mut words = first.split_whitespace();
+    let method = words.next().unwrap_or("");
+    let target = words.next().unwrap_or("/");
+    let (status, kind, body) = if method != "GET" && method != "HEAD" {
+        (405, "text/plain", b"a data folder answers GET only\n".to_vec())
+    } else {
+        match data_file(folder, target).and_then(|file| std::fs::read(&file).ok().map(|bytes| (file, bytes))) {
+            Some((file, bytes)) => {
+                let kind = match file.extension().and_then(|extension| extension.to_str()) {
+                    Some("json") => "application/json",
+                    Some("html") => "text/html; charset=utf-8",
+                    Some("md" | "txt") => "text/plain; charset=utf-8",
+                    _ => "application/octet-stream",
+                };
+                (200, kind, bytes)
+            }
+            None => (404, "text/plain", b"not in the data folder\n".to_vec()),
+        }
+    };
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Method Not Allowed",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(&body);
+    }
+}
+
+/// The file of `folder` that answers `target` (`/api/posts/hello?x=1`):
+/// `api/posts/hello` itself, else `api/posts/hello.json`, else
+/// `api/posts/hello/index.json`; none when there is none, or when the path
+/// would leave the folder. The query is not part of the file's name.
+pub fn data_file(folder: &Path, target: &str) -> Option<PathBuf> {
+    let path = target.split(['?', '#']).next().unwrap_or("");
+    let mut file = folder.to_path_buf();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        let part = percent_decoded(part)?;
+        if part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        file.push(part);
+    }
+    let json = PathBuf::from(format!("{}.json", file.display()));
+    [file.clone(), json, file.join("index.json")]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+fn percent_decoded(part: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// What a renderer printed between its marks (see runtime.c,

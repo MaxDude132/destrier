@@ -984,8 +984,35 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     assert_eq!(shown[0], "<h1>Not found</h1>");
 }
 
+/// The page server of `tests/browser/blog.mur`: a post's text, 404 for
+/// `gone`, and a new address for `old`.
+const BLOG_SERVER: &str = r#"from server import Server, text_response
+from http import Response
+
+app = Server(frontend = "web/blog.mur")
+
+@app.get("/api/posts/{slug}")
+fun post(slug: String) -> Response {
+    if slug == "gone" {
+        text_response(404, "no such post")
+    } else if slug == "old" {
+        text_response(200, "moved:/blog/new")
+    } else {
+        text_response(200, "the text of {slug}")
+    }
+}
+
+app.serve(port = 0)!
+"#;
+
 /// A GET asking for HTML, as a browser's.
 fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
+    let (status, _, body) = get_html_head(port, path);
+    (status, body)
+}
+
+/// A GET asking for HTML: the status line, the whole head and the body.
+fn get_html_head(port: u16, path: &str) -> (String, String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1004,6 +1031,7 @@ fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
     let head = String::from_utf8_lossy(&answer[..split]).into_owned();
     (
         head.lines().next().unwrap_or("").to_string(),
+        head.clone(),
         answer[split + 4..].to_vec(),
     )
 }
@@ -1021,7 +1049,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
     );
     std::fs::write(
         work.join("site.mur"),
-        "from server import Server\n\napp = Server(frontend = \"web/blog.mur\")\n\n@app.get(\"/api/posts/{slug}\")\nfun post(slug: String) -> String {\n    \"the text of {slug}\"\n}\n\napp.serve(port = 0)!\n",
+        BLOG_SERVER,
     )
     .unwrap();
     let built = mur(&work, &["build", "site.mur"]);
@@ -1064,6 +1092,22 @@ fn a_server_renders_a_deep_link_with_its_content() {
     assert!(page.contains(r#""url":"/api/posts/hello""#), "{page}");
     let (_, body) = get_html(port, "/blog/second");
     assert!(String::from_utf8_lossy(&body).contains("<p>the text of second</p>"));
+    // A post the server does not have: the page's `status(404)`, with its
+    // not-found view, so search engines do not index it.
+    let (status, head, body) = get_html_head(port, "/blog/gone");
+    assert!(status.contains("404"), "{status}");
+    assert!(!head.to_lowercase().contains("location:"), "{head}");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(page.contains("<h1>Not found</h1>"), "{page}");
+    assert!(page.contains("<title>Not found</title>"), "{page}");
+    // A post that moved: `status(301)` then `replace(url)` is a redirect.
+    let (status, head, _) = get_html_head(port, "/blog/old");
+    assert!(status.contains("301"), "{status}");
+    assert!(
+        head.to_lowercase().contains("location: /blog/new\r\n")
+            || head.to_lowercase().ends_with("location: /blog/new"),
+        "{head}"
+    );
     let _ = child.kill();
     let _ = child.wait();
 }
