@@ -1756,6 +1756,14 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
+                "mail_run" => {
+                    // Mail goes out in the order it is written.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#mail".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
                 "security_run" => {
                     // Salts, nonces and tokens read the system's source of
                     // randomness; reads may overlap.

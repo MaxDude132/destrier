@@ -1,0 +1,60 @@
+// A contact form's handler: run by tests/mail.rs. The handler is atomic,
+// so the mail of a request that fails afterwards is never delivered.
+from mail import Mailer, Message, MailError, Security
+from server import Server, Form
+from http import Request
+from system import environment
+
+app = Server(title = "Contact")
+
+class Refused {
+    message: String
+
+    fun status() -> Int {
+        502
+    }
+}
+
+class Contact {
+    name: String
+    email: String
+    message: String
+}
+
+fun mailer() -> Mailer {
+    port = (environment("MAIL_PORT") ?? "").to_int() ?? 0
+    Mailer("localhost", port = port, security = Security.Plain)
+}
+
+@app.post("/contact")
+fun contact(form: Form<Contact>) -> String ! Refused {
+    sent = mailer().send(
+        Message(
+            sender = "Site <site@example.com>",
+            to = ["me@example.com"],
+            reply_to = "{form.name} <{form.email}>",
+            subject = "Contact from {form.name}",
+            text = form.message,
+        ),
+    )
+    match sent {
+        Failure(error) => fail Refused(error.message)
+        _ => {}
+    }
+    if form.message == "fail afterwards" {
+        fail Refused("failed after sending")
+    }
+    "thanks"
+}
+
+fun post(message: String) -> String {
+    answer = app.test(
+        Request
+            .post("/contact", "name=Ana&email=ana%40example.org&message={message}")
+            .with_header("Content-Type", "application/x-www-form-urlencoded"),
+    )
+    "{answer.status} {answer.body}"
+}
+
+print(post("hello"))
+print(post("fail afterwards"))

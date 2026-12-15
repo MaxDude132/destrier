@@ -1014,7 +1014,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
-            "server_state" | "security_run" => vec!["operation".into(), "arguments".into()],
+            "server_state" | "security_run" | "mail_run" => {
+                vec!["operation".into(), "arguments".into()]
+            }
             "server_stream" => vec!["connection".into(), "text".into()],
             "sql_run" => vec![
                 "name".into(),
@@ -1193,13 +1195,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run") => {
+            short @ ("server_state" | "security_run" | "mail_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
-                let runtime = if short == "server_state" {
-                    "murmur_server_state"
-                } else {
-                    "murmur_security_run"
+                let runtime = match short {
+                    "server_state" => "murmur_server_state",
+                    "security_run" => "murmur_security_run",
+                    _ => "murmur_mail_run",
                 };
                 let result =
                     self.call_runtime_value(runtime, &[operation.value, arguments.value])?;

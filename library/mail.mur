@@ -1,0 +1,158 @@
+// Email over SMTP.
+//
+//     from mail import Mailer, Message
+//
+//     mailer = Mailer("smtp.example.com", user = "site", password = secret)
+//     mailer.send(Message(
+//         sender = "Site <site@example.com>",
+//         to = ["me@example.com"],
+//         subject = "Hello",
+//         text = "Sent from Murmur.",
+//     ))?
+//
+// Mail keeps its source order: a send waits for the sends written above it,
+// and runs alongside everything else. All of it is native: the SMTP client,
+// TLS (the bundled Mbed TLS) and the message's MIME encoding.
+
+from time import Duration
+
+// How the connection to the server is protected.
+enum Security {
+    // TLS from the first byte (port 465 by default).
+    Tls
+    // A plain connection upgraded with STARTTLS before anything is sent
+    // (port 587 by default). Fails when the server does not offer it.
+    StartTls
+    // No encryption (port 25 by default): only for a relay on the same
+    // machine or network. A password is never sent over it, except to
+    // this machine.
+    Plain
+}
+
+// Why a message was not sent: `code` is the server's reply code (550,
+// 535...) when the server refused, and none when no reply explains it (no
+// connection, a TLS problem, a message that cannot be written).
+class MailError {
+    message: String
+    code: Int? = none
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// An email. `sender` and each address may carry a name:
+// `"Maxime <max@example.com>"`. There must be at least one address in `to`,
+// `cc` or `bcc`; `bcc` addresses get the message without being listed in
+// it. With `html`, the message has both parts and the mail program shows
+// the HTML one; `text` is what programs without HTML show. `headers` adds
+// headers of its own (`"X-Mailer" -> "site"`).
+class Message {
+    sender: String
+    to: List<String>
+    subject: String
+    text: String
+    html: String? = none
+    cc: List<String> = []
+    bcc: List<String> = []
+    reply_to: String? = none
+    headers: Map<String, String> = Map()
+}
+
+// An SMTP server to send through. The port, when none, follows `security`:
+// 465 for `Tls`, 587 for `StartTls`, 25 for `Plain`. `user` and `password`
+// sign in (AUTH PLAIN, or LOGIN when the server offers only that). The
+// server's certificate must be signed by an authority the system trusts
+// and name `host`; `trusted_certificates` names a file of certificates
+// (PEM) to trust instead, for a server with its own authority.
+class Mailer {
+    host: String
+    port: Int? = none
+    security: Security = Security.StartTls
+    user: String? = none
+    password: String? = none
+    timeout: Duration = Duration.of_seconds(30)
+    trusted_certificates: String? = none
+
+    // Sends one message. Inside an atomic block (every server handler is
+    // one), the message is checked and given to the server at once, so
+    // that a refused address or a failed sign-in comes back here, but the
+    // server delivers it only once the block succeeds: a block that fails,
+    // or runs again, sends nothing.
+    fun send(message: Message) -> Unit ! MailError {
+        security = match self.security {
+            Security.Tls => "tls"
+            Security.StartTls => "starttls"
+            Security.Plain => "plain"
+        }
+        // Addresses go to the runtime one per line, so a line break inside
+        // one would make two.
+        addresses = [message.sender, message.reply_to ?? ""] + message.to + message.cc + message.bcc
+        broken = addresses.filter(has_line_break)
+        if !broken.is_empty() {
+            fail MailError("the address \"{broken.get(0) ?? ""}\" has a line break")
+        }
+        for header in message.headers.entries() {
+            if has_line_break(header.first) || has_line_break(header.second) {
+                fail MailError("the header \"{header.first}\" has a line break")
+            }
+        }
+        port = self.port? { "{self.port}" } else { "" }
+        extra = message.headers.entries().map(header_line).join("\n")
+        results = fields(
+            mail_run(
+                "send",
+                [
+                    self.host,
+                    port,
+                    security,
+                    self.user ?? "",
+                    self.password ?? "",
+                    self.trusted_certificates ?? "",
+                    "{self.timeout.nanoseconds / 1000000}",
+                    message.sender,
+                    message.to.join("\n"),
+                    message.cc.join("\n"),
+                    message.bcc.join("\n"),
+                    message.reply_to ?? "",
+                    message.subject,
+                    message.text,
+                    message.html ?? "",
+                    message.html? { "yes" } else { "" },
+                    extra,
+                ]
+                    .map(field)
+                    .join(""),
+            ),
+        )
+        if results.get(0) ?? "" != "ok" {
+            fail MailError(results.get(2) ?? "mail: unknown error", (results.get(1) ?? "").to_int())
+        }
+    }
+}
+
+private fun has_line_break(text: String) -> Bool {
+    text.contains("\n")
+}
+
+private fun header_line(header: Pair<String, String>) -> String {
+    "{header.first}: {header.second}"
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        if rest.is_empty() {
+            return found
+        }
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    from(text, [])
+}
