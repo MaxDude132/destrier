@@ -1429,9 +1429,9 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             table.many.len()
         );
         // The links an edit gives.
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "fun {p}#link(who: {administrator}, row: {class}, input: {p}#Input) -> () ! admin#Problem {{\n"
+            "fun {p}#link(who: {administrator}, row: {class}, input: {p}#Input) -> () ! admin#Problem {{"
         );
         for (index, many) in table.many.iter().enumerate() {
             let target = &tables[many.target];
