@@ -1205,13 +1205,32 @@ impl Parser {
         })
     }
 
-    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`.
+    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
+    /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
         let field = self.field()?;
         let mut unique = false;
         let mut on_delete = None;
+        let mut through = None;
+        let mut back = None;
         loop {
             match self.peek_kind() {
+                TokenKind::Identifier(word)
+                    if word == "through"
+                        && through.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                {
+                    self.advance();
+                    through = Some(self.identifier("the table linking the rows")?);
+                }
+                TokenKind::Identifier(word)
+                    if word == "back"
+                        && back.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                {
+                    self.advance();
+                    back = Some(self.identifier("the name the other table reads it by")?);
+                }
                 TokenKind::Identifier(word) if word == "unique" && !unique => {
                     self.advance();
                     unique = true;
@@ -1245,6 +1264,8 @@ impl Parser {
             field,
             unique,
             on_delete,
+            through,
+            back,
         })
     }
 

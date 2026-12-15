@@ -1,0 +1,144 @@
+// Many-to-many relations: a link table made for the relation, one named
+// with `through` holding columns of its own, one of a table with itself;
+// reading, changing and filtering through them, fetching ahead in loops,
+// and `values.contains(column)`.
+from sql import sqlite, SqlError
+
+database Site on sqlite(":memory:") {
+    table Technology {
+        name: String unique
+        stable: Bool = true
+    }
+    table Person {
+        name: String
+        friends: List<Person> back friend_of
+    }
+    table Project {
+        title: String
+        technologies: List<Technology> back projects
+        people: List<Person> through Role
+    }
+    table Role {
+        project: Project on delete cascade
+        person: Person on delete cascade
+        title: String
+        hours: Int = 0
+    }
+}
+
+fun names(technologies: List<Technology>) -> String {
+    technologies.map(name_of).join(", ")
+}
+
+fun name_of(technology: Technology) -> String {
+    technology.name
+}
+
+fun titles(projects: List<Project>) -> String {
+    projects.map(title_of).join(", ")
+}
+
+fun title_of(project: Project) -> String {
+    project.title
+}
+
+fun run() -> Unit ! SqlError {
+    rust = Technology.create("Rust")!
+    go = Technology.create("Go")!
+    beta = Technology.create("Beta", stable = false)!
+    site = Project.create("Site")!
+    tool = Project.create("Tool")!
+    Project.create("Empty")!
+
+    // Linked in order; adding a link twice keeps one.
+    site.technologies.add(go)!
+    site.technologies.add(rust)!
+    site.technologies.add(rust)!
+    tool.technologies.set([beta, rust])!
+    print(names(site.technologies.all()!))
+    print(site.technologies.count()!)
+    print(names(site.technologies.order_by(Technology.name).all()!))
+    print(names(site.technologies.filter(Technology.name.starts_with("R")).all()!))
+    print(site.technologies.get(Technology.name == "Go")!.name)
+    print(titles(rust.projects.order_by(Project.title).all()!))
+
+    // One query for the loop's relations.
+    for project in Project.order_by(Project.title).all()! {
+        print(
+            "{project.title}: {names(project.technologies.all()!)} ({project.technologies.count()!})",
+        )
+    }
+
+    // Through the relation: within one condition, the same technology.
+    print(
+        titles(Project.filter(Project.technologies.name == "Rust").order_by(Project.title).all()!),
+    )
+    print(
+        titles(
+            Project
+                .filter(Project.technologies.name == "Beta" && Project.technologies.stable)
+                .all()!,
+        ),
+    )
+    print(
+        titles(
+            Project
+                .filter(Project.technologies.name == "Beta")
+                .filter(Project.technologies.stable)
+                .all()!,
+        ),
+    )
+    print(
+        titles(Project.exclude(Project.technologies.name == "Beta").order_by(Project.title).all()!),
+    )
+    print(titles(Project.filter(Project.technologies == none).all()!))
+    print(titles(Project.filter(Project.technologies == beta).all()!))
+    print(
+        titles(
+            Project
+                .filter(Project.technologies.name == "Go" || Project.title == "Empty")
+                .order_by(Project.title)
+                .all()!,
+        ),
+    )
+    print(Technology.filter(Technology.projects.title == "Tool").count()!)
+
+    // Values a column may hold.
+    wanted = [rust.name, "Cobol"]
+    print(names(Technology.filter(wanted.contains(Technology.name)).all()!))
+    none_wanted: List<Int> = []
+    print(Technology.filter(none_wanted.contains(Technology.id)).count()!)
+    print(Technology.exclude(none_wanted.contains(Technology.id)).count()!)
+
+    // Changing the links.
+    tool.technologies.remove(beta)!
+    print(names(tool.technologies.all()!))
+    tool.technologies.set([go])!
+    print(names(tool.technologies.all()!))
+    site.technologies.clear()!
+    print(site.technologies.exists()!)
+
+    // A table with itself, and a link table with columns of its own.
+    ana = Person.create("Ana")!
+    ben = Person.create("Ben")!
+    ana.friends.add(ben)!
+    friend = ben.friend_of.first()!
+    print(friend ? friend.name : "nobody")
+    print(ana.friend_of.count()!)
+    site.people.add(ana, "lead", hours = 3)!
+    site.people.add(ana, "again")!
+    site.people.add(ben, "help")!
+    print(site.people.count()!)
+    for role in Role.order_by(Role.title).all()! {
+        print("{role.title} {role.hours} {role.person!.name}")
+    }
+    print(titles(Project.filter(Project.people.name == "Ana").all()!))
+
+    // Deleting a row removes its links.
+    site.delete()!
+    print(Role.count()!)
+    go.delete()!
+    print(names(tool.technologies.all()!))
+}
+
+run()!

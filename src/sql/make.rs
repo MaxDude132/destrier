@@ -96,7 +96,27 @@ fn column_text(column: &Column, name: &str, type_override: Option<&str>) -> Stri
     if let Some((action, _)) = column.on_delete {
         let _ = write!(text, " on delete {}", action.word());
     }
+    if let Some(through) = &column.through {
+        let _ = write!(text, " through {}", through.name);
+    }
+    if let Some(back) = &column.back {
+        let _ = write!(text, " back {}", back.name);
+    }
     text
+}
+
+fn is_relation(column: &Column) -> bool {
+    super::schema::relation_target(&column.field.type_expression).is_some()
+}
+
+/// What a relation links: its rows' table and its link table.
+fn relation_key(column: &Column) -> Option<(Option<&str>, Option<&str>)> {
+    is_relation(column).then(|| {
+        (
+            base_type_name(&column.field.type_expression),
+            column.through.as_ref().map(|through| through.name.as_str()),
+        )
+    })
 }
 
 /// What the database holds of a column: comparing two of them.
@@ -365,6 +385,7 @@ pub fn plan(
                             == base_type_name(&column.field.type_expression)
                             && translated_inner(&other.field.type_expression).map(type_text)
                                 == translated_inner(&column.field.type_expression).map(type_text)
+                            && relation_key(other) == relation_key(column)
                     };
                     let renamed = gone.iter().position(|other| {
                         same_type(other)
@@ -388,6 +409,16 @@ pub fn plan(
                         other
                     })
                 }
+            };
+            // A relation that now links other rows (or a column that became
+            // a relation, or stopped being one) is dropped and added again.
+            let existing = match existing {
+                Some(existing) if relation_key(existing) != relation_key(column) => {
+                    plan.expand.push(format!("destructive drop {table}.{name}"));
+                    present.retain(|entry| entry != name);
+                    None
+                }
+                other => other,
             };
             let translated_now = translated_inner(&column.field.type_expression);
             let translated_before =
@@ -506,7 +537,8 @@ pub fn plan(
                     plan.summary.push(format!("change_{lower}_{name}"));
                 }
                 None => {
-                    let required = !is_optional(column)
+                    let required = !is_relation(column)
+                        && !is_optional(column)
                         && column
                             .field
                             .default

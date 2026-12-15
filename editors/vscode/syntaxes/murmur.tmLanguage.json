@@ -110,6 +110,13 @@
           }
         },
         {
+          "match": "(?<=>)\\s+(through|back)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b(?:\\s+(back)\\s+([a-z_][A-Za-z0-9_]*)\\b)?",
+          "captures": {
+            "1": { "name": "keyword.other.murmur" },
+            "3": { "name": "keyword.other.murmur" }
+          }
+        },
+        {
           "match": "(?<=[A-Za-z0-9_?>\\]])\\s+(unique)\\b",
           "captures": { "1": { "name": "storage.modifier.murmur" } }
         },

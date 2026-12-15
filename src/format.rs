@@ -756,6 +756,12 @@ impl Formatter<'_> {
         if let Some((action, _)) = column.on_delete {
             parts.push(text(format!(" on delete {}", action.word())));
         }
+        if let Some(through) = &column.through {
+            parts.push(text(format!(" through {}", through.name)));
+        }
+        if let Some(back) = &column.back {
+            parts.push(text(format!(" back {}", back.name)));
+        }
         concat(parts)
     }
 

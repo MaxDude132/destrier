@@ -167,7 +167,8 @@ pub fn base_type_name(type_expression: &TypeExpression) -> Option<&str> {
     };
     match &base.kind {
         TypeKind::Named { name, arguments } if arguments.is_empty() => Some(&name.name),
-        _ => None,
+        // A many-to-many relation: the table of its rows.
+        _ => schema::relation_target(base),
     }
 }
 
@@ -201,6 +202,11 @@ fn rename_references(state: &mut Database, from: &str, to: &str) {
             DatabaseMember::Table(table) => {
                 for column in &mut table.columns {
                     rename_type(&mut column.field.type_expression, from, to);
+                    if let Some(through) = &mut column.through
+                        && through.name == from
+                    {
+                        through.name = to.to_string();
+                    }
                 }
             }
             DatabaseMember::Trigger(trigger) => {
@@ -217,6 +223,11 @@ fn rename_type(type_expression: &mut TypeExpression, from: &str, to: &str) {
     match &mut type_expression.kind {
         TypeKind::Optional(inner) => rename_type(inner, from, to),
         TypeKind::Named { name, .. } if name.name == from => name.name = to.to_string(),
+        TypeKind::Named { name, arguments } if name.name == "List" => {
+            for argument in arguments {
+                rename_type(argument, from, to);
+            }
+        }
         _ => {}
     }
 }
@@ -246,6 +257,10 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
                     DatabaseMember::Table(other) if other.name.name != name.name => {
                         if let Some(column) = other.columns.iter().find(|column| {
                             base_type_name(&column.field.type_expression) == Some(&name.name)
+                                || column
+                                    .through
+                                    .as_ref()
+                                    .is_some_and(|through| through.name == name.name)
                         }) {
                             return Err(Diagnostic::error(
                                 format!(
@@ -371,6 +386,27 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
             let Some(index) = column_position(found, &column.field.name.name) else {
                 return Err(no_column(table, &column.field.name));
             };
+            let old = &found.columns[index];
+            let relation =
+                |column: &Column| schema::relation_target(&column.field.type_expression).is_some();
+            if relation(old) || relation(column) {
+                let same = relation(old) == relation(column)
+                    && base_type_name(&old.field.type_expression)
+                        == base_type_name(&column.field.type_expression)
+                    && old.through.as_ref().map(|through| &through.name)
+                        == column.through.as_ref().map(|through| &through.name);
+                if !same {
+                    return Err(Diagnostic::error(
+                        format!(
+                            "`change` keeps what a relation links: `{}` is changed here",
+                            column.field.name.name
+                        ),
+                        column.field.type_expression.span,
+                    )
+                    .with_label("a different relation")
+                    .with_help("drop the relation and add the new one; `mur migrations make` writes these steps"));
+                }
+            }
             let before = base_type_name(&found.columns[index].field.type_expression);
             let after = base_type_name(&column.field.type_expression);
             fn translated(type_expression: &TypeExpression) -> Option<Option<&str>> {
@@ -530,9 +566,17 @@ pub fn replay(state: &mut Database, migration: &Migration) -> Result<Replayed, V
     let end = before;
     let mut sqlite = Vec::new();
     if changes_schema {
-        sqlite = sqlite_file(&start, &end, &followed);
+        let links = link_tables(&start, &end, &followed);
+        sqlite = sqlite_file(&start, &end, &followed, &links);
         let mut wrapped = start.drop_views_and_triggers(true);
+        wrapped.extend(
+            links
+                .dropped
+                .iter()
+                .map(|sql| format!("DROP TABLE {}", quote(sql))),
+        );
         wrapped.extend(postgres);
+        wrapped.extend(links.postgres_after);
         wrapped.extend(end.view_statements());
         wrapped.extend(end.trigger_statements(true));
         postgres = wrapped;
@@ -831,9 +875,123 @@ fn postgres_table_step(before: &Schema, after: &Schema, step: &MigrationStep) ->
     statements
 }
 
+/// What a file does to the link tables made for relations, which its
+/// steps do not name: those of relations dropped are dropped first, those of
+/// relations added are made last, and those whose tables or columns were
+/// renamed follow them.
+struct LinkTables {
+    /// The SQL names of the link tables to drop, before the steps.
+    dropped: Vec<String>,
+    /// On Postgres, after the steps: tables made and renamed.
+    postgres_after: Vec<String>,
+    /// On SQLite, after the tables: tables made, and those built again.
+    sqlite_after: Vec<String>,
+}
+
+fn link_tables(start: &Schema, end: &Schema, followed: &[Followed]) -> LinkTables {
+    let mut links = LinkTables {
+        dropped: Vec::new(),
+        postgres_after: Vec::new(),
+        sqlite_after: Vec::new(),
+    };
+    let mut kept = Vec::new();
+    for (index, table) in end.tables.iter().enumerate() {
+        let Some(relation) = table.made_for.map(|relation| &end.relations[relation]) else {
+            continue;
+        };
+        // The relation as it was named when the file started.
+        let owner = &end.tables[relation.owner].short;
+        let origin = followed
+            .iter()
+            .find(|follow| follow.name == *owner)
+            .and_then(|follow| {
+                let table = follow.origin.as_ref()?;
+                let field = follow
+                    .columns
+                    .iter()
+                    .find(|(name, _)| *name == relation.name)?
+                    .1
+                    .as_ref()?;
+                Some((table.clone(), field.clone()))
+            });
+        let old = origin.and_then(|(table, field)| {
+            start.tables.iter().enumerate().find(|(_, old)| {
+                old.made_for.is_some_and(|made| {
+                    let old_relation = &start.relations[made];
+                    start.tables[old_relation.owner].short == table && old_relation.name == field
+                })
+            })
+        });
+        let Some((old_index, old)) = old else {
+            links.postgres_after.push(end.create_table(index, true));
+            links.sqlite_after.push(end.create_table(index, false));
+            continue;
+        };
+        kept.push(old_index);
+        if old.sql != table.sql {
+            links.postgres_after.push(format!(
+                "ALTER TABLE {} RENAME TO {}",
+                quote(&old.sql),
+                quote(&table.sql)
+            ));
+        }
+        for (before, after) in old.columns.iter().zip(&table.columns) {
+            if before.name != after.name {
+                links.postgres_after.push(format!(
+                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
+                    quote(&table.sql),
+                    quote(&before.name),
+                    quote(&after.name)
+                ));
+            }
+        }
+        let text = end.create_table(index, false);
+        if text != start.create_table(old_index, false) {
+            let rebuild = "murmur_rebuild";
+            let prefix = format!("CREATE TABLE {} ", quote(&table.sql));
+            let body = text.strip_prefix(&prefix).unwrap_or(&text);
+            let names = |table: &schema::Table| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| quote(&column.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            links.sqlite_after.extend([
+                format!("CREATE TABLE {} {body}", quote(rebuild)),
+                format!(
+                    "INSERT INTO {} ({}) SELECT {} FROM {}",
+                    quote(rebuild),
+                    names(table),
+                    names(old),
+                    quote(&old.sql)
+                ),
+                format!("DROP TABLE {}", quote(&old.sql)),
+                format!(
+                    "ALTER TABLE {} RENAME TO {}",
+                    quote(rebuild),
+                    quote(&table.sql)
+                ),
+            ]);
+        }
+    }
+    for (index, table) in start.tables.iter().enumerate() {
+        if table.made_for.is_some() && !kept.contains(&index) {
+            links.dropped.push(table.sql.clone());
+        }
+    }
+    links
+}
+
 /// What a file does on SQLite, from the schema it starts from to the one
 /// it ends with: tables whose text changed are built again.
-fn sqlite_file(start: &Schema, end: &Schema, followed: &[Followed]) -> Vec<String> {
+fn sqlite_file(
+    start: &Schema,
+    end: &Schema,
+    followed: &[Followed],
+    links: &LinkTables,
+) -> Vec<String> {
     let mut statements = start.drop_views_and_triggers(false);
     // A translation table follows its table: it is kept when its table
     // is and had one, and its columns follow the translated ones.
@@ -879,6 +1037,12 @@ fn sqlite_file(start: &Schema, end: &Schema, followed: &[Followed]) -> Vec<Strin
         });
     }
     let followed = followed.as_slice();
+    statements.extend(
+        links
+            .dropped
+            .iter()
+            .map(|sql| format!("DROP TABLE {}", quote(sql))),
+    );
     let kept: Vec<&str> = followed
         .iter()
         .filter_map(|table| table.origin.as_deref())
@@ -887,7 +1051,7 @@ fn sqlite_file(start: &Schema, end: &Schema, followed: &[Followed]) -> Vec<Strin
     let mut dropped: Vec<&schema::Table> = start.tables.iter().collect();
     dropped.sort_by_key(|table| table.translation_of.is_none());
     for table in dropped {
-        if !kept.contains(&table.short.as_str()) {
+        if table.made_for.is_none() && !kept.contains(&table.short.as_str()) {
             statements.push(format!("DROP TABLE {}", quote(&table.sql)));
         }
     }
@@ -949,6 +1113,7 @@ fn sqlite_file(start: &Schema, end: &Schema, followed: &[Followed]) -> Vec<Strin
         ));
     }
     statements.extend(created);
+    statements.extend(links.sqlite_after.iter().cloned());
     statements.extend(end.view_statements());
     statements.extend(end.trigger_statements(false));
     statements

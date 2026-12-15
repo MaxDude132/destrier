@@ -1,0 +1,41 @@
+// Translated columns on both sides of a many-to-many relation: rows read
+// through the relation, fetched ahead in a loop, and conditions naming
+// the language through it.
+from sql import sqlite, SqlError, Translated
+
+database Site on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Technology {
+        name: Translated<String>
+    }
+    table Project {
+        title: Translated<String>
+        technologies: List<Technology> back projects
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    rust = Technology.create(Translated(Map("en" -> "Rust", "fr" -> "Rouille")))!
+    site = Project.create("Site")!
+    site.translate("fr", title = "Le site")!
+    site.technologies.add(rust)!
+    for t in site.technologies.all()! {
+        print(t.name.in("fr"))
+    }
+    for p in rust.projects.all()! {
+        print(p.title.in("fr"))
+    }
+    for p in Project.all()! {
+        print("{p.title.in("fr")}: {p.technologies.count()!}")
+        for t in p.technologies.all()! {
+            print(t.name.in("fr"))
+        }
+    }
+    print(Project.filter(Project.technologies.name.in("fr") == "Rouille").count()!)
+    print(Project.filter(Project.technologies.name.in("fr") == "Rust").count()!)
+    first = Project.filter(Project.technologies.name.in("en").starts_with("Ru")).first()! ?? panic("none")
+    print(first.title.in("fr"))
+    print(Technology.filter(Technology.projects.title.in("fr") == "Le site").count()!)
+}
+
+run()!

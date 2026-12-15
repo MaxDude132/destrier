@@ -137,6 +137,10 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 let TypeKind::Named { name, arguments } = &base.kind else {
                     continue;
                 };
+                if schema::relation_target(base).is_some() {
+                    // A many-to-many relation: checked with the schema.
+                    continue;
+                }
                 let known = matches!(
                     name.name.as_str(),
                     "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant"
@@ -174,6 +178,26 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         );
     }
     for schema in &schemas {
+        for relation in &schema.relations {
+            let mut names = vec![(relation.owner, &relation.name)];
+            if let Some(back) = &relation.back {
+                names.push((relation.target, back));
+            }
+            for (table, name) in names {
+                if MODEL_NAMES.contains(&name.as_str()) {
+                    errors.push(
+                        Diagnostic::error(
+                            format!("a relation cannot be named `{name}`"),
+                            schema.tables[table].span,
+                        )
+                        .with_label(format!("in table `{}`", schema.tables[table].short))
+                        .with_help(format!(
+                            "`{name}` is a function of every table; pick another name"
+                        )),
+                    );
+                }
+            }
+        }
         for table in &schema.tables {
             for column in table.columns.iter().chain(&table.translated) {
                 let taken = MODEL_NAMES.contains(&column.name.as_str())
@@ -276,6 +300,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         scopes: Vec::new(),
         functions: HashMap::new(),
         errors: Vec::new(),
+        qualifier: None,
+        joins: None,
     };
     for item in &program.items {
         if let Item::Function(function) = item
@@ -1350,7 +1376,15 @@ impl Generator<'_> {
                 reference.name, reference.name
             );
         }
+        // Reading many-to-many relations, from either side.
+        let mut relation_classes = String::new();
+        for (name, side) in schema.sides(table_index) {
+            let (methods, classes) = self.relation(schema_index, &name, &side);
+            out.push_str(&methods);
+            relation_classes.push_str(&classes);
+        }
         out.push_str("}\n\n");
+        out.push_str(&relation_classes);
 
         // The rows of several ids, fetched at once: used while the table
         // is not written, else each row is fetched again.
@@ -1409,9 +1443,259 @@ impl Generator<'_> {
             .to_string();
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        self.with(where_sql = {sql}.both(self.where_sql, condition), parameters = self.parameters.append_all(values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
+    }
+}
+
+impl Generator<'_> {
+    /// A relation read from `side.near`'s rows as `name`: the methods of the
+    /// row class (`fetch#name` and those fetching ahead for loops), and the
+    /// classes of the relation and of the rows fetched ahead.
+    fn relation(
+        &mut self,
+        schema_index: usize,
+        name: &str,
+        side: &schema::Side,
+    ) -> (String, String) {
+        let schema = &self.schemas[schema_index];
+        let near = schema.tables[side.near].clone();
+        let far = schema.tables[side.far].clone();
+        let link = schema.tables[side.link].clone();
+        let relation = schema.relations[side.relation].clone();
+        let class = self.name(&near.class);
+        let far_class = self.name(&far.class);
+        let far_query = self.name(&format!("{}.Query", far.class));
+        let link_class = self.name(&link.class);
+        let relation_class = self.name(&format!("{}.{name}#Relation", near.class));
+        let ahead_class = self.name(&format!("{}.{name}#Ahead", near.class));
+        let sql = self.sql();
+        let error = format!("{sql}.SqlError");
+        let link_sql = quote(&link.sql);
+        let near_column = quote(&side.near_column);
+        let far_column = quote(&side.far_column);
+        let far_sql = quote(&far.sql);
+
+        // The related rows as a query of their table, in the order they
+        // were linked.
+        let condition = literal(&format!(
+            "\"id\" IN (SELECT {far_column} FROM {link_sql} WHERE {near_column} = ?)"
+        ));
+        let order = literal(&format!(
+            "(SELECT MIN(\"k\".\"id\") FROM {link_sql} AS \"k\" WHERE \"k\".{far_column} = {far_sql}.\"id\" AND \"k\".{near_column} = "
+        ));
+        let query = format!(
+            "{far_class}.query#().filter#({condition}, [{sql}.encode_int(self.id)]).order_by#({order} + \"{{self.id}})\")"
+        );
+        let mut methods = String::new();
+        let _ = writeln!(
+            methods,
+            "    fun fetch#{name}() -> {relation_class} {{\n        {relation_class}(self.id, {query}, none, 0, 0)\n    }}\n"
+        );
+        let _ = writeln!(
+            methods,
+            "    fun fetched#{name}(ahead: {ahead_class}) -> {relation_class} {{\n        {relation_class}(self.id, {query}, ahead.rows, ahead.far_version, ahead.link_version)\n    }}\n"
+        );
+        let _ = writeln!(
+            methods,
+            "    fun ids#{name}(rows: List<{class}>, index: Int, done: List<Int>) -> List<Int> {{\n        row = rows.get(index) ?? return done\n        {class}.ids#{name}(rows, index + 1, done.append(row.id))\n    }}\n"
+        );
+        let _ = writeln!(
+            methods,
+            "    fun prefetch#{name}(rows: List<{class}>) -> {ahead_class} {{\n        {ahead_class}.fetch#({class}.ids#{name}(rows, 0, []).to_set().to_list())\n    }}\n"
+        );
+
+        let mut classes = String::new();
+        // Every linked row of several rows at once, for a loop.
+        let far_columns: Vec<String> = far
+            .columns
+            .iter()
+            .map(|column| format!("\"f\".{}", quote(&column.name)))
+            .collect();
+        let statement = format!(
+            "{} + {sql}.parameter_list(ids.length()) + \") ORDER BY \\\"k\\\".\\\"id\\\"\"",
+            literal(&format!(
+                "SELECT {}, \"k\".{near_column} FROM {link_sql} AS \"k\" JOIN {far_sql} AS \"f\" ON \"f\".\"id\" = \"k\".{far_column} WHERE \"k\".{near_column} IN (",
+                far_columns.join(", ")
+            ))
+        );
+        let reads = schema.reach(&[
+            (link.sql.clone(), Operation::Read),
+            (far.sql.clone(), Operation::Read),
+        ]);
+        let call = self.run(
+            schema_index,
+            &reads,
+            &statement,
+            &format!("ids.map({sql}.encode_int)"),
+        );
+        let width = far.columns.len();
+        // Rows with translated columns read their languages in one query.
+        let translate = if far.translated.is_empty() {
+            "read".to_string()
+        } else {
+            format!("{far_class}.translate_all#(read, none)!")
+        };
+        let _ = writeln!(
+            classes,
+            "class {ahead_class} {{\n    rows: Map<Int, List<{far_class}>>\n    far_version: Int\n    link_version: Int\n\n    fun fetch#(ids: List<Int>) -> {ahead_class} {{\n        empty: Map<Int, List<{far_class}>> = Map()\n        far_version = match {far_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        link_version = match {link_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        if ids.length() > 30000 {{\n            return {ahead_class}(empty, -1, -1)\n        }}\n        if ids.is_empty() {{\n            return {ahead_class}(empty, far_version, link_version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            rows => {ahead_class}.read#(rows, empty)\n        }}\n        match found {{\n            Failure(_) => {ahead_class}(empty, -1, -1)\n            grouped => {ahead_class}(grouped, far_version, link_version)\n        }}\n    }}\n\n    fun read#(rows: {sql}.Rows, empty: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        none_read: List<{far_class}> = []\n        read = {far_class}.read_all#(rows, 0, none_read)!\n        found = {translate}\n        {ahead_class}.group#(rows, found, 0, empty)\n    }}\n\n    fun group#(rows: {sql}.Rows, found: List<{far_class}>, index: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        row = found.get(index) ?? return done\n        owner = rows.int(index, {width})!\n        empty: List<{far_class}> = []\n        list = done.get(owner) ?? empty\n        {ahead_class}.group#(rows, found, index + 1, done.with(owner, list.append(row)))\n    }}\n}}\n"
+        );
+
+        // Changing the links.
+        let insert = schema.reach(&[(link.sql.clone(), Operation::Insert)]);
+        let delete = schema.reach(&[(link.sql.clone(), Operation::Delete)]);
+        // With a declared link table, its other columns are given to `add`.
+        let extras: Vec<schema::TableColumn> = link
+            .columns
+            .iter()
+            .skip(1)
+            .filter(|column| column.name != side.near_column && column.name != side.far_column)
+            .cloned()
+            .collect();
+        let mut required = Vec::new();
+        let mut defaulted = Vec::new();
+        for column in &extras {
+            let ty = self.column_type(column);
+            match &column.default {
+                Some(default) => {
+                    let marker = self.patch(default);
+                    defaulted.push(format!("{}: {ty} = {marker}", column.name));
+                }
+                None if column.optional => defaulted.push(format!("{}: {ty} = none", column.name)),
+                None => required.push(format!("{}: {ty}", column.name)),
+            }
+        }
+        let can_set = required.is_empty();
+        let mut parameters = vec![format!("row: {far_class}")];
+        parameters.extend(required);
+        parameters.extend(defaulted);
+        let mut names = vec![near_column.clone(), far_column.clone()];
+        let mut values = vec![
+            format!("{sql}.encode_int(self.owner#)"),
+            format!("{sql}.encode_int(row.id)"),
+        ];
+        for column in &extras {
+            names.push(quote(&column.name));
+            values.push(format!(
+                "{sql}.{}({})",
+                encoder(column.kind, column.optional),
+                column_text(&link_class, column, &column.name)
+            ));
+        }
+        let places: Vec<String> = (1..=names.len()).map(|index| format!("${index}")).collect();
+        let add_statement = if relation.through {
+            format!(
+                "INSERT INTO {link_sql} ({}) SELECT {} WHERE NOT EXISTS (SELECT 1 FROM {link_sql} WHERE {near_column} = $1 AND {far_column} = $2)",
+                names.join(", "),
+                places.join(", ")
+            )
+        } else {
+            format!(
+                "INSERT INTO {link_sql} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
+                names.join(", "),
+                places.join(", ")
+            )
+        };
+        let add_call = self.run(
+            schema_index,
+            &insert,
+            &literal(&add_statement),
+            &format!("[{}]", values.join(", ")),
+        );
+        let remove_call = self.run(
+            schema_index,
+            &delete,
+            &literal(&format!(
+                "DELETE FROM {link_sql} WHERE {near_column} = $1 AND {far_column} = $2"
+            )),
+            &format!("[{sql}.encode_int(self.owner#), {sql}.encode_int(row.id)]"),
+        );
+        let clear_call = self.run(
+            schema_index,
+            &delete,
+            &literal(&format!("DELETE FROM {link_sql} WHERE {near_column} = $1")),
+            &format!("[{sql}.encode_int(self.owner#)]"),
+        );
+        let keep_statement = format!(
+            "{} + (if ids.is_empty() {{ \"\" }} else {{ {} + {sql}.parameters_from(2, ids.length()) + \")\" }})",
+            literal(&format!("DELETE FROM {link_sql} WHERE {near_column} = $1")),
+            literal(&format!(" AND {far_column} NOT IN ("))
+        );
+        let keep_call = self.run(
+            schema_index,
+            &delete,
+            &keep_statement,
+            &format!("[{sql}.encode_int(self.owner#)].append_all(ids.map({sql}.encode_int))"),
+        );
+        let mut body = String::new();
+        let _ = writeln!(
+            body,
+            "class {relation_class} {{\n    owner#: Int\n    query#: {far_query}\n    ahead#: Map<Int, List<{far_class}>>?\n    far_version#: Int\n    link_version#: Int\n"
+        );
+        for (signature, call) in [
+            (
+                "filter#(condition: String, values: List<String>)",
+                "filter#(condition, values)",
+            ),
+            (
+                "exclude#(condition: String, values: List<String>)",
+                "exclude#(condition, values)",
+            ),
+            ("order_by#(order: String)", "order_by#(order)"),
+            ("limit(count: Int)", "limit(count)"),
+            ("skip(count: Int)", "skip(count)"),
+        ] {
+            let _ = writeln!(
+                body,
+                "    fun {signature} -> {far_query} {{\n        self.query#.{call}\n    }}\n"
+            );
+        }
+        let _ = writeln!(
+            body,
+            "    fun rows_ahead#() -> List<{far_class}>? ! {error} {{\n        rows = self.ahead# ?? return none\n        far = {far_class}.version#()!\n        linked = {link_class}.version#()!\n        if far != self.far_version# || linked != self.link_version# {{\n            return none\n        }}\n        empty: List<{far_class}> = []\n        rows.get(self.owner#) ?? empty\n    }}\n"
+        );
+        for (method, result, from_ahead) in [
+            ("all", format!("List<{far_class}>"), "rows"),
+            ("first", format!("{far_class}?"), "rows.first()"),
+            ("count", "Int".to_string(), "rows.length()"),
+            ("exists", "Bool".to_string(), "!rows.is_empty()"),
+        ] {
+            let _ = writeln!(
+                body,
+                "    fun {method}() -> {result} ! {error} {{\n        found = self.rows_ahead#()!\n        rows = found ?? return self.query#.{method}()\n        {from_ahead}\n    }}\n"
+            );
+        }
+        let _ = writeln!(
+            body,
+            "    fun only#() -> {far_class} ! {error} {{\n        self.query#.get#()\n    }}\n\n    fun get#(condition: String, values: List<String>) -> {far_class} ! {error} {{\n        self.query#.filter#(condition, values).get#()\n    }}\n"
+        );
+        let _ = writeln!(
+            body,
+            "    fun add({}) -> Unit ! {error} {{\n        {add_call}!\n    }}\n",
+            parameters.join(", ")
+        );
+        let _ = writeln!(
+            body,
+            "    fun remove(row: {far_class}) -> Unit ! {error} {{\n        {remove_call}!\n    }}\n"
+        );
+        let _ = writeln!(
+            body,
+            "    fun clear() -> Unit ! {error} {{\n        {clear_call}!\n    }}\n"
+        );
+        if can_set {
+            let _ = writeln!(
+                body,
+                "    fun set(rows: List<{far_class}>) -> Unit ! {error} {{\n        ids = {class}.ids#{name}#far(rows, 0, [])\n        {keep_call}!\n        self.add_all#(rows, 0)\n    }}\n\n    fun add_all#(rows: List<{far_class}>, index: Int) -> Unit ! {error} {{\n        row = rows.get(index) ?? return\n        self.add(row)!\n        self.add_all#(rows, index + 1)\n    }}\n"
+            );
+            let _ = writeln!(
+                methods,
+                "    fun ids#{name}#far(rows: List<{far_class}>, index: Int, done: List<Int>) -> List<Int> {{\n        row = rows.get(index) ?? return done\n        {class}.ids#{name}#far(rows, index + 1, done.append(row.id))\n    }}\n"
+            );
+        }
+        body.push_str("}\n\n");
+        classes.push_str(&body);
+        (methods, classes)
     }
 }
 
@@ -1482,6 +1766,25 @@ struct Rewriter<'g, 'a> {
     /// queries (`fun open_loans() -> Loan.Query`).
     functions: HashMap<String, TableId>,
     errors: Vec<Diagnostic>,
+    /// The alias a condition's columns are written with, inside a query
+    /// joining the rows of relations (`"j1"`).
+    qualifier: Option<String>,
+    /// The relations a condition reads, joined (see [`Joins`]).
+    joins: Option<Joins>,
+}
+
+/// A condition reading many-to-many relations (`Project.technologies.name
+/// == "Rust"`) is about the rows joined to the row's related rows, so that
+/// within one condition the comparisons through a relation are about the
+/// same related row: `"id" IN (SELECT "j0"."id" FROM "project" AS "j0" LEFT
+/// JOIN "project_technologies" AS "k1" ON ... LEFT JOIN "technology" AS "j1"
+/// ON ... WHERE ...)`.
+#[derive(Default)]
+struct Joins {
+    /// The relation names followed from the row, and the alias of the rows
+    /// they reach.
+    aliases: Vec<(Vec<String>, String)>,
+    text: String,
 }
 
 fn name_expression(name: &str, span: Span) -> Expression {
@@ -1876,6 +2179,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             return true;
         }
+        // `query.get()`: the only row of a query.
+        if method == "get" && arguments.is_empty() {
+            let span = expression.span;
+            let object = (**object).clone();
+            *expression = call(crate::sql::field(object, "only#", span), Vec::new(), span);
+            return true;
+        }
         match method.as_str() {
             "filter" | "exclude" | "get" => self.rewrite_condition(expression, &method),
             "order_by" => self.rewrite_order(expression),
@@ -2243,7 +2553,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         }
         let mut parameters = Vec::new();
         let condition = values[0].clone();
-        let Some(text) = self.condition(&condition, table, &mut parameters) else {
+        let Some(text) = self.joined_condition(&condition, table, &mut parameters) else {
             return true;
         };
         let span = expression.span;
@@ -2264,6 +2574,30 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         );
         *expression = rewritten;
         true
+    }
+
+    /// A model call's condition as SQL: joining the rows of the relations
+    /// it reads, when it reads any.
+    fn joined_condition(
+        &mut self,
+        expression: &Expression,
+        table: TableId,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<String> {
+        if !self.reads_relation(expression) {
+            return self.condition(expression, table, parameters);
+        }
+        self.joins = Some(Joins::default());
+        let saved = self.qualifier.replace("\"j0\"".to_string());
+        let inner = self.condition(expression, table, parameters);
+        self.qualifier = saved;
+        let joins = self.joins.take().expect("set above");
+        Some(format!(
+            "\"id\" IN (SELECT \"j0\".\"id\" FROM {} AS \"j0\"{} WHERE {})",
+            quote(&self.table_info(table).sql),
+            joins.text,
+            inner?
+        ))
     }
 
     /// A Murmur condition as SQL, adding its values to `parameters`.
@@ -2342,9 +2676,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             let second = self.direct_column(&second)?;
                             return Some(format!(
                                 "{} {} {}",
-                                quote(&first),
+                                self.qualified(&first),
                                 sql_operator(*operator),
-                                quote(&second)
+                                self.qualified(&second)
                             ));
                         }
                         _ => {
@@ -2361,9 +2695,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     };
                 let _ = table;
                 let language = path.language.clone();
-                self.path_predicate(
-                    &path.root,
-                    &path.steps,
+                self.rooted(
+                    &path,
+                    Some((operator, value)),
                     &mut |rewriter, table, last, parameters| {
                         rewriter.comparison(
                             table,
@@ -2383,6 +2717,25 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 let ExpressionKind::Field { object, field } = &callee.kind else {
                     return self.unsupported(expression);
                 };
+                // `ids.contains(User.id)`: the column is one of the values.
+                if field.name == "contains"
+                    && !self.mentions_column(object)
+                    && arguments.len() == 1
+                    && let Some(path) = self
+                        .column_path(&arguments[0].value)
+                        .filter(|path| !path.steps.is_empty())
+                {
+                    let mut list = (**object).clone();
+                    self.expression(&mut list);
+                    return self.rooted(
+                        &path,
+                        None,
+                        &mut |rewriter, table, last, parameters| {
+                            rewriter.membership(table, last, &list, parameters)
+                        },
+                        parameters,
+                    );
+                }
                 let Some(path) = self
                     .column_path(object)
                     .filter(|path| !path.steps.is_empty())
@@ -2392,9 +2745,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 let method = field.name.clone();
                 let argument = arguments.first().map(|argument| argument.value.clone());
                 let language = path.language.clone();
-                self.path_predicate(
-                    &path.root,
-                    &path.steps,
+                self.rooted(
+                    &path,
+                    None,
                     &mut |rewriter, table, last, parameters| {
                         rewriter.method_predicate(
                             table,
@@ -2415,9 +2768,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             {
                 let path = self.column_path(expression)?;
                 let language = path.language.clone();
-                self.path_predicate(
-                    &path.root,
-                    &path.steps,
+                self.rooted(
+                    &path,
+                    None,
                     &mut |rewriter, table, last, parameters| {
                         let (column, name) =
                             rewriter.column_text(table, last, language.as_ref(), parameters)?;
@@ -2510,7 +2863,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 let mut value = language.clone();
                 self.expression(&mut value);
                 parameters.push(encode(value, Kind::String, false));
-                let text = self.translated_text(table, column, &quote(&info.sql), "?");
+                let outer = self.qualifier.clone().unwrap_or_else(|| quote(&info.sql));
+                let text = self.translated_text(table, column, &outer, "?");
                 Some((column, text))
             }
             (Some(column), None) => {
@@ -2540,7 +2894,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             (None, None) => {
                 let column = self.column_of(table, step)?;
-                Some((column, quote(&column.name)))
+                Some((column, self.qualified(&column.name)))
             }
         }
     }
@@ -2587,11 +2941,31 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             return last(self, *root, &steps[0], parameters);
         }
         let info = self.table_info(*root);
+        // A relation reached through a reference: some related row matches.
+        if let Some(side) = self.schemas()[root.schema].side(root.table, &steps[0].name) {
+            let target = TableId {
+                schema: root.schema,
+                table: side.far,
+            };
+            let outer = self.qualified("id");
+            let saved = self.qualifier.take();
+            let inner = self.path_predicate(&target, &steps[1..], last, parameters);
+            self.qualifier = saved;
+            let schema = &self.schemas()[root.schema];
+            return Some(format!(
+                "{outer} IN (SELECT {} FROM {} WHERE {} IN (SELECT \"id\" FROM {} WHERE {}))",
+                quote(&side.near_column),
+                quote(&schema.tables[side.link].sql),
+                quote(&side.far_column),
+                quote(&schema.tables[side.far].sql),
+                inner?
+            ));
+        }
         let Some((column, reference)) = info.reference(&steps[0].name) else {
             self.errors.push(
                 Diagnostic::error(
                     format!(
-                        "table `{}` has no reference `{}`",
+                        "table `{}` has no reference or relation `{}`",
                         info.short, steps[0].name
                     ),
                     steps[0].span,
@@ -2604,12 +2978,139 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             schema: root.schema,
             table: reference.table,
         };
-        let inner = self.path_predicate(&target, &steps[1..], last, parameters)?;
+        let outer = self.qualified(&column.name);
+        let saved = self.qualifier.take();
+        let inner = self.path_predicate(&target, &steps[1..], last, parameters);
+        self.qualifier = saved;
         let target_sql = quote(&self.table_info(target).sql);
         Some(format!(
-            "{} IN (SELECT \"id\" FROM {target_sql} WHERE {inner})",
-            quote(&column.name)
+            "{outer} IN (SELECT \"id\" FROM {target_sql} WHERE {})",
+            inner?
         ))
+    }
+
+    /// A column's name in a condition, with the alias of its rows when the
+    /// condition joins relations.
+    fn qualified(&self, column: &str) -> String {
+        match &self.qualifier {
+            Some(alias) => format!("{alias}.{}", quote(column)),
+            None => quote(column),
+        }
+    }
+
+    /// Whether a condition reads a relation of its table's rows.
+    fn reads_relation(&self, expression: &Expression) -> bool {
+        if let Some(path) = self.column_path(expression)
+            && let Some(first) = path.steps.first()
+        {
+            return self.schemas()[path.root.schema]
+                .side(path.root.table, &first.name)
+                .is_some();
+        }
+        match &expression.kind {
+            ExpressionKind::Binary { left, right, .. } => {
+                self.reads_relation(left) || self.reads_relation(right)
+            }
+            ExpressionKind::Unary { operand, .. } => self.reads_relation(operand),
+            ExpressionKind::Call { callee, arguments } => {
+                self.reads_relation(callee)
+                    || arguments
+                        .iter()
+                        .any(|argument| self.reads_relation(&argument.value))
+            }
+            ExpressionKind::Field { object, .. } => self.reads_relation(object),
+            _ => false,
+        }
+    }
+
+    /// A condition's column path from its table's rows: through the joined
+    /// relations its path starts with, when the condition joins them.
+    /// `whole` is the comparison of a path that is only relations
+    /// (`Project.technologies == rust`).
+    fn rooted(
+        &mut self,
+        path: &ColumnPath,
+        whole: Option<(BinaryOperator, &Expression)>,
+        last: &mut LastStep<'_, 'g, 'a>,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<String> {
+        if self.joins.is_none() {
+            return self.path_predicate(&path.root, &path.steps, last, parameters);
+        }
+        let mut table = path.root;
+        let mut alias = "\"j0\"".to_string();
+        let mut index = 0;
+        while index < path.steps.len() {
+            let Some(side) =
+                self.schemas()[table.schema].side(table.table, &path.steps[index].name)
+            else {
+                break;
+            };
+            let prefix: Vec<String> = path.steps[..=index]
+                .iter()
+                .map(|step| step.name.clone())
+                .collect();
+            let joins = self.joins.as_mut().expect("checked above");
+            alias = match joins.aliases.iter().find(|(found, _)| *found == prefix) {
+                Some((_, found)) => found.clone(),
+                None => {
+                    let number = joins.aliases.len() + 1;
+                    let link = format!("\"k{number}\"");
+                    let next = format!("\"j{number}\"");
+                    let schema = &self.generator.schemas[table.schema];
+                    let _ = write!(
+                        joins.text,
+                        " LEFT JOIN {} AS {link} ON {link}.{} = {alias}.\"id\" LEFT JOIN {} AS {next} ON {next}.\"id\" = {link}.{}",
+                        quote(&schema.tables[side.link].sql),
+                        quote(&side.near_column),
+                        quote(&schema.tables[side.far].sql),
+                        quote(&side.far_column)
+                    );
+                    joins.aliases.push((prefix, next.clone()));
+                    next
+                }
+            };
+            table = TableId {
+                schema: table.schema,
+                table: side.far,
+            };
+            index += 1;
+        }
+        if index == path.steps.len() {
+            // The related row itself: compared by its id, or with none (no
+            // related row at all).
+            let Some((operator, value)) = whole.filter(|(operator, _)| {
+                matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+            }) else {
+                let step = path.steps.last().expect("a path has steps");
+                self.errors.push(
+                    Diagnostic::error(
+                        format!("`{}` is a relation", step.name),
+                        step.span,
+                    )
+                    .with_label("compare it with `==` or `!=` to a row or none, or name a column of its rows")
+                    .with_help(format!("for example `.{}.name == \"Rust\"`", step.name)),
+                );
+                return None;
+            };
+            let id = format!("{alias}.\"id\"");
+            if matches!(value.kind, ExpressionKind::None) {
+                return Some(if operator == BinaryOperator::Equal {
+                    format!("{id} IS NULL")
+                } else {
+                    format!("{id} IS NOT NULL")
+                });
+            }
+            let mut value = value.clone();
+            self.expression(&mut value);
+            let span = value.span;
+            parameters.push(encode(field(value, "id", span), Kind::Int, false));
+            return Some(format!("{id} {} ?", sql_operator(operator)));
+        }
+        let saved = self.qualifier.replace(alias);
+        let result = self.path_predicate(&table, &path.steps[index..], last, parameters);
+        self.qualifier = saved;
+        result
     }
 
     fn comparison(
@@ -2630,7 +3131,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             let mut value = value.clone();
             self.expression(&mut value);
             let id = field(value.clone(), "id", value.span);
-            (column, Kind::Int, id, quote(&column.name))
+            (column, Kind::Int, id, self.qualified(&column.name))
         } else {
             let (column, name) = self.column_text(table, step, language, parameters)?;
             let mut value = value.clone();
@@ -2652,6 +3153,39 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         }
         parameters.push(encode_column(value, &info.class, column, kind, false));
         Some(format!("{name} {} ?", sql_operator(operator)))
+    }
+
+    /// `values.contains(User.age)`: the values as one list, which the query
+    /// gives one `?` each.
+    fn membership(
+        &mut self,
+        table: TableId,
+        step: &Identifier,
+        list: &Expression,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<String> {
+        let column = self.column_of(table, step)?;
+        if column.enumeration.is_some() {
+            self.errors.push(
+                Diagnostic::error(
+                    "`contains` in a condition is not for enum columns",
+                    step.span,
+                )
+                .with_label("this column holds an enum")
+                .with_help("combine comparisons with `||`: `Task.status == Status.Open || Task.status == Status.Done`"),
+            );
+            return None;
+        }
+        let name = self.qualified(&column.name);
+        let span = list.span;
+        let encoder = name_expression(&format!("sql.{}", encoder(column.kind, false)), span);
+        let encoded = call(field(list.clone(), "map", span), vec![encoder], span);
+        parameters.push(call(
+            name_expression("sql.encode_list", span),
+            vec![encoded],
+            span,
+        ));
+        Some(format!("COALESCE({name} IN (?), FALSE)"))
     }
 
     fn method_predicate(

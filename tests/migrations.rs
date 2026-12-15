@@ -473,6 +473,65 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     );
 }
 
+/// A many-to-many relation: its link table made, kept with its links when
+/// the table declaring it is renamed, and dropped.
+fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    clear();
+    let declare = |item: &str, columns: &str, script: &str| {
+        write(
+            work,
+            "app.mur",
+            &program(
+                &format!(
+                    "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                     database Shop on LOCATION {{\n    table Tag {{\n        name: String\n    }}\n    \
+                     table {item} {{\n        name: String\n{columns}    }}\n}}\n\n{script}"
+                ),
+                function,
+                location,
+            ),
+        );
+    };
+    declare("Item", "", "print(Item.count()!)\n");
+    succeeds(work, &["migrations", "make", "app.mur"], "");
+    succeeds(work, &["migrate", "app.mur"], "");
+
+    declare(
+        "Item",
+        "        tags: List<Tag> back items\n",
+        "item = Item.create(\"pen\")!\nblue = Tag.create(\"blue\")!\nitem.tags.add(blue)!\n\
+         item.tags.add(Tag.create(\"cheap\")!)!\nprint(item.tags.count()!)\nprint(blue.items.count()!)\n",
+    );
+    succeeds(work, &["migrations", "make", "app.mur"], "");
+    let text = read(work, "migrations/Shop/0002_add_item_tags.mur");
+    assert!(
+        text.contains("add Item.tags: List<Tag> back items"),
+        "{text}"
+    );
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "2\n1\n");
+
+    // Renamed: the link table follows, its links kept.
+    declare(
+        "Product",
+        "        tags: List<Tag> back items\n",
+        "for product in Product.all()! {\n    \
+         print(\"{product.name}: {product.tags.count()!}\")\n}\n\
+         print(Product.filter(Product.tags.name == \"cheap\").count()!)\n",
+    );
+    succeeds(work, &["migrations", "make", "app.mur"], "y\n");
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "pen: 2\n1\n");
+
+    // Dropped, which throws the links away.
+    declare("Product", "", "print(Product.count()!)\n");
+    succeeds(work, &["migrations", "make", "app.mur"], "");
+    let text = read(work, "migrations/Shop/0004_drop_product_tags.mur");
+    assert!(text.contains("destructive drop Product.tags"), "{text}");
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "1\n");
+}
+
 /// Steps that throw data away must say so.
 /// Columns becoming translated, a new translated column, a renamed table
 /// with a translation table, and a column no longer translated.
@@ -653,10 +712,14 @@ fn sqlite() {
     translated(&translations, "sqlite", "sqlite(\"site.db\")", &|| {
         let _ = std::fs::remove_file(translations.join("site.db"));
     });
+    let related = self::work("sqlite-relations");
+    relations(&related, "sqlite", "sqlite(\"shop.db\")", &|| {
+        let _ = std::fs::remove_file(related.join("shop.db"));
+    });
     // A database in memory is new each run.
     let memory = self::work("sqlite-memory");
     on_open(&memory, "sqlite", "sqlite(\":memory:\")", &|| {}, false);
-    for work in [work, failing, open, memory, dated, translations] {
+    for work in [work, failing, open, memory, dated, translations, related] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
@@ -690,8 +753,18 @@ fn postgres() {
     dates(&dated, "postgres", &location, &clear);
     let translations = self::work("postgres-translated");
     translated(&translations, "postgres", &location, &clear);
+    let related = self::work("postgres-relations");
+    relations(&related, "postgres", &location, &clear);
     clear();
-    for work in [reset_work, work, failing, open, dated, translations] {
+    for work in [
+        reset_work,
+        work,
+        failing,
+        open,
+        dated,
+        translations,
+        related,
+    ] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
