@@ -1,0 +1,23 @@
+// Big map, nothing else holds it: 20,000 string keys, 500,000 updates, then
+// 500,000 lookups.
+fun word(n: Int) -> String {
+    "w{n * 7919 % 20000}"
+}
+
+fun count(counts: Map<String, Int>, n: Int) -> Map<String, Int> {
+    key = word(n)
+    counts.with(key, (counts.get(key) ?? 0) + 1)
+}
+
+empty: Map<String, Int> = Map()
+counts = (0..500000).fold(empty, count)
+
+fun read_back(counts: Map<String, Int>) -> Int {
+    fun look(total: Int, n: Int) -> Int {
+        total + (counts.get(word(n)) ?? 0)
+    }
+    (0..500000).fold(0, look)
+}
+
+print(counts.length())
+print(read_back(counts))

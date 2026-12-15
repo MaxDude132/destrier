@@ -1,0 +1,17 @@
+// Small maps, nothing else holds them: 200,000 maps of 12 string keys built
+// one key at a time, each read back.
+fun field(n: Int) -> String {
+    "field_{n}"
+}
+
+fun add(map: Map<String, Int>, n: Int) -> Map<String, Int> {
+    map.with(field(n), n)
+}
+
+fun one(total: Int, n: Int) -> Int {
+    empty: Map<String, Int> = Map()
+    map = (0..12).fold(empty, add)
+    total + (map.get("field_3") ?? 0) + (map.get(field(n % 12)) ?? 0) + map.length()
+}
+
+print((0..200000).fold(0, one))
