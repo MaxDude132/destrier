@@ -349,6 +349,14 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                 custom = table.views.contains(&column.field),
             )
         })
+        .chain(table.many.iter().map(|many| {
+            format!(
+                "        Column({field}, {label}, \"many\", true, true, \"text\", false, false, reference = {reference})",
+                field = quoted(&many.field),
+                label = quoted(&many.label),
+                reference = quoted(&spec.tables[many.target].slug),
+            )
+        }))
         .collect();
     format!(
         "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel})",

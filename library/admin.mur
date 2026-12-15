@@ -95,7 +95,8 @@ class Column {
     widget: String
     read_only: Bool
     hidden: Bool
-    // For a reference: the slug of the table it refers to.
+    // For a reference, or a many-to-many relation (`many`): the slug of the
+    // table it refers to.
     reference: String = ""
     // For an enum: its variants.
     variants: List<String> = []
@@ -137,6 +138,8 @@ class Row {
     labels: Map<String, String>
     can_edit: Bool
     can_delete: Bool
+    // The rows of its many-to-many relations, by field (in its panel).
+    many: Map<String, List<Choice>> = Map()
 }
 
 class Listing {
@@ -827,7 +830,7 @@ fun field_is(field: String) -> (Column) -> Bool {
 // The fetches of the choices a new or opened row's references need.
 fun choice_fetches(table: Table, panel: Panel) -> List<Command<Message>> {
     fun fetch_of(column: Column) -> Command<Message>? {
-        if column.kind != "reference" || column.reference.is_empty() {
+        if (column.kind != "reference" && column.kind != "many") || column.reference.is_empty() {
             return none
         }
         field = column.field
@@ -858,6 +861,11 @@ fun row_of(json: Json) -> Row {
     }
     empty: Map<String, String> = Map()
     labels = (json.get("labels").as_object() ?? []).fold(empty, label)
+    fun linked(found: Map<String, List<Choice>>, each: Pair<String, Json>) -> Map<String, List<Choice>> {
+        found.with(each.first, (each.second.as_array() ?? []).map(choice_json))
+    }
+    no_links: Map<String, List<Choice>> = Map()
+    many = (json.get("many").as_object() ?? []).fold(no_links, linked)
     Row(
         values.get("id").as_int() ?? 0,
         values,
@@ -865,14 +873,32 @@ fun row_of(json: Json) -> Row {
         labels,
         json.get("can_edit").as_bool() ?? false,
         json.get("can_delete").as_bool() ?? false,
+        many,
     )
 }
 
 fun choices_of(reply: Fetched) -> List<Choice> {
-    fun choice(each: Json) -> Choice {
-        Choice(each.get("id").as_int() ?? 0, each.get("label").as_text() ?? "")
+    (reply.json().as_array() ?? []).map(choice_json)
+}
+
+fun choice_json(each: Json) -> Choice {
+    Choice(each.get("id").as_int() ?? 0, each.get("label").as_text() ?? "")
+}
+
+// A many-to-many field's rows, as the form keeps them: `id<tab>label` lines.
+fun links_text(links: List<Choice>) -> String {
+    fun line(each: Choice) -> String {
+        "{each.id}\t{each.label}"
     }
-    (reply.json().as_array() ?? []).map(choice)
+    links.map(line).join("\n")
+}
+
+fun links_of(text: String) -> List<Choice> {
+    fun choice(line: String) -> Choice? {
+        tab = line.index_of("\t") ?? return none
+        Choice(line.slice(0, tab).to_int() ?? 0, line.slice(tab + 1, line.length()))
+    }
+    text.split("\n").map(choice).present()
 }
 
 fun hits_of(json: Json) -> List<Hit> {
@@ -926,6 +952,9 @@ fun text_of(json: Json) -> String {
 
 fun values_of(table: Table, row: Row) -> Map<String, String> {
     fun add(found: Map<String, String>, column: Column) -> Map<String, String> {
+        if column.kind == "many" {
+            return found.with(column.field, links_text(row.many.get(column.field) ?? []))
+        }
         found.with(column.field, form_text(column, text_of(row.values.get(column.field))))
     }
     empty: Map<String, String> = Map()
@@ -957,6 +986,12 @@ fun body_of(table: Table, panel: Panel) -> String {
     fun field(column: Column) -> Pair<String, Json>? {
         if column.field == "id" {
             return none
+        }
+        if column.kind == "many" {
+            fun id_of(each: Choice) -> Json {
+                int_json(each.id)
+            }
+            return column.field -> Json.Array(links_of(panel.values.get(column.field) ?? "").map(id_of))
         }
         text = (panel.values.get(column.field) ?? "").trim()
         if text.is_empty() && column.kind != "string" {
@@ -1788,6 +1823,11 @@ fun field_input(
         shown_text = if column.kind == "reference" {
             row = panel.row
             row ? row.labels.get(field) ?? current_text : current_text
+        } else if column.kind == "many" {
+            fun label_of(each: Choice) -> String {
+                each.label
+            }
+            links_of(current_text).map(label_of).join(", ")
         } else {
             current_text
         }
@@ -1832,6 +1872,7 @@ fun field_input(
                 )
             }
             "reference" => reference_input(panel, column, names, current_text)
+            "many" => many_input(panel, column, names, current_text)
             "date" => element(
                 "input",
                 [classes(names), kind("date"), value(current_text), on_input(edited)],
@@ -2188,4 +2229,43 @@ fun file_input(field: String, path: String, picture: Bool) -> Html<Message> {
             ),
         ],
     )
+}
+
+// A many-to-many field: the linked rows, each with a button taking it out,
+// and a search box with the rows that can be added.
+fun many_input(panel: Panel, column: Column, names: String, current_text: String) -> Html<Message> {
+    field = column.field
+    links = links_of(current_text)
+    fun searched(text: String) -> Message {
+        Message.FindChoice(field, text)
+    }
+    fun linked(each: Choice) -> Bool {
+        fun same(other: Choice) -> Bool {
+            other.id == each.id
+        }
+        links.any(same)
+    }
+    fun chip(each: Choice) -> Html<Message> {
+        fun other(link: Choice) -> Bool {
+            link.id != each.id
+        }
+        box("span", "inline-flex items-center gap-1 rounded-full bg-indigo-50 py-0.5 pl-2.5 pr-1 text-xs font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300", [
+            text(each.label),
+            element("button", [kind("button"), attribute("aria-label", "Remove {each.label}"), classes("rounded-full px-1 hover:bg-indigo-100 dark:hover:bg-indigo-500/20"), on_click(Message.Edit(field, links_text(links.filter(other))))], [text("×")]),
+        ])
+    }
+    fun addable(each: Choice) -> Html<Message> {
+        added: List<Choice> = links.append_all([each])
+        element("button", [kind("button"), classes("rounded-full border border-dashed border-zinc-300 px-2.5 py-0.5 text-xs text-zinc-600 hover:border-indigo-400 hover:text-indigo-700 dark:border-zinc-700 dark:text-zinc-400"), on_click(Message.Edit(field, links_text(added)))], [text("+ {each.label}")])
+    }
+    fun not_linked(each: Choice) -> Bool {
+        !linked(each)
+    }
+    offered = (panel.choices.get(field) ?? []).filter(not_linked)
+    chips: List<Html<Message>> = if links.is_empty() { [box("span", "text-sm text-zinc-400", [text("None")])] } else { links.map(chip) }
+    box("div", "space-y-2", [
+        box("div", "flex flex-wrap gap-1.5", chips),
+        element("input", [classes(names), kind("search"), placeholder("Find {column.label.lowercase()}…"), value(panel.searching.get(field) ?? ""), on_input(searched)], []),
+        box("div", "flex flex-wrap gap-1.5", offered.map(addable)),
+    ])
 }

@@ -75,6 +75,19 @@ pub struct TableSpec {
     pub actions: Vec<String>,
     /// `title` for `view_title`.
     pub views: Vec<String>,
+    /// Its many-to-many relations (`technologies: List<Technology>`),
+    /// edited as lists of the related rows.
+    pub many: Vec<ManySpec>,
+}
+
+/// A many-to-many relation of a table, from the table declaring it.
+#[derive(Clone, Debug)]
+pub struct ManySpec {
+    /// `technologies`.
+    pub field: String,
+    pub label: String,
+    /// The related table's index in the admin's tables.
+    pub target: usize,
 }
 
 /// A column of a table, `id` first.
@@ -486,7 +499,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .tables
         .iter()
         .enumerate()
-        .filter(|(_, table)| table.class != accounts)
+        .filter(|(_, table)| table.class != accounts && table.made_for.is_none())
         .map(|(index, _)| index)
         .collect();
     let position_of: HashMap<usize, usize> = shown
@@ -591,6 +604,18 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             methods: HashMap::new(),
             actions: Vec::new(),
             views: Vec::new(),
+            many: schema
+                .relations
+                .iter()
+                .filter(|relation| relation.owner == index && !relation.through)
+                .filter_map(|relation| {
+                    Some(ManySpec {
+                        field: relation.name.clone(),
+                        label: words(&relation.name),
+                        target: *position_of.get(&relation.target)?,
+                    })
+                })
+                .collect(),
             columns,
         };
         // Defaults: the first columns, the texts, what can be picked.
@@ -1238,7 +1263,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         // What the API gives and takes.
         let _ = write!(
             out,
-            "class {p}#Row {{\n    row: {class}\n    label: String\n    labels: Map<String, String>\n    can_edit: Bool\n    can_delete: Bool\n}}\n\n\
+            "class {p}#Row {{\n    row: {class}\n    label: String\n    labels: Map<String, String>\n    can_edit: Bool\n    can_delete: Bool\n    many: Map<String, List<admin#Choice>> = Map()\n}}\n\n\
              class {p}#Page {{\n    rows: List<{p}#Row>\n    total: Int\n    page: Int\n    pages: Int\n}}\n\n"
         );
         let _ = writeln!(out, "class {p}#Input {{");
@@ -1265,6 +1290,9 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
                     let _ = writeln!(out, "    {}: {type_text}", column.field);
                 }
             }
+        }
+        for many in &table.many {
+            let _ = writeln!(out, "    {}: List<Int>? = none", many.field);
         }
         let _ = writeln!(out, "}}\n");
 
@@ -1322,6 +1350,44 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             out,
             "    {p}#Row(row, {p}#label(row), labels#{count}, {p}#can_edit(who, row), {p}#can_delete(who, row))\n}}\n\n"
         );
+
+        // One row, for its panel: with its many-to-many relations' rows.
+        let _ = write!(
+            out,
+            "fun {p}#detailed(who: {administrator}, row: {class}) -> {p}#Row ! admin#Problem {{\n    shown = {p}#shown(who, row)!\n    many#0: Map<String, List<admin#Choice>> = Map()\n"
+        );
+        for (index, many) in table.many.iter().enumerate() {
+            let target = &tables[many.target];
+            let target_class = self.n(&target.class);
+            let _ = write!(
+                out,
+                "    fun choice#{index}(linked: {target_class}) -> admin#Choice {{\n        admin#Choice(linked.id, admin#{t}#label(linked))\n    }}\n    many#{next} = many#{index}.with(\"{field}\", row.{field}.all()!.map(choice#{index}))\n",
+                t = target.slug,
+                next = index + 1,
+                field = many.field,
+            );
+        }
+        let _ = write!(
+            out,
+            "    shown.with(many = many#{})\n}}\n\n",
+            table.many.len()
+        );
+        // The links an edit gives.
+        let _ = write!(
+            out,
+            "fun {p}#link(who: {administrator}, row: {class}, input: {p}#Input) -> () ! admin#Problem {{\n"
+        );
+        for (index, many) in table.many.iter().enumerate() {
+            let target = &tables[many.target];
+            let target_class = self.n(&target.class);
+            let _ = write!(
+                out,
+                "    ids#{index} = input.{field}\n    ids#{index}? {{\n        fun one#{index}(id: Int) -> {target_class} ! admin#Problem {{\n            admin#{t}#find(who, id)\n        }}\n        rows#{index} = ids#{index}.map(one#{index}).all_or_failure()!\n        row.{field}.set(rows#{index})!\n    }}\n",
+                t = target.slug,
+                field = many.field,
+            );
+        }
+        let _ = writeln!(out, "}}\n");
 
         // The query of a list: search, filters.
         let mut parameters = String::new();
@@ -1518,7 +1584,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         let _ = write!(
             out,
             "fun {p}#find(who: {administrator}, id: Int) -> {class} ! admin#Problem {{\n    found = {class}.filter({class}.id == id).first()!\n    row = found ?? fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    if !{p}#can_view(who, row) {{\n        fail admin#Problem(\"no {short} {{id}}\", \"\", 404)\n    }}\n    row\n}}\n\n\
-             @{server}.get(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#get(session: {signed_in}<admin#Session>, id: Int) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {p}#find(who, id)!\n    {p}#shown(who, row)!\n}}\n\n",
+             @{server}.get(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#get(session: {signed_in}<admin#Session>, id: Int) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {p}#find(who, id)!\n    {p}#detailed(who, row)!\n}}\n\n",
             short = table.short,
         );
 
@@ -1564,7 +1630,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .collect();
         let _ = write!(
             out,
-            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#shown(who, made)!\n}}\n\n",
+            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#link(who, made, input)!\n    {p}#detailed(who, made)!\n}}\n\n",
             all = all_fields.join(", "),
             created = created_fields.join(", "),
         );
@@ -1575,7 +1641,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         };
         let _ = write!(
             out,
-            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})!\n    saved = checked.save().map_failure(admin#refused)!\n    {p}#shown(who, saved)!\n}}\n\n\
+            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})!\n    saved = checked.save().map_failure(admin#refused)!\n    {p}#link(who, saved, input)!\n    {p}#detailed(who, saved)!\n}}\n\n\
              @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    gone = found.delete().map_failure(admin#refused)!\n    admin#Deleted(gone)\n}}\n\n"
         );
 

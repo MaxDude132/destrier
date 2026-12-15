@@ -175,8 +175,8 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"wrong 401 {"message":"wrong name or password","field":"","code":401}"#,
         "signed 204",
         r#"me 200 {"id":1,"name":"max"}"#,
-        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true}],"total":3,"page":1,"pages":2}"#,
-        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false}],"total":3,"page":2,"pages":2}"#,
+        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}],"total":3,"page":1,"pages":2}"#,
+        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{}}],"total":3,"page":2,"pages":2}"#,
         r#"search 200 {"rows":[{"row":{"id":2,"#,
         r#"published 200 {"rows":[{"row":{"id":2,"#,
         r#"status 200 {"rows":[{"row":{"id":3,"#,
@@ -186,7 +186,7 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"missing 404 {"message":"no Post 99","field":"","code":404}"#,
         r#"invalid 422 {"message":"a title is needed","field":"title","code":422}"#,
         r#"unreadable 422 "#,
-        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true}"#,
+        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}"#,
         r#"changed 200 {"row":{"id":1,"title":"Changed","body":"","published":true,"#,
         r#"refused 403 {"message":"you may not delete this","field":"","code":403}"#,
         r#"deleted 200 {"deleted":1}"#,
@@ -549,3 +549,57 @@ fn the_page_is_served_at_admin() {
     );
     assert!(api.starts_with("HTTP/1.1 401"), "{api}");
 }
+
+#[test]
+fn many_to_many_fields_are_lists_of_rows() {
+    let work = work("many");
+    std::fs::write(work.join("site.mur"), MANY).unwrap();
+    let ran = mur(&work, &["run", "site.mur"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = [
+        r#"201 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":1,"label":"Rust"},{"id":2,"label":"Go"}]}}"#,
+        r#"200 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        // Left out, the links stay.
+        r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        // Lists leave them out: one query for them per row would be slow.
+        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+    ];
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines, expected, "{output}");
+}
+
+/// A table with a many-to-many relation, changed through the admin's API.
+const MANY: &str = r#"from sql import sqlite
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin
+
+database Site on sqlite(":memory:") {
+    table Technology {
+        name: String
+    }
+    table Project {
+        title: String
+        technologies: List<Technology>
+    }
+}
+
+admin = Admin(Site)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+rust = Technology.create("Rust")!
+go = Technology.create("Go")!
+AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+made = app.test(Request.post("/admin/api/project", "\{\"title\": \"Site\", \"technologies\": [1, 2]}").with(headers = headers))
+print("{made.status} {made.body}")
+changed = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site\", \"technologies\": [2]}"))
+print("{changed.status} {changed.body}")
+kept = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site 2\"}"))
+print("{kept.status} {kept.body}")
+print(app.test(Request.get("/admin/api/project").with(headers = headers)).body)
+"#;
