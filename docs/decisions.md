@@ -105,6 +105,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Pages in the browser: Elm-style `browser` module, commands from `update`, WebAssembly build, `mur dev`, `Server(frontend = ...)` | 2026-12-14 | [item 89](spec-questions.md#item-89) |
 | SVG in pages: `svg`, shapes and their attributes in `browser`, made in the SVG namespace | 2026-12-14 | [item 90](spec-questions.md#item-90) |
 | A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
-| Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 93](spec-questions.md#item-93) |
+| `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 93](spec-questions.md#item-93) |
+| Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 94](spec-questions.md#item-94) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

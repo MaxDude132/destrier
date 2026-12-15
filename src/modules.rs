@@ -37,11 +37,12 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 10] = [
+const LIBRARY: [(&str, &str); 11] = [
     ("browser", include_str!("../library/browser.mur")),
     ("http", include_str!("../library/http.mur")),
     ("i18n", include_str!("../library/i18n.mur")),
     ("json", include_str!("../library/json.mur")),
+    ("mail", include_str!("../library/mail.mur")),
     ("path", include_str!("../library/path.mur")),
     ("random", include_str!("../library/random.mur")),
     ("security", include_str!("../library/security.mur")),
@@ -53,7 +54,7 @@ const LIBRARY: [(&str, &str); 10] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Murmur
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 12] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
     ("browser", &["browser_next"], true),
     ("http", &["http_read", "http_write"], true),
     ("sql", &["sql_run"], true),
@@ -74,6 +75,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 12] = [
     ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),
     ("security", &["security_run"], true),
+    ("mail", &["mail_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];

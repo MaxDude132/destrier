@@ -16,10 +16,11 @@ Murmur's standard library comes in two parts.
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads, sessions and signing in, CORS, rate limits).
 - [Pages in the browser](browser.md): the `browser` module (Elm-style pages compiled to WebAssembly: HTML views, events as messages, commands for fetch, timers and local storage, `page.test()`).
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
+- [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Murmur, raw SQL the compiler reads, transactions).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English and French; with the server's `languages()` middleware, each request's language).
 
 A file of your project with the same name as a library module (`json.mur`, `path.mur`) makes the import an error until one of them is renamed.
 
-Every value in the library is immutable, like every other Murmur value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`), and every effect (the console, a file, a URL, a database table, the clock) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.
+Every value in the library is immutable, like every other Murmur value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`, `MailError`), and every effect (the console, a file, a URL, a database table, the clock, mail) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.
