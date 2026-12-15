@@ -2247,6 +2247,14 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         while (length > 1 && wanted[length - 1] == '/') {
             wanted[--length] = '\0';
         }
+        // A folder's page: `/admin` is `/admin/index.html`.
+        if (web_embedded(wanted) == NULL && length + 12 < sizeof wanted) {
+            char folder[1024];
+            snprintf(folder, sizeof folder, "%s/index.html", wanted);
+            if (web_embedded(folder) != NULL) {
+                snprintf(wanted, sizeof wanted, "%s", folder);
+            }
+        }
     }
     for (size_t index = 0; index < murmur_frontend_count; index++) {
         const WebEmbedded *embedded = &murmur_frontend_files[index];

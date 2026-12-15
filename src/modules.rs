@@ -37,7 +37,8 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Murmur, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 11] = [
+const LIBRARY: [(&str, &str); 12] = [
+    ("admin", include_str!("../library/admin.mur")),
     ("browser", include_str!("../library/browser.mur")),
     ("http", include_str!("../library/http.mur")),
     ("i18n", include_str!("../library/i18n.mur")),
@@ -160,6 +161,14 @@ fn make_apps(program: &mut Program) {
         {
             imported.push("Page".to_string());
         }
+        if let Item::Import(import) = item
+            && import.level == 0
+            && import.path.len() == 1
+            && import.path[0].name == "admin"
+            && import.names.iter().any(|name| name.name == "Admin")
+        {
+            imported.push("Admin".to_string());
+        }
     }
     if imported.is_empty() {
         return;
@@ -186,6 +195,7 @@ fn make_apps(program: &mut Program) {
         let kind = match called.as_str() {
             "Server" => AppKind::Server,
             "Page" => AppKind::Page,
+            "Admin" => AppKind::Admin,
             _ => AppKind::Router,
         };
         *item = Item::App(App {

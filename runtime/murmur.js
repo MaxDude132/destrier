@@ -141,9 +141,14 @@ function create(node, send, svg) {
       : document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
+  // `autofocus` works for elements the program adds, not only on load.
+  if (attributes.autofocus === true) setTimeout(() => element.focus(), 0);
   if (Array.isArray(children)) {
     const inside = element.namespaceURI === SVG && tag !== "foreignObject";
     for (const child of children) element.appendChild(create(child, send, inside));
+    // A select's value picks one of its options, so it is set once they
+    // are there.
+    if (tag === "select" && typeof attributes.value === "string") element.value = attributes.value;
   } else {
     element.innerHTML = children.html;
   }
@@ -151,6 +156,25 @@ function create(node, send, svg) {
 }
 
 const PROPERTIES = new Set(["value", "checked", "disabled", "selected"]);
+
+// A key as the program gets it: `Enter`, `k`, `Mod+k` (Control, or ⌘ on a
+// Mac), `Alt+ArrowUp`, `Shift+Tab`.
+function keyName(happened) {
+  const parts = [];
+  if (happened.ctrlKey || happened.metaKey) parts.push("Mod");
+  if (happened.altKey) parts.push("Alt");
+  const key = happened.key || "";
+  if (happened.shiftKey && key.length > 1) parts.push("Shift");
+  parts.push(key.length === 1 ? key.toLowerCase() : key);
+  return parts.join("+");
+}
+
+// Whether the element asks for the browser's own action for `key` to be
+// stopped (`prevent_keys([...])`, kept in `data-keys`).
+function keysStopped(element, key) {
+  const keys = element.getAttribute && element.getAttribute("data-keys");
+  return keys ? keys.split(" ").includes(key) : false;
+}
 
 function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
@@ -172,6 +196,12 @@ function setAttributes(element, old, attributes, send) {
           if (id === undefined) return;
           if (event === "submit") happened.preventDefault();
           const target = happened.target;
+          if (event === "keydown" || event === "keyup") {
+            const key = keyName(happened);
+            if (keysStopped(element, key)) happened.preventDefault();
+            send(`event ${id}\n${key}`);
+            return;
+          }
           const given =
             target && target.type === "checkbox"
               ? String(target.checked)
@@ -226,6 +256,9 @@ function patch(parent, element, old, node, send) {
   }
   for (let i = elements.length - 1; i >= children.length; i--) {
     element.removeChild(elements[i]);
+  }
+  if (node[0] === "select" && typeof node[1].value === "string" && element.value !== node[1].value) {
+    element.value = node[1].value;
   }
 }
 
@@ -516,6 +549,16 @@ export async function run(url, root) {
     }
   }
   followLinks(root, send);
+  // Keys pressed when nothing has the focus go to the view's outermost
+  // element, when it listens for them (`on_key`).
+  document.addEventListener("keydown", (happened) => {
+    if (happened.target !== document.body && happened.target !== document.documentElement) return;
+    const first = root.firstElementChild;
+    if (!first || !first.__murmur || first.__murmur.keydown === undefined) return;
+    const key = keyName(happened);
+    if (keysStopped(first, key)) happened.preventDefault();
+    send(`event ${first.__murmur.keydown}\n${key}`);
+  });
   send(`start\n${programUrl(new URL(location.href))}`);
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,

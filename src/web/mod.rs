@@ -6,6 +6,7 @@
 //! declarations (`app = Server(...)`) and the routes become ordinary
 //! Murmur functions (see [`generate`]).
 
+pub mod admin;
 pub mod annotations;
 pub mod generate;
 pub mod openapi;
@@ -19,6 +20,11 @@ use std::collections::HashSet;
 
 /// Expands the program's annotations and apps.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
+    // The admin first: it writes routes for the annotations to attach.
+    let diagnostics = admin::expand(program, sources);
+    if !diagnostics.is_empty() {
+        return diagnostics;
+    }
     let apps: HashSet<String> = program
         .items
         .iter()

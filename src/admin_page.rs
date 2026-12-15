@@ -1,0 +1,529 @@
+//! The admin's page: a page program written from the admin's description
+//! (see [`crate::web::admin`]) and built for the browser with the server
+//! that serves it, at `/admin`.
+//!
+//! The program is a few lines of generated Murmur starting the page that
+//! the `admin` module holds: the tables' description as a `Schema`, a
+//! class per table for its rows, and the functions calling the `view_...`
+//! methods of the tables' admin classes. Those classes are copied from the
+//! server's program with only their settings and view methods, along with
+//! what the views use (the program's own functions, classes and enums);
+//! the library modules they use are imported. A view that uses a module the
+//! browser does not have (`sql`, `files`...) is an error.
+
+use crate::diagnostic::{Diagnostic, render_all};
+use crate::driver::{self, BuildError, NOT_IN_BROWSER};
+use crate::source::{SourceFile, SourceMap, Span};
+use crate::syntax::*;
+use crate::web::admin::{AdminSpec, TableSpec};
+use crate::web::visit::{self, Visitor};
+use crate::{head, json, lift, modules};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+use std::path::Path;
+
+/// The Tailwind build that runs in the browser.
+pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4";
+
+/// The name of the admin page's program, which names its `.wasm` file.
+const NAME: &str = "admin";
+
+/// The library modules (their full names start with one of these).
+const LIBRARY: [&str; 14] = [
+    "admin", "browser", "files", "http", "i18n", "json", "mail", "path", "random", "security",
+    "server", "sql", "system", "time",
+];
+
+/// The files a server keeps to serve its admin, when the program has one:
+/// `/admin/index.html`, `/admin/murmur.js` and `/admin/admin.wasm`.
+pub fn embedded_files(
+    program: &Program,
+    sources: &SourceMap,
+    reload: Option<u16>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let spec = match crate::web::admin::describe(program) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => return Ok(Vec::new()),
+        // The server's own build reports these.
+        Err(_) => return Ok(Vec::new()),
+    };
+    if spec.server.is_none() {
+        return Ok(Vec::new());
+    }
+    let work = driver::WorkDirectory::new().map_err(|error| match error {
+        BuildError::Tool(message) => format!("error: {message}\n"),
+        BuildError::Program(_) => "error: cannot build the admin\n".to_string(),
+    })?;
+    let page_head = build(&spec, program, sources, &work.path, reload)?;
+    let mut files = Vec::new();
+    for (served, file) in [
+        ("/admin/murmur.js".to_string(), "murmur.js".to_string()),
+        (format!("/admin/{NAME}.wasm"), format!("{NAME}.wasm")),
+    ] {
+        let bytes = std::fs::read(work.path.join(&file))
+            .map_err(|error| format!("error: cannot read the built admin's `{file}`: {error}\n"))?;
+        files.push((served, bytes));
+    }
+    files.push((
+        "/admin/index.html".to_string(),
+        driver::page_html(NAME, reload, &page_head, "/admin/", None).into_bytes(),
+    ));
+    Ok(files)
+}
+
+/// Writes and builds the page program into `folder`; gives its head.
+fn build(
+    spec: &AdminSpec,
+    server: &Program,
+    server_sources: &SourceMap,
+    folder: &Path,
+    reload: Option<u16>,
+) -> Result<head::PageHead, String> {
+    let mut copier = Copier::new(server);
+    let mut problems = Vec::new();
+    for table in &spec.tables {
+        if let Some(class) = &table.admin_class {
+            copier.admin_class(class, &mut problems);
+        }
+        // The enums of the rows' columns.
+        for column in &table.columns {
+            if let Some((enumeration, _)) = &column.enumeration {
+                copier.use_name(enumeration, spec.span, &mut problems);
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(render_all(&problems, server_sources));
+    }
+    let (text, names) = page_source(spec, &copier);
+    let entry = folder.join(format!("{NAME}_page.mur"));
+    std::fs::write(&entry, &text)
+        .map_err(|error| format!("error: cannot write the admin's page: {error}\n"))?;
+    let path = entry.to_string_lossy().into_owned();
+    let loaded = modules::load(&path, text.clone())
+        .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
+    let mut program = loaded.program;
+    let mut sources = loaded.sources;
+    modules::rename_items(&mut program.items, names, HashMap::new());
+    let present: HashSet<String> = program.items.iter().filter_map(item_name).collect();
+    // The copied items keep their place in the server's files, moved past
+    // the page's own.
+    let offset = sources.end() + 1;
+    for mut item in copier.items {
+        if item_name(&item).is_none_or(|name| !present.contains(&name)) {
+            visit::walk_item(&mut Moved(offset), &mut item);
+            program.items.push(item);
+        }
+    }
+    for file in &server_sources.files {
+        sources
+            .files
+            .push(SourceFile::new(file.name.clone(), file.text.clone()).at(file.base + offset));
+    }
+    let page_head = head::read(&program);
+    let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
+    if !diagnostics.is_empty() {
+        return Err(render_all(&diagnostics, &sources));
+    }
+    let page_head = page_head.map_err(|problems| render_all(&problems, &sources))?;
+    lift::lift(&mut program, &mut checked);
+    let shown = |error: BuildError| match error {
+        BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
+        BuildError::Tool(message) => format!("error: {message}\n"),
+    };
+    driver::build_web(&program, &checked, folder, NAME, reload, &page_head).map_err(shown)?;
+    Ok(page_head)
+}
+
+fn item_name(item: &Item) -> Option<String> {
+    match item {
+        Item::Function(function) => Some(function.name.name.clone()),
+        Item::Class(class) => Some(class.name.name.clone()),
+        Item::Enum(enumeration) => Some(enumeration.name.name.clone()),
+        Item::TypeDeclaration(declaration) => Some(declaration.name.name.clone()),
+        _ => None,
+    }
+}
+
+/// Murmur text for a string literal.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn string_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| quoted(item)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// The page program's entry file, and the placeholders it uses for full
+/// names.
+fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, String>) {
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut name = |full: &str| -> String {
+        if let Some((placeholder, _)) = names.iter().find(|(_, found)| *found == full) {
+            return placeholder.clone();
+        }
+        let placeholder = format!("Name{}", names.len());
+        names.insert(placeholder.clone(), full.to_string());
+        placeholder
+    };
+    let mut out = String::new();
+    out.push_str(
+        "from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update\n\
+         from browser import Page, Head, Html, script\n\
+         from json import Json, parse\n\
+         from time import Date, Instant\n",
+    );
+    // The library modules the copied views use.
+    for (module, short) in &copier.library {
+        let _ = writeln!(out, "from {module} import {short}");
+    }
+    out.push('\n');
+    // A class per table, for the rows the views get.
+    for table in &spec.tables {
+        let class = name(&table.class);
+        let _ = writeln!(out, "class {class} {{");
+        for column in &table.columns {
+            let type_text = match column.type_text.strip_suffix('?') {
+                Some(base) => format!("{}?", typed(base, &mut name)),
+                None => typed(&column.type_text, &mut name),
+            };
+            let _ = writeln!(out, "    {}: {type_text}", column.field);
+        }
+        out.push_str("}\n\n");
+    }
+    // The views.
+    out.push_str("fun admin_cell(table: String, field: String, row: Json) -> Html<Message>? {\n    match table {\n");
+    for table in spec.tables.iter().filter(|table| !table.views.is_empty()) {
+        let class = name(&table.class);
+        let admin = name(table.admin_class.as_ref().expect("views come from a class"));
+        let _ = write!(
+            out,
+            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => match field {{\n",
+            slug = quoted(&table.slug),
+        );
+        for field in &table.views {
+            let call = method_call(
+                table,
+                &admin,
+                &format!("view_{}", view_method(table, field)),
+                "found",
+            );
+            let _ = writeln!(out, "                {} => {call}", quoted(field));
+        }
+        out.push_str("                _ => none\n            }\n        }\n");
+    }
+    out.push_str("        _ => none\n    }\n}\n\n");
+    out.push_str(
+        "fun admin_panel(table: String, row: Json) -> Html<Message>? {\n    match table {\n",
+    );
+    for table in spec
+        .tables
+        .iter()
+        .filter(|table| table.methods.contains_key("view_panel"))
+    {
+        let class = name(&table.class);
+        let admin = name(table.admin_class.as_ref().expect("views come from a class"));
+        let call = method_call(table, &admin, "view_panel", "found");
+        let _ = write!(
+            out,
+            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => {call}\n        }}\n",
+            slug = quoted(&table.slug),
+        );
+    }
+    out.push_str("        _ => none\n    }\n}\n\n");
+    // The description of the tables.
+    let tables: Vec<String> = spec
+        .tables
+        .iter()
+        .map(|table| table_value(spec, table))
+        .collect();
+    let _ = write!(
+        out,
+        "schema = Schema({title}, [\n{tables}\n])\n\
+         head = Head(title = {title}, tags = [script({tailwind})])\n\
+         Page(admin_state(schema, Views(admin_cell, admin_panel)), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
+        title = quoted(&spec.title),
+        tables = tables.join(",\n"),
+        tailwind = quoted(TAILWIND),
+    );
+    (out, names)
+}
+
+/// `time.Date` as the page's `Date` (imported), any other full name as a
+/// placeholder.
+fn typed(full: &str, name: &mut impl FnMut(&str) -> String) -> String {
+    match full {
+        "time.Date" => "Date".to_string(),
+        "time.Instant" => "Instant".to_string(),
+        other if other.contains('.') || !matches!(other, "Int" | "Float" | "String" | "Bool") => {
+            name(other)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The `view_` method's own name for a field: `view_author` for the
+/// reference `author_id` when that is how it was written.
+fn view_method(table: &TableSpec, field: &str) -> String {
+    let direct = format!("view_{field}");
+    if table.methods.contains_key(&direct) {
+        return field.to_string();
+    }
+    field.strip_suffix("_id").unwrap_or(field).to_string()
+}
+
+fn method_call(table: &TableSpec, admin: &str, method: &str, argument: &str) -> String {
+    let instance = table
+        .methods
+        .get(method)
+        .is_some_and(|found| found.instance);
+    if instance {
+        format!("{admin}().{method}({argument})")
+    } else {
+        format!("{admin}.{method}({argument})")
+    }
+}
+
+fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
+    let columns: Vec<String> = table
+        .columns
+        .iter()
+        .map(|column| {
+            let reference = column
+                .reference
+                .map(|index| spec.tables[index].slug.clone())
+                .unwrap_or_default();
+            let variants = column
+                .enumeration
+                .as_ref()
+                .map(|(_, variants)| variants.clone())
+                .unwrap_or_default();
+            format!(
+                "        Column({field}, {label}, {kind}, {optional}, {has_default}, {widget}, {read_only}, {hidden}, reference = {reference}, variants = {variants}, custom = {custom})",
+                field = quoted(&column.field),
+                label = quoted(&column.label),
+                kind = quoted(column.kind),
+                optional = column.optional,
+                has_default = column.has_default,
+                widget = quoted(&column.widget),
+                read_only = column.read_only,
+                hidden = column.hidden,
+                reference = quoted(&reference),
+                variants = string_list(&variants),
+                custom = table.views.contains(&column.field),
+            )
+        })
+        .collect();
+    format!(
+        "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel})",
+        slug = quoted(&table.slug),
+        label = quoted(&table.label),
+        columns = columns.join(",\n"),
+        list = string_list(&table.list),
+        filters = string_list(&table.filters),
+        searchable = !table.search.is_empty(),
+        actions = string_list(&table.actions),
+        panel = table.methods.contains_key("view_panel"),
+    )
+}
+
+/// Copies what the page needs from the server's program.
+struct Copier<'a> {
+    /// The server's items by full name.
+    by_name: HashMap<String, &'a Item>,
+    /// The enums' variant classes and methods, by the enum's name.
+    members: HashMap<String, Vec<&'a Item>>,
+    items: Vec<Item>,
+    copied: HashSet<String>,
+    /// `(module, short name)` of each library name used.
+    library: BTreeSet<(String, String)>,
+}
+
+impl<'a> Copier<'a> {
+    fn new(program: &'a Program) -> Self {
+        let mut by_name = HashMap::new();
+        let mut members: HashMap<String, Vec<&Item>> = HashMap::new();
+        let enums: HashSet<String> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Enum(enumeration) => Some(enumeration.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for item in &program.items {
+            // An annotated class (`@admin.table(Post)`) is the class.
+            let item = match item {
+                Item::Annotated(annotated) => annotated.item.as_ref(),
+                other => other,
+            };
+            let Some(name) = item_name(item) else {
+                continue;
+            };
+            if let Some((owner, _)) = name.rsplit_once('.')
+                && enums.contains(owner)
+            {
+                members.entry(owner.to_string()).or_default().push(item);
+            }
+            by_name.insert(name, item);
+        }
+        Copier {
+            by_name,
+            members,
+            items: Vec::new(),
+            copied: HashSet::new(),
+            library: BTreeSet::new(),
+        }
+    }
+
+    /// An admin class, with its settings and view methods only.
+    fn admin_class(&mut self, name: &str, problems: &mut Vec<Diagnostic>) {
+        let Some(Item::Class(class)) = self.by_name.get(name).copied() else {
+            return;
+        };
+        let mut class = class.clone();
+        class
+            .methods
+            .retain(|method| method.name.name.starts_with("view_"));
+        self.copied.insert(name.to_string());
+        let mut item = Item::Class(class);
+        self.follow(&mut item, problems);
+        self.items.push(item);
+    }
+
+    /// Copies what `item` uses.
+    fn follow(&mut self, item: &mut Item, problems: &mut Vec<Diagnostic>) {
+        let mut finder = Names::default();
+        visit::walk_item(&mut finder, item);
+        for (name, span) in finder.found {
+            self.use_name(&name, span, problems);
+        }
+    }
+
+    fn use_name(&mut self, name: &str, span: Span, problems: &mut Vec<Diagnostic>) {
+        let first = name.split('.').next().unwrap_or(name);
+        if LIBRARY.contains(&first) && name.contains('.') {
+            if NOT_IN_BROWSER.contains(&first) {
+                problems.push(
+                    Diagnostic::error(
+                        format!("`{first}` is not available in the admin's page"),
+                        span,
+                    )
+                    .with_label("used by a view")
+                    .with_help(
+                        "`view_...` methods run in the browser: they may use only what a page can",
+                    ),
+                );
+                return;
+            }
+            let short = name[first.len() + 1..].split('.').next().unwrap_or("");
+            if first != "admin" && !short.is_empty() {
+                self.library.insert((first.to_string(), short.to_string()));
+            }
+            return;
+        }
+        // The item itself, or the enum a variant (`Status.Draft`) belongs to.
+        let owner = if self.by_name.contains_key(name) {
+            name.to_string()
+        } else {
+            match name.rsplit_once('.') {
+                Some((owner, _)) if self.by_name.contains_key(owner) => owner.to_string(),
+                _ => return,
+            }
+        };
+        if self.copied.contains(&owner) {
+            return;
+        }
+        let Some(found) = self.by_name.get(&owner).copied() else {
+            return;
+        };
+        // The tables' row classes are written for the page.
+        if let Item::Class(class) = found
+            && class.name.name == owner
+            && self.is_generated(&owner)
+        {
+            return;
+        }
+        self.copied.insert(owner.clone());
+        let mut item = found.clone();
+        self.follow(&mut item, problems);
+        self.items.push(item);
+        let members: Vec<Item> = self
+            .members
+            .get(&owner)
+            .map(|items| items.iter().map(|item| (*item).clone()).collect())
+            .unwrap_or_default();
+        for mut member in members {
+            if let Some(name) = item_name(&member) {
+                self.copied.insert(name);
+            }
+            self.follow(&mut member, problems);
+            self.items.push(member);
+        }
+    }
+
+    /// Whether a name is a table's (not in the program's items before the
+    /// `sql` pass: tables are written then).
+    fn is_generated(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// The names an item uses.
+#[derive(Default)]
+struct Names {
+    found: Vec<(String, Span)>,
+}
+
+impl Visitor for Names {
+    fn expression(&mut self, expression: &mut Expression) {
+        if let ExpressionKind::Name(name) = &expression.kind {
+            self.found.push((name.clone(), expression.span));
+        }
+        if let ExpressionKind::TypeApplied { name, .. } = &expression.kind {
+            self.found.push((name.name.clone(), name.span));
+        }
+        visit::walk_expression(self, expression);
+    }
+
+    fn type_expression(&mut self, type_expression: &mut TypeExpression) {
+        if let TypeKind::Named { name, .. } = &type_expression.kind {
+            self.found.push((name.name.clone(), name.span));
+        }
+        visit::walk_type_expression(self, type_expression);
+    }
+
+    fn pattern(&mut self, pattern: &mut Pattern) {
+        match &pattern.kind {
+            PatternKind::Destructure { class, .. } => {
+                self.found.push((class.name.clone(), class.span))
+            }
+            PatternKind::Binding(name) if name.contains('.') => {
+                self.found.push((name.clone(), pattern.span))
+            }
+            _ => {}
+        }
+        visit::walk_pattern(self, pattern);
+    }
+}
+
+/// Moves every span by a number of positions.
+struct Moved(usize);
+
+impl Visitor for Moved {
+    fn span(&mut self, span: &mut Span) {
+        *span = Span::new(span.start + self.0, span.end + self.0);
+    }
+}

@@ -81,6 +81,8 @@ pub struct Placed {
     /// route's too.
     pub dependency_inputs: Vec<Input>,
     pub dependency_errors: Vec<TypeExpression>,
+    /// Shown in the API docs (`docs = false` leaves it out).
+    pub docs: bool,
 }
 
 /// The routes, middleware and sockets of one server.
@@ -219,7 +221,7 @@ pub fn generate(
     strip_markers(program);
 
     let base = sources.end() + 1;
-    let (mut generated, errors) = parser::parse_program_at(&generator.source, base);
+    let (mut generated, errors) = parser::parse_generated_at(&generator.source, base);
     sources
         .files
         .push(SourceFile::new(GENERATED_FILE, generator.source.clone()).at(base));
@@ -561,7 +563,7 @@ impl Generator {
                 .literal_argument(&app.arguments, "prefix")
                 .map(|(text, _)| text)
                 .unwrap_or_default(),
-            AppKind::Server | AppKind::Page => String::new(),
+            AppKind::Server | AppKind::Page | AppKind::Admin => String::new(),
         };
         let prefix = join_paths(prefix, &own_prefix);
         let router_tags: Vec<String> = app
@@ -680,6 +682,7 @@ impl Generator {
         let mut media_type = None;
         let mut summary = None;
         let mut tags = Vec::new();
+        let mut docs = true;
         for argument in route.arguments.iter().skip(1) {
             let Some(name) = &argument.name else {
                 self.error(
@@ -699,10 +702,11 @@ impl Generator {
                     summary = string_literal(&argument.value)
                 }
                 ("tags", ExpressionKind::List(_)) => tags = string_list(&argument.value),
+                ("docs", ExpressionKind::Bool(value)) => docs = *value,
                 (other, _) => self.error(
                     Diagnostic::error(format!("`{other}` is not an option of a route, written as a literal"), argument.value.span)
                         .with_label("not understood")
-                        .with_help("a route takes `status = 201`, `atomic = false`, `media_type = \"text/csv\"`, `summary = \"...\"` and `tags = [\"...\"]`"),
+                        .with_help("a route takes `status = 201`, `atomic = false`, `media_type = \"text/csv\"`, `summary = \"...\"`, `tags = [\"...\"]` and `docs = false`"),
                 ),
             }
         }
@@ -739,6 +743,7 @@ impl Generator {
             tags,
             dependency_inputs,
             dependency_errors,
+            docs,
         })
     }
 

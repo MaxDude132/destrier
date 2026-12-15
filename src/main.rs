@@ -14,6 +14,7 @@ Usage: mur <command> <file.mur>
        mur migrations make [--name label] <file.mur>
        mur build --target web <file.mur>
        mur dev [--port 8000] <file.mur>
+       mur admin user add <file.mur> <name>
        mur format [--check] <file.mur or folder>...
        mur lsp
        mur --version
@@ -31,6 +32,9 @@ Commands:
   run      Compile the file and run it
   llvm     Print the LLVM IR generated for the file
   migrate  Apply the pending migrations of the file's databases
+  admin user add
+           Add an account that may sign in to the file's admin (/admin);
+           asks for its password, or reads MURMUR_ADMIN_PASSWORD
   openapi  Print the OpenAPI document of the file's web server
   migrations make [--name label]
            Write the migrations that take the file's databases from their
@@ -46,6 +50,75 @@ Commands:
 
 fn main() -> ExitCode {
     run_with(std::env::args().skip(1).collect())
+}
+
+/// `mur admin user add app.mur <name>`: builds the program as one that adds
+/// the account, and runs it.
+fn admin_command(arguments: &[String]) -> ExitCode {
+    let [what, action, path, name] = arguments else {
+        eprintln!("error: write `mur admin user add <file.mur> <name>`");
+        return ExitCode::from(2);
+    };
+    if what != "user" || action != "add" {
+        eprintln!("error: write `mur admin user add <file.mur> <name>`");
+        return ExitCode::from(2);
+    }
+    let password = match std::env::var("MURMUR_ADMIN_PASSWORD") {
+        Ok(password) => password,
+        Err(_) => match ask_password() {
+            Some(password) => password,
+            None => {
+                eprintln!("error: no password given");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    if password.chars().count() < 8 {
+        eprintln!("error: a password needs at least 8 characters");
+        return ExitCode::FAILURE;
+    }
+    // SAFETY: the tool runs one thread here, before the program starts.
+    unsafe {
+        std::env::set_var("MURMUR_ADMIN_NAME", name);
+        std::env::set_var("MURMUR_ADMIN_PASSWORD", password);
+    }
+    run_with(vec!["admin-account".to_string(), path.clone()])
+}
+
+/// Asks for a password on the terminal, twice, without showing it.
+fn ask_password() -> Option<String> {
+    use std::io::{BufRead, Write};
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let echo = |on: bool| {
+        if terminal {
+            let _ = std::process::Command::new("stty")
+                .arg(if on { "echo" } else { "-echo" })
+                .stdin(std::process::Stdio::inherit())
+                .status();
+        }
+    };
+    let read = |prompt: &str| -> Option<String> {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        echo(false);
+        let mut line = String::new();
+        let got = std::io::stdin().lock().read_line(&mut line);
+        echo(true);
+        if terminal {
+            eprintln!();
+        }
+        got.ok().filter(|count| *count > 0)?;
+        Some(line.trim_end_matches(['\n', '\r']).to_string())
+    };
+    let first = read("Password: ")?;
+    if terminal {
+        let second = read("Again: ")?;
+        if first != second {
+            eprintln!("error: the passwords differ");
+            return None;
+        }
+    }
+    Some(first)
 }
 
 /// `mur build --target web app.mur`: the page in `app-web/`.
@@ -102,6 +175,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             }
         }
     }
+    if arguments.first().is_some_and(|command| command == "admin") {
+        return admin_command(&arguments[1..]);
+    }
     if arguments.first().is_some_and(|command| command == "dev") {
         return dev::run(&arguments[1..]);
     }
@@ -136,7 +212,16 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     };
     if !matches!(
         command,
-        "check" | "graph" | "parse" | "tokens" | "build" | "run" | "llvm" | "migrate" | "openapi"
+        "check"
+            | "graph"
+            | "parse"
+            | "tokens"
+            | "build"
+            | "run"
+            | "llvm"
+            | "migrate"
+            | "openapi"
+            | "admin-account"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
@@ -171,19 +256,30 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let embedded = || -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
-        if pages.is_empty() {
-            return Ok(Vec::new());
-        }
-        // `mur dev` runs servers with a page that reloads itself.
-        let reload = std::env::var("MURMUR_DEV_RELOAD")
-            .ok()
-            .and_then(|port| port.parse().ok());
-        murmur::frontend::embedded_files(&pages, reload).map_err(|report| {
-            eprint!("{report}");
-            ExitCode::FAILURE
-        })
-    };
+    // The admin's page, built from the program as loaded.
+    let loaded_program = program.clone();
+    let embedded =
+        |loaded_sources: &murmur::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
+            // `mur dev` runs servers with a page that reloads itself.
+            let reload = std::env::var("MURMUR_DEV_RELOAD")
+                .ok()
+                .and_then(|port| port.parse().ok());
+            let mut files = if pages.is_empty() {
+                Vec::new()
+            } else {
+                murmur::frontend::embedded_files(&pages, reload).map_err(|report| {
+                    eprint!("{report}");
+                    ExitCode::FAILURE
+                })?
+            };
+            let admin = murmur::admin_page::embedded_files(&loaded_program, loaded_sources, reload)
+                .map_err(|report| {
+                    eprint!("{report}");
+                    ExitCode::FAILURE
+                })?;
+            files.extend(admin);
+            Ok(files)
+        };
 
     if command == "migrate" {
         // A program that applies the migrations and does nothing else.
@@ -204,6 +300,12 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         program
             .items
             .retain(|item| !matches!(item, murmur::syntax::Item::Statement(_)));
+    }
+    if command == "admin-account"
+        && let Err(problem) = murmur::web::admin::adding_account(&mut program, &mut source)
+    {
+        eprintln!("error: {problem}");
+        return ExitCode::FAILURE;
     }
     let (mut checked, diagnostics) = json::check(&mut program, &mut source);
     if !diagnostics.is_empty() {
@@ -269,7 +371,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let stem = std::path::Path::new(path)
                 .file_stem()
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            let files = match embedded() {
+            let files = match embedded(&source) {
                 Ok(files) => files,
                 Err(code) => return code,
             };
@@ -286,9 +388,13 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Err(error) => return report(error),
             };
             let executable = work.path.join("program");
-            let files = match embedded() {
-                Ok(files) => files,
-                Err(code) => return code,
+            let files = if command == "admin-account" {
+                Vec::new()
+            } else {
+                match embedded(&source) {
+                    Ok(files) => files,
+                    Err(code) => return code,
+                }
             };
             if let Err(error) = driver::build_with(&program, &checked, &executable, &files) {
                 return report(error);

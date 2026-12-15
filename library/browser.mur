@@ -309,6 +309,29 @@ fun on_submit<M>(message: M) -> Attribute<M> {
     Attribute.Event("submit", Handler.Message(message))
 }
 
+// A key pressed while the element, or something in it, has the focus:
+// `on_key(Msg.Key)` gets `"Enter"`, `"Escape"`, `"ArrowDown"` or `"k"`,
+// after `Mod+` when Control (or ⌘ on a Mac) is held, `Alt+`, and `Shift+`
+// for keys that are not characters (`"Mod+k"`, `"Shift+Tab"`). On the
+// view's outermost element it also hears the keys pressed while nothing
+// has the focus: shortcuts for the whole page.
+fun on_key<M>(make: (String) -> M) -> Attribute<M> {
+    Attribute.Event("keydown", Handler.Value(make))
+}
+
+// Stops the browser's own action for these keys, pressed on the element or
+// in it (`prevent_keys(["Mod+k"])`: no address bar search), as `on_key`
+// names them.
+fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
+    Attribute.Property("data-keys", keys.join(" "))
+}
+
+// Gives the element the focus when it appears: a search box opened by a
+// shortcut.
+fun autofocus<M>() -> Attribute<M> {
+    Attribute.Flag("autofocus", true)
+}
+
 // Any other event, by name: `on("dblclick", Msg.Edit)`.
 fun on<M>(name: String, message: M) -> Attribute<M> {
     Attribute.Event(name, Handler.Message(message))
