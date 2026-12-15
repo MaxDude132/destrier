@@ -1,0 +1,55 @@
+// `atomic { }`: the effects inside happen all together or not at all.
+from files import read_file, write_file
+
+fun save_pair(first: String, second: String) -> Unit ! FileError {
+    atomic {
+        write_file("/tmp/destrier-atomic-pair-1.txt", first)!
+        print("wrote the first file")
+        write_file(second, "second")!
+        print("wrote the second file")
+    }
+}
+
+fun exists(path: String) -> String {
+    read_file(path) ! "{path} exists" : "{path} is missing"
+}
+
+fun add(total: Int, number: Int) -> Int {
+    total + number
+}
+
+// A `?` inside the block cancels everything the block did.
+print(match save_pair("one", "/tmp/destrier-no-such-dir/two.txt") {
+    Failure(error) => "cancelled: {error.message}"
+    _ => "saved"
+})
+print(exists("/tmp/destrier-atomic-pair-1.txt"))
+
+// A block whose value is a failure is cancelled too.
+outcome = atomic {
+    print("held, then dropped")
+    write_file("/tmp/destrier-atomic-dropped.txt", "x")!
+    write_file("/tmp/destrier-no-such-dir/other.txt", "y")
+}
+print(outcome ! "committed" : "not committed")
+print(exists("/tmp/destrier-atomic-dropped.txt"))
+
+// Success: prints come out and files appear when the block ends. Reads inside
+// see the block's own writes.
+path = "/tmp/destrier-atomic-kept.txt"
+total = atomic {
+    write_file(path, "first")!
+    print("inside: {read_file(path)!}")
+    inner = atomic {
+        write_file(path, "nested")!
+        write_file("/tmp/destrier-no-such-dir/inner.txt", "z")
+    }
+    print(inner ! "inner committed" : "inner cancelled")
+    print("after inner: {read_file(path)!}")
+    atomic {
+        write_file(path, "second")!
+    }
+    [1, 2, 3].fold(0, add)
+}
+print("total {total}")
+print("outside: {read_file(path)!}")

@@ -8,7 +8,7 @@ Supporting both styles was a starting requirement. Functions are values and can 
 
 ## Why no inheritance
 
-Inheritance mixes two things: reusing code, and saying a value can be used in place of another. In Murmur the second is already done by [shapes](shapes.md): any value with the right members fits. That leaves code reuse, which composition does without the fragile base class problem, deep hierarchies or the question of which `super` method runs.
+Inheritance mixes two things: reusing code, and saying a value can be used in place of another. In Destrier the second is already done by [shapes](shapes.md): any value with the right members fits. That leaves code reuse, which composition does without the fragile base class problem, deep hierarchies or the question of which `super` method runs.
 
 To make composition as convenient as inheritance, a field can be **exposed** (decided 2026-12-12): `expose owner: User` makes `owner`'s fields and methods members of the class, so `account.greeting()` runs `account.owner.greeting()`, and `Account` fits every shape `User` fits. The details were decided one by one:
 
@@ -25,7 +25,7 @@ Whether a function in a class is a method or a function of the class is inferred
 
 ## Enums are sets of classes
 
-`enum Shape { Circle { radius: Float }, Square { side: Float }, Empty }` (decided 2026-12-12). Each variant is a real class, built and matched like one. Classes are already how Murmur names data, so making each variant a class means a variant has named fields, can have methods, and works anywhere a class does, with nothing new to learn.
+`enum Shape { Circle { radius: Float }, Square { side: Float }, Empty }` (decided 2026-12-12). Each variant is a real class, built and matched like one. Classes are already how Destrier names data, so making each variant a class means a variant has named fields, can have methods, and works anywhere a class does, with nothing new to learn.
 
 - Variant names are scoped to their enum: `Shape.Circle(radius = 1.0)`, so two enums can both have an `Empty`.
 - A `fun` in the enum body belongs to the enum and usually matches on `self`; variants may define their own methods.

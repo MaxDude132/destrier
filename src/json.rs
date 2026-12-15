@@ -1,7 +1,7 @@
 //! `parse<T>(text)` and `to_json(value)` of the `json` module.
 //!
 //! The type checker records each such call with its type. For each type this
-//! module writes Murmur functions that read it from a `Json` value and write
+//! module writes Destrier functions that read it from a `Json` value and write
 //! it as one, from the fields of its classes, then points the calls at them.
 //! The program is then checked again with the new functions. Generated code
 //! names the program's classes and the `json` module's helpers through
@@ -98,7 +98,7 @@ impl Generator<'_> {
         self.name(&format!("json.{name}"))
     }
 
-    /// `ty` as written in Murmur, with placeholders for class names.
+    /// `ty` as written in Destrier, with placeholders for class names.
     fn type_text(&mut self, ty: &Type) -> String {
         match ty {
             Type::Int => "Int".to_string(),
@@ -532,19 +532,19 @@ fn quoted(text: &str) -> String {
     format!("\"{text}\"")
 }
 
-/// Text as it is written inside a Murmur string literal.
+/// Text as it is written inside a Destrier string literal.
 fn literal_part(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('{', "\\{")
 }
 
-/// A Murmur string literal for `text`.
+/// A Destrier string literal for `text`.
 fn literal(text: &str) -> String {
     format!("\"{}\"", literal_part(text))
 }
 
-/// A Murmur string giving an object's JSON text: each entry is a key and
+/// A Destrier string giving an object's JSON text: each entry is a key and
 /// the part of the literal giving its value (an interpolation).
 fn object_text(entries: &[(String, String)]) -> String {
     let fields: Vec<String> = entries

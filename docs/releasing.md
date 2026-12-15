@@ -1,6 +1,6 @@
-# Releasing Murmur
+# Releasing Destrier
 
-Releases are built by [.github/workflows/release.yml](../.github/workflows/release.yml). It builds `mur` for four platforms, checks each build, and publishes `mur-<version>-<platform>.tar.gz` archives with a `SHA256SUMS` file:
+Releases are built by [.github/workflows/release.yml](../.github/workflows/release.yml). It builds `dst` for four platforms, checks each build, and publishes `dst-<version>-<platform>.tar.gz` archives with a `SHA256SUMS` file:
 
 | Platform | Runner | Runs on |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ Releases are built by [.github/workflows/release.yml](../.github/workflows/relea
 | `macos-arm64` | `macos-26` | macOS 11 or newer |
 | `macos-x86_64` | `macos-15-intel` | macOS 11 or newer |
 
-Each archive holds a folder `mur-<version>-<platform>/` with `mur` and `README.md`. [install.sh](../install.sh) downloads them.
+Each archive holds a folder `dst-<version>-<platform>/` with `dst` and `README.md`. [install.sh](../install.sh) downloads them.
 
 ## A tagged release
 
@@ -21,11 +21,11 @@ Each archive holds a folder `mur-<version>-<platform>/` with `mur` and `README.m
    git push origin v0.2.0
    ```
 
-The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v0.2.0`, titled "Murmur 0.2.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `mur --version` prints `mur 0.2.0`.
+The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v0.2.0`, titled "Destrier 0.2.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `dst --version` prints `dst 0.2.0`.
 
 ## Nightly builds
 
-Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `mur-nightly-<platform>.tar.gz`, so their download addresses never change, and `mur --version` prints `mur 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.
+Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `dst-nightly-<platform>.tar.gz`, so their download addresses never change, and `dst --version` prints `dst 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.
 
 ## Trying the workflow without publishing
 
@@ -33,24 +33,24 @@ A pull request that changes the workflow, the scripts below, `install.sh`, `buil
 
 ## How a build stays free of dependencies
 
-- **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `mur` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform as soon as it is built; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
-- **SQLite and Mbed TLS** are compiled by `build.rs` into a static archive that `mur` carries and links into programs that use `sql`.
-- **mimalloc** (`runtime/mimalloc`), which allocates Murmur objects, is compiled by `build.rs` into an archive of its own that `mur` carries and links into every native program.
+- **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `dst` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform as soon as it is built; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
+- **SQLite and Mbed TLS** are compiled by `build.rs` into a static archive that `dst` carries and links into programs that use `sql`.
+- **mimalloc** (`runtime/mimalloc`), which allocates Destrier objects, is compiled by `build.rs` into an archive of its own that `dst` carries and links into every native program.
 - **glibc**: Linux builds run in an Ubuntu 22.04 container, so they use no glibc symbol newer than 2.35.
-- **macOS**: `MACOSX_DEPLOYMENT_TARGET=11.0` is set for LLVM, `mur` and the bundled C libraries.
+- **macOS**: `MACOSX_DEPLOYMENT_TARGET=11.0` is set for LLVM, `dst` and the bundled C libraries.
 
-[scripts/check-release.sh](../scripts/check-release.sh) runs on every build before it is packaged. It checks that `mur --version` prints the expected line, that `mur` links only to system libraries (`libc`, `libm`, `libgcc_s` and the loader on Linux; `/usr/lib` and `/System` on macOS), and that a hello-world program and a program using `sql` build, run, and link only to system libraries too. It works on any build:
+[scripts/check-release.sh](../scripts/check-release.sh) runs on every build before it is packaged. It checks that `dst --version` prints the expected line, that `dst` links only to system libraries (`libc`, `libm`, `libgcc_s` and the loader on Linux; `/usr/lib` and `/System` on macOS), and that a hello-world program and a program using `sql` build, run, and link only to system libraries too. It works on any build:
 
 ```sh
-scripts/check-release.sh target/release/mur
+scripts/check-release.sh target/release/dst
 ```
 
 ## Building a release binary by hand
 
 ```sh
-scripts/build-llvm.sh ~/llvm-murmur          # once; needs cmake, ninja, Python 3, a C++ compiler
-LLVM_SYS_181_PREFIX=~/llvm-murmur cargo build --release
-scripts/check-release.sh target/release/mur
+scripts/build-llvm.sh ~/llvm-destrier          # once; needs cmake, ninja, Python 3, a C++ compiler
+LLVM_SYS_181_PREFIX=~/llvm-destrier cargo build --release
+scripts/check-release.sh target/release/dst
 ```
 
 If Cargo already built `llvm-sys` against another LLVM, run `cargo clean -p llvm-sys` first.

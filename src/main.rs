@@ -1,25 +1,25 @@
-//! The `mur` command line tool.
+//! The `dst` command line tool.
 
-use murmur::diagnostic::render_all;
-use murmur::driver::{self, BuildError};
-use murmur::source::{SourceFile, SourceMap};
-use murmur::{format, graph, json, lexer, lift, modules, parser, tree};
+use destrier::diagnostic::render_all;
+use destrier::driver::{self, BuildError};
+use destrier::source::{SourceFile, SourceMap};
+use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 mod dev;
 
 const USAGE: &str = "\
-Usage: mur <command> <file.mur>
-       mur run <file.mur> [arguments for the program]...
-       mur migrations make [--name label] <file.mur>
-       mur build --target web [--api <url> | --data <folder> [--copy-data]]
-                [--site <url>] <file.mur>
-       mur dev [--port 8000] <file.mur>
-       mur admin user add <file.mur> <name>
-       mur format [--check] <file.mur or folder>...
-       mur fix <file.mur, file.md or folder>...
-       mur lsp
-       mur --version
+Usage: dst <command> <file.dst>
+       dst run <file.dst> [arguments for the program]...
+       dst migrations make [--name label] <file.dst>
+       dst build --target web [--api <url> | --data <folder> [--copy-data]]
+                [--site <url>] <file.dst>
+       dst dev [--port 8000] <file.dst>
+       dst admin user add <file.dst> <name>
+       dst format [--check] <file.dst or folder>...
+       dst fix <file.dst, file.md or folder>...
+       dst lsp
+       dst --version
 
 Commands:
   check    Check the file's types and print what was inferred
@@ -28,7 +28,7 @@ Commands:
   tokens   Print the tokens of the file
   build    Compile the file to a native program, named after the file;
            with --target web, to a page: a folder `<name>-web` holding
-           index.html, <name>.wasm and murmur.js (see docs/library/browser.md);
+           index.html, <name>.wasm and destrier.js (see docs/library/browser.md);
            --api <url> or --data <folder> answers the pages' fetches while
            they are rendered, so each path's HTML holds its content;
            --copy-data copies the data folder into the site; --site gives
@@ -40,39 +40,39 @@ Commands:
   migrate  Apply the pending migrations of the file's databases
   admin user add
            Add an account that may sign in to the file's admin (/admin);
-           asks for its password, or reads MURMUR_ADMIN_PASSWORD
+           asks for its password, or reads DESTRIER_ADMIN_PASSWORD
   openapi  Print the OpenAPI document of the file's web server
   migrations make [--name label]
            Write the migrations that take the file's databases from their
            last migration to the schema declared
-  format   Rewrite files in the Murmur style; with --check, only list the
+  format   Rewrite files in the Destrier style; with --check, only list the
            files that would change (exit code 1 if any). A folder means
-           every .mur file in it.
+           every .dst file in it.
   fix      Apply the fixes the compiler suggests, such as `?` to `!` on
-           a value that can fail. A folder means every .mur and .md file
-           in it; in a .md file, the code of each murmur block is fixed.
+           a value that can fail. A folder means every .dst and .md file
+           in it; in a .md file, the code of each destrier block is fixed.
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
   --version
-           Print the version of mur
+           Print the version of dst
 ";
 
 fn main() -> ExitCode {
     run_with(std::env::args().skip(1).collect())
 }
 
-/// `mur admin user add app.mur <name>`: builds the program as one that adds
+/// `dst admin user add app.dst <name>`: builds the program as one that adds
 /// the account, and runs it.
 fn admin_command(arguments: &[String]) -> ExitCode {
     let [what, action, path, name] = arguments else {
-        eprintln!("error: write `mur admin user add <file.mur> <name>`");
+        eprintln!("error: write `dst admin user add <file.dst> <name>`");
         return ExitCode::from(2);
     };
     if what != "user" || action != "add" {
-        eprintln!("error: write `mur admin user add <file.mur> <name>`");
+        eprintln!("error: write `dst admin user add <file.dst> <name>`");
         return ExitCode::from(2);
     }
-    let password = match std::env::var("MURMUR_ADMIN_PASSWORD") {
+    let password = match std::env::var("DESTRIER_ADMIN_PASSWORD") {
         Ok(password) => password,
         Err(_) => match ask_password() {
             Some(password) => password,
@@ -88,8 +88,8 @@ fn admin_command(arguments: &[String]) -> ExitCode {
     }
     // SAFETY: the tool runs one thread here, before the program starts.
     unsafe {
-        std::env::set_var("MURMUR_ADMIN_NAME", name);
-        std::env::set_var("MURMUR_ADMIN_PASSWORD", password);
+        std::env::set_var("DESTRIER_ADMIN_NAME", name);
+        std::env::set_var("DESTRIER_ADMIN_PASSWORD", password);
     }
     run_with(vec!["admin-account".to_string(), path.clone()])
 }
@@ -130,10 +130,10 @@ fn ask_password() -> Option<String> {
     Some(first)
 }
 
-/// `mur build --target web app.mur`: the page in `app-web/`.
-fn build_page(path: &str, options: murmur::frontend::StaticOptions) -> ExitCode {
-    let folder = murmur::frontend::default_folder(path);
-    match murmur::frontend::build_static(path, &folder, options) {
+/// `dst build --target web app.dst`: the page in `app-web/`.
+fn build_page(path: &str, options: destrier::frontend::StaticOptions) -> ExitCode {
+    let folder = destrier::frontend::default_folder(path);
+    match destrier::frontend::build_static(path, &folder, options) {
         Ok(built) => {
             for note in &built.notes {
                 eprintln!("{note}");
@@ -150,7 +150,7 @@ fn build_page(path: &str, options: murmur::frontend::StaticOptions) -> ExitCode 
 
 fn run_with(arguments: Vec<String>) -> ExitCode {
     if arguments.first().is_some_and(|command| command == "lsp") {
-        return match murmur::server::run() {
+        return match destrier::server::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: language server: {error}");
@@ -189,9 +189,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 return ExitCode::from(2);
             }
             source = Some(if rest[found] == "--api" {
-                murmur::frontend::Source::Api(value.to_string())
+                destrier::frontend::Source::Api(value.to_string())
             } else {
-                murmur::frontend::Source::Data(value.into())
+                destrier::frontend::Source::Data(value.into())
             });
             rest.drain(found..found + 2);
         }
@@ -212,7 +212,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        let options = murmur::frontend::StaticOptions {
+        let options = destrier::frontend::StaticOptions {
             source,
             site,
             copy_data,
@@ -252,16 +252,16 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         }
         [flag] if flag == "--version" || flag == "-V" || flag == "version" => {
             // Nightly builds say which commit they were built from.
-            match option_env!("MURMUR_BUILD") {
+            match option_env!("DESTRIER_BUILD") {
                 Some(build) if !build.is_empty() => {
-                    println!("mur {} ({build})", env!("CARGO_PKG_VERSION"))
+                    println!("dst {} ({build})", env!("CARGO_PKG_VERSION"))
                 }
-                _ => println!("mur {}", env!("CARGO_PKG_VERSION")),
+                _ => println!("dst {}", env!("CARGO_PKG_VERSION")),
             }
             return ExitCode::SUCCESS;
         }
         [command, path] => (command.as_str(), path.as_str()),
-        // `mur run file.mur a b` passes `a b` to the program.
+        // `dst run file.dst a b` passes `a b` to the program.
         [command, path, ..] if command == "run" => (command.as_str(), path.as_str()),
         _ => {
             eprint!("{USAGE}");
@@ -306,8 +306,8 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         }
     };
 
-    // Pages that servers build in (`Server(frontend = "web/app.mur")`).
-    let pages = match murmur::frontend::frontends(&program, path) {
+    // Pages that servers build in (`Server(frontend = "web/app.dst")`).
+    let pages = match destrier::frontend::frontends(&program, path) {
         Ok(pages) => pages,
         Err(diagnostics) => {
             eprint!("{}", render_all(&diagnostics, &source));
@@ -317,24 +317,25 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     // The admin's page, built from the program as loaded.
     let loaded_program = program.clone();
     let embedded =
-        |loaded_sources: &murmur::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
-            // `mur dev` runs servers with a page that reloads itself.
-            let reload = std::env::var("MURMUR_DEV_RELOAD")
+        |loaded_sources: &destrier::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
+            // `dst dev` runs servers with a page that reloads itself.
+            let reload = std::env::var("DESTRIER_DEV_RELOAD")
                 .ok()
                 .and_then(|port| port.parse().ok());
             let mut files = if pages.is_empty() {
                 Vec::new()
             } else {
-                murmur::frontend::embedded_files(&pages, reload).map_err(|report| {
+                destrier::frontend::embedded_files(&pages, reload).map_err(|report| {
                     eprint!("{report}");
                     ExitCode::FAILURE
                 })?
             };
-            let admin = murmur::admin_page::embedded_files(&loaded_program, loaded_sources, reload)
-                .map_err(|report| {
-                    eprint!("{report}");
-                    ExitCode::FAILURE
-                })?;
+            let admin =
+                destrier::admin_page::embedded_files(&loaded_program, loaded_sources, reload)
+                    .map_err(|report| {
+                        eprint!("{report}");
+                        ExitCode::FAILURE
+                    })?;
             files.extend(admin);
             Ok(files)
         };
@@ -351,16 +352,16 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         }
         if !any {
             println!(
-                "no database of `{path}` has migrations: write the first with `mur migrations make {path}`"
+                "no database of `{path}` has migrations: write the first with `dst migrations make {path}`"
             );
             return ExitCode::SUCCESS;
         }
         program
             .items
-            .retain(|item| !matches!(item, murmur::syntax::Item::Statement(_)));
+            .retain(|item| !matches!(item, destrier::syntax::Item::Statement(_)));
     }
     if command == "admin-account"
-        && let Err(problem) = murmur::web::admin::adding_account(&mut program, &mut source)
+        && let Err(problem) = destrier::web::admin::adding_account(&mut program, &mut source)
     {
         eprintln!("error: {problem}");
         return ExitCode::FAILURE;
@@ -371,8 +372,8 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     lift::lift(&mut program, &mut checked);
-    if murmur::sql::uses_databases(&checked) {
-        let problems = murmur::sql::atomic_problems(&graph::build(&program, &checked));
+    if destrier::sql::uses_databases(&checked) {
+        let problems = destrier::sql::atomic_problems(&graph::build(&program, &checked));
         if !problems.is_empty() {
             eprint!("{}", render_all(&problems, &source));
             return ExitCode::FAILURE;
@@ -387,7 +388,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     };
     match command {
         "check" => {
-            if let Err(report) = murmur::admin_page::check(&loaded_program, &source) {
+            if let Err(report) = destrier::admin_page::check(&loaded_program, &source) {
                 eprint!("{report}");
                 return ExitCode::FAILURE;
             }
@@ -437,7 +438,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Ok(files) => files,
                 Err(code) => return code,
             };
-            let output = std::env::var_os("MURMUR_DEV_OUTPUT").unwrap_or(stem);
+            let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
             match driver::build_with(
                 &program,
                 &checked,
@@ -517,7 +518,7 @@ fn single_file(command: &str, source: &SourceMap) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `mur format [--check] paths...`
+/// `dst format [--check] paths...`
 fn format_files(arguments: &[String]) -> ExitCode {
     let check = arguments.iter().any(|argument| argument == "--check");
     let paths: Vec<&String> = arguments
@@ -532,7 +533,7 @@ fn format_files(arguments: &[String]) -> ExitCode {
     for path in paths {
         let path = std::path::Path::new(path);
         if path.is_dir() {
-            collect_murmur_files(path, &mut files);
+            collect_destrier_files(path, &mut files);
         } else {
             files.push(path.to_path_buf());
         }
@@ -576,7 +577,7 @@ fn format_files(arguments: &[String]) -> ExitCode {
     }
 }
 
-/// `mur fix paths...`
+/// `dst fix paths...`
 fn fix_files(paths: &[String]) -> ExitCode {
     if paths.is_empty() {
         eprint!("{USAGE}");
@@ -586,7 +587,7 @@ fn fix_files(paths: &[String]) -> ExitCode {
     for path in paths {
         let path = std::path::Path::new(path);
         if path.is_dir() {
-            collect_files(path, &["mur", "md"], &mut files);
+            collect_files(path, &["dst", "md"], &mut files);
         } else {
             files.push(path.to_path_buf());
         }
@@ -603,9 +604,9 @@ fn fix_files(paths: &[String]) -> ExitCode {
             }
         };
         let (fixed, count) = if file.extension().is_some_and(|extension| extension == "md") {
-            murmur::fix::fix_markdown(&file, &text)
+            destrier::fix::fix_markdown(&file, &text)
         } else {
-            murmur::fix::fix_murmur(&file, &text)
+            destrier::fix::fix_destrier(&file, &text)
         };
         if count == 0 || fixed == text {
             continue;
@@ -625,8 +626,8 @@ fn fix_files(paths: &[String]) -> ExitCode {
     }
 }
 
-/// Every `.mur` file under `directory`, in a stable order.
-fn collect_murmur_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+/// Every `.dst` file under `directory`, in a stable order.
+fn collect_destrier_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
     collect_files(directory, &[modules::EXTENSION], files);
 }
 
@@ -655,7 +656,7 @@ fn collect_files(
     }
 }
 
-/// `mur migrations make [--name label] file.mur`
+/// `dst migrations make [--name label] file.dst`
 fn make_migrations(arguments: &[String]) -> ExitCode {
     let mut label = None;
     let mut path = None;
@@ -735,7 +736,7 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
             .max()
             .unwrap_or(0)
             + 1;
-        let planned = murmur::sql::make::plan(
+        let planned = destrier::sql::make::plan(
             &migrations.state,
             &migrations.declared,
             number,

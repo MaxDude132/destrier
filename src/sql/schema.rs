@@ -1305,7 +1305,7 @@ impl Schema {
             }
             let function = format!("{}_function", trigger.name);
             statements.push(format!(
-                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $murmur${}$murmur$",
+                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $destrier${}$destrier$",
                 quote(&function),
                 postgres_trigger_body(&body)
             ));

@@ -1,10 +1,10 @@
-# Murmur against Python
+# Destrier against Python
 
-Each `name.mur` here has a Python twin, `name.py`, that does the same work
+Each `name.dst` here has a Python twin, `name.py`, that does the same work
 and prints exactly the same output. The Python side is written the way a
 Python programmer would write it (loops, dicts, dataclasses, `sqlite3`), not
-translated line by line; the Murmur side uses folds, maps and immutable
-values, as Murmur has no mutation.
+translated line by line; the Destrier side uses folds, maps and immutable
+values, as Destrier has no mutation.
 
 ```sh
 cargo build --release
@@ -13,12 +13,12 @@ python3 benchmarks/versus_python/run.py --runs 10 --threads 1,2,4 --json results
 python3 benchmarks/versus_python/server.py --python path/to/python
 ```
 
-`run.py` builds each Murmur program, runs it on each thread count, runs the
+`run.py` builds each Destrier program, runs it on each thread count, runs the
 Python program (and `name_processes.py` with one process per thread, when
 there is one), and prints the median wall time, CPU time and peak memory
 (GNU `time`, `/usr/bin/time`). It stops if any two outputs differ.
 `server.py` runs the scenarios of `../server/run.py` against
-`../server/app.mur` and against `server_app.py` under uvicorn with 1 and 2
+`../server/app.dst` and against `server_app.py` under uvicorn with 1 and 2
 workers.
 
 | Benchmark | What it does |
@@ -41,7 +41,7 @@ workers.
 CPython 3.13.18, median of 10 runs, seconds of wall time. All numbers are in
 `results.json`. Runs vary by 5 to 10% on this shared machine.
 
-| Benchmark | Python | Murmur 1 thread | Murmur 4 threads | Murmur vs Python (4 threads) |
+| Benchmark | Python | Destrier 1 thread | Destrier 4 threads | Destrier vs Python (4 threads) |
 | --- | ---: | ---: | ---: | ---: |
 | `parallel` | 1.120 | 0.080 | 0.025 | 44x faster (Python with 4 processes: 0.379) |
 | `objects` | 2.646 | 0.115 | 0.063 | 42x faster |
@@ -60,7 +60,7 @@ CPython 3.13.18, median of 10 runs, seconds of wall time. All numbers are in
 Three versions built and run one after the other on the same machine: the
 morning (d264941, when this folder was written), the afternoon (fe75166,
 after PRs 69, 70 and 72) and the evening (d462c23, after PRs 74 to 85).
-Murmur seconds on one thread, and the speed-up over Python on 4 threads at
+Destrier seconds on one thread, and the speed-up over Python on 4 threads at
 the start and the end of the day (against the same Python timings):
 
 | Benchmark | Morning | Afternoon | Evening | Day gain | vs Python, morning | vs Python, evening |
@@ -89,7 +89,7 @@ client on 2 of the 4 cores. Morning and afternoon used their own copy of
 `../server/`; `idle` (64 busy connections while 10,000 more stay open) is
 new since then.
 
-| Scenario | Murmur morning | afternoon | evening | FastAPI, 1 worker | FastAPI, 2 workers |
+| Scenario | Destrier morning | afternoon | evening | FastAPI, 1 worker | FastAPI, 2 workers |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `json` | 100,695 | 119,521 | 159,356 | 14,669 | 30,076 |
 | `database` | 71,763 | 75,628 | 100,135 | 2,943 | 3,742 |
@@ -101,7 +101,7 @@ new since then.
 
 ### What is still slower than Python (perf, 1 thread)
 
-- `maps` (1.1x slower): `murmur_map_find` is 39% of the time, comparing
+- `maps` (1.1x slower): `destrier_map_find` is 39% of the time, comparing
   keys down a sorted tree where a Python dict hashes once.
 - `sqlite` and `strings` tie with Python on one thread (both win on 4).
   Over 40% of `sqlite` is inside SQLite itself (`sqlite3VdbeExec`, btree);

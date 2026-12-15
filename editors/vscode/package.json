@@ -1,9 +1,9 @@
 {
-  "name": "murmur",
-  "displayName": "Murmur",
-  "description": "Murmur language support: syntax colors, errors as you type, formatting, hover types and go to definition",
+  "name": "destrier",
+  "displayName": "Destrier",
+  "description": "Destrier language support: syntax colors, errors as you type, formatting, hover types and go to definition",
   "version": "0.1.0",
-  "publisher": "murmur",
+  "publisher": "destrier",
   "license": "UNLICENSED",
   "private": true,
   "engines": {
@@ -15,26 +15,26 @@
   "contributes": {
     "languages": [
       {
-        "id": "murmur",
-        "aliases": ["Murmur", "murmur"],
-        "extensions": [".mur"],
+        "id": "destrier",
+        "aliases": ["Destrier", "destrier"],
+        "extensions": [".dst"],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "murmur",
-        "scopeName": "source.murmur",
-        "path": "./syntaxes/murmur.tmLanguage.json"
+        "language": "destrier",
+        "scopeName": "source.destrier",
+        "path": "./syntaxes/destrier.tmLanguage.json"
       }
     ],
     "configuration": {
-      "title": "Murmur",
+      "title": "Destrier",
       "properties": {
-        "murmur.path": {
+        "destrier.path": {
           "type": "string",
-          "default": "mur",
-          "description": "The `mur` command that runs the language server (`mur lsp`). A full path if `mur` is not on your PATH."
+          "default": "dst",
+          "description": "The `dst` command that runs the language server (`dst lsp`). A full path if `dst` is not on your PATH."
         }
       }
     }

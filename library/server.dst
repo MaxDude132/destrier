@@ -1,0 +1,1832 @@
+// Web servers, in the style of FastAPI.
+//
+//     from server import Server
+//
+//     app = Server(title = "Shop")
+//
+//     @app.get("/users/{id}")
+//     fun show(id: Int) -> User ! NotFound { ... }
+//
+//     app.serve(port = 8000)?
+//
+// The compiler gathers every route attached to an app, writes the code that
+// reads each handler's parameters from the request (path, query, JSON body,
+// headers, cookies, dependencies) and turns what it gives into a response.
+// What it writes calls the classes and functions below.
+
+from http import Request, Response
+from json import to_json, JsonError
+from time import Duration, now
+from files import read_file, write_file, create_folder
+from security import seal, unseal, random_token
+from i18n import best_language, language_code, Translations, Catalog
+
+// The settings of a whole server: `app = Server(title = "Shop")`. Besides
+// these, `routers = [users, orders]` adds the routes of routers declared
+// with `Router(...)`, in any file.
+class Server {
+    // Shown in the API docs.
+    title: String = "Destrier API"
+    version: String = "0.1.0"
+    description: String = ""
+    // Folders served as they are, by the path they are served at:
+    // `files = Map("/assets" -> "public")`.
+    files: Map<String, String> = Map()
+    // Whether /openapi.json and /docs are served.
+    docs: Bool = true
+    // Middleware around every request, the first outermost, before the
+    // functions annotated `@app.middleware`: `[cors(...), sessions(...)]`.
+    middleware: List<(Request, (Request) -> Response) -> Response> = []
+    // The largest request body taken, in bytes; larger ones get a 413.
+    body_limit: Int = 33554432
+    // The largest file a form takes, in bytes (`megabytes(10)`): a larger
+    // one is a 422 for its field.
+    upload_limit: Int = 10485760
+    // The most pixels (width times height) of an `Image` a form takes:
+    // forty million by default, which stops pictures made to fill the
+    // memory of whatever opens them.
+    image_pixels: Int = 40000000
+    // The folder where `upload.store(...)` saves files, served at
+    // `/media/`. Relative to the folder the server runs in.
+    media: String = "media"
+    // A page program built with the server and served at `/`:
+    // `frontend = "web/app.dst"`, from this file's folder. Its files
+    // (`/index.html`, `/destrier.js`, `/<name>.wasm`) are kept in the program.
+    frontend: String = ""
+    // The program's translations, for handlers' `t: Translation`
+    // parameters: `translations = read_translations("locale", "en") ??
+    // panic(...)`. Read once, when the server starts.
+    translations: Translations? = none
+}
+
+// A group of routes declared in a file of its own:
+// `users = Router(prefix = "/users")`, then `@users.get("/{id}")`, and
+// `Server(routers = [users])` where the server is declared.
+class Router {
+    prefix: String = ""
+}
+
+// Where a parameter comes from, when it is not the usual place: a request
+// header (`token: Header<String>`, the header `token`; underscores become
+// dashes), a cookie, or the query (for a list of values or a class).
+// Inside the handler the parameter is a plain `T`.
+class Header<T> {
+    value: T
+}
+
+class Cookie<T> {
+    value: T
+}
+
+class Query<T> {
+    value: T
+}
+
+// The body as an HTML form (`application/x-www-form-urlencoded` or
+// `multipart/form-data`), read into a class: `form: Form<Login>`. Its fields
+// may be texts, numbers, `Bool` (a checkbox: false when not sent), lists of
+// them, and `Upload` for files.
+class Form<T> {
+    value: T
+}
+
+// A file sent in a multipart form, kept in a temporary file until the
+// request is answered: `store` or `save` it to keep it.
+//
+// What it is comes from its bytes, never from the client's file name or
+// media type: `kind` is "pdf", "zip", "png", "txt"... ("" when the bytes say
+// nothing known), and `media_type` goes with it. A form takes a file of any
+// kind, up to the server's `upload_limit`; a class's `validate` can ask for
+// less with `only` and `limit`.
+class Upload {
+    // Its name on the client's computer, as sent: show it, but never use it
+    // as a path (`safe_name` gives one that can be).
+    file_name: String
+    // Read from its bytes: "application/octet-stream" when they say nothing
+    // known.
+    media_type: String
+    // In bytes.
+    size: Int
+    // The temporary file holding it.
+    path: String
+    // What its bytes are: "png", "jpeg", "gif", "webp", "avif", "heic",
+    // "bmp", "svg", "pdf", "zip", "gz", "mp4", "mov", "m4a", "webm", "mkv",
+    // "mp3", "wav", "ogg", "flac", "txt", or "".
+    kind: String = ""
+    // The form field it came in, named by the 422s of `only` and `limit`.
+    field: String = ""
+    // The server's media folder, where `store` puts it.
+    media: String = "media"
+
+    // Saves the file in the server's media folder, in `folder` inside it,
+    // under a new random name with the extension of its kind
+    // (`photos/Xc2...9a.png`), and gives that path, to keep in the database
+    // and serve at `/media/<path>`.
+    fun store(folder: String = "") -> String ! FileError {
+        store_upload(self.path, self.media, folder, self.kind)
+    }
+
+    // Copies the file to `path`. Its bytes are copied as they are, so any
+    // file works, not only text.
+    fun save(path: String) -> () ! FileError {
+        write_file(path, read_file(self.path)!)!
+    }
+
+    // The client's file name, cut to what is safe in a path: no folders,
+    // letters, digits, `.`, `-` and `_` only, never starting with a dot.
+    fun safe_name() -> String {
+        safe_file_name(self.file_name)
+    }
+
+    // The upload, or an `Invalid` naming its field when its kind is not one
+    // of `kinds`: `self.file.only(["pdf"])?`.
+    fun only(kinds: List<String>) -> Upload ! Invalid {
+        check_kind(self.kind, kinds, self.field)!
+        self
+    }
+
+    // The upload, or an `Invalid` naming its field when it is larger than
+    // `max_size` bytes: `self.file.limit(max_size = megabytes(2))?`.
+    fun limit(max_size: Int? = none) -> Upload ! Invalid {
+        check_size(self.size, max_size, self.field)!
+        self
+    }
+}
+
+// An image sent in a multipart form: a PNG, JPEG, GIF, WebP or AVIF file,
+// as its bytes say. A form field of this class takes nothing else (SVG
+// neither, since it can hold scripts), and no image over the server's
+// `image_pixels`. Otherwise like `Upload`.
+class Image {
+    file_name: String
+    media_type: String
+    // In bytes.
+    size: Int
+    path: String
+    // "png", "jpeg", "gif", "webp" or "avif".
+    kind: String = ""
+    // In pixels, as the file says.
+    width: Int = 0
+    height: Int = 0
+    field: String = ""
+    media: String = "media"
+
+    fun store(folder: String = "") -> String ! FileError {
+        store_upload(self.path, self.media, folder, self.kind)
+    }
+
+    fun save(path: String) -> () ! FileError {
+        write_file(path, read_file(self.path)!)!
+    }
+
+    fun safe_name() -> String {
+        safe_file_name(self.file_name)
+    }
+
+    // The image, or an `Invalid` naming its field when its kind is not one
+    // of `kinds`: `self.photo.only(["png", "jpeg"])?`.
+    fun only(kinds: List<String>) -> Image ! Invalid {
+        check_kind(self.kind, kinds, self.field)!
+        self
+    }
+
+    // The image, or an `Invalid` naming its field when it is outside these
+    // bounds: `self.photo.limit(max_size = megabytes(2), max_width = 4000)?`.
+    fun limit(
+        max_size: Int? = none,
+        min_width: Int? = none,
+        max_width: Int? = none,
+        min_height: Int? = none,
+        max_height: Int? = none,
+    ) -> Image ! Invalid {
+        check_size(self.size, max_size, self.field)!
+        field = self.field
+        min_width? {
+            if self.width < min_width {
+                fail Invalid("the image must be at least {min_width} pixels wide", field = field)
+            }
+        }
+        max_width? {
+            if self.width > max_width {
+                fail Invalid("the image must be at most {max_width} pixels wide", field = field)
+            }
+        }
+        min_height? {
+            if self.height < min_height {
+                fail Invalid("the image must be at least {min_height} pixels high", field = field)
+            }
+        }
+        max_height? {
+            if self.height > max_height {
+                fail Invalid("the image must be at most {max_height} pixels high", field = field)
+            }
+        }
+        self
+    }
+}
+
+// Sizes in bytes, for `upload_limit` and `limit(max_size = ...)`.
+fun kilobytes(count: Int) -> Int {
+    count * 1024
+}
+
+fun megabytes(count: Int) -> Int {
+    count * 1048576
+}
+
+// Who is signed in, as a handler's parameter: `user_id: SignedIn<Int>` is
+// the value a `SignIn(...)` answer gave, read from the session cookie or
+// from an `authorization: Bearer` token. A request with neither gets a 401;
+// `SignedIn<Int>?` gives none instead. Needs `sessions(...)` among the
+// server's middleware.
+class SignedIn<T> {
+    value: T
+}
+
+// What a sign-in handler answers: the session middleware remembers `value`
+// (a user's id...) in the session cookie, for `SignedIn<T>` to read. With
+// `token = true`, the answer's body also holds a bearer token for API
+// clients: `{"access_token": "...", "token_type": "bearer", "expires_in": ...}`.
+// With `redirect`, the browser is sent there (303); otherwise the answer is
+// a 204.
+class SignIn<T> {
+    value: T
+    token: Bool = false
+    redirect: String = ""
+}
+
+// What a sign-out handler answers: the session cookie is cleared (and the
+// stored session forgotten).
+class SignOut {
+    redirect: String = ""
+}
+
+// The token of an `authorization: Bearer <token>` header, as a handler's
+// parameter: `token: Bearer`, a `String` inside the handler. A request
+// without one gets a 401.
+class Bearer {
+    value: String
+}
+
+// The catalog of the request's language, as a handler's parameter:
+// `t: Translation`, a `Catalog` inside the handler, so that `t.text("Hello")`
+// answers in the language the `languages(...)` middleware picked. Needs the
+// server's `translations` setting.
+class Translation {
+    value: Catalog
+}
+
+// The language to answer in, as a handler's parameter: `lang: Language`, a
+// `String` inside the handler ("fr"), as the `languages(...)` middleware
+// picked it. Give it to `Translations.language(lang)` for its catalog.
+class Language {
+    value: String
+}
+
+// The user name and password of HTTP basic authentication, as a handler's
+// parameter: `credentials: Basic`. A request without them gets a 401 that
+// makes browsers ask for them.
+class Basic {
+    username: String
+    password: String
+}
+
+// Where `sessions(...)` keeps sessions when not in the cookie itself: three
+// functions, given a session's id. `save` gets the time it expires, in Unix
+// seconds. `memory_store()` is one; one over a database table is a few
+// lines.
+class SessionStore {
+    load: (String) -> String?
+    save: (String, String, Int) -> ()
+    forget: (String) -> ()
+}
+
+// A parameter's default value `depends(current_user)`: the server calls
+// `current_user` first, reading its parameters from the request the same
+// way, and passes what it gives; its failure is the response.
+fun depends<F>(dependency: F) -> F {
+    dependency
+}
+
+// What a class's `fun validate(self) -> Self ! Invalid` fails with, when a
+// request body is well formed but not acceptable.
+//
+// A handler or dependency may fail with it too, for any of its parameters:
+// the answer is the same 422 list a body's problems get.
+class Invalid {
+    message: String
+    // The field or parameter at fault, if one is.
+    field: String = ""
+    // "path", "query", "header", "cookie" or "body"; left empty, it is
+    // where the parameter named by `field` is read from: "body" for any
+    // other field, "request" when no field is named.
+    location: String = ""
+
+    fun status() -> Int {
+        422
+    }
+}
+
+// One problem with a request, in the 422 answer's list.
+class Problem {
+    // "path", "query", "header", "cookie" or "body".
+    location: String
+    // The parameter, or the body's field ("" for the whole body).
+    field: String
+    message: String
+    // Further problems found with the same body.
+    also: List<Problem> = []
+}
+
+// What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
+// the connection's next state, the messages to send to its client, the
+// topics to join or leave, and messages to publish to topics.
+class Reply<T> {
+    state: T
+    send: List<String> = []
+    join: List<String> = []
+    leave: List<String> = []
+    publish: List<Pair<String, String>> = []
+    close: Bool = false
+}
+
+// HTTPS: the certificate chain and the private key, as PEM files.
+class Tls {
+    certificate: String
+    key: String
+}
+
+// Why a server could not start: the address is taken, a TLS file cannot be
+// read...
+class ServerError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// ----- What the compiler's code uses ----------------------------------------
+
+// A request, as a route sees it.
+class Context {
+    // The connection it came on (0 for `app.test`).
+    connection: Int
+    request: Request
+    path: String
+    // The values of the path's `{name}` parts.
+    parameters: Map<String, String>
+    // Each query parameter's values, in order.
+    query: Map<String, List<String>>
+    // The server's `translations` setting.
+    translations: Translations? = none
+    // The server's settings for uploads.
+    upload_limit: Int = 10485760
+    image_pixels: Int = 40000000
+    media: String = "media"
+}
+
+// A route's answer when it cannot run the handler: a 422 for problems
+// with the request, or the response a dependency's failure gives.
+class Failed {
+    response: Response
+}
+
+class Route {
+    method: String
+    path: String
+    handle: (Context) -> Response ! Failed
+}
+
+class Socket {
+    path: String
+    handle: (SocketEvent) -> SocketStep
+}
+
+// Something that happened on a websocket: "open", "message", "topic" or
+// "close", with the connection's state as JSON ("" before "open").
+class SocketEvent {
+    kind: String
+    state: String
+    text: String
+    topic: String
+    // For "open": the upgrade request, with the path's `{name}` values.
+    context: Context
+}
+
+// What a socket's handler gives the runtime.
+class SocketStep {
+    state: String
+    send: List<String>
+    join: List<String>
+    leave: List<String>
+    publish: List<Pair<String, String>>
+    close: Bool
+    // For "open": the answer refusing the connection, as the runtime reads
+    // answers ("" to accept it).
+    refusal: String = ""
+}
+
+// An app, as the compiler builds it: every route, with the middleware
+// around them.
+class App {
+    settings: Server
+    routes: List<Route>
+    middleware: List<(Request, (Request) -> Response) -> Response>
+    sockets: List<Socket>
+    openapi: String
+
+    // Answers requests until the program is stopped (Ctrl-C or SIGTERM),
+    // then finishes the requests already started. Fails at once when it
+    // cannot listen.
+    fun serve(port: Int = 8000, host: String = "127.0.0.1", tls: Tls? = none) -> () ! ServerError {
+        fun answer(text: String) -> String {
+            self.answer_raw(text)
+        }
+        certificate = tls ? tls.certificate : ""
+        key = tls ? tls.key : ""
+        // The media folder, unless it is turned off with `media = ""`.
+        no_media: Map<String, String> = Map()
+        media = if self.settings.media.is_empty() {
+            no_media
+        } else {
+            Map("/media" -> self.settings.media)
+        }
+        mounts = media.with_all(self.settings.files).entries().map(mount).join("")
+        socket_paths = self.sockets.map(socket_path).join("")
+        problem = server_run(
+            host,
+            port,
+            certificate,
+            key,
+            mounts,
+            socket_paths,
+            self.settings.body_limit,
+            answer,
+        )
+        if problem.is_empty() {
+            ()
+        } else {
+            fail ServerError(problem)
+        }
+    }
+
+    // Answers one request without a network: for tests. The request's
+    // `url` is the path and query, `/users/3?full=true`.
+    fun test(request: Request) -> Response {
+        split = request.url.index_of("?")
+        path = split ? request.url.slice(0, split) : request.url
+        query = split ? request.url.slice(split + 1, request.url.length()) : ""
+        // Header names in small letters, as the runtime gives them.
+        fun lower(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
+            found.with(header.first.lowercase(), header.second)
+        }
+        empty: Map<String, String> = Map()
+        headers = request.headers.entries().fold(empty, lower)
+        client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
+        attributes = request.attributes.with("scheme", request.attributes.get("scheme") ?? "http")
+        media_type = headers.get("content-type") ?? ""
+        multipart = media_type.lowercase().starts_with("multipart/form-data")
+        parts = if multipart {
+            server_state("multipart", field(media_type) + field(request.body))
+        } else {
+            ""
+        }
+        given = request.with(
+            headers = headers,
+            client = client,
+            attributes = if multipart { attributes.with("form", parts) } else { attributes },
+        )
+        response = self.handle(Context(0, given, path, Map(), query_of(query)))
+        // Over the network, the runtime leaves out the body of a HEAD answer.
+        if request.method.uppercase() == "HEAD" { response.with(body = "") } else { response }
+    }
+
+    // The request through the middleware, then the route.
+    fun handle(context: Context) -> Response {
+        if context.request.body.length() > self.settings.body_limit {
+            return problem(
+                413,
+                "Content Too Large",
+                "the body is larger than {self.settings.body_limit} bytes",
+            )
+        }
+        translations = self.settings.translations
+        // `languages()` with no list speaks the translations' languages.
+        spoken = translations? { translations.languages().join(",") } else { "" }
+        given = context.request.with(
+            attributes = context.request.attributes.with("languages", spoken),
+        )
+        settings = self.settings
+        response = self.through(
+            context.with(
+                translations = translations,
+                upload_limit = settings.upload_limit,
+                image_pixels = settings.image_pixels,
+                media = settings.media,
+            ),
+            0,
+            given,
+        )
+        if response.headers.contains_key("x-destrier-sign-in") ||
+            response.headers.contains_key("x-destrier-sign-out") {
+            panic(
+                "server: a handler answered SignIn or SignOut, but the server has no `sessions(...)` middleware",
+            )
+        }
+        response
+    }
+
+    fun through(context: Context, index: Int, request: Request) -> Response {
+        layers = self.settings.middleware.append_all(self.middleware)
+        match layers.get(index) {
+            none => self.route(context.with(request = request))
+            layer => {
+                fun next(inner: Request) -> Response {
+                    self.through(context, index + 1, inner)
+                }
+                layer(request, next)
+            }
+        }
+    }
+
+    // The route the request is for.
+    fun route(context: Context) -> Response {
+        path = context.path
+        method = context.request.method.uppercase()
+        if self.settings.docs && path == "/openapi.json" {
+            return Response(200, "OK", Map("content-type" -> "application/json"), self.openapi)
+        }
+        if self.settings.docs && path == "/docs" {
+            return Response(
+                200,
+                "OK",
+                Map("content-type" -> "text/html; charset=utf-8"),
+                docs_page(self.settings.title),
+            )
+        }
+        parts = path.split("/")
+        fun fits(route: Route) -> Bool {
+            path_values(route.path.split("/"), parts) ? true : false
+        }
+        fun fits_method(route: Route) -> Bool {
+            fits(route) && (route.method == method || method == "HEAD" && route.method == "GET")
+        }
+        found = self.routes.find(fits_method)
+        found? {
+            values = path_values(found.path.split("/"), parts) ?? Map()
+            answer = found.handle(context.with(parameters = values))
+            match answer {
+                Failure(failed) => failed.response
+                response => response
+            }
+        } else {
+            if self.routes.any(fits) {
+                fun method_of(route: Route) -> String {
+                    route.method
+                }
+                allowed = self.routes.filter(fits).map(method_of).join(", ")
+                problem(405, "Method Not Allowed", "method {method} is not allowed here").with(
+                    headers = Map("content-type" -> "application/json", "allow" -> allowed),
+                )
+            } else {
+                problem(404, "Not Found", "no route for {path}")
+            }
+        }
+    }
+
+    // What the runtime calls with each request or websocket event, written
+    // as length-prefixed fields.
+    fun answer_raw(text: String) -> String {
+        given = fields(text)
+        kind = given.get(0) ?? ""
+        if kind == "socket" {
+            return self.socket_raw(given)
+        }
+        response = self.handle(context_of(given))
+        encode_response(response)
+    }
+
+    fun socket_raw(given: List<String>) -> String {
+        index = (given.get(2) ?? "0").to_int() ?? 0
+        match self.sockets.get(index) {
+            none => field("") +
+                field("1") +
+                field("") +
+                field("") +
+                field("") +
+                field("") +
+                field("")
+            socket => {
+                opening = context_of(fields(given.get(7) ?? ""))
+                values = path_values(socket.path.split("/"), opening.path.split("/")) ?? Map()
+                event = SocketEvent(
+                    given.get(3) ?? "",
+                    given.get(4) ?? "",
+                    given.get(5) ?? "",
+                    given.get(6) ?? "",
+                    opening.with(parameters = values),
+                )
+                step = socket.handle(event)
+                fun publication(pair: Pair<String, String>) -> String {
+                    field(pair.first) + field(pair.second)
+                }
+                [
+                    field(step.state),
+                    field(if step.close { "1" } else { "" }),
+                    field(step.send.map(field).join("")),
+                    field(step.join.map(field).join("")),
+                    field(step.leave.map(field).join("")),
+                    field(step.publish.map(publication).join("")),
+                    field(step.refusal),
+                ].join("")
+            }
+        }
+    }
+}
+
+// Sends a message to every websocket that joined `topic`, as an `on_topic`
+// event. `app.publish(topic, text)` is the same. Inside a handler, which is
+// atomic, it happens only once the handler has succeeded.
+fun publish(topic: String, text: String) {
+    server_publish(topic, text)
+}
+
+// ----- Helpers for the generated code ---------------------------------------
+
+// Gives the value of a check, or stops: called only once every check passed.
+fun sure<T>(ready: Bool, value: T ! Problem) -> T {
+    match value {
+        Failure(problem) => panic("server: {problem.message}")
+        checked => checked
+    }
+}
+
+fun problems_of<T>(value: T ! Problem) -> List<Problem> {
+    none_found: List<Problem> = []
+    match value {
+        Failure(problem) => [Problem(problem.location, problem.field, problem.message)] +
+            problem.also
+        _ => none_found
+    }
+}
+
+fun all_problems(lists: List<List<Problem>>) -> List<Problem> {
+    fun add(total: List<Problem>, more: List<Problem>) -> List<Problem> {
+        total.append_all(more)
+    }
+    empty: List<Problem> = []
+    lists.fold(empty, add)
+}
+
+// Whether a request has no problems; fails with the 422 answer otherwise.
+fun ready(problems: List<Problem>) -> Bool ! Failed {
+    if problems.is_empty() {
+        true
+    } else {
+        fail invalid(problems)
+    }
+}
+
+// The 422 answer for a request's problems.
+fun invalid(problems: List<Problem>) -> Failed {
+    fun item(problem: Problem) -> String {
+        shown: { location: String, field: String, message: String } = problem
+        to_json(shown)
+    }
+    body = "\{\"detail\":[{problems.map(item).join(",")}]}"
+    Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+}
+
+// A handler's `Invalid` as the 422 answer; `places` says where each of its
+// parameters is read from.
+fun invalid_failure(error: Invalid, places: List<Pair<String, String>>) -> Failed {
+    fun named(place: Pair<String, String>) -> Bool {
+        place.first == error.field
+    }
+    location = if !error.location.is_empty() {
+        error.location
+    } else {
+        match places.find(named) {
+            none => if error.field.is_empty() { "request" } else { "body" }
+            place => place.second
+        }
+    }
+    invalid([Problem(location, error.field, error.message)])
+}
+
+fun failure(status: Int, body: String) -> Failed {
+    Failed(json_response(status, body))
+}
+
+fun json_response(status: Int, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> "application/json"), body)
+}
+
+fun text_response(status: Int, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
+}
+
+fun typed_response(status: Int, media_type: String, body: String) -> Response {
+    Response(status, reason_for(status), Map("content-type" -> media_type), body)
+}
+
+// A streamed answer: each text the generator gives is sent as it comes.
+// For `app.test`, the texts are joined into one body.
+fun stream(
+    context: Context,
+    status: Int,
+    media_type: String,
+    chunks: Generator<String>,
+) -> Response {
+    fun send(sent: String, chunk: String) -> String {
+        if context.connection == 0 {
+            sent + chunk
+        } else if sent == "closed" || !server_stream(context.connection, chunk) {
+            "closed"
+        } else {
+            ""
+        }
+    }
+    head = if context.connection == 0 {
+        ""
+    } else {
+        server_stream(context.connection, field("{status}") + field(media_type))
+        ""
+    }
+    body = chunks.fold(head, send)
+    if context.connection == 0 {
+        typed_response(status, media_type, body)
+    } else {
+        Response(status, reason_for(status), Map("x-destrier-streamed" -> "1"), "")
+    }
+}
+
+fun empty_response(status: Int) -> Response {
+    Response(status, reason_for(status), Map(), "")
+}
+
+// ----- Reading parameters ---------------------------------------------------
+
+private fun missing(location: String, name: String) -> Problem {
+    Problem(location, name, "missing")
+}
+
+private fun not_a(location: String, name: String, what: String, text: String) -> Problem {
+    Problem(location, name, "\"{text}\" is not {what}")
+}
+
+// The text of a path, query, header or cookie value: what the route reads.
+fun text_of(context: Context, location: String, name: String) -> String? {
+    if location == "path" {
+        context.parameters.get(name)
+    } else if location == "query" {
+        values = context.query.get(name)
+        values? { values.last() } else { none }
+    } else if location == "header" {
+        context.request.headers.get(name.replace("_", "-").lowercase())
+    } else {
+        cookies(context).get(name)
+    }
+}
+
+fun texts_of(context: Context, name: String) -> List<String> {
+    context.query.get(name) ?? []
+}
+
+fun read_string(context: Context, location: String, name: String) -> String ! Problem {
+    text_of(context, location, name) ?? fail missing(location, name)
+}
+
+fun read_int(context: Context, location: String, name: String) -> Int ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    text.to_int() ?? fail not_a(location, name, "a whole number", text)
+}
+
+fun read_float(context: Context, location: String, name: String) -> Float ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    text.to_float() ?? fail not_a(location, name, "a number", text)
+}
+
+fun read_bool(context: Context, location: String, name: String) -> Bool ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    bool_of(text) ?? fail not_a(location, name, "true or false", text)
+}
+
+fun read_optional_string(context: Context, location: String, name: String) -> String? ! Problem {
+    text_of(context, location, name)
+}
+
+fun read_optional_int(context: Context, location: String, name: String) -> Int? ! Problem {
+    text = text_of(context, location, name)
+    text? { text.to_int() ?? fail not_a(location, name, "a whole number", text) } else { none }
+}
+
+fun read_optional_float(context: Context, location: String, name: String) -> Float? ! Problem {
+    text = text_of(context, location, name)
+    text? { text.to_float() ?? fail not_a(location, name, "a number", text) } else { none }
+}
+
+fun read_optional_bool(context: Context, location: String, name: String) -> Bool? ! Problem {
+    text = text_of(context, location, name)
+    text? { bool_of(text) ?? fail not_a(location, name, "true or false", text) } else { none }
+}
+
+fun has(context: Context, location: String, name: String) -> Bool {
+    text_of(context, location, name) ? true : false
+}
+
+fun read_strings(context: Context, name: String) -> List<String> ! Problem {
+    texts_of(context, name)
+}
+
+fun read_ints(context: Context, name: String) -> List<Int> ! Problem {
+    fun one(text: String) -> Int ! Problem {
+        text.to_int() ?? fail not_a("query", name, "a whole number", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+fun read_floats(context: Context, name: String) -> List<Float> ! Problem {
+    fun one(text: String) -> Float ! Problem {
+        text.to_float() ?? fail not_a("query", name, "a number", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
+    fun one(text: String) -> Bool ! Problem {
+        bool_of(text) ?? fail not_a("query", name, "true or false", text)
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+// A JSON body that could not be read, as a problem.
+fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
+    match value {
+        Failure(error) => {
+            fun problem(found: JsonError) -> Problem {
+                where = if found.path.starts_with("$.") {
+                    found.path.slice(2, found.path.length())
+                } else {
+                    ""
+                }
+                Problem("body", where, found.message)
+            }
+            first = problem(error)
+            fail Problem(first.location, first.field, first.message, also = error.also.map(problem))
+        }
+        body => body
+    }
+}
+
+// Runs a body's `validate` method (`check` calls it).
+fun validated<T>(value: T ! Problem, check: (T) -> T ! Invalid) -> T ! Problem {
+    body = value!
+    match check(body) {
+        Failure(invalid) => {
+            location = if invalid.location.is_empty() { "body" } else { invalid.location }
+            fail Problem(location, invalid.field, invalid.message)
+        }
+        checked => checked
+    }
+}
+
+private fun bool_of(text: String) -> Bool? {
+    lower = text.lowercase()
+    if lower == "true" || lower == "1" || lower == "yes" || lower == "on" {
+        true
+    } else if lower == "false" || lower == "0" || lower == "no" || lower == "off" {
+        false
+    } else {
+        none
+    }
+}
+
+private fun cookies(context: Context) -> Map<String, String> {
+    cookies_of(context.request)
+}
+
+// ----- Middleware -----------------------------------------------------------
+
+// Sessions: who is signed in, remembered between requests. A handler
+// answering `SignIn(user.id)` signs in, one answering `SignOut()` signs out,
+// and `SignedIn<T>` parameters read who is signed in, from the session
+// cookie or an `authorization: Bearer` token.
+//
+// By default the value is sealed into the cookie itself (encrypted and
+// signed with `secret`, which needs at least 32 characters: keep it out of
+// the code, in `environment("SESSION_SECRET")`). With a `store`
+// (`memory_store()`, or your own over a database table) the cookie holds a
+// random id instead, and signing out forgets the session on the server too.
+//
+// The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` over HTTPS (or as
+// `secure` says). A request that changes something (not GET, HEAD or
+// OPTIONS) and is signed in by its cookie must come from the server's own
+// site: a browser's `origin` header naming another site gets a 403, which
+// stops cross-site request forgery.
+fun sessions(
+    secret: String,
+    max_age: Duration = Duration.of_days(14),
+    cookie: String = "session",
+    store: SessionStore? = none,
+    secure: Bool? = none,
+) -> (Request, (Request) -> Response) -> Response {
+    if secret.length() < 32 {
+        panic("server: a session secret needs at least 32 characters, to be hard to guess")
+    }
+    seconds = max_age.nanoseconds / 1000000000
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        from_header = bearer_of(request)
+        from_cookie = cookies_of(request).get(cookie)
+        token = from_header ?? from_cookie
+        value = token? { session_value(token, secret, store) } else { none }
+        by_cookie = from_header is none && !(value is none)
+        if by_cookie && !is_safe(request.method) && is_cross_site(request) {
+            return problem(403, "Forbidden", "a request from another site cannot use this session")
+        }
+        inner = value? {
+            request.with(attributes = request.attributes.with("signed_in", value))
+        } else {
+            request.with(attributes = request.attributes.without("signed_in"))
+        }
+        response = next(inner)
+        https = secure ?? (request.attributes.get("scheme") ?? "http" == "https")
+        signed = response.headers.get("x-destrier-sign-in")
+        if signed is none && !response.headers.contains_key("x-destrier-sign-out") {
+            return response
+        }
+        signed? {
+            new_token = store? {
+                id = random_token()
+                store.save(id, signed, now().unix_seconds() + seconds)
+                id
+            } else {
+                seal(signed, secret, expires_in = max_age)
+            }
+            wants_token = response.headers.get("x-destrier-sign-in-token") ?? "" == "1"
+            headers = response.headers.without("x-destrier-sign-in").without("x-destrier-sign-in-token")
+            answered = if wants_token && response.status == 204 {
+                body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
+                Response(200, "OK", headers.with("content-type", "application/json"), body)
+            } else {
+                response.with(headers = headers)
+            }
+            answered.with_cookie(cookie, new_token, max_age = max_age, secure = https)
+        } else {
+            store? {
+                token? { store.forget(token) } else { () }
+            } else {
+                ()
+            }
+            cleared = response.with(headers = response.headers.without("x-destrier-sign-out"))
+            cleared.with_cookie(cookie, "", max_age = Duration.of_seconds(0), secure = https)
+        }
+    }
+    layer
+}
+
+// Sessions kept in the server's memory: lost when it stops, and not shared
+// between processes.
+fun memory_store() -> SessionStore {
+    fun load(id: String) -> String? {
+        fields(server_state("store_get", field(id))).get(0)
+    }
+    fun save(id: String, value: String, expires: Int) {
+        server_state("store_put", field(id) + field(value) + field("{expires}"))
+    }
+    fun forget(id: String) {
+        server_state("store_delete", field(id))
+    }
+    SessionStore(load, save, forget)
+}
+
+// Cross-origin requests (CORS): lets pages of the `origins` sites call the
+// API from a browser ("*" for any site). Answers browsers' preflight
+// `OPTIONS` requests itself. `credentials = true` lets them send cookies,
+// and then each origin is named back rather than "*".
+fun cors(
+    origins: List<String> = ["*"],
+    methods: List<String> = ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    headers: List<String> = ["content-type", "authorization"],
+    credentials: Bool = false,
+    expose: List<String> = [],
+    max_age: Duration = Duration.of_minutes(10),
+) -> (Request, (Request) -> Response) -> Response {
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        origin = request.headers.get("origin") ?? return next(request)
+        if !origins.contains("*") && !origins.contains(origin) {
+            return next(request)
+        }
+        allowed = if credentials || !origins.contains("*") { origin } else { "*" }
+        fun allow(response: Response) -> Response {
+            base = response.headers.with("access-control-allow-origin", allowed)
+            vary = if allowed == "*" { base } else { base.with("vary", "origin") }
+            with_credentials = if credentials {
+                vary.with("access-control-allow-credentials", "true")
+            } else {
+                vary
+            }
+            exposed = if expose.is_empty() {
+                with_credentials
+            } else {
+                with_credentials.with("access-control-expose-headers", expose.join(", "))
+            }
+            response.with(headers = exposed)
+        }
+        preflight = request.method.uppercase() == "OPTIONS" &&
+            request.headers.contains_key("access-control-request-method")
+        if preflight {
+            answer = Response(
+                204,
+                "No Content",
+                Map(
+                    "access-control-allow-methods" -> methods.join(", "),
+                    "access-control-allow-headers" -> headers.join(", "),
+                    "access-control-max-age" -> "{max_age.nanoseconds / 1000000000}",
+                ),
+                "",
+            )
+            allow(answer)
+        } else {
+            allow(next(request))
+        }
+    }
+    layer
+}
+
+// At most `requests` requests `per` duration from each client (by its
+// address, or by what `key` gives: a user, an API key...). The allowance
+// comes back gradually (a token bucket). A request over it gets a 429 with
+// `retry-after`; others say what is left in `ratelimit-*` headers. Counted
+// in the server's memory.
+fun rate_limit(requests: Int, per: Duration, key: (Request) -> String = client_address) -> (
+    Request,
+    (Request) -> Response,
+) -> Response {
+    window = per.nanoseconds / 1000000
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        state = fields(
+            server_state(
+                "rate",
+                field("{requests}/{window}ms {key(request)}") +
+                    field("{requests}") +
+                    field("{window}"),
+            ),
+        )
+        allowed = state.get(0) ?? "" == "1"
+        remaining = state.get(1) ?? "0"
+        reset = state.get(2) ?? "0"
+        fun counted(response: Response) -> Response {
+            response.with(
+                headers = response
+                    .headers
+                    .with("ratelimit-limit", "{requests}")
+                    .with("ratelimit-remaining", remaining)
+                    .with("ratelimit-reset", reset),
+            )
+        }
+        if allowed {
+            counted(next(request))
+        } else {
+            refused = problem(429, "Too Many Requests", "too many requests: try again later")
+            counted(
+                refused.with(headers = refused.headers.with("retry-after", state.get(3) ?? "1")),
+            )
+        }
+    }
+    layer
+}
+
+// The address of the client that sent a request: `rate_limit`'s key.
+fun client_address(request: Request) -> String {
+    request.client
+}
+
+// Headers that make browsers safer with the app's pages: no guessing of
+// content types, no framing by other sites (`frame`: "DENY" or
+// "SAMEORIGIN"), a referrer policy, a content security policy (left out of
+// /docs, which loads Swagger UI from a CDN; "" for none), and over HTTPS,
+// `strict-transport-security` for `strict_transport`. Headers the response
+// already has are kept.
+fun security_headers(
+    content_security_policy: String = "default-src 'self'",
+    frame: String = "DENY",
+    referrer: String = "strict-origin-when-cross-origin",
+    strict_transport: Duration = Duration.of_days(365),
+) -> (Request, (Request) -> Response) -> Response {
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        response = next(request)
+        fun add(headers: Map<String, String>, pair: Pair<String, String>) -> Map<String, String> {
+            if pair.second.is_empty() || headers.contains_key(pair.first) {
+                headers
+            } else {
+                headers.with(pair.first, pair.second)
+            }
+        }
+        https = request.attributes.get("scheme") ?? "http" == "https"
+        url = request.url
+        policy = if url == "/docs" { "" } else { content_security_policy }
+        transport = if https {
+            "max-age={strict_transport.nanoseconds / 1000000000}; includeSubDomains"
+        } else {
+            ""
+        }
+        wanted = [
+            Pair("x-content-type-options", "nosniff"),
+            Pair("x-frame-options", frame),
+            Pair("referrer-policy", referrer),
+            Pair("cross-origin-opener-policy", "same-origin"),
+            Pair("content-security-policy", policy),
+            Pair("strict-transport-security", transport),
+        ]
+        response.with(headers = wanted.fold(response.headers, add))
+    }
+    layer
+}
+
+// The language of each request, for handlers' `lang: Language` and
+// `t: Translation` parameters. With no `supported` list, the languages of
+// the server's `translations`. It is the first of these that names one of
+// `supported`: the `query`
+// parameter (`?lang=fr`, which also sets the cookie so that the choice
+// stays), the `cookie`, the `Accept-Language` header, and last `default`
+// (the first supported language when left out). The response says which
+// language it is in (`content-language`) and that it depends on those
+// headers (`vary`).
+fun languages(
+    supported: List<String> = [],
+    default: String? = none,
+    cookie: String = "language",
+    query: String = "lang",
+    max_age: Duration = Duration.of_days(365),
+) -> (Request, (Request) -> Response) -> Response {
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        spoken = if supported.is_empty() {
+            (request.attributes.get("languages") ?? "").split(",").filter(is_named)
+        } else {
+            supported
+        }
+        if spoken.is_empty() {
+            panic(
+                "server: languages() needs a list of languages, or the server's `translations` setting",
+            )
+        }
+        fallback = default ?? spoken.first() ?? ""
+        fun known(language: String?) -> String? {
+            wanted = language ?? return none
+            fun same(other: String) -> Bool {
+                language_code(other) == language_code(wanted)
+            }
+            spoken.find(same)
+        }
+        split = request.url.index_of("?")
+        query_text = split ? request.url.slice(split + 1, request.url.length()) : ""
+        asked = query_of(query_text).get(query) ?? []
+        from_query = known(asked.first())
+        from_cookie = known(cookies_of(request).get(cookie))
+        from_header = best_language(request.headers.get("accept-language") ?? "", spoken)
+        language = from_query ?? from_cookie ?? from_header ?? fallback
+        response = next(request.with(attributes = request.attributes.with("language", language)))
+        vary = response.headers.get("vary")
+        headers = response
+            .headers
+            .with("content-language", response.headers.get("content-language") ?? language)
+            .with(
+                "vary",
+                vary? { "{vary}, accept-language, cookie" } else { "accept-language, cookie" },
+            )
+        answered = response.with(headers = headers)
+        from_query? {
+            https = request.attributes.get("scheme") ?? "http" == "https"
+            answered.with_cookie(
+                cookie,
+                from_query,
+                max_age = max_age,
+                http_only = false,
+                secure = https,
+            )
+        } else {
+            answered
+        }
+    }
+    layer
+}
+
+private fun is_named(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// The catalog of the language the `languages(...)` middleware picked, for a
+// `Translation` parameter.
+fun read_translation(context: Context) -> Catalog ! Failed {
+    language = read_language(context)!
+    translations = context.translations ??
+        fail Failed(
+            response = problem(
+                500,
+                "Internal Server Error",
+                "a handler reads a Translation, but the server has no `translations` setting",
+            ),
+        )
+    translations.language(language)
+}
+
+// The language the `languages(...)` middleware picked, for a `Language`
+// parameter.
+fun read_language(context: Context) -> String ! Failed {
+    context.request.attributes.get("language") ??
+        fail Failed(
+            response = problem(
+                500,
+                "Internal Server Error",
+                "a handler reads a Language, but the server has no `languages(...)` middleware",
+            ),
+        )
+}
+
+// ----- Forms, sign-in and authentication -----------------------------------
+
+// The body of a form, as the JSON of the class it is read into, whose
+// fields have these kinds (`name:string,age:number,photo:upload`): what
+// `parse<T>` then reads, with the usual 422 for what does not fit.
+fun form_json(context: Context, kinds: String) -> String {
+    request = context.request
+    multipart = request.attributes.get("form")
+    // Texts and files, by name.
+    texts = multipart? {
+        part_texts(fields(multipart), "text")
+    } else {
+        pairs_of(fields(server_state("form", field(request.body))))
+    }
+    no_files: Map<String, List<String>> = Map()
+    files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
+    fun entry(kind_of: String) -> String {
+        colon = kind_of.index_of(":") ?? return ""
+        name = kind_of.slice(0, colon)
+        kind = kind_of.slice(colon + 1, kind_of.length())
+        values = texts.get(name) ?? []
+        first = values.get(0)
+        fun as_json(text: String) -> String {
+            upload_json(text, name, context.media, kind == "image" || kind == "images")
+        }
+        uploads = (files.get(name) ?? []).map(as_json)
+        written = if kind == "string" {
+            first? { to_json(first) } else { "" }
+        } else if kind == "number" {
+            first? { number_json(first) } else { "" }
+        } else if kind == "bool" {
+            first? { if bool_of(first) ?? false { "true" } else { "false" } } else { "false" }
+        } else if kind == "strings" {
+            fun quoted(text: String) -> String {
+                to_json(text)
+            }
+            "[{values.map(quoted).join(",")}]"
+        } else if kind == "numbers" {
+            "[{values.map(number_json).join(",")}]"
+        } else if kind == "bools" {
+            fun one(text: String) -> String {
+                if bool_of(text) ?? false { "true" } else { "false" }
+            }
+            "[{values.map(one).join(",")}]"
+        } else if kind == "upload" || kind == "image" {
+            uploads.get(0) ?? ""
+        } else {
+            "[{uploads.join(",")}]"
+        }
+        if written.is_empty() { "" } else { "{to_json(name)}:{written}" }
+    }
+    "\{{kinds.split(",").map(entry).filter(not_empty).join(",")}}"
+}
+
+private fun number_json(text: String) -> String {
+    whole = text.trim().to_int()
+    whole? {
+        "{whole}"
+    } else {
+        number = text.trim().to_float()
+        number? { "{number}" } else { to_json(text) }
+    }
+}
+
+// A multipart form's parts of one kind ("text" or "file"), by name.
+private fun part_texts(items: List<String>, kind: String) -> Map<String, List<String>> {
+    fun add(
+        found: Map<String, List<String>>,
+        pair: Pair<Int, String>,
+    ) -> Map<String, List<String>> {
+        if pair.first % 3 != 0 || items.get(pair.first + 1) ?? "" != kind {
+            return found
+        }
+        value = items.get(pair.first + 2) ?? ""
+        found.with(pair.second, (found.get(pair.second) ?? []).append(value))
+    }
+    empty: Map<String, List<String>> = Map()
+    items.with_index().fold(empty, add)
+}
+
+// An upload's fields as the runtime gives them (the client's name, media
+// type, size, temporary file, and the kind, media type, width and height its
+// bytes say), as the JSON of `Upload` or `Image`.
+private fun upload_json(text: String, field: String, media: String, image: Bool) -> String {
+    parts = fields(text)
+    size = (parts.get(2) ?? "0").to_int() ?? 0
+    file_name = parts.get(0) ?? ""
+    path = parts.get(3) ?? ""
+    kind = parts.get(4) ?? ""
+    media_type = parts.get(5) ?? "application/octet-stream"
+    if image {
+        width = (parts.get(6) ?? "0").to_int() ?? 0
+        height = (parts.get(7) ?? "0").to_int() ?? 0
+        to_json(Image(file_name, media_type, size, path, kind, width, height, field, media))
+    } else {
+        to_json(Upload(file_name, media_type, size, path, kind, field, media))
+    }
+}
+
+// The problems with a form's files, before it is read: each file larger
+// than the server's `upload_limit`, each `Image` field's file that is not an
+// image or has more than `image_pixels` pixels.
+fun form_problems(context: Context, kinds: String) -> List<Problem> {
+    multipart = context.request.attributes.get("form") ?? return []
+    files = part_texts(fields(multipart), "file")
+    fun of_field(kind_of: String) -> List<Problem> {
+        colon = kind_of.index_of(":") ?? return []
+        name = kind_of.slice(0, colon)
+        kind = kind_of.slice(colon + 1, kind_of.length())
+        if kind != "upload" && kind != "uploads" && kind != "image" && kind != "images" {
+            return []
+        }
+        image = kind == "image" || kind == "images"
+        fun add(found_problems: List<Problem>, text: String) -> List<Problem> {
+            parts = fields(text)
+            size = (parts.get(2) ?? "0").to_int() ?? 0
+            found = parts.get(4) ?? ""
+            width = (parts.get(6) ?? "0").to_int() ?? 0
+            height = (parts.get(7) ?? "0").to_int() ?? 0
+            message = if size > context.upload_limit {
+                "the file is larger than {size_text(context.upload_limit)}"
+            } else if image && !image_kinds().contains(found) {
+                "expected an image (PNG, JPEG, GIF, WebP or AVIF){found_text(found)}"
+            } else if image && width * height > context.image_pixels {
+                "the image is larger than {context.image_pixels} pixels ({width} × {height})"
+            } else {
+                ""
+            }
+            if message.is_empty() {
+                found_problems
+            } else {
+                found_problems.append(Problem("body", name, message))
+            }
+        }
+        empty: List<Problem> = []
+        (files.get(name) ?? []).fold(empty, add)
+    }
+    fun gather(found: List<Problem>, kind_of: String) -> List<Problem> {
+        found.append_all(of_field(kind_of))
+    }
+    none_yet: List<Problem> = []
+    kinds.split(",").fold(none_yet, gather)
+}
+
+// The form's value, or every problem found with it: those of its files,
+// then those of reading it.
+fun form_checked<T>(value: T ! Problem, problems: List<Problem>) -> T ! Problem {
+    first = problems.get(0) ?? return value
+    rest = problems.slice(1, problems.length())
+    match value {
+        Failure(problem) => {
+            fail Problem(
+                first.location,
+                first.field,
+                first.message,
+                also = rest
+                    .append(Problem(problem.location, problem.field, problem.message))
+                    .append_all(problem.also),
+            )
+        }
+        _ => fail Problem(first.location, first.field, first.message, also = rest)
+    }
+}
+
+// The kinds an `Image` takes.
+private fun image_kinds() -> List<String> {
+    ["png", "jpeg", "gif", "webp", "avif"]
+}
+
+private fun found_text(kind: String) -> String {
+    if kind.is_empty() { "" } else { ", found {kind}" }
+}
+
+// A size for people: "10 MB", "512 KB", "300 bytes".
+private fun size_text(bytes: Int) -> String {
+    if bytes >= 1048576 && bytes % 1048576 == 0 {
+        "{bytes / 1048576} MB"
+    } else if bytes >= 1024 && bytes % 1024 == 0 {
+        "{bytes / 1024} KB"
+    } else {
+        "{bytes} bytes"
+    }
+}
+
+private fun check_kind(kind: String, kinds: List<String>, field: String) -> () ! Invalid {
+    if !kinds.contains(kind) {
+        last = kinds.get(kinds.length() - 1) ?? ""
+        expected = if kinds.length() > 1 {
+            "{kinds.slice(0, kinds.length() - 1).join(", ")} or {last}"
+        } else {
+            last
+        }
+        fail Invalid("expected a {expected} file{found_text(kind)}", field = field)
+    }
+}
+
+private fun check_size(size: Int, max_size: Int?, field: String) -> () ! Invalid {
+    max_size? {
+        if size > max_size {
+            fail Invalid("the file is larger than {size_text(max_size)}", field = field)
+        }
+    }
+}
+
+// Saves an upload's temporary file as `<media>/<folder>/<random>.<kind>`;
+// gives the path inside the media folder.
+private fun store_upload(
+    from: String,
+    media: String,
+    folder: String,
+    kind: String,
+) -> String ! FileError {
+    fun named(part: String) -> Bool {
+        !part.is_empty() && part != "."
+    }
+    parts = folder.split("/").filter(named)
+    fun unsafe(part: String) -> Bool {
+        part == ".." || part.contains("\\") || part.contains(":")
+    }
+    if media.is_empty() {
+        fail FileError(folder, "the server has no media folder")
+    }
+    if folder.starts_with("/") || parts.any(unsafe) {
+        fail FileError(folder, "not a folder inside the media folder")
+    }
+    extension = if kind.is_empty() { "bin" } else { kind }
+    name = "{random_token(18)}.{extension}"
+    inside = parts.append(name).join("/")
+    target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
+    create_folder(target_folder)!
+    write_file("{media}/{inside}", read_file(from)!)!
+    inside
+}
+
+// A client's file name cut to what is safe in a path.
+private fun safe_file_name(name: String) -> String {
+    slash = name.replace("\\", "/").split("/")
+    last = slash.get(slash.length() - 1) ?? ""
+    fun safe(character: String) -> String {
+        if "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_".contains(character) {
+            character
+        } else {
+            "_"
+        }
+    }
+    cleaned = last.characters().map(safe).join("")
+    fun dot(text: String) -> String {
+        if text.starts_with(".") { dot(text.slice(1, text.length())) } else { text }
+    }
+    trimmed = dot(cleaned)
+    short = if trimmed.length() > 100 {
+        trimmed.slice(trimmed.length() - 100, trimmed.length())
+    } else {
+        trimmed
+    }
+    if short.is_empty() { "file" } else { short }
+}
+
+private fun unauthorized(message: String, challenge: String) -> Failed {
+    answer = problem(401, "Unauthorized", message)
+    Failed(answer.with(headers = answer.headers.with("www-authenticate", challenge)))
+}
+
+// What the session says: the JSON of who is signed in.
+fun signed_in_text(context: Context) -> String ! Failed {
+    context.request.attributes.get("signed_in") ?? fail unauthorized("not signed in", "Bearer")
+}
+
+fun signed_in_optional(context: Context) -> String? {
+    context.request.attributes.get("signed_in")
+}
+
+fun signed_in_value<T>(value: T ! JsonError) -> T ! Failed {
+    match value {
+        Failure(_) => fail unauthorized("the session is no longer valid: sign in again", "Bearer")
+        found => found
+    }
+}
+
+fun signed_in_maybe<T>(value: T ! JsonError) -> T? {
+    match value {
+        Failure(_) => none
+        found => found
+    }
+}
+
+// The token of an `authorization: Bearer` header.
+private fun bearer_of(request: Request) -> String? {
+    header = request.headers.get("authorization") ?? return none
+    if header.lowercase().starts_with("bearer ") {
+        token = header.slice(7, header.length()).trim()
+        if token.is_empty() { none } else { token }
+    } else {
+        none
+    }
+}
+
+fun read_bearer(context: Context) -> String ! Failed {
+    bearer_of(context.request) ?? fail unauthorized("a bearer token is needed", "Bearer")
+}
+
+fun read_optional_bearer(context: Context) -> String? {
+    bearer_of(context.request)
+}
+
+private fun basic_of(request: Request) -> Basic? {
+    header = request.headers.get("authorization") ?? return none
+    if !header.lowercase().starts_with("basic ") {
+        return none
+    }
+    decoded = fields(server_state("unbase64", field(header.slice(6, header.length()).trim()))).get(
+        0,
+    ) ??
+        return none
+    colon = decoded.index_of(":") ?? return none
+    Basic(decoded.slice(0, colon), decoded.slice(colon + 1, decoded.length()))
+}
+
+fun read_basic(context: Context) -> Basic ! Failed {
+    basic_of(context.request) ??
+        fail unauthorized(
+            "a user name and password are needed",
+            "Basic realm=\"api\", charset=\"UTF-8\"",
+        )
+}
+
+fun read_optional_basic(context: Context) -> Basic? {
+    basic_of(context.request)
+}
+
+// The answers of `SignIn` and `SignOut`, for the session middleware.
+fun sign_in_response(redirect: String, token: Bool, value: String) -> Response {
+    base = sign_answer(redirect)
+    flag = if token { "1" } else { "" }
+    base.with(
+        headers = base.headers.with("x-destrier-sign-in", value).with("x-destrier-sign-in-token", flag),
+    )
+}
+
+fun sign_out_response(sign_out: SignOut) -> Response {
+    base = sign_answer(sign_out.redirect)
+    base.with(headers = base.headers.with("x-destrier-sign-out", "1"))
+}
+
+private fun sign_answer(redirect: String) -> Response {
+    if redirect.is_empty() {
+        empty_response(204)
+    } else {
+        Response(303, "See Other", Map("location" -> redirect), "")
+    }
+}
+
+// Who a session token says is signed in.
+private fun session_value(token: String, secret: String, store: SessionStore?) -> String? {
+    store? {
+        store.load(token)
+    } else {
+        match unseal(token, secret) {
+            Failure(_) => none
+            found => found
+        }
+    }
+}
+
+private fun is_safe(method: String) -> Bool {
+    upper = method.uppercase()
+    upper == "GET" || upper == "HEAD" || upper == "OPTIONS"
+}
+
+// Whether a browser says the request comes from a page of another site.
+private fun is_cross_site(request: Request) -> Bool {
+    origin = request.headers.get("origin") ?? return false
+    host = request.headers.get("host") ?? return true
+    scheme_end = origin.index_of("://")
+    origin_host = scheme_end? { origin.slice(scheme_end + 3, origin.length()) } else { origin }
+    origin_host.lowercase() != host.lowercase()
+}
+
+private fun cookies_of(request: Request) -> Map<String, String> {
+    header = request.headers.get("cookie") ?? ""
+    fun add(found: Map<String, String>, part: String) -> Map<String, String> {
+        equal = part.index_of("=") ?? return found
+        found.with(part.slice(0, equal).trim(), part.slice(equal + 1, part.length()).trim())
+    }
+    empty: Map<String, String> = Map()
+    header.split(";").fold(empty, add)
+}
+
+// ----- Paths and queries ----------------------------------------------------
+
+// The values of a route's `{name}` parts, when the path fits the route.
+private fun path_values(route: List<String>, path: List<String>) -> Map<String, String>? {
+    if route.length() != path.length() {
+        return none
+    }
+    fun step(found: Map<String, String>?, pair: Pair<Int, String>) -> Map<String, String>? {
+        so_far = found ?? return none
+        given = path.get(pair.first) ?? ""
+        part = pair.second
+        if part.starts_with("\{") && part.ends_with("}") {
+            if given.is_empty() {
+                none
+            } else {
+                so_far.with(part.slice(1, part.length() - 1), given)
+            }
+        } else if part == given {
+            so_far
+        } else {
+            none
+        }
+    }
+    empty: Map<String, String> = Map()
+    start: Map<String, String>? = empty
+    route.with_index().fold(start, step)
+}
+
+private fun query_of(text: String) -> Map<String, List<String>> {
+    fun split(part: String) -> List<String> {
+        equal = part.index_of("=")
+        equal? { [part.slice(0, equal), part.slice(equal + 1, part.length())] } else { [part, ""] }
+    }
+    fun flat(total: List<String>, more: List<String>) -> List<String> {
+        total.append_all(more)
+    }
+    empty: List<String> = []
+    pairs_of(text.split("&").filter(not_empty).map(split).fold(empty, flat))
+}
+
+private fun not_empty(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// Alternating names and values, by name.
+private fun pairs_of(items: List<String>) -> Map<String, List<String>> {
+    fun add(
+        found: Map<String, List<String>>,
+        pair: Pair<Int, String>,
+    ) -> Map<String, List<String>> {
+        if pair.first % 2 == 1 {
+            return found
+        }
+        value = items.get(pair.first + 1) ?? ""
+        found.with(pair.second, (found.get(pair.second) ?? []).append(value))
+    }
+    empty: Map<String, List<String>> = Map()
+    items.with_index().fold(empty, add)
+}
+
+private fun header_map(items: List<String>) -> Map<String, String> {
+    fun add(found: Map<String, String>, pair: Pair<Int, String>) -> Map<String, String> {
+        if pair.first % 2 == 1 {
+            return found
+        }
+        value = items.get(pair.first + 1) ?? ""
+        earlier = found.get(pair.second)
+        found.with(pair.second, earlier ? "{earlier}, {value}" : value)
+    }
+    empty: Map<String, String> = Map()
+    items.with_index().fold(empty, add)
+}
+
+// ----- The runtime's encoding -----------------------------------------------
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+// The fields of a text made of fields (read by the runtime, in one pass).
+private fun fields(text: String) -> List<String> {
+    server_fields(text)
+}
+
+// A request as the runtime writes it: "request", the connection, the
+// method, the path, the query's names and values, the headers, the body,
+// the client's address, the scheme, and whether the body is a parsed form
+// (then the form's parts).
+private fun context_of(given: List<String>) -> Context {
+    connection = (given.get(1) ?? "0").to_int() ?? 0
+    method = given.get(2) ?? "GET"
+    path = given.get(3) ?? "/"
+    query = pairs_of(fields(given.get(4) ?? ""))
+    headers = header_map(fields(given.get(5) ?? ""))
+    body = given.get(6) ?? ""
+    client = given.get(7) ?? ""
+    scheme = given.get(8) ?? "http"
+    attributes = Map("scheme" -> scheme)
+    request = Request(
+        method,
+        path,
+        headers,
+        body,
+        Duration.of_seconds(30),
+        client = client,
+        attributes = if given.get(9) ?? "" == "1" {
+            attributes.with("form", given.get(10) ?? "")
+        } else {
+            attributes
+        },
+    )
+    Context(connection, request, path, Map(), query)
+}
+
+// A refused websocket's answer, for the runtime.
+fun refusal_of(failed: Failed) -> String {
+    encode_response(failed.response)
+}
+
+private fun encode_response(response: Response) -> String {
+    fun line(header: Pair<String, String>) -> String {
+        field(header.first) + field(header.second)
+    }
+    [
+        field("{response.status}"),
+        field(response.reason),
+        field(response.headers.entries().map(line).join("")),
+        field(response.body),
+    ].join("")
+}
+
+private fun mount(entry: Pair<String, String>) -> String {
+    field(entry.first) + field(entry.second)
+}
+
+private fun socket_path(socket: Socket) -> String {
+    field(socket.path)
+}
+
+// A JSON answer with a `detail` message.
+private fun problem(status: Int, reason: String, message: String) -> Response {
+    Response(
+        status,
+        reason,
+        Map("content-type" -> "application/json"),
+        "\{\"detail\":{to_json(message)}}",
+    )
+}
+
+fun reason_for(status: Int) -> String {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        410 => "Gone"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => ""
+    }
+}
+
+// The /docs page: Swagger UI, loaded by the browser from a CDN.
+private fun docs_page(title: String) -> String {
+    "<!DOCTYPE html>
+<html>
+<head>
+<meta charset=\"utf-8\">
+<title>{title}</title>
+<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css\">
+</head>
+<body>
+<div id=\"swagger-ui\"></div>
+<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>
+<script>
+window.ui = SwaggerUIBundle(\{ url: \"/openapi.json\", dom_id: \"#swagger-ui\" })
+</script>
+</body>
+</html>
+"
+}

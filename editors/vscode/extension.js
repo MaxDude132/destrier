@@ -1,22 +1,22 @@
-// Starts `mur lsp` for .mur files.
+// Starts `dst lsp` for .dst files.
 const vscode = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
 
 let client;
 
 function activate(context) {
-    const command = vscode.workspace.getConfiguration("murmur").get("path") || "mur";
+    const command = vscode.workspace.getConfiguration("destrier").get("path") || "dst";
     const server = { command, args: ["lsp"] };
     client = new LanguageClient(
-        "murmur",
-        "Murmur",
+        "destrier",
+        "Destrier",
         { run: server, debug: server },
-        { documentSelector: [{ scheme: "file", language: "murmur" }] },
+        { documentSelector: [{ scheme: "file", language: "destrier" }] },
     );
     client.start().catch((error) => {
         vscode.window.showErrorMessage(
-            `Murmur: cannot start \`${command} lsp\` (${error.message}). ` +
-                "Install the compiler or set `murmur.path`.",
+            `Destrier: cannot start \`${command} lsp\` (${error.message}). ` +
+                "Install the compiler or set `destrier.path`.",
         );
     });
     context.subscriptions.push({ dispose: () => client && client.stop() });

@@ -9,7 +9,7 @@ def fibonacci(n):
 
 
 if __name__ == "__main__":
-    workers = int(os.environ.get("MURMUR_THREADS", os.cpu_count()))
+    workers = int(os.environ.get("DESTRIER_THREADS", os.cpu_count()))
     with ProcessPoolExecutor(workers) as pool:
         results = list(pool.map(fibonacci, [30, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30, 31]))
     print(sum(results))

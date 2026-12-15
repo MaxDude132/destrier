@@ -1,8 +1,8 @@
 error: `+` cannot combine `Int` and `String`
- --> check/errors/modules/library/wrong.mur:1:23
+ --> check/errors/modules/library/wrong.dst:1:23
   |
 1 | fun broken() -> Int { 1 + "one" }
   |                       ^^^^^^^^^ incompatible operands
   = help: to build text from values, use interpolation: `"total: {value}"`
 
-1 error found in check/errors/modules/library/wrong.mur
+1 error found in check/errors/modules/library/wrong.dst

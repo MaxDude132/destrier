@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Builds a Murmur web app into a small image. Copy this file (and
+# Builds a Destrier web app into a small image. Copy this file (and
 # example/.dockerignore) next to your app's entry file, then:
 #
 #     docker build -t myapp .
@@ -9,17 +9,17 @@
 # See docs/deployment.md for the settings the app should read, health
 # checks, HTTPS, migrations and running behind a reverse proxy.
 
-# ---- Build stage: mur and a C compiler, which mur uses to link programs.
+# ---- Build stage: dst and a C compiler, which dst uses to link programs.
 FROM debian:bookworm-slim AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Which mur to install: a release such as 0.2.0, or nightly (the newest
+# Which dst to install: a release such as 0.2.0, or nightly (the newest
 # build of main). Pin a release for builds you can repeat.
 ARG MUR_VERSION=nightly
-RUN curl -fsSL https://raw.githubusercontent.com/MaxDude132/murmurlang/main/install.sh \
+RUN curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh \
     | sh -s -- --version "$MUR_VERSION" --dir /usr/local/bin
 
 WORKDIR /src
@@ -27,8 +27,8 @@ COPY . .
 
 # The program's entry file. Its migrations (migrations/<Database>/) are
 # compiled into the program, so the image does not need them.
-ARG APP=app.mur
-RUN mur build "$APP" && mv "$(basename "$APP" .mur)" /server
+ARG APP=app.dst
+RUN dst build "$APP" && mv "$(basename "$APP" .dst)" /server
 
 # ---- Runtime stage: the compiled program and what it may load at run time.
 FROM debian:bookworm-slim
@@ -39,14 +39,14 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --home-dir /app murmur \
-    && mkdir /data && chown murmur /data
+    && useradd --system --create-home --home-dir /app destrier \
+    && mkdir /data && chown destrier /data
 
 COPY --from=build /server /app/server
 # Folders the app serves with Server(files = ...), read at run time:
 # COPY --from=build /src/public /app/public
 
-USER murmur
+USER destrier
 WORKDIR /app
 # /data is the place for an SQLite database: mount a volume there.
 VOLUME /data

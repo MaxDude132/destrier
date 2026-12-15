@@ -2,7 +2,7 @@
 
 Two modules: `files` reads and changes files and folders, and `path` works on path text without touching the disk.
 
-```murmur
+```destrier
 from files import read_file, write_file
 from path import join
 ```
@@ -21,7 +21,7 @@ from path import join
 
 A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message.
 
-```murmur
+```destrier
 from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder
 
 create_folder("notes")!
@@ -55,7 +55,7 @@ A folder is the same target as everything inside it, so `list_folder("logs")` wa
 
 Inside an [`atomic` block](../tutorial.md#atomic-blocks), writes, appends and deletions are staged in temporary files and happen together when the block succeeds; a failed block leaves every file as it was. The block's own reads see its staged changes. Folders a failed block created are removed again if they are empty.
 
-```murmur
+```destrier
 from files import write_file, read_file, file_exists
 
 fun replace_both(text: String) -> Unit ! FileError {
@@ -80,7 +80,7 @@ old
 
 ## `path`
 
-The `path` module is written in Murmur ([library/path.mur](../../library/path.mur)). It works on text with `/` separators and never looks at the disk, so its functions are pure.
+The `path` module is written in Destrier ([library/path.dst](../../library/path.dst)). It works on text with `/` separators and never looks at the disk, so its functions are pure.
 
 | Function | Gives | Example |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ The `path` module is written in Murmur ([library/path.mur](../../library/path.mu
 | `is_absolute(path)` | `Bool` | Starts with `/` |
 | `normalize(path)` | `String` | `normalize("a/./b/../c")` is `a/c` |
 
-```murmur
+```destrier
 from path import join, parts, name, parent, extension, stem, is_absolute, normalize
 
 file = join("photos/2026", "beach.jpeg")
@@ -122,4 +122,4 @@ false
 photos/2025/x.jpeg
 ```
 
-A project file named `files.mur` or `path.mur` makes `from files import ...` or `from path import ...` an error until one of them is renamed.
+A project file named `files.dst` or `path.dst` makes `from files import ...` or `from path import ...` an error until one of them is renamed.

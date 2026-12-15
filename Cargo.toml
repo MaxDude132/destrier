@@ -1,17 +1,17 @@
 [package]
-name = "murmur"
+name = "destrier"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Compiler for Murmur, a language with implicit dataflow concurrency and structural types"
+description = "Compiler for Destrier, a language with implicit dataflow concurrency and structural types"
 publish = false
 
 [lib]
-name = "murmur"
+name = "destrier"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mur"
+name = "dst"
 path = "src/main.rs"
 
 [dependencies]

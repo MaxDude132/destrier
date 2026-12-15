@@ -3,7 +3,7 @@
 //! pool of connections, and Postgres.
 //!
 //! The Postgres tests run the `run/sql_*` cases against the server named by
-//! `MURMUR_POSTGRES_URL` (`postgres://user:password@localhost/name`); they
+//! `DESTRIER_POSTGRES_URL` (`postgres://user:password@localhost/name`); they
 //! are skipped when it is not set. They drop everything the user owns in
 //! that database first, so give them a database of their own.
 
@@ -16,7 +16,7 @@ fn cases() -> PathBuf {
 
 /// A fresh folder for one test.
 fn work(name: &str) -> PathBuf {
-    let work = std::env::temp_dir().join(format!("murmur-sql-{name}-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-sql-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
     work
@@ -24,17 +24,17 @@ fn work(name: &str) -> PathBuf {
 
 /// Builds `source` as `name` in `work`, then runs it.
 fn build(work: &Path, name: &str, source: &str) -> PathBuf {
-    let file = work.join(format!("{name}.mur"));
+    let file = work.join(format!("{name}.dst"));
     std::fs::write(&file, source).expect("the program is written");
-    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("build")
         .arg(&file)
         .current_dir(work)
         .output()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     assert!(
         built.status.success(),
-        "{name}.mur does not compile:\n{}",
+        "{name}.dst does not compile:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
     work.join(name)
@@ -43,14 +43,14 @@ fn build(work: &Path, name: &str, source: &str) -> PathBuf {
 fn run(work: &Path, program: &Path, threads: usize) -> Output {
     Command::new(program)
         .current_dir(work)
-        .env("MURMUR_THREADS", threads.to_string())
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_THREADS", threads.to_string())
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
         .expect("the program runs")
 }
 
 fn case(name: &str) -> (String, String) {
-    let source = std::fs::read_to_string(cases().join(format!("{name}.mur"))).expect("the case");
+    let source = std::fs::read_to_string(cases().join(format!("{name}.dst"))).expect("the case");
     let output =
         std::fs::read_to_string(cases().join(format!("{name}.output"))).expect("its output");
     (source, output)
@@ -169,8 +169,8 @@ fn sqlite_pool_and_threads() {
 
 #[test]
 fn postgres() {
-    let Ok(url) = std::env::var("MURMUR_POSTGRES_URL") else {
-        eprintln!("skipped: set MURMUR_POSTGRES_URL to test Postgres");
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
     };
     let work = work("postgres");
@@ -295,7 +295,7 @@ fn race(work: &Path, url: &str) {
             .current_dir(work)
             .env("RACE_DATABASE", url)
             .env("RACE_TIMES", times.to_string())
-            .env("MURMUR_CHECK_LEAKS", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
             .stdout(std::process::Stdio::null());
         if setup {
             command.env("RACE_SETUP", "1");
@@ -362,8 +362,8 @@ run()!
     let program = build(&work, "blocks", BLOCKS);
     let output = Command::new(&program)
         .current_dir(&work)
-        .env("MURMUR_SQL_LOG", "1")
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_SQL_LOG", "1")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
         .expect("the program runs");
     assert!(
@@ -398,14 +398,14 @@ fn relations_are_checked() {
         let source = format!(
             "from sql import sqlite, SqlError\n\ndatabase Shop on sqlite(\"shop.db\") {{\n    table Tag {{\n        name: String\n    }}\n    table Item {{\n        name: String\n{columns}    }}\n    table Link {{\n        item: Item\n        note: String\n    }}\n}}\n"
         );
-        let file = work.join("check.mur");
+        let file = work.join("check.dst");
         std::fs::write(&file, source).expect("the program is written");
-        let output = Command::new(env!("CARGO_BIN_EXE_mur"))
+        let output = Command::new(env!("CARGO_BIN_EXE_dst"))
             .arg("check")
             .arg(&file)
             .current_dir(&work)
             .output()
-            .expect("the mur binary runs");
+            .expect("the dst binary runs");
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
     assert_eq!(check("        tags: List<Tag> back items\n"), "");

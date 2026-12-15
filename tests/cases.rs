@@ -1,17 +1,17 @@
-//! Runs every `.mur` file under `tests/cases` through the `mur` binary and
+//! Runs every `.dst` file under `tests/cases` through the `dst` binary and
 //! compares the result with the expectation files next to it:
 //!
-//! - `name.tree`: the file must parse, and `mur parse` must print this tree.
-//! - `name.types`: the file must type check, and `mur check` must print
+//! - `name.tree`: the file must parse, and `dst parse` must print this tree.
+//! - `name.types`: the file must type check, and `dst check` must print
 //!   this summary of declarations and inferred binding types.
-//! - `name.graph`: `mur graph` must print exactly these effects and
+//! - `name.graph`: `dst graph` must print exactly these effects and
 //!   dependency graphs (cases under `graph/`).
 //! - `name.errors`: the file must fail, and the errors printed must match.
-//!   Cases under `check/` are run with `mur check`, cases under
-//!   `graph/` with `mur graph`, others with `mur parse`.
-//! - `name.output`: `mur run` must print exactly this on standard output.
+//!   Cases under `check/` are run with `dst check`, cases under
+//!   `graph/` with `dst graph`, others with `dst parse`.
+//! - `name.output`: `dst run` must print exactly this on standard output.
 //!   Cases under `run/` are programs: they are compiled and run, with
-//!   `MURMUR_CHECK_LEAKS` set so that a value never freed fails the case.
+//!   `DESTRIER_CHECK_LEAKS` set so that a value never freed fails the case.
 //!   A `name.errors` file next to a `run/` case is what the program must print
 //!   on standard error, and the program must then exit with a failure.
 //!
@@ -22,7 +22,7 @@
 //! `.types`, `.graph` and `.errors` files from the current compiler output, run
 //!
 //! ```text
-//! MURMUR_BLESS=1 cargo test --test cases
+//! DESTRIER_BLESS=1 cargo test --test cases
 //! ```
 //!
 //! and review the diff. Pass a filter to run only matching cases:
@@ -35,7 +35,7 @@ fn main() {
     let filter: Option<String> = std::env::args()
         .skip(1)
         .find(|argument| !argument.starts_with('-'));
-    let bless = std::env::var_os("MURMUR_BLESS").is_some();
+    let bless = std::env::var_os("DESTRIER_BLESS").is_some();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("cases");
@@ -83,7 +83,7 @@ fn collect(directory: &Path, cases: &mut Vec<PathBuf>) {
             if path.file_name().is_some_and(|name| name != "modules") {
                 collect(&path, cases);
             }
-        } else if path.extension().is_some_and(|extension| extension == "mur") {
+        } else if path.extension().is_some_and(|extension| extension == "dst") {
             cases.push(path);
         }
     }
@@ -106,14 +106,14 @@ struct Outcome {
     stderr: String,
 }
 
-fn mur(root: &Path, command: &str, case: &str) -> Outcome {
-    let output = Command::new(env!("CARGO_BIN_EXE_mur"))
+fn dst(root: &Path, command: &str, case: &str) -> Outcome {
+    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg(command)
         .arg(case)
         .current_dir(root)
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     Outcome {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -137,7 +137,7 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     let errors_path = case.with_extension("errors");
     let output_path = case.with_extension("output");
 
-    let result = mur(root, command, &name);
+    let result = dst(root, command, &name);
     if bless {
         if result.success {
             write(&success_path, &result.stdout);
@@ -154,14 +154,14 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     if expected_success.is_none() && expected_errors.is_none() && expected_output.is_none() {
         return Err(format!(
             "no expectation file: add {name} with a .{success_extension}, .errors or .output file, \
-             or run with MURMUR_BLESS=1 to record the current output"
+             or run with DESTRIER_BLESS=1 to record the current output"
         ));
     }
 
     if let Some(expected) = expected_success {
         if !result.success {
             return Err(format!(
-                "expected `mur {command}` to succeed, but it failed:\n{}",
+                "expected `dst {command}` to succeed, but it failed:\n{}",
                 result.stderr
             ));
         }
@@ -169,12 +169,12 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     }
     if let Some(expected) = expected_errors {
         if result.success {
-            return Err(format!("expected errors, but `mur {command}` found none"));
+            return Err(format!("expected errors, but `dst {command}` found none"));
         }
         compare("errors", &expected, &result.stderr)?;
     }
     if let Some(expected) = expected_output {
-        let ran = mur(root, "run", &name);
+        let ran = dst(root, "run", &name);
         if !ran.success {
             return Err(format!(
                 "expected the program to run, but it failed:\n{}",
@@ -191,7 +191,7 @@ fn run_program(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     let name = relative(root, case);
     let output_path = case.with_extension("output");
     let errors_path = case.with_extension("errors");
-    let ran = mur(root, "run", &name);
+    let ran = dst(root, "run", &name);
     if bless {
         write(&output_path, &ran.stdout);
         if ran.success {
@@ -202,7 +202,7 @@ fn run_program(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
     }
     let Some(expected_output) = read(&output_path) else {
         return Err(format!(
-            "no expectation file: add {name} with a .output file, or run with MURMUR_BLESS=1 to record the current output"
+            "no expectation file: add {name} with a .output file, or run with DESTRIER_BLESS=1 to record the current output"
         ));
     };
     match read(&errors_path) {

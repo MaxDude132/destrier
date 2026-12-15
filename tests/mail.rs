@@ -22,7 +22,7 @@ fn cases() -> PathBuf {
 
 /// A folder of the test's own, with a certificate for `localhost` in it.
 fn work(name: &str) -> PathBuf {
-    let work = std::env::temp_dir().join(format!("murmur-mail-{name}-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-mail-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
     let made = Command::new("openssl")
@@ -99,16 +99,16 @@ impl Drop for FakeServer {
     }
 }
 
-fn mur(work: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mur"))
+fn dst(work: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
         .current_dir(work)
         .output()
-        .expect("the mur binary runs")
+        .expect("the dst binary runs")
 }
 
 fn build(work: &Path, source: &Path) {
-    let built = mur(work, &["build", source.to_str().expect("a path")]);
+    let built = dst(work, &["build", source.to_str().expect("a path")]);
     assert!(
         built.status.success(),
         "{} does not compile:\n{}",
@@ -121,8 +121,8 @@ fn run(program: &Path, work: &Path, server: &FakeServer, security: &str, threads
     Command::new(program)
         .env("MAIL_PORT", &server.port)
         .env("MAIL_SECURITY", security)
-        .env("MURMUR_THREADS", threads.to_string())
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_THREADS", threads.to_string())
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .current_dir(work)
         .output()
         .expect("the program runs")
@@ -142,7 +142,7 @@ fn sends_over_tls_starttls_and_plain() {
         return;
     }
     let work = work("sending");
-    build(&work, &cases().join("sending.mur"));
+    build(&work, &cases().join("sending.dst"));
     let expected = std::fs::read_to_string(cases().join("sending.output")).expect("the output");
     for mode in ["tls", "starttls", "plain"] {
         for threads in [1, 4] {
@@ -215,7 +215,7 @@ fn sends_over_tls_starttls_and_plain() {
 }
 
 fn untrusted_program(work: &Path, security: &str, certificates: &str) -> PathBuf {
-    let source = work.join(format!("{security}.mur"));
+    let source = work.join(format!("{security}.dst"));
     std::fs::write(
         &source,
         format!(
@@ -275,10 +275,10 @@ fn refuses_what_is_not_safe() {
 
 #[test]
 fn a_page_cannot_send_mail() {
-    let work = std::env::temp_dir().join(format!("murmur-mail-page-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-mail-page-{}", std::process::id()));
     std::fs::create_dir_all(&work).expect("a temporary directory");
-    std::fs::write(work.join("page.mur"), "from mail import Mailer\n").expect("the page");
-    let built = mur(&work, &["build", "--target", "web", "page.mur"]);
+    std::fs::write(work.join("page.dst"), "from mail import Mailer\n").expect("the page");
+    let built = dst(&work, &["build", "--target", "web", "page.dst"]);
     assert!(!built.status.success());
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(
@@ -297,7 +297,7 @@ fn a_failed_handler_sends_nothing() {
         return;
     }
     let work = work("contact");
-    build(&work, &cases().join("contact.mur"));
+    build(&work, &cases().join("contact.dst"));
     let server = FakeServer::start(&work, "plain");
     let output = run(&work.join("contact"), &work, &server, "plain", 4);
     assert_eq!(

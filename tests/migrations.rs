@@ -1,5 +1,5 @@
-//! Tests of migrations: `mur migrations make`, `mur migrate` and `migrate on
-//! open`, on SQLite files and, when `MURMUR_POSTGRES_URL` is set, on
+//! Tests of migrations: `dst migrations make`, `dst migrate` and `migrate on
+//! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
 //! Postgres (whose database they empty first, like `tests/sql.rs`).
 
 use std::io::Write;
@@ -9,54 +9,54 @@ use std::process::{Command, Output, Stdio};
 /// A fresh folder for one test.
 fn work(name: &str) -> PathBuf {
     let work =
-        std::env::temp_dir().join(format!("murmur-migrations-{name}-{}", std::process::id()));
+        std::env::temp_dir().join(format!("destrier-migrations-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("migrations/Shop")).expect("a temporary directory");
     work
 }
 
-/// `mur arguments...` in `work`, with `input` on standard input.
-fn mur(work: &Path, arguments: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mur"))
+/// `dst arguments...` in `work`, with `input` on standard input.
+fn dst(work: &Path, arguments: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
         .current_dir(work)
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     child
         .stdin
         .take()
         .expect("piped")
         .write_all(input.as_bytes())
         .expect("input is written");
-    child.wait_with_output().expect("mur finishes")
+    child.wait_with_output().expect("dst finishes")
 }
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Runs `mur` and requires it to succeed, giving its output.
+/// Runs `dst` and requires it to succeed, giving its output.
 fn succeeds(work: &Path, arguments: &[&str], input: &str) -> String {
-    let output = mur(work, arguments, input);
+    let output = dst(work, arguments, input);
     assert!(
         output.status.success(),
-        "mur {arguments:?} failed:\n{}{}",
+        "dst {arguments:?} failed:\n{}{}",
         text(&output.stdout),
         text(&output.stderr)
     );
     text(&output.stdout)
 }
 
-/// Runs `mur` and requires it to fail, giving its errors.
+/// Runs `dst` and requires it to fail, giving its errors.
 fn fails(work: &Path, arguments: &[&str]) -> String {
-    let output = mur(work, arguments, "");
+    let output = dst(work, arguments, "");
     assert!(
         !output.status.success(),
-        "mur {arguments:?} should fail:\n{}",
+        "dst {arguments:?} should fail:\n{}",
         text(&output.stdout)
     );
     text(&output.stderr)
@@ -145,7 +145,7 @@ raw Ben Ben Smith 17.0
 2 purchases, 1 big
 ";
 
-/// The answers to `mur migrations make` for SECOND: Order became Purchase,
+/// The answers to `dst migrations make` for SECOND: Order became Purchase,
 /// email became mail (the questions about other pairs are answered no).
 fn second_answers(questions: &str) -> String {
     questions.to_string()
@@ -160,53 +160,53 @@ fn program(source: &str, function: &str, location: &str) -> String {
 /// The whole life of the shop's schema on one database.
 fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     // No migrations yet: the database is created from the declaration.
-    write(work, "app.mur", &program(FIRST, function, location));
+    write(work, "app.dst", &program(FIRST, function, location));
     clear();
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "2 users, 2 notes\n"
     );
     assert!(
-        succeeds(work, &["migrate", "app.mur"], "").contains("has migrations"),
+        succeeds(work, &["migrate", "app.dst"], "").contains("has migrations"),
         "no migrations to apply yet"
     );
 
     // The first migration, which the database already matches: recorded.
-    let made = succeeds(work, &["migrations", "make", "app.mur"], "");
-    assert_eq!(made, "Shop: wrote ./migrations/Shop/0001_initial.mur\n");
-    let errors = fails(work, &["run", "app.mur"]);
+    let made = succeeds(work, &["migrations", "make", "app.dst"], "");
+    assert_eq!(made, "Shop: wrote ./migrations/Shop/0001_initial.dst\n");
+    let errors = fails(work, &["run", "app.dst"]);
     assert!(errors.contains("no record of its migrations"), "{errors}");
     assert_eq!(
-        succeeds(work, &["migrate", "app.mur"], ""),
+        succeeds(work, &["migrate", "app.dst"], ""),
         "Shop: recorded 0001_initial, which the database already had\nShop: up to date\n"
     );
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "2 users, 2 notes\n"
     );
 
     // The second version: expand, backfill, contract.
-    write(work, "app.mur", &program(SECOND, function, location));
-    let errors = fails(work, &["run", "app.mur"]);
+    write(work, "app.dst", &program(SECOND, function, location));
+    let errors = fails(work, &["run", "app.dst"]);
     assert!(
         errors.contains("is not the one its migrations in `./migrations/Shop` lead to"),
         "{errors}"
     );
     let made = succeeds(
         work,
-        &["migrations", "make", "--name", "second", "app.mur"],
+        &["migrations", "make", "--name", "second", "app.dst"],
         &second_answers("y\nn\ny\n"),
     );
     assert_eq!(
         made,
-        "Shop: wrote ./migrations/Shop/0002_second.mur\n\
-         Shop: wrote ./migrations/Shop/0003_second_backfill.mur\n  \
+        "Shop: wrote ./migrations/Shop/0002_second.dst\n\
+         Shop: wrote ./migrations/Shop/0003_second_backfill.dst\n  \
          replace each TODO_ value in it with the value existing rows get\n\
-         Shop: wrote ./migrations/Shop/0004_second_contract.mur\n"
+         Shop: wrote ./migrations/Shop/0004_second_contract.dst\n"
     );
     assert_eq!(
-        read(work, "migrations/Shop/0002_second.mur"),
-        "// Written by `mur migrations make`.\n\
+        read(work, "migrations/Shop/0002_second.dst"),
+        "// Written by `dst migrations make`.\n\
          // Expand: new columns start optional; the files after this one fill and tighten them.\n\
          \n\
          migration Shop {\n    \
@@ -219,7 +219,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          add User.nickname: String?\n\
          }\n"
     );
-    let backfill = read(work, "migrations/Shop/0003_second_backfill.mur");
+    let backfill = read(work, "migrations/Shop/0003_second_backfill.dst");
     assert!(
         backfill
             .contains("User.filter(User.full_name == none).update(full_name = TODO_full_name)!"),
@@ -230,8 +230,8 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "{backfill}"
     );
     assert_eq!(
-        read(work, "migrations/Shop/0004_second_contract.mur"),
-        "// Written by `mur migrations make`.\n\
+        read(work, "migrations/Shop/0004_second_contract.dst"),
+        "// Written by `dst migrations make`.\n\
          // Contract: makes the new columns required and drops what is no longer declared.\n\
          \n\
          migration Shop {\n    \
@@ -249,49 +249,49 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "",
         "the generated migrations are formatted"
     );
-    // A TODO_ value stops `mur migrate` before it touches the database.
-    let errors = fails(work, &["migrate", "app.mur"]);
+    // A TODO_ value stops `dst migrate` before it touches the database.
+    let errors = fails(work, &["migrate", "app.dst"]);
     assert!(errors.contains("unknown name `TODO_full_name`"), "{errors}");
     write(
         work,
-        "migrations/Shop/0003_second_backfill.mur",
+        "migrations/Shop/0003_second_backfill.dst",
         &backfill.replace("TODO_full_name", "User.name + \" Smith\""),
     );
     // Until it is migrated, the database fails the new program.
-    let errors = fails(work, &["run", "app.mur"]);
+    let errors = fails(work, &["run", "app.dst"]);
     assert!(
         errors.contains(
             "Shop: the database has migrations to apply: 0002_second, 0003_second_backfill, \
-             0004_second_contract; run `mur migrate`"
+             0004_second_contract; run `dst migrate`"
         ),
         "{errors}"
     );
     assert_eq!(
-        succeeds(work, &["migrate", "app.mur"], ""),
+        succeeds(work, &["migrate", "app.dst"], ""),
         "Shop: applied 0002_second\nShop: applied 0003_second_backfill\n\
          Shop: applied 0004_second_contract\n"
     );
-    assert_eq!(succeeds(work, &["run", "app.mur"], ""), SECOND_OUTPUT);
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), SECOND_OUTPUT);
     assert_eq!(
-        succeeds(work, &["migrate", "app.mur"], ""),
+        succeeds(work, &["migrate", "app.dst"], ""),
         "Shop: up to date\n"
     );
     assert_eq!(
-        succeeds(work, &["migrations", "make", "app.mur"], ""),
+        succeeds(work, &["migrations", "make", "app.dst"], ""),
         "Shop: no changes\n"
     );
 
     // A program from before those migrations is refused.
     std::fs::create_dir_all(work.join("old/migrations/Shop")).expect("a folder");
     std::fs::copy(
-        work.join("migrations/Shop/0001_initial.mur"),
-        work.join("old/migrations/Shop/0001_initial.mur"),
+        work.join("migrations/Shop/0001_initial.dst"),
+        work.join("old/migrations/Shop/0001_initial.dst"),
     )
     .expect("copied");
     // Run from its own folder, it names the same database.
     let shared = location.replace("\"shop.db\"", "\"../shop.db\"");
-    write(work, "old/old.mur", &program(FIRST, function, &shared));
-    let errors = fails(&work.join("old"), &["run", "old.mur"]);
+    write(work, "old/old.dst", &program(FIRST, function, &shared));
+    let errors = fails(&work.join("old"), &["run", "old.dst"]);
     assert!(
         errors.contains("has had the migration 0002_second, which this program does not have"),
         "{errors}"
@@ -312,34 +312,34 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
         )
     };
     clear();
-    write(work, "app.mur", &declaration(""));
+    write(work, "app.dst", &declaration(""));
     write(
         work,
-        "migrations/Shop/0001_initial.mur",
+        "migrations/Shop/0001_initial.dst",
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
          User.create(\"Ana\")!\n    }\n}\n",
     );
     assert_eq!(
-        succeeds(work, &["migrate", "app.mur"], ""),
+        succeeds(work, &["migrate", "app.dst"], ""),
         "Shop: applied 0001_initial\n"
     );
-    write(work, "app.mur", &declaration("        age: Int?\n"));
+    write(work, "app.dst", &declaration("        age: Int?\n"));
     write(
         work,
-        "migrations/Shop/0002_age.mur",
+        "migrations/Shop/0002_age.dst",
         "migration Shop {\n    add User.age: Int?\n    data {\n        \
          User.create(\"Ben\", age = 3)!\n        User.get(User.name == \"nobody\")!\n    }\n}\n",
     );
-    let errors = fails(work, &["migrate", "app.mur"]);
+    let errors = fails(work, &["migrate", "app.dst"]);
     assert!(errors.contains("Shop: no user matches"), "{errors}");
     // Neither the column nor Ben: the program from before still runs.
-    write(work, "before.mur", &declaration(""));
+    write(work, "before.dst", &declaration(""));
     std::fs::rename(
-        work.join("migrations/Shop/0002_age.mur"),
-        work.join("0002_age.mur"),
+        work.join("migrations/Shop/0002_age.dst"),
+        work.join("0002_age.dst"),
     )
     .expect("moved");
-    assert_eq!(succeeds(work, &["run", "before.mur"], ""), "1\n");
+    assert_eq!(succeeds(work, &["run", "before.dst"], ""), "1\n");
 }
 
 /// `migrate on open`: the program applies its migrations itself.
@@ -355,21 +355,21 @@ fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: 
         function,
         location,
     );
-    write(work, "app.mur", &source);
+    write(work, "app.dst", &source);
     write(
         work,
-        "migrations/Shop/0001_initial.mur",
+        "migrations/Shop/0001_initial.dst",
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
          User.create(\"Ana\")!\n    }\n}\n",
     );
     write(
         work,
-        "migrations/Shop/0002_nickname.mur",
+        "migrations/Shop/0002_nickname.dst",
         "migration Shop {\n    add User.nickname: String?\n    data {\n        \
          for user in User.all()! {\n            user.with(nickname = \"little \" + user.name).save()!\n        }\n    }\n}\n",
     );
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "Ana little Ana\nCy -\n"
     );
     let again = if kept {
@@ -377,7 +377,7 @@ fn on_open(work: &Path, function: &str, location: &str, clear: &dyn Fn(), kept: 
     } else {
         "Ana little Ana\nCy -\n"
     };
-    assert_eq!(succeeds(work, &["run", "app.mur"], ""), again);
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), again);
 }
 
 /// Date and Instant columns: created, added, filled and turned into text
@@ -388,7 +388,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let declare = |columns: &str| {
         write(
             work,
-            "shop.mur",
+            "shop.dst",
             &program(
                 &format!(
                     "from sql import LOCATION_FUNCTION, SqlError\nfrom time import Date, Instant\n\n\
@@ -407,28 +407,28 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         );
     };
     script(
-        "app.mur",
+        "app.dst",
         "for sale in Sale.order_by(Sale.name).all()! {\n    print(\"{sale.name} {sale.day}\")\n}\n",
     );
     declare("        day: Date\n");
-    succeeds(work, &["migrations", "make", "shop.mur"], "");
-    assert!(read(work, "migrations/Shop/0001_initial.mur").contains("day: Date"));
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrations", "make", "shop.dst"], "");
+    assert!(read(work, "migrations/Shop/0001_initial.dst").contains("day: Date"));
+    succeeds(work, &["migrate", "app.dst"], "");
     script(
-        "seed.mur",
+        "seed.dst",
         "Sale.create(\"Ana\", Date.of(2024, 2, 29)!)!\n\
          Sale.create(\"Ben\", Date.of(1999, 12, 31)!)!\n",
     );
-    succeeds(work, &["run", "seed.mur"], "");
+    succeeds(work, &["run", "seed.dst"], "");
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "Ana 2024-02-29\nBen 1999-12-31\n"
     );
 
     // A new Instant column: added optional, filled, then required.
     declare("        day: Date\n        seen: Instant\n");
-    succeeds(work, &["migrations", "make", "shop.mur"], "");
-    let backfill = "migrations/Shop/0003_add_sale_seen_backfill.mur";
+    succeeds(work, &["migrations", "make", "shop.dst"], "");
+    let backfill = "migrations/Shop/0003_add_sale_seen_backfill.dst";
     let text = read(work, backfill);
     assert!(text.contains("update(seen = TODO_seen)"), "{text}");
     write(
@@ -439,20 +439,20 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
             text.replace("TODO_seen", "Instant.of_unix_seconds(1700000000)")
         ),
     );
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
     script(
-        "check.mur",
+        "check.dst",
         "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()! {\n    \
          print(\"seen {sale.seen}\")\n}\n",
     );
     assert_eq!(
-        succeeds(work, &["run", "check.mur"], ""),
+        succeeds(work, &["run", "check.dst"], ""),
         "seen 2023-11-14T22:13:20Z\nseen 2023-11-14T22:13:20Z\n"
     );
 
     // A Date column becoming a String is converted row by row.
     declare("        day: String\n        seen: Instant\n");
-    succeeds(work, &["migrations", "make", "shop.mur"], "");
+    succeeds(work, &["migrations", "make", "shop.dst"], "");
     let generated = std::fs::read_dir(work.join("migrations/Shop"))
         .expect("the folder")
         .map(|entry| {
@@ -466,9 +466,9 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         .expect("a backfill file");
     let text = read(work, &format!("migrations/Shop/{generated}"));
     assert!(text.contains("row.day.to_string()"), "{text}");
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "Ana 2024-02-29\nBen 1999-12-31\n"
     );
 }
@@ -480,7 +480,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let declare = |item: &str, columns: &str, script: &str| {
         write(
             work,
-            "app.mur",
+            "app.dst",
             &program(
                 &format!(
                     "from sql import LOCATION_FUNCTION, SqlError\n\n\
@@ -493,8 +493,8 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         );
     };
     declare("Item", "", "print(Item.count()!)\n");
-    succeeds(work, &["migrations", "make", "app.mur"], "");
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
 
     declare(
         "Item",
@@ -502,14 +502,14 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "item = Item.create(\"pen\")!\nblue = Tag.create(\"blue\")!\nitem.tags.add(blue)!\n\
          item.tags.add(Tag.create(\"cheap\")!)!\nprint(item.tags.count()!)\nprint(blue.items.count()!)\n",
     );
-    succeeds(work, &["migrations", "make", "app.mur"], "");
-    let text = read(work, "migrations/Shop/0002_add_item_tags.mur");
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "migrations/Shop/0002_add_item_tags.dst");
     assert!(
         text.contains("add Item.tags: List<Tag> back items"),
         "{text}"
     );
-    succeeds(work, &["migrate", "app.mur"], "");
-    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "2\n1\n");
+    succeeds(work, &["migrate", "app.dst"], "");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n1\n");
 
     // Renamed: the link table follows, its links kept.
     declare(
@@ -519,17 +519,17 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          print(\"{product.name}: {product.tags.count()!}\")\n}\n\
          print(Product.filter(Product.tags.name == \"cheap\").count()!)\n",
     );
-    succeeds(work, &["migrations", "make", "app.mur"], "y\n");
-    succeeds(work, &["migrate", "app.mur"], "");
-    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "pen: 2\n1\n");
+    succeeds(work, &["migrations", "make", "app.dst"], "y\n");
+    succeeds(work, &["migrate", "app.dst"], "");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "pen: 2\n1\n");
 
     // Dropped, which throws the links away.
     declare("Product", "", "print(Product.count()!)\n");
-    succeeds(work, &["migrations", "make", "app.mur"], "");
-    let text = read(work, "migrations/Shop/0004_drop_product_tags.mur");
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "migrations/Shop/0004_drop_product_tags.dst");
     assert!(text.contains("destructive drop Product.tags"), "{text}");
-    succeeds(work, &["migrate", "app.mur"], "");
-    assert_eq!(succeeds(work, &["run", "app.mur"], ""), "1\n");
+    succeeds(work, &["migrate", "app.dst"], "");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
 /// Steps that throw data away must say so.
@@ -540,7 +540,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let declare = |languages: &str, table: &str, columns: &str| {
         write(
             work,
-            "site.mur",
+            "site.dst",
             &program(
                 &format!(
                     "from sql import LOCATION_FUNCTION, SqlError\n\n\
@@ -555,14 +555,14 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         write(work, file, &format!("from site import {table}\n\n{source}"));
     };
     declare("", "Post", "        title: String\n");
-    succeeds(work, &["migrations", "make", "site.mur"], "");
+    succeeds(work, &["migrations", "make", "site.dst"], "");
     script(
-        "seed.mur",
+        "seed.dst",
         "Post",
         "Post.create(\"a\", \"Hello\")!\nPost.create(\"b\", \"World\")!\n",
     );
-    succeeds(work, &["migrate", "seed.mur"], "");
-    succeeds(work, &["run", "seed.mur"], "");
+    succeeds(work, &["migrate", "seed.dst"], "");
+    succeeds(work, &["run", "seed.dst"], "");
 
     // The title becomes translated: its text is the default language's.
     let languages = "    languages [\"en\", \"fr\"]\n";
@@ -571,8 +571,8 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Post",
         "        title: Translated<String>\n        summary: Translated<String?>\n",
     );
-    succeeds(work, &["migrations", "make", "site.mur"], "");
-    let expand = read(work, "migrations/Site/0002_change_post_title_and_more.mur");
+    succeeds(work, &["migrations", "make", "site.dst"], "");
+    let expand = read(work, "migrations/Site/0002_change_post_title_and_more.dst");
     assert!(
         expand.contains("add Post.title_new: Translated<String> after title")
             && expand.contains("add Post.summary: Translated<String?>"),
@@ -580,22 +580,22 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     );
     let backfill = read(
         work,
-        "migrations/Site/0003_change_post_title_and_more_backfill.mur",
+        "migrations/Site/0003_change_post_title_and_more_backfill.dst",
     );
     assert!(
         backfill.contains("INSERT INTO \\\"post_translation\\\""),
         "{backfill}"
     );
     script(
-        "app.mur",
+        "app.dst",
         "Post",
         "first = Post.order_by(Post.slug).first()! ?? panic(\"no post\")\n\
          first.translate(\"fr\", title = \"Bonjour\")!\n\
          for post in Post.order_by(Post.title.in(\"fr\")).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.summary.in(\"fr\") ?? \"-\"}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour -\nb World -\n"
     );
 
@@ -606,19 +606,19 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Article",
         "        title: Translated<String>\n        body: Translated<String>\n",
     );
-    succeeds(work, &["migrations", "make", "site.mur"], "y\nn\n");
-    let backfill = "migrations/Site/0006_rename_article_and_more_backfill.mur";
+    succeeds(work, &["migrations", "make", "site.dst"], "y\nn\n");
+    let backfill = "migrations/Site/0006_rename_article_and_more_backfill.dst";
     let text = read(work, backfill);
     assert!(text.contains("CAST({TODO_body} AS TEXT)"), "{text}");
     write(work, backfill, &text.replace("TODO_body", "\"(empty)\""));
     script(
-        "app.mur",
+        "app.dst",
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.body.in(\"fr\")}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour (empty)\nb World (empty)\n"
     );
 
@@ -628,15 +628,15 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Article",
         "        title: String\n        body: Translated<String>\n",
     );
-    succeeds(work, &["migrations", "make", "site.mur"], "");
+    succeeds(work, &["migrations", "make", "site.dst"], "");
     script(
-        "app.mur",
+        "app.dst",
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.mur"], "");
+    succeeds(work, &["migrate", "app.dst"], "");
     assert_eq!(
-        succeeds(work, &["run", "app.mur"], ""),
+        succeeds(work, &["run", "app.dst"], ""),
         "a Hello\nb World\n"
     );
 }
@@ -646,34 +646,34 @@ fn destructive_steps_are_marked() {
     let work = work("destructive");
     write(
         &work,
-        "app.mur",
+        "app.dst",
         "from sql import sqlite, SqlError\n\ndatabase Shop on sqlite(\"shop.db\") {\n    \
          table User {\n        name: String\n    }\n}\n",
     );
     write(
         &work,
-        "migrations/Shop/0001_initial.mur",
+        "migrations/Shop/0001_initial.dst",
         "migration Shop {\n    create table User {\n        name: String\n        age: Int\n    }\n}\n",
     );
     write(
         &work,
-        "migrations/Shop/0002_drop.mur",
+        "migrations/Shop/0002_drop.dst",
         "migration Shop {\n    drop User.age\n}\n",
     );
-    let errors = fails(&work, &["check", "app.mur"]);
+    let errors = fails(&work, &["check", "app.dst"]);
     assert!(errors.contains("this step throws data away"), "{errors}");
     write(
         &work,
-        "migrations/Shop/0002_drop.mur",
+        "migrations/Shop/0002_drop.dst",
         "migration Shop {\n    destructive drop User.age\n}\n",
     );
-    succeeds(&work, &["check", "app.mur"], "");
+    succeeds(&work, &["check", "app.dst"], "");
     write(
         &work,
-        "migrations/Shop/0003_more.mur",
+        "migrations/Shop/0003_more.dst",
         "migration Shop {\n    destructive add User.age: Int?\n}\n",
     );
-    let errors = fails(&work, &["check", "app.mur"]);
+    let errors = fails(&work, &["check", "app.dst"]);
     assert!(
         errors.contains("only dropping a table or a column is destructive"),
         "{errors}"
@@ -726,22 +726,22 @@ fn sqlite() {
 
 #[test]
 fn postgres() {
-    let Ok(url) = std::env::var("MURMUR_POSTGRES_URL") else {
-        eprintln!("skipped: set MURMUR_POSTGRES_URL to test Postgres");
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
     };
     let location = format!("postgres({url:?})");
     let reset_work = work("postgres-reset");
     write(
         &reset_work,
-        "reset.mur",
+        "reset.dst",
         &format!(
             "from sql import postgres, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
              fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
         ),
     );
     let clear = || {
-        succeeds(&reset_work, &["run", "reset.mur"], "");
+        succeeds(&reset_work, &["run", "reset.dst"], "");
     };
     let work = work("postgres");
     history(&work, "postgres", &location, &clear);

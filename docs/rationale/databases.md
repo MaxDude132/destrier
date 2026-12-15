@@ -4,9 +4,9 @@ The `sql` module was designed with Maxime one question at a time on 2026-12-14. 
 
 ## Both SQLite and Postgres, built in
 
-Both drivers are native and built into `mur`: SQLite is compiled in, and Postgres's protocol is spoken directly, with Mbed TLS bundled for encrypted connections. A program needs no client library or database service installed to run. Writing TLS from scratch, or leaving TLS out, were rejected. The driver is chosen by the URL, so one program runs on both: `connect(environment("DATABASE_URL") ?? "sqlite:app.db")`.
+Both drivers are native and built into `dst`: SQLite is compiled in, and Postgres's protocol is spoken directly, with Mbed TLS bundled for encrypted connections. A program needs no client library or database service installed to run. Writing TLS from scratch, or leaving TLS out, were rejected. The driver is chosen by the URL, so one program runs on both: `connect(environment("DATABASE_URL") ?? "sqlite:app.db")`.
 
-## The schema is declared in Murmur
+## The schema is declared in Destrier
 
 ```text
 database Shop on sqlite("shop.db") {
@@ -18,9 +18,9 @@ The compiler writes the `CREATE` statements. Rejected: a separate `.sql` schema 
 
 The location belongs to the declaration, so tables are used directly anywhere, `User.filter(...)`, rather than through a database value (`db.User.filter`).
 
-## Queries are Murmur expressions
+## Queries are Destrier expressions
 
-A Django-like API on each table (`filter`, `get`, `create`, `update`, `delete`...), with conditions written as Murmur expressions and compiled to SQL with bound values: `User.filter(User.age > 18 && User.name.starts_with("A"))`. Django's `age__gt = 18` keywords, and equality-only filters with raw `WHERE` text, were rejected.
+A Django-like API on each table (`filter`, `get`, `create`, `update`, `delete`...), with conditions written as Destrier expressions and compiled to SQL with bound values: `User.filter(User.age > 18 && User.name.starts_with("A"))`. Django's `age__gt = 18` keywords, and equality-only filters with raw `WHERE` text, were rejected.
 
 Raw SQL is still there, `Shop.query("...")`, and the compiler reads it: `{value}` in it is always a bound parameter, never pasted text, so SQL injection cannot be written by accident, and the type of each result row is inferred from the schema. A statement the compiler cannot read must list the tables it may change.
 
@@ -34,10 +34,10 @@ Each table is an effect target: reads of a table overlap, writes are ordered. `a
 
 ## Migrations
 
-- **Generated, as in Django.** `mur migrations make` compares the declaration with what the existing migrations lead to and writes a Murmur file of steps, committed and editable. Comparing with the live database, or hand-written migrations only, were rejected.
-- **Run when asked.** `mur migrate app.mur`, or automatically with `migrate on open`. A program that finds migrations still to apply fails with a `SqlError` naming them.
+- **Generated, as in Django.** `dst migrations make` compares the declaration with what the existing migrations lead to and writes a Destrier file of steps, committed and editable. Comparing with the live database, or hand-written migrations only, were rejected.
+- **Run when asked.** `dst migrate app.dst`, or automatically with `migrate on open`. A program that finds migrations still to apply fails with a `SqlError` naming them.
 - **Data loss is marked.** A step that loses data is written `destructive drop User.age`; a step missing the word is a compile error. Rejected: a command-line flag, or no guard.
-- **Data changes are Murmur code**, in a `data { }` block that sees the tables as they were at that migration (like Django's historical models), rather than SQL steps.
+- **Data changes are Destrier code**, in a `data { }` block that sees the tables as they were at that migration (like Django's historical models), rather than SQL steps.
 - **No long locks.** Changes that would lock or rewrite a table are split by the generator into expand, backfill and contract migrations, each short.
 - **One schema per program.** A running program accepts exactly its own schema; a database migrated by a newer program fails with a `SqlError`.
 - **Applied migrations are known by name only**, with no checksum: once applied, a file may change without complaint.

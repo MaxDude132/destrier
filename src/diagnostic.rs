@@ -3,7 +3,7 @@
 use crate::source::{SourceFile, SourceMap, Span};
 use std::fmt::Write;
 
-/// An error found in a Murmur program.
+/// An error found in a Destrier program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     /// One-line summary, shown after `error:`.
@@ -23,7 +23,7 @@ pub struct Diagnostic {
 struct Extra {
     /// Other places worth pointing at, such as an unclosed opening bracket.
     related: Vec<(Span, String)>,
-    /// Text replacements that fix the problem, which `mur fix` and the
+    /// Text replacements that fix the problem, which `dst fix` and the
     /// language server can apply: the span to replace and its new text.
     fixes: Vec<(Span, String)>,
 }
@@ -86,7 +86,7 @@ impl Diagnostic {
     ///
     /// ```text
     /// error: expected `)` to close the argument list
-    ///  --> example.mur:3:12
+    ///  --> example.dst:3:12
     ///   |
     /// 3 |     add(1, 2
     ///   |             ^ expected `)`

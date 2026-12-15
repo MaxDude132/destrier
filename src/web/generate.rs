@@ -1,5 +1,5 @@
 //! The code of apps: `app = Server(...)` with the routes, middleware and
-//! websockets attached to it, as plain Murmur.
+//! websockets attached to it, as plain Destrier.
 //!
 //! For each route this writes a function that reads the handler's
 //! parameters from the request, answers 422 with every problem found, calls
@@ -459,7 +459,7 @@ impl Generator {
         self.name(&format!("server.{name}"))
     }
 
-    /// A type as Murmur text, for generated code.
+    /// A type as Destrier text, for generated code.
     fn type_text(&self, type_expression: &TypeExpression) -> String {
         type_text(type_expression)
     }
@@ -1889,7 +1889,7 @@ fn join_paths(prefix: &str, path: &str) -> String {
     }
 }
 
-/// Text inside a Murmur string literal.
+/// Text inside a Destrier string literal.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::new();
     for character in text.chars() {

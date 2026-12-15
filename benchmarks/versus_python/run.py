@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Times each Murmur benchmark in this folder against the Python program of
+"""Times each Destrier benchmark in this folder against the Python program of
 the same name.
 
     python3 benchmarks/versus_python/run.py [--runs N] [--threads 1,4]
         [--python python3] [--json results.json] [name ...]
 
-Builds each `name.mur` with the release `mur` (run `cargo build --release`
-first) and runs it N times per thread count (MURMUR_THREADS), then runs
+Builds each `name.dst` with the release `dst` (run `cargo build --release`
+first) and runs it N times per thread count (DESTRIER_THREADS), then runs
 `name.py` N times, and `name_processes.py` too when there is one. Prints
 the median wall time, the median CPU time (user + system) and the peak
-memory of each (with GNU time, /usr/bin/time), and the time `mur build` took. Stops if a program's output
+memory of each (with GNU time, /usr/bin/time), and the time `dst build` took. Stops if a program's output
 differs from the others': each pair must print the same thing.
 """
 
@@ -76,12 +76,12 @@ def main():
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--threads", default=f"1,{os.cpu_count()}")
     parser.add_argument("--python", default="python3")
-    parser.add_argument("--mur", default=os.path.join(ROOT, "target", "release", "mur"))
+    parser.add_argument("--dst", default=os.path.join(ROOT, "target", "release", "dst"))
     parser.add_argument("--json", help="also write the results to this file")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     names = arguments.names or sorted(
-        name[:-4] for name in os.listdir(HERE) if name.endswith(".mur")
+        name[:-4] for name in os.listdir(HERE) if name.endswith(".dst")
     )
     thread_counts = [int(count) for count in arguments.threads.split(",")]
     results = {}
@@ -89,13 +89,13 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         for name in names:
             started = time.perf_counter()
-            subprocess.run([arguments.mur, "build", os.path.join(HERE, name + ".mur")],
+            subprocess.run([arguments.dst, "build", os.path.join(HERE, name + ".dst")],
                            cwd=folder, check=True)
             rows = {"build_seconds": time.perf_counter() - started}
             expected = [None]
             programs = [
-                (f"murmur {threads} thread{'s' if threads > 1 else ''}", [os.path.join(folder, name)],
-                 dict(os.environ, MURMUR_THREADS=str(threads)))
+                (f"destrier {threads} thread{'s' if threads > 1 else ''}", [os.path.join(folder, name)],
+                 dict(os.environ, DESTRIER_THREADS=str(threads)))
                 for threads in thread_counts
             ]
             programs.append(("python", [arguments.python, os.path.join(HERE, name + ".py")], dict(os.environ)))
@@ -103,7 +103,7 @@ def main():
             if os.path.exists(processes):
                 for threads in thread_counts[1:]:
                     programs.append((f"python {threads} processes", [arguments.python, processes],
-                                     dict(os.environ, MURMUR_THREADS=str(threads))))
+                                     dict(os.environ, DESTRIER_THREADS=str(threads))))
             for label, command, environment in programs:
                 row = measure(f"{name} ({label})", command, environment, folder, arguments.runs, expected)
                 rows[label] = row

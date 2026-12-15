@@ -2,7 +2,7 @@
 
 ## `random`
 
-```murmur
+```destrier
 from random import Random, Draw
 ```
 
@@ -20,7 +20,7 @@ Random numbers are values like everything else. A `Random` generator never chang
 
 `Draw<T>` has the fields `value: T` and `next: Random`.
 
-```murmur
+```destrier
 from random import Random
 
 start = Random.seeded(42)
@@ -43,7 +43,7 @@ true
 
 To draw many values, thread the generator through a `fold` or a recursive function, carrying the `Draw` along:
 
-```murmur
+```destrier
 from random import Random, Draw
 
 fun text(number: Int) -> String { "{number}" }
@@ -70,11 +70,11 @@ true
 1 2 3 4 5
 ```
 
-The generator is a 48-bit linear congruential generator written in Murmur ([library/random.mur](../../library/random.mur)). It suits games, simulations and tests, not passwords or keys.
+The generator is a 48-bit linear congruential generator written in Destrier ([library/random.dst](../../library/random.dst)). It suits games, simulations and tests, not passwords or keys.
 
 ## `time`
 
-```murmur
+```destrier
 from time import now, sleep, Instant, Duration, Date, Time, DateTime, Zone, ZonedDateTime, Weekday, TimeError
 ```
 
@@ -89,7 +89,7 @@ The `time` module has instants, durations, calendar dates, times of day and time
 
 `now()` waits for every statement above it in its block, so a clock read sees the work written before it done, even work whose result it does not read. Statements below it do not wait for it, unless they use what it read. Timing some work is just two clock reads around it:
 
-```murmur
+```destrier
 from time import now
 
 fun fibonacci(n: Int) -> Int {
@@ -111,7 +111,7 @@ A call to a function that reads the clock waits the same way in the block of the
 
 `sleep(duration)` is a barrier: every statement above it in its block happens first, and every statement below it waits for it.
 
-```murmur
+```destrier
 from time import now, sleep, Duration
 
 start = now()
@@ -186,7 +186,7 @@ A `Date` is a day of the calendar, a `Time` a time of day, and a `DateTime` both
 
 A `ZonedDateTime` prints with its offset: `2026-07-01T14:00:00+02:00`. A wall clock time skipped when summer time starts uses the offset from before the change, and a time that happens twice when it ends uses the first one.
 
-```murmur
+```destrier
 from time import Instant, Duration, Date, Time, DateTime, Zone, Weekday
 
 paris = Zone.named("Europe/Paris")!

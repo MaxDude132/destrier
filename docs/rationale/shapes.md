@@ -10,7 +10,7 @@ It also fits a language without inheritance ([Objects without inheritance](objec
 
 ## Why checked at compile time
 
-Duck typing at run time finds a missing method when the program reaches it. In Murmur that could be halfway through work running on eight threads. Checking shapes when compiling means a program that compiles has every member it uses, and the error says exactly what is missing (`Int` has no field `name`).
+Duck typing at run time finds a missing method when the program reaches it. In Destrier that could be halfway through work running on eight threads. Checking shapes when compiling means a program that compiles has every member it uses, and the error says exactly what is missing (`Int` has no field `name`).
 
 The target was "like TypeScript, but better". The type system is deliberately stricter than TypeScript's:
 

@@ -149,22 +149,22 @@ struct Served {
 impl Served {
     fn start(name: &str, tls: bool) -> Served {
         let work =
-            std::env::temp_dir().join(format!("murmur-server-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("destrier-server-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(work.join("public/sub")).expect("a temporary directory");
         std::fs::write(work.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
         std::fs::write(work.join("public/sub/style.css"), "body {}\n").unwrap();
         std::fs::write(work.join("secret.txt"), "do not serve\n").unwrap();
-        std::fs::write(work.join("live.mur"), PROGRAM).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+        std::fs::write(work.join("live.dst"), PROGRAM).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_dst"))
             .arg("build")
-            .arg("live.mur")
+            .arg("live.dst")
             .current_dir(&work)
             .output()
-            .expect("the mur binary runs");
+            .expect("the dst binary runs");
         assert!(
             built.status.success(),
-            "live.mur does not compile:\n{}",
+            "live.dst does not compile:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
         let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
@@ -177,7 +177,7 @@ impl Served {
         let mut command = Command::new(work.join(program));
         command
             .current_dir(&work)
-            .env("MURMUR_CHECK_LEAKS", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
             .envs(environment.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -739,18 +739,18 @@ fn scopeguard(child: Child) -> Guard {
 #[test]
 fn the_deployment_example_runs_from_its_environment() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let work = std::env::temp_dir().join(format!("murmur-server-deploy-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("destrier-server-deploy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
-    let built = Command::new(env!("CARGO_BIN_EXE_mur"))
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("build")
-        .arg(root.join("deploy/example/app.mur"))
+        .arg(root.join("deploy/example/app.dst"))
         .current_dir(&work)
         .output()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     assert!(
         built.status.success(),
-        "deploy/example/app.mur does not compile:\n{}",
+        "deploy/example/app.dst does not compile:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
     // The migrations are compiled in: the program runs without the folder.

@@ -2,7 +2,7 @@ name: Benchmarks
 
 # Fails when a push to main makes a benchmark more than 15% slower.
 #
-# Builds `mur` from the commit before the push and from the pushed commit,
+# Builds `dst` from the commit before the push and from the pushed commit,
 # then times every benchmark in benchmarks/ and benchmarks/versus_python/
 # with both, in turn on the same runner (benchmarks/regression.py). Timing
 # both on one machine is what keeps the 15% threshold quiet: GitHub's runners
@@ -56,9 +56,9 @@ jobs:
           sha=$(git rev-parse --verify "$before^{commit}")
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Comparing $(git rev-parse --short HEAD) against $(git rev-parse --short "$sha")"
-      - name: Build mur (this commit)
+      - name: Build dst (this commit)
         run: cargo build --release
-      - name: Build mur (the commit before)
+      - name: Build dst (the commit before)
         run: |
           git worktree add "$RUNNER_TEMP/before" "${{ steps.before.outputs.sha }}"
           cd "$RUNNER_TEMP/before"
@@ -66,8 +66,8 @@ jobs:
       - name: Compare the benchmarks
         run: |
           python3 benchmarks/regression.py \
-            --before "$RUNNER_TEMP/before-target/release/mur" \
-            --after target/release/mur \
+            --before "$RUNNER_TEMP/before-target/release/dst" \
+            --after target/release/dst \
             --before-label "$(git rev-parse --short ${{ steps.before.outputs.sha }})" \
             --after-label "$(git rev-parse --short HEAD)" \
             --summary "$GITHUB_STEP_SUMMARY" \

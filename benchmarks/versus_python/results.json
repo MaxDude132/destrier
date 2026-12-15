@@ -1,21 +1,21 @@
 {
   "floats": {
     "build_seconds": 1.8444460130000095,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.033257329999997864,
       "wall_min": 0.032829790000008074,
       "wall_max": 0.03643588199999215,
       "cpu": 0.032898499999999976,
       "peak_mb": 2.390625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.033244140000000755,
       "wall_min": 0.03287658799999349,
       "wall_max": 0.03387767000000963,
       "cpu": 0.032752000000000114,
       "peak_mb": 2.3671875
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.03302977250000083,
       "wall_min": 0.03202496400000143,
       "wall_max": 0.034244419000003745,
@@ -32,21 +32,21 @@
   },
   "json_data": {
     "build_seconds": 0.4923058699999956,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.2859497424999944,
       "wall_min": 0.27658267900000055,
       "wall_max": 0.30949781099999996,
       "cpu": 0.2845860000000012,
       "peak_mb": 60.78125
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.2817627984999973,
       "wall_min": 0.258695201000009,
       "wall_max": 0.2921987200000018,
       "cpu": 0.33229400000000064,
       "peak_mb": 65.03125
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.29221934500000657,
       "wall_min": 0.2707454180000042,
       "wall_max": 0.3188875290000084,
@@ -63,21 +63,21 @@
   },
   "lists": {
     "build_seconds": 0.06949690199999736,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.10374301499999916,
       "wall_min": 0.09624864799999955,
       "wall_max": 0.11578301000000124,
       "cpu": 0.10306100000000074,
       "peak_mb": 32.953125
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.08850856050000289,
       "wall_min": 0.08761707799999385,
       "wall_max": 0.0924076869999908,
       "cpu": 0.09311049999999987,
       "peak_mb": 33.09375
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.08747679050000556,
       "wall_min": 0.08585304399998961,
       "wall_max": 0.10724989199999868,
@@ -94,21 +94,21 @@
   },
   "loops": {
     "build_seconds": 0.047542156000005775,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.06644840349999726,
       "wall_min": 0.06541625099998782,
       "wall_max": 0.07030608099999824,
       "cpu": 0.06581800000000015,
       "peak_mb": 2.40625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.06678359,
       "wall_min": 0.06571316100000502,
       "wall_max": 0.07463903699999719,
       "cpu": 0.06628450000000186,
       "peak_mb": 2.3671875
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.06726295899999712,
       "wall_min": 0.06583493600000168,
       "wall_max": 0.07555866999999239,
@@ -125,21 +125,21 @@
   },
   "maps": {
     "build_seconds": 0.06741792200000418,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.17563462000001095,
       "wall_min": 0.17215158999999858,
       "wall_max": 0.18874804000000722,
       "cpu": 0.17457199999999373,
       "peak_mb": 4.7890625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.17953028249999647,
       "wall_min": 0.17570324299998674,
       "wall_max": 0.18384947499998816,
       "cpu": 0.17867350000000215,
       "peak_mb": 4.8515625
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.18015095300000894,
       "wall_min": 0.17503785499999935,
       "wall_max": 0.1834691249999878,
@@ -156,21 +156,21 @@
   },
   "objects": {
     "build_seconds": 0.1066350410000041,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.11511954150000747,
       "wall_min": 0.1105313949999811,
       "wall_max": 0.12177486699999918,
       "cpu": 0.11282749999999875,
       "peak_mb": 52.41015625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.07605969950000713,
       "wall_min": 0.06835370999999668,
       "wall_max": 0.0827691780000066,
       "cpu": 0.12913950000000396,
       "peak_mb": 56.890625
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.06254412849999369,
       "wall_min": 0.05842487800001095,
       "wall_max": 0.06495785300000989,
@@ -187,21 +187,21 @@
   },
   "parallel": {
     "build_seconds": 0.06227944700000876,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.07970329200000492,
       "wall_min": 0.07716732000000093,
       "wall_max": 0.08201680199999828,
       "cpu": 0.07910000000000394,
       "peak_mb": 2.40625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.04143403050001382,
       "wall_min": 0.04091227099999628,
       "wall_max": 0.04515187699999501,
       "cpu": 0.07995950000000107,
       "peak_mb": 2.421875
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.025268003500002578,
       "wall_min": 0.02466841399998998,
       "wall_max": 0.025797502000017403,
@@ -232,21 +232,21 @@
   },
   "recursion": {
     "build_seconds": 0.05181862899999601,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.0594065624999871,
       "wall_min": 0.05819769000001429,
       "wall_max": 0.06153499100000204,
       "cpu": 0.05869849999999133,
       "peak_mb": 2.40234375
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.03339265649999845,
       "wall_min": 0.03242861600000424,
       "wall_max": 0.034095823000001246,
       "cpu": 0.05951500000000465,
       "peak_mb": 2.41015625
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.019439903500000355,
       "wall_min": 0.017841510000010885,
       "wall_max": 0.022440061999986938,
@@ -263,21 +263,21 @@
   },
   "sqlite": {
     "build_seconds": 3.313248809000015,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.20143640449998657,
       "wall_min": 0.1966825119999953,
       "wall_max": 0.2114872140000159,
       "cpu": 0.19866550000000283,
       "peak_mb": 10.08203125
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.16192626400000165,
       "wall_min": 0.15481552099998908,
       "wall_max": 0.18226094900001044,
       "cpu": 0.24692999999999676,
       "peak_mb": 10.9453125
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.1610917599999908,
       "wall_min": 0.13389821600000573,
       "wall_max": 0.17063525100002153,
@@ -294,21 +294,21 @@
   },
   "startup": {
     "build_seconds": 0.041238566000004084,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.001661463499999627,
       "wall_min": 0.0014703340000039589,
       "wall_max": 0.0021489419999909387,
       "cpu": 0.00145500000000931,
       "peak_mb": 2.38671875
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.0015259240000062846,
       "wall_min": 0.0014093719999834775,
       "wall_max": 0.0023461849999932838,
       "cpu": 0.0013289999999925861,
       "peak_mb": 2.40234375
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.0014826560000216205,
       "wall_min": 0.0013728200000002744,
       "wall_max": 0.0020184960000051433,
@@ -325,21 +325,21 @@
   },
   "strings": {
     "build_seconds": 0.07676295699999969,
-    "murmur 1 thread": {
+    "destrier 1 thread": {
       "wall": 0.1616130959999964,
       "wall_min": 0.14729803000000175,
       "wall_max": 0.16883821199999716,
       "cpu": 0.16073800000000382,
       "peak_mb": 53.00390625
     },
-    "murmur 2 threads": {
+    "destrier 2 threads": {
       "wall": 0.140501075500012,
       "wall_min": 0.12735664299998462,
       "wall_max": 0.14588481699999534,
       "cpu": 0.17461150000000636,
       "peak_mb": 55.46484375
     },
-    "murmur 4 threads": {
+    "destrier 4 threads": {
       "wall": 0.13011459099999456,
       "wall_min": 0.12739310099999557,
       "wall_max": 0.13991140499999233,

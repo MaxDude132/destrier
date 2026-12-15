@@ -1,5 +1,5 @@
-//! Pages: Murmur programs built for the browser (`mur build --target web`,
-//! `mur dev`, and `Server(frontend = ...)`).
+//! Pages: Destrier programs built for the browser (`dst build --target web`,
+//! `dst dev`, and `Server(frontend = ...)`).
 //!
 //! A page program is checked like any other, except that it may not import
 //! the modules that need the computer it runs on (`files`, `sql`, ...):
@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 pub struct Built {
     /// The program's name: its file's stem, which names the `.wasm` file.
     pub name: String,
-    /// Every file of the program, for `mur dev` to watch.
+    /// Every file of the program, for `dst dev` to watch.
     pub files: Vec<PathBuf>,
     /// The paths of the page's routes (`@app.route(path)`), if it has any.
     pub paths: Vec<String>,
     /// The program built natively, which renders a path's HTML ahead of
-    /// the browser; none for `mur dev`, which skips it.
+    /// the browser; none for `dst dev`, which skips it.
     pub renderer: Option<Vec<u8>>,
     /// The ready-made HTML of each of the page's `paths`.
     pub ready: Vec<ReadyPage>,
@@ -46,7 +46,7 @@ pub struct ReadyPage {
     pub fetched: Vec<String>,
 }
 
-/// How `mur build --target web` builds a site of static files.
+/// How `dst build --target web` builds a site of static files.
 #[derive(Default)]
 pub struct StaticOptions {
     /// Where the pages' fetches are answered while they are rendered.
@@ -59,7 +59,7 @@ pub struct StaticOptions {
     pub copy_data: bool,
 }
 
-/// Where `mur build --target web` gets what the pages fetch while it
+/// Where `dst build --target web` gets what the pages fetch while it
 /// renders them.
 pub enum Source {
     /// A server (or any API) running at this address: `/api/posts` is
@@ -71,7 +71,7 @@ pub enum Source {
     Data(PathBuf),
 }
 
-/// The folder `mur build --target web app.mur` writes: `app-web` beside it.
+/// The folder `dst build --target web app.dst` writes: `app-web` beside it.
 pub fn default_folder(path: &str) -> PathBuf {
     let path = Path::new(path);
     let stem = stem(path);
@@ -91,7 +91,7 @@ pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, St
     build_from(path, folder, reload, None, false)
 }
 
-/// `mur build --target web`: builds the page into `folder`, its paths
+/// `dst build --target web`: builds the page into `folder`, its paths
 /// rendered with what they fetch from `source` when one is given. A
 /// fetch that fails, or a path whose page sets an error status, is then a
 /// build error naming that path.
@@ -252,7 +252,7 @@ fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
 
 /// The page build: `given` is the address the renderer's fetches go to
 /// (with the data folder behind it, for messages), when there is one;
-/// `alone` when the build is the site (`mur build --target web`), not a
+/// `alone` when the build is the site (`dst build --target web`), not a
 /// server's frontend, which renders `paths_from`'s paths per request.
 fn build_from(
     path: &str,
@@ -300,7 +300,7 @@ fn build_from(
         BuildError::Tool(message) => format!("error: {message}\n"),
     };
     driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
-    // `mur dev` rebuilds on each save: it skips the native build.
+    // `dst dev` rebuilds on each save: it skips the native build.
     if reload.is_some() {
         return Ok(Built {
             name,
@@ -383,10 +383,10 @@ fn render_paths(
 ) -> Result<Vec<ReadyPage>, String> {
     let run = |wanted: &str| -> Result<Option<String>, String> {
         let mut command = std::process::Command::new(renderer);
-        command.env("MURMUR_PAGE_RENDER", wanted);
+        command.env("DESTRIER_PAGE_RENDER", wanted);
         match given {
-            Some((base, _)) => command.env("MURMUR_PAGE_BASE", base),
-            None => command.env_remove("MURMUR_PAGE_BASE"),
+            Some((base, _)) => command.env("DESTRIER_PAGE_BASE", base),
+            None => command.env_remove("DESTRIER_PAGE_BASE"),
         };
         let output = command
             .stdin(std::process::Stdio::null())
@@ -471,10 +471,10 @@ fn render_paths(
 
 /// A build error for the first of the fetches made while rendering `path`
 /// that failed (no answer, or a status of 400 or more), as the page's
-/// replayed answers (`#murmur-replay`, at the end of `view`) record them.
+/// replayed answers (`#destrier-replay`, at the end of `view`) record them.
 /// Gives the paths those fetches asked for (`/api/posts/hello`).
 fn failed_fetches(path: &str, view: &str, data: Option<&Path>) -> Result<Vec<String>, String> {
-    const MARK: &str = "<script type=\"application/json\" id=\"murmur-replay\">";
+    const MARK: &str = "<script type=\"application/json\" id=\"destrier-replay\">";
     let mut fetched = Vec::new();
     let Some(start) = view.rfind(MARK) else {
         return Ok(fetched);
@@ -644,9 +644,9 @@ fn percent_decoded(part: &str) -> Option<String> {
 }
 
 /// What a renderer printed between its marks (see runtime.c,
-/// `murmur_browser_next`); none when it rendered no page.
+/// `destrier_browser_next`); none when it rendered no page.
 pub fn marked(output: &str) -> Option<&str> {
-    let start = output.find("\u{1e}\u{1e}murmur-page\n")? + "\u{1e}\u{1e}murmur-page\n".len();
+    let start = output.find("\u{1e}\u{1e}destrier-page\n")? + "\u{1e}\u{1e}destrier-page\n".len();
     let end = start + output[start..].find("\n\u{1e}\u{1e}")?;
     Some(&output[start..end])
 }
@@ -682,7 +682,7 @@ fn program_files(sources: &SourceMap) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The pages servers declare with `Server(frontend = "web/app.mur")`: each
+/// The pages servers declare with `Server(frontend = "web/app.dst")`: each
 /// path, from the entry script's folder, or a problem with how it is
 /// written.
 pub fn frontends(
@@ -723,7 +723,7 @@ pub fn frontends(
                 _ => problems.push(
                     Diagnostic::error("a frontend is named by a plain string", argument.value.span)
                         .with_label("not a plain string")
-                        .with_help("the page is built with the server, so its path must be known then: `frontend = \"web/app.mur\"`"),
+                        .with_help("the page is built with the server, so its path must be known then: `frontend = \"web/app.dst\"`"),
                 ),
             }
         }
@@ -736,14 +736,14 @@ pub fn frontends(
 }
 
 /// Builds each frontend and gives the files a server serves from memory:
-/// `/` and `/index.html`, `/murmur.js` and `/<name>.wasm`, each of the
+/// `/` and `/index.html`, `/destrier.js` and `/<name>.wasm`, each of the
 /// page's `paths` as rendered when built, and, for rendering a page per
 /// request, its renderer (`!renderer`), the page with room for that HTML
 /// (`!page`: \x01 for the head, \x02 for the view) and its default head
 /// (`!title`), and the paths of its routes, one per line (`!routes`), at
 /// which the server serves the page too. Names that start with `!` are
 /// never served. `reload` is the
-/// port of `mur dev`'s reloads, when it runs the server.
+/// port of `dst dev`'s reloads, when it runs the server.
 pub fn embedded_files(
     pages: &[PathBuf],
     reload: Option<u16>,
@@ -757,7 +757,7 @@ pub fn embedded_files(
         let path = page.to_string_lossy().into_owned();
         let built = build(&path, &work.path, reload)?;
         for (served, file) in [
-            ("/murmur.js".to_string(), "murmur.js".to_string()),
+            ("/destrier.js".to_string(), "destrier.js".to_string()),
             (
                 format!("/{}.wasm", built.name),
                 format!("{}.wasm", built.name),
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_data_folder_answers_by_path_and_stays_inside() {
-        let folder = std::env::temp_dir().join(format!("murmur-data-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("destrier-data-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("api/posts/list")).unwrap();
         std::fs::write(folder.join("api/posts/hello.json"), "1").unwrap();
         std::fs::write(folder.join("api/posts/plain"), "2").unwrap();

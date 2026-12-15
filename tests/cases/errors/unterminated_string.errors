@@ -1,8 +1,8 @@
 error: unterminated string
- --> errors/unterminated_string.mur:1:12
+ --> errors/unterminated_string.dst:1:12
   |
 1 | greeting = "Hello, world
   |            ^ this string is never closed
   = help: close it with `"`: a string may span lines, so this one runs to the end of the file
 
-1 error found in errors/unterminated_string.mur
+1 error found in errors/unterminated_string.dst

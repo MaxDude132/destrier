@@ -2,9 +2,9 @@
 
 ## Built in, or imported by name
 
-Methods on built-in types (`String`, `List`, `Int`, `Map`...) are part of the compiler and always available, with no import. Topic libraries are modules imported by plain name, `from json import parse`, with no `std.` prefix, and written in Murmur where possible (decided 2026-12-12). The library was built in six steps, one pull request each: methods of built-in types, maps and sets, files and paths, time and random, JSON, HTTP.
+Methods on built-in types (`String`, `List`, `Int`, `Map`...) are part of the compiler and always available, with no import. Topic libraries are modules imported by plain name, `from json import parse`, with no `std.` prefix, and written in Destrier where possible (decided 2026-12-12). The library was built in six steps, one pull request each: methods of built-in types, maps and sets, files and paths, time and random, JSON, HTTP.
 
-A project file named like a library module (`json.mur`) makes the import an error until one is renamed. Letting the project file win, or the library win, were rejected: either way a program could silently use code its author did not mean.
+A project file named like a library module (`json.dst`) makes the import an error until one is renamed. Letting the project file win, or the library win, were rejected: either way a program could silently use code its author did not mean.
 
 ## Determinism first
 

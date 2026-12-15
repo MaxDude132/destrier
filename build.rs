@@ -1,8 +1,8 @@
 //! Compiles the C libraries bundled with the runtime into a static archive
-//! that `mur` carries inside itself and links into the programs that use the
+//! that `dst` carries inside itself and links into the programs that use the
 //! `sql` module: SQLite (`runtime/sqlite`), and Mbed TLS (`runtime/mbedtls`)
 //! with the runtime's TLS part (`runtime/tls.c`) for Postgres. They take long
-//! to compile, so this happens once, when `mur` is built, not for every
+//! to compile, so this happens once, when `dst` is built, not for every
 //! program. mimalloc (`runtime/mimalloc`), the allocator for the runtime's
 //! objects, goes into an archive of its own that every native program links.
 
@@ -19,13 +19,13 @@ fn main() {
         .define("MI_DEBUG", "0")
         .define("MI_BUILD_RELEASE", None)
         .define("NDEBUG", None)
-        .compile("murmur_alloc");
+        .compile("destrier_alloc");
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
     println!("cargo:rerun-if-changed=runtime/tls.c");
     println!("cargo:rerun-if-changed=runtime/argon2.c");
-    // `mur --version` shows it (the release workflow sets it for nightlies).
-    println!("cargo:rerun-if-env-changed=MURMUR_BUILD");
+    // `dst --version` shows it (the release workflow sets it for nightlies).
+    println!("cargo:rerun-if-env-changed=DESTRIER_BUILD");
     let mut build = cc::Build::new();
     build
         .file("runtime/sqlite/sqlite3.c")
@@ -54,5 +54,5 @@ fn main() {
         .collect();
     sources.sort();
     build.files(sources);
-    build.compile("murmur_bundled");
+    build.compile("destrier_bundled");
 }

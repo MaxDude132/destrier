@@ -14,7 +14,7 @@ import posixpath
 import re
 import sys
 
-REPOSITORY = "https://github.com/MaxDude132/murmurlang/blob/main/"
+REPOSITORY = "https://github.com/MaxDude132/destrier/blob/main/"
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 ITEM = re.compile(r"^(\d+)\. ", re.MULTILINE)
 

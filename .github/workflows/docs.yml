@@ -2,7 +2,7 @@ name: Docs
 
 # Builds the documentation site (book.toml, docs/) with mdBook, and on every
 # push to main publishes it to GitHub Pages at
-# https://maxdude132.github.io/murmurlang/. The repository's Settings > Pages >
+# https://maxdude132.github.io/destrier/. The repository's Settings > Pages >
 # Source must be "GitHub Actions". The examples in the pages are tested by
 # `cargo test --test docs` in the CI workflow, not here.
 

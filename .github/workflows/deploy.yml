@@ -2,7 +2,7 @@ name: Deploy image
 
 # Builds deploy/Dockerfile with the example app and checks the image
 # (deploy/test-docker.sh), then runs deploy/compose.yaml with Postgres.
-# The Dockerfile installs mur from the nightly release, so this also runs
+# The Dockerfile installs dst from the nightly release, so this also runs
 # each time a new nightly is published.
 
 on:
@@ -24,11 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check that the nightly release exists
-        # The Dockerfile installs mur from it; say so plainly when it is not
+        # The Dockerfile installs dst from it; say so plainly when it is not
         # there yet, rather than failing inside the image build.
         run: |
           if ! curl -fsSLI -o /dev/null "https://github.com/${{ github.repository }}/releases/download/nightly/SHA256SUMS"; then
-            echo "::error::No nightly release of mur is published yet, so the Dockerfile has nothing to install. Re-run this job once the Release workflow on main has published one."
+            echo "::error::No nightly release of dst is published yet, so the Dockerfile has nothing to install. Re-run this job once the Release workflow on main has published one."
             exit 1
           fi
       - name: Build and check the image

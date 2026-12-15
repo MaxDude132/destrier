@@ -1,25 +1,25 @@
 error: `T` cannot be interpolated as text
-  --> check/errors/generics.mur:16:7
+  --> check/errors/generics.dst:16:7
    |
 16 |     "{value}"
    |       ^^^^^ no `to_string` method
    = help: give the type a `fun to_string() -> String` method
 
 error: type parameter `T` is declared twice
-  --> check/errors/generics.mur:23:13
+  --> check/errors/generics.dst:23:13
    |
 23 | fun pick<T, T>(first: T) -> T {
    |             ^ declared again
 
 error: type parameter `Int` hides a type
-  --> check/errors/generics.mur:27:12
+  --> check/errors/generics.dst:27:12
    |
 27 | fun shadow<Int>(value: Int) -> Int {
    |            ^^^ already a type
    = help: choose another name for the type parameter
 
 error: `broken` returns `Int`, but its body ends with `T`
-  --> check/errors/generics.mur:32:5
+  --> check/errors/generics.dst:32:5
    |
 32 |     value
    |     ^^^^^ this is `T`
@@ -27,59 +27,59 @@ error: `broken` returns `Int`, but its body ends with `T`
    |                            ^^^ return type declared here
 
 error: `Box` needs 1 type argument
-  --> check/errors/generics.mur:39:10
+  --> check/errors/generics.dst:39:10
    |
 39 | missing: Box = Box(1)
    |          ^^^ given 0
    = help: write `Box<T>`
 
 error: `Box` needs 1 type argument
-  --> check/errors/generics.mur:40:11
+  --> check/errors/generics.dst:40:11
    |
 40 | too_many: Box<Int, String> = Box(1)
    |           ^^^^^^^^^^^^^^^^ given 2
    = help: write `Box<T>`
 
 error: expected `Box<Int>`, found `Box<String>`
-  --> check/errors/generics.mur:41:19
+  --> check/errors/generics.dst:41:19
    |
 41 | wrong: Box<Int> = Box("text")
    |                   ^^^^^^^^^^^ `wrong` is declared as `Box<Int>`
    = help: field `value` of `Box<String>` is `String`, not `Int`
 
 error: `Int` does not take type arguments
-  --> check/errors/generics.mur:42:7
+  --> check/errors/generics.dst:42:7
    |
 42 | flat: Int<String> = 3
    |       ^^^^^^^^^^^ unexpected `<...>`
    = help: only `List`, `Generator`, `Map`, `Set` and generic classes take type arguments
 
 error: `Dog` does not fit `Named`, the bound of `T`
-  --> check/errors/generics.mur:43:7
+  --> check/errors/generics.dst:43:7
    |
 43 | print(name_of(Dog(3)))
    |       ^^^^^^^^^^^^^^^ bound not met
    = help: `Dog` has no field `name`
 
 error: `Dog` does not fit `Named`, the bound of `T`
-  --> check/errors/generics.mur:44:9
+  --> check/errors/generics.dst:44:9
    |
 44 | shelf = Shelf([Dog(1)])
    |         ^^^^^^^^^^^^^^^ bound not met
    = help: `Dog` has no field `name`
 
 error: `Dog` does not fit `Named`, the bound of `T`
-  --> check/errors/generics.mur:45:8
+  --> check/errors/generics.dst:45:8
    |
 45 | other: Shelf<Dog> = Shelf([])
    |        ^^^^^^^^^^ bound not met
    = help: `Dog` has no field `name`
 
 error: the fallback is `Int`, but the value is `String`
-  --> check/errors/generics.mur:46:31
+  --> check/errors/generics.dst:46:31
    |
 46 | number: Int = first(["a"]) ?? 0
    |                               ^ different type
    = help: both sides of `??` must give the same type
 
-12 errors found in check/errors/generics.mur
+12 errors found in check/errors/generics.dst

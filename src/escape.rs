@@ -1,7 +1,7 @@
 //! Escape analysis: small objects on the stack (spec-questions item 116).
 //!
 //! Every object the generated code makes (a class instance, a closure) comes
-//! from `murmur_allocate`, which calls `malloc`, and goes back to `free` when
+//! from `destrier_allocate`, which calls `malloc`, and goes back to `free` when
 //! its count reaches zero. Many objects never outlive the call that made
 //! them: `difference = Vector(bx - ax, by - ay)` read by `length(difference)`
 //! is dropped before `distance` returns, and so is a local `fun` handed to
@@ -10,12 +10,12 @@
 //! slot in the stack frame of the function instead.
 //!
 //! An object stays on the heap unless *nothing can hold it once the
-//! function returns*. The pointer `murmur_allocate` gives back may only be:
+//! function returns*. The pointer `destrier_allocate` gives back may only be:
 //!
 //! - read or written through (`load`, `store` into its fields, `getelementptr`
 //!   to a field), compared, or merged with others by `phi` and `select`
 //!   whose results follow the same rules;
-//! - counted: `murmur_retain` and `murmur_release`;
+//! - counted: `destrier_retain` and `destrier_release`;
 //! - passed to a function of the program whose parameter follows the same
 //!   rules (worked out for every function, see `Summaries`), or to a function
 //!   of the runtime known to only borrow it while it runs (`BORROWING`).
@@ -28,12 +28,12 @@
 //! the heap when a `phi` could carry the pointer into the next pass.
 //!
 //! The counts still run as before: a stack object starts at
-//! `STACK_OBJECT + 1` and `murmur_release` runs its drop when the count
+//! `STACK_OBJECT + 1` and `destrier_release` runs its drop when the count
 //! comes back to `STACK_OBJECT`, without `free`. So the program drops each
 //! value at exactly the same moment as before; only where its memory comes
 //! from changes. Since the object cannot outlive the call, its last release
 //! happens before the function returns. When only the function itself counts
-//! the object (no call but `murmur_retain` and `murmur_release` receives
+//! the object (no call but `destrier_retain` and `destrier_release` receives
 //! it), the count becomes a local (`count_locally`): LLVM then folds the
 //! counting away, and often the whole object, its fields becoming plain
 //! values.
@@ -47,7 +47,7 @@ use std::ffi::CStr;
 
 /// Added to the count of an object on the stack (runtime.c `STACK_OBJECT`).
 pub const STACK_OBJECT: u64 = 1 << 48;
-/// The passes to run once objects moved: inline `murmur.stack_release` and
+/// The passes to run once objects moved: inline `destrier.stack_release` and
 /// then the drops it calls, fold the local counts, forward stored fields to
 /// their loads, remove objects nothing reads any more.
 pub const CLEANUP: &str = "always-inline,function(instcombine<no-verify-fixpoint>),always-inline,globaldce,function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,simplifycfg,gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg)";
@@ -65,17 +65,17 @@ const FUNCTION_BUDGET: u64 = 512;
 /// Runtime functions that only borrow a pointer while they run, by argument
 /// position: they neither keep it nor hand it to anything that does.
 const BORROWING: &[(&str, u32)] = &[
-    ("murmur_retain", 0),
-    ("murmur_release", 0),
+    ("destrier_retain", 0),
+    ("destrier_release", 0),
     // Eager list and generator methods call the function value while they
     // run (on the pool for a pure function), and return once all is done.
-    ("murmur_list_map", 1),
-    ("murmur_list_filter", 1),
-    ("murmur_list_map_keyed", 1),
-    ("murmur_list_search", 1),
-    ("murmur_list_sorted_by", 1),
-    ("murmur_list_fold", 2),
-    ("murmur_generator_fold", 2),
+    ("destrier_list_map", 1),
+    ("destrier_list_filter", 1),
+    ("destrier_list_map_keyed", 1),
+    ("destrier_list_search", 1),
+    ("destrier_list_sorted_by", 1),
+    ("destrier_list_fold", 2),
+    ("destrier_generator_fold", 2),
 ];
 
 /// What the pass did.
@@ -94,7 +94,7 @@ pub struct Report {
 pub unsafe fn stack_allocate(module: LLVMModuleRef) -> Report {
     let mut report = Report::default();
     unsafe {
-        let Some(allocate) = named_function(module, c"murmur_allocate") else {
+        let Some(allocate) = named_function(module, c"destrier_allocate") else {
             return report;
         };
         let summaries = Summaries::compute(module);
@@ -295,8 +295,8 @@ struct Walk<'summaries> {
     calls: Vec<LLVMValueRef>,
     /// A `phi` or `select` mixes the pointer with another one.
     merged: bool,
-    /// Only this function counts the object: nothing but `murmur_retain`
-    /// and `murmur_release` (`counts`, `true` for a retain) receives the
+    /// Only this function counts the object: nothing but `destrier_retain`
+    /// and `destrier_release` (`counts`, `true` for a retain) receives the
     /// pointer, and it is not `merged`.
     local: bool,
     counts: Vec<(LLVMValueRef, bool)>,
@@ -414,8 +414,8 @@ impl<'summaries> Walk<'summaries> {
                     return false;
                 }
                 let arguments = LLVMGetNumArgOperands(call);
-                if (name == "murmur_retain" || name == "murmur_release") && arguments == 1 {
-                    self.counts.push((call, name == "murmur_retain"));
+                if (name == "destrier_retain" || name == "destrier_release") && arguments == 1 {
+                    self.counts.push((call, name == "destrier_retain"));
                 } else {
                     self.local = false;
                 }
@@ -493,8 +493,8 @@ unsafe fn move_to_stack(
 }
 
 /// Counts an object only this function counts in a local of its own, which
-/// LLVM then follows like any other value: `murmur_retain` becomes an
-/// addition, `murmur_release` a subtraction that runs the drop at
+/// LLVM then follows like any other value: `destrier_retain` becomes an
+/// addition, `destrier_release` a subtraction that runs the drop at
 /// `STACK_OBJECT`. With the count known at each point, the additions and the
 /// test fold away, and the drop runs right where the last release was.
 unsafe fn count_locally(module: LLVMModuleRef, moved: &Moved, counts: &[(LLVMValueRef, bool)]) {
@@ -544,12 +544,12 @@ unsafe fn count_locally(module: LLVMModuleRef, moved: &Moved, counts: &[(LLVMVal
     }
 }
 
-/// `void murmur.stack_release(ptr count, ptr object, ptr drop)`, inlined
+/// `void destrier.stack_release(ptr count, ptr object, ptr drop)`, inlined
 /// everywhere: takes one from the count and runs the drop (if any) when the
 /// count reaches `STACK_OBJECT`.
 unsafe fn stack_release(module: LLVMModuleRef) -> LLVMValueRef {
     unsafe {
-        if let Some(function) = named_function(module, c"murmur.stack_release") {
+        if let Some(function) = named_function(module, c"destrier.stack_release") {
             return function;
         }
         let context = LLVMGetModuleContext(module);
@@ -558,7 +558,7 @@ unsafe fn stack_release(module: LLVMModuleRef) -> LLVMValueRef {
         let void = LLVMVoidTypeInContext(context);
         let mut parameters = [pointer, pointer, pointer];
         let function_type = LLVMFunctionType(void, parameters.as_mut_ptr(), 3, 0);
-        let function = LLVMAddFunction(module, c"murmur.stack_release".as_ptr(), function_type);
+        let function = LLVMAddFunction(module, c"destrier.stack_release".as_ptr(), function_type);
         LLVMSetLinkage(function, llvm_sys::LLVMLinkage::LLVMPrivateLinkage);
         let kind = LLVMGetEnumAttributeKindForName(c"alwaysinline".as_ptr(), 12);
         let attribute = LLVMCreateEnumAttribute(context, kind, 0);
@@ -610,11 +610,11 @@ mod tests {
     use inkwell::memory_buffer::MemoryBuffer;
 
     const DECLARATIONS: &str = r#"
-declare ptr @murmur_allocate(i64, ptr)
-declare void @murmur_retain(ptr)
-declare void @murmur_release(ptr)
-declare void @murmur_list_map(ptr, ptr, ptr, ptr, ptr)
-declare ptr @murmur_generator_map(ptr, ptr, ptr, ptr, ptr)
+declare ptr @destrier_allocate(i64, ptr)
+declare void @destrier_retain(ptr)
+declare void @destrier_release(ptr)
+declare void @destrier_list_map(ptr, ptr, ptr, ptr, ptr)
+declare ptr @destrier_generator_map(ptr, ptr, ptr, ptr, ptr)
 declare void @unknown(ptr)
 define private void @drop.thing(ptr %object) {
   ret void
@@ -641,19 +641,19 @@ define private void @drop.thing(ptr %object) {
         let (report, text) = report(
             r#"
 define i64 @f(i64 %x) {
-  %object = call ptr @murmur_allocate(i64 24, ptr @drop.thing)
+  %object = call ptr @destrier_allocate(i64 24, ptr @drop.thing)
   %field = getelementptr i8, ptr %object, i64 16
   store i64 %x, ptr %field
-  call void @murmur_retain(ptr %object)
+  call void @destrier_retain(ptr %object)
   %value = load i64, ptr %field
-  call void @murmur_release(ptr %object)
-  call void @murmur_release(ptr %object)
+  call void @destrier_release(ptr %object)
+  call void @destrier_release(ptr %object)
   ret i64 %value
 }"#,
         );
         assert_eq!((report.moved, report.local), (1, 1));
-        assert!(!text.contains("call void @murmur_release"), "{text}");
-        assert!(text.contains("@murmur.stack_release"), "{text}");
+        assert!(!text.contains("call void @destrier_release"), "{text}");
+        assert!(text.contains("@destrier.stack_release"), "{text}");
     }
 
     #[test]
@@ -661,7 +661,7 @@ define i64 @f(i64 %x) {
         let (returned, _) = report(
             r#"
 define ptr @f() {
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   ret ptr %object
 }"#,
         );
@@ -669,7 +669,7 @@ define ptr @f() {
         let (stored, _) = report(
             r#"
 define void @f(ptr %into) {
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   store ptr %object, ptr %into
   ret void
 }"#,
@@ -678,9 +678,9 @@ define void @f(ptr %into) {
         let (unknown, _) = report(
             r#"
 define void @f() {
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   call void @unknown(ptr %object)
-  call void @murmur_release(ptr %object)
+  call void @destrier_release(ptr %object)
   ret void
 }"#,
         );
@@ -693,7 +693,7 @@ define void @f() {
 define private i64 @reads(ptr %thing) {
   %field = getelementptr i8, ptr %thing, i64 16
   %value = load i64, ptr %field
-  call void @murmur_release(ptr %thing)
+  call void @destrier_release(ptr %thing)
   ret i64 %value
 }
 define private void @keeps(ptr %thing, ptr %into) {
@@ -714,7 +714,7 @@ done:
         let (borrowed, text) = report(&format!(
             r#"{helpers}
 define i64 @f() {{
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   %a = call i64 @recursive(ptr %object, i64 3)
   %b = tail call i64 @reads(ptr %object)
   ret i64 %b
@@ -725,7 +725,7 @@ define i64 @f() {{
         let (kept, _) = report(&format!(
             r#"{helpers}
 define void @f(ptr %into) {{
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   call void @keeps(ptr %object, ptr %into)
   ret void
 }}"#
@@ -738,9 +738,9 @@ define void @f(ptr %into) {{
         let (eager, _) = report(
             r#"
 define void @f(ptr %list) {
-  %closure = call ptr @murmur_allocate(i64 24, ptr null)
-  call void @murmur_list_map(ptr %list, ptr %closure, ptr null, ptr null, ptr null)
-  call void @murmur_release(ptr %closure)
+  %closure = call ptr @destrier_allocate(i64 24, ptr null)
+  call void @destrier_list_map(ptr %list, ptr %closure, ptr null, ptr null, ptr null)
+  call void @destrier_release(ptr %closure)
   ret void
 }"#,
         );
@@ -748,9 +748,9 @@ define void @f(ptr %list) {
         let (lazy, _) = report(
             r#"
 define ptr @f(ptr %generator) {
-  %closure = call ptr @murmur_allocate(i64 24, ptr null)
-  %mapped = call ptr @murmur_generator_map(ptr %generator, ptr %closure, ptr null, ptr null, ptr null)
-  call void @murmur_release(ptr %closure)
+  %closure = call ptr @destrier_allocate(i64 24, ptr null)
+  %mapped = call ptr @destrier_generator_map(ptr %generator, ptr %closure, ptr null, ptr null, ptr null)
+  call void @destrier_release(ptr %closure)
   ret ptr %mapped
 }"#,
         );
@@ -766,7 +766,7 @@ define private fastcc i64 @reads(ptr %thing) {
   ret i64 %value
 }
 define fastcc i64 @f() {
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
   %value = tail call fastcc i64 @reads(ptr %object)
   ret i64 %value
 }"#,
@@ -783,8 +783,8 @@ entry:
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
-  call void @murmur_release(ptr %object)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
+  call void @destrier_release(ptr %object)
   %next = add i64 %i, 1
   %more = icmp slt i64 %next, %n
   br i1 %more, label %loop, label %done
@@ -797,18 +797,18 @@ done:
             r#"
 define void @f(i64 %n) {
 entry:
-  %first = call ptr @murmur_allocate(i64 24, ptr null)
+  %first = call ptr @destrier_allocate(i64 24, ptr null)
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
   %previous = phi ptr [ %first, %entry ], [ %object, %loop ]
-  %object = call ptr @murmur_allocate(i64 24, ptr null)
-  call void @murmur_release(ptr %previous)
+  %object = call ptr @destrier_allocate(i64 24, ptr null)
+  call void @destrier_release(ptr %previous)
   %next = add i64 %i, 1
   %more = icmp slt i64 %next, %n
   br i1 %more, label %loop, label %done
 done:
-  call void @murmur_release(ptr %object)
+  call void @destrier_release(ptr %object)
   ret void
 }"#,
         );
@@ -821,8 +821,8 @@ done:
         let (report, _) = report(
             r#"
 define void @f() {
-  %object = call ptr @murmur_allocate(i64 4096, ptr null)
-  call void @murmur_release(ptr %object)
+  %object = call ptr @destrier_allocate(i64 4096, ptr null)
+  call void @destrier_release(ptr %object)
   ret void
 }"#,
         );

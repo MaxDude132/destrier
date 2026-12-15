@@ -3,7 +3,7 @@
 //!
 //! The thread pool runs a statement as soon as what it reads is ready, even
 //! when an earlier statement may still leave the function. For most work
-//! that only costs time. But recursion is how Murmur loops, and its base
+//! that only costs time. But recursion is how Destrier loops, and its base
 //! case is usually an early exit:
 //!
 //! ```text

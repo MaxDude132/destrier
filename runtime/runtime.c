@@ -1,4 +1,4 @@
-// The Murmur runtime, linked into every compiled program.
+// The Destrier runtime, linked into every compiled program.
 //
 // Generated code and this file share the memory layouts described below; the
 // code generator (src/codegen) mirrors them, so a change here needs the same
@@ -19,7 +19,7 @@
 #define _DARWIN_C_SOURCE
 
 #include <errno.h>
-#ifdef MURMUR_WEB
+#ifdef DESTRIER_WEB
 // The browser build: one thread, no signals, no shared libraries (web.h).
 #include "web.h"
 #else
@@ -61,14 +61,14 @@ static void out_of_memory(void) {
     exit(101);
 }
 
-// Murmur's objects (strings, lists, maps, class instances...) come from
+// Destrier's objects (strings, lists, maps, class instances...) come from
 // mimalloc in native programs (runtime/mimalloc): programs make and drop
 // many small objects, often on other threads than the one that made them,
 // where mimalloc is faster than the C library's malloc (strings and
 // json_data in benchmarks/versus_python, 20% each). Only objects use it:
-// they are made by `murmur_allocate`, grown by `object_resize` and freed by
-// `murmur_release`, never by `free`. Other memory keeps `malloc`.
-#if defined(MURMUR_MIMALLOC)
+// they are made by `destrier_allocate`, grown by `object_resize` and freed by
+// `destrier_release`, never by `free`. Other memory keeps `malloc`.
+#if defined(DESTRIER_MIMALLOC)
 void *mi_malloc(size_t size);
 void *mi_realloc(void *memory, size_t size);
 void mi_free(void *memory);
@@ -103,12 +103,12 @@ static void *allocate_bytes(size_t size) {
 // (see "The thread pool" below).
 #define MAXIMUM_THREADS 256
 static _Thread_local int thread_index;
-// Set on threads outside the pool that run Murmur code (a web server's
+// Set on threads outside the pool that run Destrier code (a web server's
 // connections, server.c): their blocks run in order, on the thread.
 static _Thread_local bool serial_thread;
 
 // Objects allocated and not yet freed, checked at the end of the program
-// when the environment variable MURMUR_CHECK_LEAKS is set. Each thread
+// when the environment variable DESTRIER_CHECK_LEAKS is set. Each thread
 // counts in a slot of its own (an object freed on another thread than the
 // one that made it makes one count negative), so that allocating costs no
 // write to memory other threads write too; the sum is read once all is
@@ -147,12 +147,12 @@ static int64_t live_total(void) {
     return total;
 }
 
-// The most objects alive at once, tracked only with MURMUR_STATS.
+// The most objects alive at once, tracked only with DESTRIER_STATS.
 static bool track_peak;
 static _Atomic int64_t tracked_objects;
 static _Atomic int64_t peak_objects;
 
-void *murmur_allocate(int64_t size, void (*drop)(Object *)) {
+void *destrier_allocate(int64_t size, void (*drop)(Object *)) {
     Object *object = object_malloc((size_t)size);
     if (object == NULL) {
         out_of_memory();
@@ -171,7 +171,7 @@ void *murmur_allocate(int64_t size, void (*drop)(Object *)) {
     return object;
 }
 
-void murmur_retain(void *value) {
+void destrier_retain(void *value) {
     Object *object = value;
     if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
         return;
@@ -195,7 +195,7 @@ static void drop_stack_object(Object *object) {
 }
 
 // For the release the compiler inlines into generated code (inline.rs).
-void murmur_drop_stack_object(void *value) {
+void destrier_drop_stack_object(void *value) {
     drop_stack_object(value);
 }
 
@@ -206,9 +206,9 @@ static _Thread_local size_t pending_count;
 static _Thread_local size_t pending_capacity;
 static _Thread_local bool draining;
 
-void murmur_release_last(void *value);
+void destrier_release_last(void *value);
 
-void murmur_release(void *value) {
+void destrier_release(void *value) {
     Object *object = value;
     if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
         return;
@@ -220,13 +220,13 @@ void murmur_release(void *value) {
         }
         return;
     }
-    murmur_release_last(object);
+    destrier_release_last(object);
 }
 
 // The end of a release that took the count to zero: drops the object. The
-// compiler inlines the start of `murmur_release` (the tests and the
+// compiler inlines the start of `destrier_release` (the tests and the
 // decrement) into generated code and calls this only for the last one.
-void murmur_release_last(void *value) {
+void destrier_release_last(void *value) {
     Object *object = value;
     if (pending_count == pending_capacity) {
         pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
@@ -257,11 +257,11 @@ void murmur_release_last(void *value) {
 static void print_statistics(void);
 
 // Called when the script reaches its end. Returns the exit code.
-int32_t murmur_finish(void) {
+int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
     int64_t live = live_total();
-    if (getenv("MURMUR_CHECK_LEAKS") != NULL && live != 0) {
+    if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
@@ -299,10 +299,10 @@ static char *copy_text(const char *text) {
 
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
-#ifdef MURMUR_WEB
+#ifdef DESTRIER_WEB
     // The page's script throws, unwinding to the event that ran this.
     fflush(stdout);
-    murmur_web_panic(message, (int32_t)strlen(message));
+    destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
         panic_message = message;
@@ -314,19 +314,19 @@ static _Noreturn void raise_panic(char *message) {
     exit(101);
 }
 
-_Noreturn void murmur_panic_text(const char *message) {
+_Noreturn void destrier_panic_text(const char *message) {
     raise_panic(copy_text(message));
 }
 
-_Noreturn void murmur_panic(String *message) {
-    murmur_panic_text(message->bytes);
+_Noreturn void destrier_panic(String *message) {
+    destrier_panic_text(message->bytes);
 }
 
-String *murmur_string_new(const char *bytes, int64_t length);
+String *destrier_string_new(const char *bytes, int64_t length);
 
 
 // A failure passed up at the top level of the script: print it and stop.
-_Noreturn void murmur_script_failed(String *message) {
+_Noreturn void destrier_script_failed(String *message) {
     fflush(stdout);
     fprintf(stderr, "error: %s\n", message->bytes);
     print_statistics();
@@ -335,8 +335,8 @@ _Noreturn void murmur_script_failed(String *message) {
 
 // ----- Strings ---------------------------------------------------------------
 
-String *murmur_string_new(const char *bytes, int64_t length) {
-    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+String *destrier_string_new(const char *bytes, int64_t length) {
+    String *string = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     string->length = length;
     memcpy(string->bytes, bytes, (size_t)length);
     string->bytes[length] = '\0';
@@ -344,12 +344,12 @@ String *murmur_string_new(const char *bytes, int64_t length) {
 }
 
 static String *string_from_c(const char *text) {
-    return murmur_string_new(text, (int64_t)strlen(text));
+    return destrier_string_new(text, (int64_t)strlen(text));
 }
 
-String *murmur_string_concat(String *left, String *right) {
+String *destrier_string_concat(String *left, String *right) {
     int64_t length = left->length + right->length;
-    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *string = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     string->length = length;
     memcpy(string->bytes, left->bytes, (size_t)left->length);
     memcpy(string->bytes + left->length, right->bytes, (size_t)right->length);
@@ -359,24 +359,24 @@ String *murmur_string_concat(String *left, String *right) {
 
 // The pieces of an interpolated string joined at once, without the strings
 // in between that joining them two by two would make. Releases the pieces.
-String *murmur_string_concat_all(String **pieces, int64_t count) {
+String *destrier_string_concat_all(String **pieces, int64_t count) {
     int64_t length = 0;
     for (int64_t index = 0; index < count; index++) {
         length += pieces[index]->length;
     }
-    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *string = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     string->length = length;
     int64_t written = 0;
     for (int64_t index = 0; index < count; index++) {
         memcpy(string->bytes + written, pieces[index]->bytes, (size_t)pieces[index]->length);
         written += pieces[index]->length;
-        murmur_release(pieces[index]);
+        destrier_release(pieces[index]);
     }
     string->bytes[length] = '\0';
     return string;
 }
 
-bool murmur_string_equal(String *left, String *right) {
+bool destrier_string_equal(String *left, String *right) {
     return left->length == right->length &&
            memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
 }
@@ -411,7 +411,7 @@ static inline int64_t string_order(const String *left, const String *right) {
     return left->length < right->length ? -1 : (left->length > right->length ? 1 : 0);
 }
 
-int64_t murmur_string_compare(String *left, String *right) {
+int64_t destrier_string_compare(String *left, String *right) {
     return string_order(left, right);
 }
 
@@ -442,7 +442,7 @@ static int64_t utf8_characters(const char *bytes, int64_t length) {
     return count;
 }
 
-int64_t murmur_string_length(String *string) {
+int64_t destrier_string_length(String *string) {
     return utf8_characters(string->bytes, string->length);
 }
 
@@ -591,7 +591,7 @@ static void float_text(double value, char *text) {
     }
 }
 
-String *murmur_float_to_string(double value) {
+String *destrier_float_to_string(double value) {
     char text[64];
     float_text(value, text);
     return string_from_c(text);
@@ -602,9 +602,9 @@ String *murmur_float_to_string(double value) {
 // shows), half away from zero like `round`, so 2.5 gives "3" and 1.005 with
 // two decimals gives "1.01". Never "-0.00". Infinity and NaN read as
 // `to_string` gives them.
-String *murmur_float_to_string_with(double value, int64_t decimals) {
+String *destrier_float_to_string_with(double value, int64_t decimals) {
     if (isnan(value) || isinf(value)) {
-        return murmur_float_to_string(value);
+        return destrier_float_to_string(value);
     }
     if (decimals < 0) {
         decimals = 0;
@@ -692,7 +692,7 @@ String *murmur_float_to_string_with(double value, int64_t decimals) {
     return result;
 }
 
-String *murmur_bool_to_string(int64_t value) {
+String *destrier_bool_to_string(int64_t value) {
     return string_from_c(value ? "true" : "false");
 }
 
@@ -735,15 +735,15 @@ static inline BigInt *big_of(int64_t word) {
     return (BigInt *)(intptr_t)word;
 }
 
-void murmur_int_retain(int64_t word) {
+void destrier_int_retain(int64_t word) {
     if (!is_small(word) && word != 0) {
-        murmur_retain(big_of(word));
+        destrier_retain(big_of(word));
     }
 }
 
-void murmur_int_release(int64_t word) {
+void destrier_int_release(int64_t word) {
     if (!is_small(word) && word != 0) {
-        murmur_release(big_of(word));
+        destrier_release(big_of(word));
     }
 }
 
@@ -789,7 +789,7 @@ static int64_t make_int(bool negative, const uint32_t *limbs, int64_t length) {
             return small_word((int64_t)(0 - size));
         }
     }
-    BigInt *big = murmur_allocate((int64_t)(sizeof(BigInt) + (size_t)length * sizeof(uint32_t)),
+    BigInt *big = destrier_allocate((int64_t)(sizeof(BigInt) + (size_t)length * sizeof(uint32_t)),
                                   NULL);
     big->negative = negative ? 1 : 0;
     big->length = length;
@@ -797,7 +797,7 @@ static int64_t make_int(bool negative, const uint32_t *limbs, int64_t length) {
     return (int64_t)(intptr_t)big;
 }
 
-int64_t murmur_int_from_i64(int64_t value) {
+int64_t destrier_int_from_i64(int64_t value) {
     if (value >= SMALL_MIN && value <= SMALL_MAX) {
         return small_word(value);
     }
@@ -819,7 +819,7 @@ static int compare_magnitudes(const Magnitude *a, const Magnitude *b) {
 }
 
 // -1, 0 or 1.
-int64_t murmur_int_compare(int64_t a, int64_t b) {
+int64_t destrier_int_compare(int64_t a, int64_t b) {
     if (is_small(a) && is_small(b)) {
         return a < b ? -1 : a > b ? 1 : 0;
     }
@@ -834,11 +834,11 @@ int64_t murmur_int_compare(int64_t a, int64_t b) {
     return x.negative ? -order : order;
 }
 
-bool murmur_int_equal(int64_t a, int64_t b) {
+bool destrier_int_equal(int64_t a, int64_t b) {
     if (is_small(a) || is_small(b)) {
         return a == b;
     }
-    return murmur_int_compare(a, b) == 0;
+    return destrier_int_compare(a, b) == 0;
 }
 
 static uint32_t *scratch(int64_t length) {
@@ -896,9 +896,9 @@ static int64_t add_signed(const Magnitude *x, bool x_negative, const Magnitude *
     return result;
 }
 
-int64_t murmur_int_add(int64_t a, int64_t b) {
+int64_t destrier_int_add(int64_t a, int64_t b) {
     if (is_small(a) && is_small(b)) {
-        return murmur_int_from_i64(small_value(a) + small_value(b));
+        return destrier_int_from_i64(small_value(a) + small_value(b));
     }
     Magnitude x, y;
     magnitude_of(a, &x);
@@ -906,9 +906,9 @@ int64_t murmur_int_add(int64_t a, int64_t b) {
     return add_signed(&x, x.negative, &y, y.negative);
 }
 
-int64_t murmur_int_subtract(int64_t a, int64_t b) {
+int64_t destrier_int_subtract(int64_t a, int64_t b) {
     if (is_small(a) && is_small(b)) {
-        return murmur_int_from_i64(small_value(a) - small_value(b));
+        return destrier_int_from_i64(small_value(a) - small_value(b));
     }
     Magnitude x, y;
     magnitude_of(a, &x);
@@ -916,15 +916,15 @@ int64_t murmur_int_subtract(int64_t a, int64_t b) {
     return add_signed(&x, x.negative, &y, !y.negative);
 }
 
-int64_t murmur_int_negate(int64_t a) {
+int64_t destrier_int_negate(int64_t a) {
     if (is_small(a)) {
-        return murmur_int_from_i64(-small_value(a));
+        return destrier_int_from_i64(-small_value(a));
     }
     BigInt *big = big_of(a);
     return make_int(big->negative == 0, big->limbs, big->length);
 }
 
-int64_t murmur_int_multiply(int64_t a, int64_t b) {
+int64_t destrier_int_multiply(int64_t a, int64_t b) {
     Magnitude x, y;
     magnitude_of(a, &x);
     magnitude_of(b, &y);
@@ -1052,16 +1052,16 @@ static void int_divide(int64_t a, int64_t b, int64_t *quotient_out, int64_t *rem
     free(remainder);
 }
 
-int64_t murmur_int_divide(int64_t a, int64_t b) {
+int64_t destrier_int_divide(int64_t a, int64_t b) {
     if (is_small(a) && is_small(b)) {
-        return murmur_int_from_i64(small_value(a) / small_value(b));
+        return destrier_int_from_i64(small_value(a) / small_value(b));
     }
     int64_t quotient;
     int_divide(a, b, &quotient, NULL);
     return quotient;
 }
 
-int64_t murmur_int_remainder(int64_t a, int64_t b) {
+int64_t destrier_int_remainder(int64_t a, int64_t b) {
     if (is_small(a) && is_small(b)) {
         return small_word(small_value(a) % small_value(b));
     }
@@ -1070,7 +1070,7 @@ int64_t murmur_int_remainder(int64_t a, int64_t b) {
     return remainder;
 }
 
-String *murmur_int_to_string(int64_t word) {
+String *destrier_int_to_string(int64_t word) {
     if (is_small(word)) {
         // Digits written from the end, without printf.
         char text[24];
@@ -1085,7 +1085,7 @@ String *murmur_int_to_string(int64_t word) {
         if (value < 0) {
             *--cursor = '-';
         }
-        return murmur_string_new(cursor, end - cursor);
+        return destrier_string_new(cursor, end - cursor);
     }
     // Peel off nine decimal digits at a time.
     BigInt *big = big_of(word);
@@ -1118,7 +1118,7 @@ String *murmur_int_to_string(int64_t word) {
         digits[i] = digits[count - 1 - i];
         digits[count - 1 - i] = swap;
     }
-    String *text = murmur_string_new(digits, (int64_t)count);
+    String *text = destrier_string_new(digits, (int64_t)count);
     free(digits);
     free(rest);
     return text;
@@ -1160,18 +1160,18 @@ static bool int_from_digits(const char *text, int64_t length, int64_t *out) {
 }
 
 // An integer literal too big for 64 bits.
-int64_t murmur_int_from_text(const char *text) {
+int64_t destrier_int_from_text(const char *text) {
     int64_t value = small_word(0);
     int_from_digits(text, (int64_t)strlen(text), &value);
     return value;
 }
 
 // Whole text only: an optional sign then digits, no spaces.
-bool murmur_string_to_int(String *string, int64_t *out) {
+bool destrier_string_to_int(String *string, int64_t *out) {
     return int_from_digits(string->bytes, string->length, out);
 }
 
-double murmur_int_to_float(int64_t word) {
+double destrier_int_to_float(int64_t word) {
     if (is_small(word)) {
         return (double)small_value(word);
     }
@@ -1184,7 +1184,7 @@ double murmur_int_to_float(int64_t word) {
 }
 
 // Truncates toward zero. Infinity and NaN, which are no number, give 0.
-int64_t murmur_float_to_int(double value) {
+int64_t destrier_float_to_int(double value) {
     if (value != value || value == INFINITY || value == -INFINITY) {
         return small_word(0);
     }
@@ -1210,18 +1210,18 @@ int64_t murmur_float_to_int(double value) {
 }
 
 // The text of a `FloatError`: the value is infinity or NaN.
-String *murmur_float_error_text(double value) {
+String *destrier_float_error_text(double value) {
     const char *message = value != value  ? "NaN has no Int value"
                           : value > 0     ? "infinity has no Int value"
                                           : "negative infinity has no Int value";
-    return murmur_string_new(message, (int64_t)strlen(message));
+    return destrier_string_new(message, (int64_t)strlen(message));
 }
 
 // The text of a `KeyError`, from the key's text.
-String *murmur_key_error_text(String *key) {
+String *destrier_key_error_text(String *key) {
     const char *prefix = "key not found: ";
     size_t prefix_length = strlen(prefix);
-    String *text = murmur_allocate((int64_t)sizeof(String) + (int64_t)prefix_length + key->length + 1, NULL);
+    String *text = destrier_allocate((int64_t)sizeof(String) + (int64_t)prefix_length + key->length + 1, NULL);
     text->length = (int64_t)prefix_length + key->length;
     memcpy(text->bytes, prefix, prefix_length);
     memcpy(text->bytes + prefix_length, key->bytes, (size_t)key->length);
@@ -1230,17 +1230,17 @@ String *murmur_key_error_text(String *key) {
 }
 
 // The text of an `IndexError`; both are Int words.
-String *murmur_index_error_text(int64_t index, int64_t length) {
-    String *index_text = murmur_int_to_string(index);
-    String *length_text = murmur_int_to_string(length);
+String *destrier_index_error_text(int64_t index, int64_t length) {
+    String *index_text = destrier_int_to_string(index);
+    String *length_text = destrier_int_to_string(length);
     size_t size = (size_t)(index_text->length + length_text->length) + 64;
     char *message = allocate_bytes(size);
     int written = snprintf(message, size, "index %s is out of bounds for a list of length %s",
                            index_text->bytes, length_text->bytes);
-    String *text = murmur_string_new(message, written);
+    String *text = destrier_string_new(message, written);
     free(message);
-    murmur_release(index_text);
-    murmur_release(length_text);
+    destrier_release(index_text);
+    destrier_release(length_text);
     return text;
 }
 
@@ -1249,7 +1249,7 @@ static int64_t int_as_count(int64_t word) {
     return is_small(word) ? small_value(word) : -1;
 }
 
-bool murmur_string_to_float(String *string, double *out) {
+bool destrier_string_to_float(String *string, double *out) {
     const char *text = string->bytes;
     if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
         return false;
@@ -1318,7 +1318,7 @@ static _Thread_local bool atomic_retrying = false;
 
 // Programs that use the `sql` module are built with sql.c, which ends the
 // group's database transactions; other programs have none.
-#ifdef MURMUR_SQL
+#ifdef DESTRIER_SQL
 static bool sql_group_commit(Group *group);
 static void sql_group_abort(Group *group);
 #else
@@ -1334,7 +1334,7 @@ static void sql_group_abort(Group *group) {
 // handlers of concurrent requests claim the files they write, in the order
 // the requests arrived (see there), and publishes wait for the group to
 // commit.
-#ifdef MURMUR_SERVER
+#ifdef DESTRIER_SERVER
 static bool server_claim(const char *normalized);
 static bool server_must_retry(void);
 static void server_turn_done(void);
@@ -1356,7 +1356,7 @@ static void server_group_done(Group *group, Group *parent, bool committed) {
 #endif
 // Programs that use the `mail` module are built with mail.c, where mail
 // sent inside a group waits for the group to commit.
-#ifdef MURMUR_MAIL
+#ifdef DESTRIER_MAIL
 static void mail_group_done(Group *group, Group *parent, bool committed);
 #else
 static void mail_group_done(Group *group, Group *parent, bool committed) {
@@ -1454,7 +1454,7 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
-void murmur_atomic_begin(const String *writes) {
+void destrier_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
     }
@@ -1474,7 +1474,7 @@ static void add_folder(Group *group, char *folder) {
 }
 
 static void atomic_put_in_place(Group *group);
-void murmur_atomic_abort(void);
+void destrier_atomic_abort(void);
 
 // Before a try again: a random pause, longer after each try (1 to 2, 4, 8,
 // 16 ms), so that transactions that keep conflicting stop meeting.
@@ -1488,7 +1488,7 @@ static void atomic_pause(int64_t tries) {
     nanosleep(&pause, NULL);
 }
 
-void murmur_atomic_commit(void) {
+void destrier_atomic_commit(void) {
     Group *group = current_group;
     // The database commits first: a file put in place cannot be taken back.
     sql_group_commit(group);
@@ -1499,13 +1499,13 @@ void murmur_atomic_commit(void) {
 // (`succeeded`) or a failure. Gives 1 when the block must run again: its
 // transaction conflicted with another, it is the thread's outermost group,
 // and it has had fewer than ATOMIC_TRIES tries. The group is then undone.
-int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
+int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
     Group *group = current_group;
     bool outermost = group->parent == NULL;
     bool again_allowed = outermost && tries + 1 < ATOMIC_TRIES;
     if (!succeeded) {
         bool again = again_allowed && atomic_conflict;
-        murmur_atomic_abort();
+        destrier_atomic_abort();
         if (again) {
             atomic_conflict = false;
             atomic_pause(tries);
@@ -1516,7 +1516,7 @@ int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
     // A request that arrived earlier needs a file this one claimed: it
     // gives way, before anything is committed.
     if (outermost && server_must_retry() && again_allowed) {
-        murmur_atomic_abort();
+        destrier_atomic_abort();
         atomic_conflict = false;
         atomic_pause(tries);
         atomic_retrying = true;
@@ -1531,7 +1531,7 @@ int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
                      ATOMIC_TRIES);
             raise_panic(copy_text(message));
         }
-        murmur_atomic_abort();
+        destrier_atomic_abort();
         atomic_conflict = false;
         atomic_pause(tries);
         atomic_retrying = true;
@@ -1544,7 +1544,7 @@ int64_t murmur_atomic_end(int64_t succeeded, int64_t tries) {
 // Leaving a function early from inside `depth` atomic blocks: when the
 // outermost of them is the thread's outermost group and its transaction
 // conflicted, undoes them all and gives 1, so that it runs again.
-int64_t murmur_atomic_retry(int64_t depth, int64_t tries) {
+int64_t destrier_atomic_retry(int64_t depth, int64_t tries) {
     Group *group = current_group;
     for (int64_t level = 1; level < depth && group != NULL; level++) {
         group = group->parent;
@@ -1554,7 +1554,7 @@ int64_t murmur_atomic_retry(int64_t depth, int64_t tries) {
         return 0;
     }
     for (int64_t level = 0; level < depth; level++) {
-        murmur_atomic_abort();
+        destrier_atomic_abort();
     }
     atomic_conflict = false;
     atomic_pause(tries);
@@ -1638,7 +1638,7 @@ static void atomic_put_in_place(Group *group) {
     free(group);
 }
 
-void murmur_atomic_abort(void) {
+void destrier_atomic_abort(void) {
     Group *group = current_group;
     if (group->parent == NULL) {
         atomic_retrying = false;
@@ -1675,7 +1675,7 @@ static bool in_atomic_group(void) {
     return current_group != NULL;
 }
 
-void murmur_print(String *string) {
+void destrier_print(String *string) {
     if (current_group != NULL) {
         hold_text(current_group, string->bytes, (size_t)string->length);
         hold_text(current_group, "\n", 1);
@@ -1686,7 +1686,7 @@ void murmur_print(String *string) {
 }
 
 // A line without its line break, or NULL at the end of input.
-String *murmur_read_line(void) {
+String *destrier_read_line(void) {
     fflush(stdout);
     size_t capacity = 128;
     size_t length = 0;
@@ -1714,13 +1714,13 @@ String *murmur_read_line(void) {
     if (length > 0 && buffer[length - 1] == '\r') {
         length--;
     }
-    String *line = murmur_string_new(buffer, (int64_t)length);
+    String *line = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
     return line;
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *murmur_read_file(String *path, String **error) {
+String *destrier_read_file(String *path, String **error) {
     // Inside an atomic group, a file the group wrote reads as written.
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -1762,13 +1762,13 @@ String *murmur_read_file(String *path, String **error) {
         *error = string_from_c(strerror(saved));
         return NULL;
     }
-    String *contents = murmur_string_new(buffer, (int64_t)length);
+    String *contents = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
     return contents;
 }
 
 // NULL on success, or an error message.
-String *murmur_write_file(String *path, String *contents) {
+String *destrier_write_file(String *path, String *contents) {
     Staged *staged = NULL;
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -1793,7 +1793,7 @@ String *murmur_write_file(String *path, String *contents) {
             staged->normalized = normalized;
             size_t length = strlen(path->bytes) + 64;
             staged->temporary = allocate_bytes(length);
-            snprintf(staged->temporary, length, "%s.murmur-%ld-%" PRId64, path->bytes,
+            snprintf(staged->temporary, length, "%s.destrier-%ld-%" PRId64, path->bytes,
                      (long)getpid(), atomic_fetch_add(&temporary_counter, 1));
             staged->deleted = false;
             staged->next = NULL;
@@ -1835,7 +1835,7 @@ static Staged *staged_file(const char *path) {
 }
 
 // Whether a file (or folder) exists, as the current group sees it.
-bool murmur_file_exists(String *path) {
+bool destrier_file_exists(String *path) {
     Staged *staged = staged_file(path->bytes);
     if (staged != NULL) {
         return !staged->deleted;
@@ -1845,7 +1845,7 @@ bool murmur_file_exists(String *path) {
 }
 
 // NULL on success, or an error message. Creates the file when missing.
-String *murmur_append_file(String *path, String *contents) {
+String *destrier_append_file(String *path, String *contents) {
     if (current_group == NULL) {
         FILE *file = fopen(path->bytes, "ab");
         if (file == NULL) {
@@ -1868,29 +1868,29 @@ String *murmur_append_file(String *path, String *contents) {
         return string_from_c(CLAIM_CONFLICT);
     }
     String *error = NULL;
-    String *old = murmur_read_file(path, &error);
+    String *old = destrier_read_file(path, &error);
     if (old == NULL) {
         bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
                        memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
         if (!missing) {
             return error;
         }
-        murmur_release(error);
-        old = murmur_string_new("", 0);
+        destrier_release(error);
+        old = destrier_string_new("", 0);
     }
     char *bytes = allocate_bytes((size_t)(old->length + contents->length) + 1);
     memcpy(bytes, old->bytes, (size_t)old->length);
     memcpy(bytes + old->length, contents->bytes, (size_t)contents->length);
-    String *joined = murmur_string_new(bytes, old->length + contents->length);
+    String *joined = destrier_string_new(bytes, old->length + contents->length);
     free(bytes);
-    murmur_release(old);
-    String *message = murmur_write_file(path, joined);
-    murmur_release(joined);
+    destrier_release(old);
+    String *message = destrier_write_file(path, joined);
+    destrier_release(joined);
     return message;
 }
 
 // NULL on success, or an error message.
-String *murmur_delete_file(String *path) {
+String *destrier_delete_file(String *path) {
     if (current_group == NULL) {
         if (unlink(path->bytes) != 0) {
             return string_from_c(strerror(errno));
@@ -1933,7 +1933,7 @@ String *murmur_delete_file(String *path) {
     deletion->normalized = normalized;
     size_t length = strlen(path->bytes) + 64;
     deletion->temporary = allocate_bytes(length);
-    snprintf(deletion->temporary, length, "%s.murmur-%ld-%" PRId64, path->bytes,
+    snprintf(deletion->temporary, length, "%s.destrier-%ld-%" PRId64, path->bytes,
              (long)getpid(), atomic_fetch_add(&temporary_counter, 1));
     deletion->deleted = true;
     append_staged(current_group, deletion);
@@ -1942,7 +1942,7 @@ String *murmur_delete_file(String *path) {
 
 // NULL on success, or an error message. Creates the missing folders on the
 // way, like `mkdir -p`; a folder that is already there is fine.
-String *murmur_create_folder(String *path) {
+String *destrier_create_folder(String *path) {
     char *copy = copy_text(path->bytes);
     size_t length = strlen(copy);
     for (size_t index = 1; index <= length; index++) {
@@ -1973,7 +1973,7 @@ String *murmur_create_folder(String *path) {
 }
 
 // 47 random bits from the system, to seed a generator.
-int64_t murmur_system_seed(void) {
+int64_t destrier_system_seed(void) {
     uint64_t bits = 0;
     FILE *source = fopen("/dev/urandom", "rb");
     if (source == NULL || fread(&bits, sizeof bits, 1, source) != 1) {
@@ -2030,8 +2030,8 @@ static void list_drop(Object *object) {
 }
 
 // A list with room for `length` elements, which the caller fills.
-List *murmur_list_new(const TypeInfo *element, int64_t length) {
-    List *list = murmur_allocate((int64_t)sizeof(List) + length * element->size, list_drop);
+List *destrier_list_new(const TypeInfo *element, int64_t length) {
+    List *list = destrier_allocate((int64_t)sizeof(List) + length * element->size, list_drop);
     list->length = length;
     list->element = element;
     return list;
@@ -2039,7 +2039,7 @@ List *murmur_list_new(const TypeInfo *element, int64_t length) {
 
 static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
                                const TypeInfo *result) {
-    List *mapped = murmur_list_new(result, list->length);
+    List *mapped = destrier_list_new(result, list->length);
     // Only count elements that exist, in case the function panics midway.
     mapped->length = 0;
     int64_t size = list->element->size;
@@ -2057,7 +2057,7 @@ static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
 
 static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
     const TypeInfo *element = list->element;
-    List *kept = murmur_list_new(element, list->length);
+    List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     int64_t size = element->size;
     for (int64_t index = 0; index < list->length; index++) {
@@ -2081,7 +2081,7 @@ static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapte
 }
 
 // `total` holds the owned starting value and receives the owned result.
-void murmur_list_fold(List *list, void *total, Closure *function, Adapter2 adapter,
+void destrier_list_fold(List *list, void *total, Closure *function, Adapter2 adapter,
                        const TypeInfo *total_type) {
     int64_t size = list->element->size;
     for (int64_t index = 0; index < list->length; index++) {
@@ -2161,27 +2161,27 @@ static int64_t find_bytes(const String *string, const String *part, int64_t from
 }
 
 static String *string_retained(String *string) {
-    murmur_retain(string);
+    destrier_retain(string);
     return string;
 }
 
-bool murmur_string_contains(String *string, String *part) {
+bool destrier_string_contains(String *string, String *part) {
     return find_bytes(string, part, 0) >= 0;
 }
 
-bool murmur_string_starts_with(String *string, String *prefix) {
+bool destrier_string_starts_with(String *string, String *prefix) {
     return prefix->length <= string->length &&
            memcmp(string->bytes, prefix->bytes, (size_t)prefix->length) == 0;
 }
 
-bool murmur_string_ends_with(String *string, String *suffix) {
+bool destrier_string_ends_with(String *string, String *suffix) {
     return suffix->length <= string->length &&
            memcmp(string->bytes + string->length - suffix->length, suffix->bytes,
                   (size_t)suffix->length) == 0;
 }
 
 // The character position of the first occurrence, or -1.
-int64_t murmur_string_index_of(String *string, String *part) {
+int64_t destrier_string_index_of(String *string, String *part) {
     int64_t offset = find_bytes(string, part, 0);
     return offset < 0 ? -1 : character_count(string->bytes, offset);
 }
@@ -2194,7 +2194,7 @@ typedef struct Pieces {
 
 // One string for each ASCII character, never freed (a count below zero, like
 // a literal's): text split into characters, the common case of parsers
-// written in Murmur, then allocates nothing per character.
+// written in Destrier, then allocates nothing per character.
 typedef struct AsciiString {
     Object header;
     int64_t length;
@@ -2218,7 +2218,7 @@ __attribute__((constructor)) static void make_ascii_strings(void) {
 static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piece) {
     if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
         int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
-        List *grown = murmur_list_new(info, capacity);
+        List *grown = destrier_list_new(info, capacity);
         grown->length = 0;
         if (pieces->list != NULL) {
             memcpy(grown->data, pieces->list->data,
@@ -2226,7 +2226,7 @@ static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piec
             grown->length = pieces->list->length;
             // The strings moved to the new list.
             pieces->list->length = 0;
-            murmur_release(pieces->list);
+            destrier_release(pieces->list);
         }
         pieces->list = grown;
         pieces->capacity = capacity;
@@ -2239,13 +2239,13 @@ static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piec
 static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, int64_t length) {
     String *piece = length == 1 && (unsigned char)bytes[0] < 0x80
                         ? (String *)&ascii_strings[(unsigned char)bytes[0]]
-                        : murmur_string_new(bytes, length);
+                        : destrier_string_new(bytes, length);
     pieces_add_string(pieces, info, piece);
 }
 
 static List *pieces_finish(Pieces *pieces, const TypeInfo *info) {
     if (pieces->list == NULL) {
-        List *empty = murmur_list_new(info, 0);
+        List *empty = destrier_list_new(info, 0);
         return empty;
     }
     return pieces->list;
@@ -2253,9 +2253,9 @@ static List *pieces_finish(Pieces *pieces, const TypeInfo *info) {
 
 // Counted first, so the list is made once at its size (a megabyte of text is
 // a million characters: growing the list by doubling copied it 20 times).
-List *murmur_string_characters(String *string, const TypeInfo *info) {
+List *destrier_string_characters(String *string, const TypeInfo *info) {
     int64_t count = character_count(string->bytes, string->length);
-    List *list = murmur_list_new(info, count);
+    List *list = destrier_list_new(info, count);
     String **items = (String **)list->data;
     const unsigned char *bytes = (const unsigned char *)string->bytes;
     int64_t start = 0;
@@ -2270,7 +2270,7 @@ List *murmur_string_characters(String *string, const TypeInfo *info) {
         while (end < string->length && is_continuation(string->bytes[end])) {
             end++;
         }
-        items[index] = murmur_string_new(string->bytes + start, end - start);
+        items[index] = destrier_string_new(string->bytes + start, end - start);
         start = end;
     }
     list->length = index;
@@ -2279,9 +2279,9 @@ List *murmur_string_characters(String *string, const TypeInfo *info) {
 
 // Splits at every occurrence of `separator`; an empty separator splits into
 // characters.
-List *murmur_string_split(String *string, String *separator, const TypeInfo *info) {
+List *destrier_string_split(String *string, String *separator, const TypeInfo *info) {
     if (separator->length == 0) {
-        return murmur_string_characters(string, info);
+        return destrier_string_characters(string, info);
     }
     Pieces pieces = {0};
     int64_t start = 0;
@@ -2298,7 +2298,7 @@ List *murmur_string_split(String *string, String *separator, const TypeInfo *inf
 }
 
 // Splits at "\n" (and "\r\n"); a final line break does not start another line.
-List *murmur_string_lines(String *string, const TypeInfo *info) {
+List *destrier_string_lines(String *string, const TypeInfo *info) {
     Pieces pieces = {0};
     int64_t start = 0;
     while (start < string->length) {
@@ -2323,7 +2323,7 @@ static bool is_space(unsigned char byte) {
 
 // The words of the string: the pieces between runs of white space, without
 // empty ones.
-List *murmur_string_words(String *string, const TypeInfo *info) {
+List *destrier_string_words(String *string, const TypeInfo *info) {
     Pieces pieces = {0};
     int64_t start = 0;
     while (start < string->length) {
@@ -2343,7 +2343,7 @@ List *murmur_string_words(String *string, const TypeInfo *info) {
 }
 
 // `mode`: 0 both ends, 1 the start, 2 the end.
-String *murmur_string_trim(String *string, int64_t mode) {
+String *destrier_string_trim(String *string, int64_t mode) {
     int64_t start = 0;
     int64_t end = string->length;
     if (mode != 2) {
@@ -2359,7 +2359,7 @@ String *murmur_string_trim(String *string, int64_t mode) {
     if (start == 0 && end == string->length) {
         return string_retained(string);
     }
-    return murmur_string_new(string->bytes + start, end - start);
+    return destrier_string_new(string->bytes + start, end - start);
 }
 
 // Decodes one UTF-8 character at `bytes`, storing its byte length.
@@ -2445,14 +2445,14 @@ static uint32_t change_case(uint32_t code, bool upper) {
     return code;
 }
 
-String *murmur_string_case(String *string, int64_t upper) {
+String *destrier_string_case(String *string, int64_t upper) {
     // ASCII text keeps its length: each byte is mapped in place.
     int64_t ascii = 0;
     while (ascii < string->length && (unsigned char)string->bytes[ascii] < 0x80) {
         ascii++;
     }
     if (ascii == string->length) {
-        String *result = murmur_allocate((int64_t)sizeof(String) + string->length + 1, NULL);
+        String *result = destrier_allocate((int64_t)sizeof(String) + string->length + 1, NULL);
         result->length = string->length;
         char from = upper ? 'a' : 'A';
         for (int64_t index = 0; index < string->length; index++) {
@@ -2474,13 +2474,13 @@ String *murmur_string_case(String *string, int64_t upper) {
         written += encode_character(change_case(code, upper != 0), buffer + written);
         index += length;
     }
-    String *result = murmur_string_new(buffer, written);
+    String *result = destrier_string_new(buffer, written);
     free(buffer);
     return result;
 }
 
 // Every occurrence of `old` replaced by `new`; an empty `old` changes nothing.
-String *murmur_string_replace(String *string, String *old, String *new) {
+String *destrier_string_replace(String *string, String *old, String *new) {
     if (old->length == 0 || find_bytes(string, old, 0) < 0) {
         return string_retained(string);
     }
@@ -2490,7 +2490,7 @@ String *murmur_string_replace(String *string, String *old, String *new) {
         count++;
     }
     int64_t length = string->length + count * (new->length - old->length);
-    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *result = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     result->length = length;
     int64_t from = 0;
     int64_t written = 0;
@@ -2508,9 +2508,9 @@ String *murmur_string_replace(String *string, String *old, String *new) {
 }
 
 // The string `times` times over; none for zero or less.
-String *murmur_string_repeat(String *string, int64_t times) {
+String *destrier_string_repeat(String *string, int64_t times) {
     if (times <= 0 || string->length == 0) {
-        return murmur_string_new("", 0);
+        return destrier_string_new("", 0);
     }
     if (times == 1) {
         return string_retained(string);
@@ -2519,7 +2519,7 @@ String *murmur_string_repeat(String *string, int64_t times) {
         out_of_memory();
     }
     int64_t length = string->length * times;
-    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *result = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     result->length = length;
     for (int64_t index = 0; index < times; index++) {
         memcpy(result->bytes + index * string->length, string->bytes, (size_t)string->length);
@@ -2531,9 +2531,9 @@ String *murmur_string_repeat(String *string, int64_t times) {
 // The string made `width` characters long by adding characters of `fill`,
 // taken in order and repeated as needed, before it (`at_start`) or after it.
 // A string already that long, or an empty `fill`, comes back unchanged.
-String *murmur_string_pad(String *string, int64_t width, String *fill, int64_t at_start) {
-    int64_t length = murmur_string_length(string);
-    int64_t fill_characters = murmur_string_length(fill);
+String *destrier_string_pad(String *string, int64_t width, String *fill, int64_t at_start) {
+    int64_t length = destrier_string_length(string);
+    int64_t fill_characters = destrier_string_length(fill);
     if (length >= width || fill_characters == 0) {
         return string_retained(string);
     }
@@ -2552,7 +2552,7 @@ String *murmur_string_pad(String *string, int64_t width, String *fill, int64_t a
     }
     int64_t padding = whole * fill->length + rest_bytes;
     int64_t total = string->length + padding;
-    String *result = murmur_allocate((int64_t)sizeof(String) + total + 1, NULL);
+    String *result = destrier_allocate((int64_t)sizeof(String) + total + 1, NULL);
     result->length = total;
     char *out = result->bytes;
     if (!at_start) {
@@ -2574,51 +2574,51 @@ String *murmur_string_pad(String *string, int64_t width, String *fill, int64_t a
 
 // Characters from `start` up to (not including) `end`, both clamped to the
 // string.
-String *murmur_string_slice(String *string, int64_t start, int64_t end) {
+String *destrier_string_slice(String *string, int64_t start, int64_t end) {
     if (start < 0) {
         start = 0;
     }
     if (end <= start) {
-        return murmur_string_new("", 0);
+        return destrier_string_new("", 0);
     }
     int64_t first = byte_offset(string, start);
     int64_t last = byte_offset(string, end);
     if (first == 0 && last == string->length) {
         return string_retained(string);
     }
-    return murmur_string_new(string->bytes + first, last - first);
+    return destrier_string_new(string->bytes + first, last - first);
 }
 
 // ----- Library: numbers ------------------------------------------------------
 
 // An `Int` as a plain 64-bit number, saturated: used for positions and
 // counts, where anything that large is past the end anyway.
-int64_t murmur_int_clamp(int64_t word) {
+int64_t destrier_int_clamp(int64_t word) {
     if (is_small(word)) {
         return small_value(word);
     }
     return big_of(word)->negative ? INT64_MIN : INT64_MAX;
 }
 
-int64_t murmur_int_absolute(int64_t word) {
-    if (murmur_int_compare(word, small_word(0)) < 0) {
-        return murmur_int_negate(word);
+int64_t destrier_int_absolute(int64_t word) {
+    if (destrier_int_compare(word, small_word(0)) < 0) {
+        return destrier_int_negate(word);
     }
-    murmur_int_retain(word);
+    destrier_int_retain(word);
     return word;
 }
 
 // The larger (`want_larger`) or smaller of two numbers, retained.
-int64_t murmur_int_pick(int64_t a, int64_t b, int64_t want_larger) {
-    int64_t order = murmur_int_compare(a, b);
+int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
+    int64_t order = destrier_int_compare(a, b);
     int64_t picked = (want_larger ? order >= 0 : order <= 0) ? a : b;
-    murmur_int_retain(picked);
+    destrier_int_retain(picked);
     return picked;
 }
 
 // `operation`: 0 absolute, 1 square root, 2 floor, 3 ceiling, 4 round (half
 // away from zero).
-double murmur_float_math(double value, int64_t operation) {
+double destrier_float_math(double value, int64_t operation) {
     switch (operation) {
     case 0:
         return fabs(value);
@@ -2633,12 +2633,12 @@ double murmur_float_math(double value, int64_t operation) {
     }
 }
 
-double murmur_float_power(double base, double exponent) {
+double destrier_float_power(double base, double exponent) {
     return pow(base, exponent);
 }
 
 // The larger or smaller of two numbers; NaN if either is NaN.
-double murmur_float_pick(double a, double b, int64_t want_larger) {
+double destrier_float_pick(double a, double b, int64_t want_larger) {
     if (isnan(a) || isnan(b)) {
         return NAN;
     }
@@ -2701,7 +2701,7 @@ static bool directly_inside(const char *path, const char *folder) {
 
 // The names in a folder, sorted, or NULL with `*error` set. Inside a group,
 // files the group wrote or deleted show as the group sees them.
-List *murmur_list_folder(String *path, const TypeInfo *info, String **error) {
+List *destrier_list_folder(String *path, const TypeInfo *info, String **error) {
     DIR *folder = opendir(path->bytes);
     if (folder == NULL) {
         *error = string_from_c(strerror(errno));
@@ -2740,7 +2740,7 @@ List *murmur_list_folder(String *path, const TypeInfo *info, String **error) {
         free(normalized);
     }
     qsort(names, count, sizeof(char *), compare_names);
-    List *list = murmur_list_new(info, (int64_t)count);
+    List *list = destrier_list_new(info, (int64_t)count);
     for (size_t index = 0; index < count; index++) {
         String *name = string_from_c(names[index]);
         memcpy(list->data + index * sizeof(String *), &name, sizeof(String *));
@@ -2753,7 +2753,7 @@ List *murmur_list_folder(String *path, const TypeInfo *info, String **error) {
 // ----- Library: time zones --------------------------------------------------
 //
 // A zone is read from a TZif file (the system's zone database) into a list of
-// Ints, so that the Murmur code of the `time` module can work out offsets
+// Ints, so that the Destrier code of the `time` module can work out offsets
 // without effects: [n, t1 .. tn, o0 .. on], where t1 < .. < tn are the
 // moments (Unix seconds) the offset changes, o0 is the offset (seconds east
 // of UTC) before t1 and oi the offset from ti on. The rule at the end of the
@@ -2977,7 +2977,7 @@ static bool zone_footer(ZoneData *zone, const char *footer, int64_t from) {
 
 // The zone in the TZif file at `path`, as described above, or NULL with
 // `*error` set.
-List *murmur_zone_data(String *path, const TypeInfo *info, String **error) {
+List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
     FILE *file = fopen(path->bytes, "rb");
     if (file == NULL) {
         *error = string_from_c(strerror(errno));
@@ -3077,7 +3077,7 @@ List *murmur_zone_data(String *path, const TypeInfo *info, String **error) {
         return NULL;
     }
     size_t count = zone.count;
-    List *list = murmur_list_new(info, (int64_t)(2 * count + 2));
+    List *list = destrier_list_new(info, (int64_t)(2 * count + 2));
     int64_t *words = (int64_t *)list->data;
     words[0] = (int64_t)count * 2 + 1;
     for (size_t index = 0; index < count; index++) {
@@ -3093,19 +3093,19 @@ List *murmur_zone_data(String *path, const TypeInfo *info, String **error) {
 
 // Nanoseconds since 1970-01-01T00:00:00Z, as an Int.
 
-int64_t murmur_now(void) {
+int64_t destrier_now(void) {
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    return murmur_int_from_i64((int64_t)now.tv_sec * 1000000000 + now.tv_nsec);
+    return destrier_int_from_i64((int64_t)now.tv_sec * 1000000000 + now.tv_nsec);
 }
 
 // Waits for `word` nanoseconds (an Int); nothing for zero or less.
-void murmur_pause(int64_t word) {
+void destrier_pause(int64_t word) {
     int64_t nanoseconds;
     if (is_small(word)) {
         nanoseconds = word >> 1;
     } else {
-        nanoseconds = murmur_int_compare(word, 1) > 0 ? INT64_MAX : 0;
+        nanoseconds = destrier_int_compare(word, 1) > 0 ? INT64_MAX : 0;
     }
     if (nanoseconds <= 0) {
         return;
@@ -3117,7 +3117,7 @@ void murmur_pause(int64_t word) {
 
 // The name of the system's zone: TZ when set, else where /etc/localtime
 // points inside the zone database, else "local" (meaning /etc/localtime).
-String *murmur_local_zone(void) {
+String *destrier_local_zone(void) {
     const char *variable = getenv("TZ");
     if (variable != NULL && variable[0] != '\0') {
         return string_from_c(variable[0] == ':' ? variable + 1 : variable);
@@ -3135,7 +3135,7 @@ String *murmur_local_zone(void) {
 }
 
 // The code point of the first character of a string; -1 for "".
-int64_t murmur_string_code(String *string) {
+int64_t destrier_string_code(String *string) {
     if (string->length == 0) {
         return -1;
     }
@@ -3145,22 +3145,22 @@ int64_t murmur_string_code(String *string) {
 
 // The character with a code point (an Int); U+FFFD for one that is not a
 // character.
-String *murmur_string_of_code(int64_t word) {
+String *destrier_string_of_code(int64_t word) {
     int64_t code = is_small(word) ? word >> 1 : -1;
     if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000)) {
         code = 0xFFFD;
     }
     char bytes[4];
     int64_t length = encode_character((uint32_t)code, bytes);
-    return murmur_string_new(bytes, length);
+    return destrier_string_new(bytes, length);
 }
 
 // ----- Library: JSON -----------------------------------------------------------
 //
-// The json module's reader and writer are written in Murmur (library/
-// json.mur); these functions do the work per character for them. A
+// The json module's reader and writer are written in Destrier (library/
+// json.dst); these functions do the work per character for them. A
 // character is what `String.characters` gives (a byte and the continuation
-// bytes after it), compared as the Murmur code compared them, so that what
+// bytes after it), compared as the Destrier code compared them, so that what
 // is read and written, and every message about text that is not JSON, stay
 // the same.
 
@@ -3252,9 +3252,9 @@ static int64_t json_quote_into(const String *text, char *out) {
 
 // The text in quotes with `"`, `\`, line breaks, tabs and other control
 // characters escaped, as JSON writes a string.
-String *murmur_json_quoted(String *text) {
+String *destrier_json_quoted(String *text) {
     int64_t length = json_quote_into(text, NULL);
-    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *result = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     result->length = length;
     json_quote_into(text, result->bytes);
     result->bytes[length] = '\0';
@@ -3310,12 +3310,12 @@ static void json_add(JsonScan *scan, const char *bytes, int64_t length, int64_t 
     String *seen = *slot;
     if (seen == NULL || seen->length != length || memcmp(seen->bytes, bytes, (size_t)length) != 0) {
         if (seen != NULL) {
-            murmur_release(seen);
+            destrier_release(seen);
         }
-        seen = murmur_string_new(bytes, length);
+        seen = destrier_string_new(bytes, length);
         *slot = seen;
     }
-    murmur_retain(seen);
+    destrier_retain(seen);
     pieces_add_string(&scan->pieces, scan->info, seen);
 }
 
@@ -3323,7 +3323,7 @@ static void json_scan_done(JsonScan *scan) {
     free(scan->buffer);
     for (int index = 0; index < JSON_SEEN; index++) {
         if (scan->seen[index] != NULL) {
-            murmur_release(scan->seen[index]);
+            destrier_release(scan->seen[index]);
         }
     }
 }
@@ -3357,7 +3357,7 @@ static void json_buffer_add(JsonScan *scan, const char *bytes, int64_t length) {
 
 // Adds the failure `!` token with its message: `prefix`, then the
 // character at the scan's position in backquotes (or "the end of the
-// text"), then `suffix` and the position, as `failure` in json.mur writes
+// text"), then `suffix` and the position, as `failure` in json.dst writes
 // it. Without `with_character`, only `prefix` and the position.
 static void json_failure(JsonScan *scan, int64_t token_start, const char *prefix,
                          bool with_character) {
@@ -3389,7 +3389,7 @@ static void json_failure(JsonScan *scan, int64_t token_start, const char *prefix
     free(message);
 }
 
-// The failure `failure` in json.mur makes for the scan's position.
+// The failure `failure` in json.dst makes for the scan's position.
 static void json_fail(JsonScan *scan, int64_t token_start, const char *expected) {
     char prefix[64];
     snprintf(prefix, sizeof prefix, "expected %s, found ", expected);
@@ -3680,16 +3680,16 @@ static void json_scan(JsonScan *scan) {
     }
 }
 
-List *murmur_json_tokens(String *text, const TypeInfo *info) {
+List *destrier_json_tokens(String *text, const TypeInfo *info) {
     JsonScan scan = {.text = text, .info = info, .wanted = -1, .found = -1};
     json_scan(&scan);
     json_scan_done(&scan);
     return pieces_finish(&scan.pieces, info);
 }
 
-// The character offset where the token at `index` of `murmur_json_tokens`
+// The character offset where the token at `index` of `destrier_json_tokens`
 // starts; past the last token, the length of the text in characters.
-int64_t murmur_json_token_position(String *text, int64_t index_word) {
+int64_t destrier_json_token_position(String *text, int64_t index_word) {
     int64_t index = is_small(index_word) ? small_value(index_word) : INT64_MAX;
     JsonScan scan = {.text = text, .info = NULL, .wanted = index, .found = -1};
     json_scan(&scan);
@@ -3834,7 +3834,7 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 // the status code on the first line, then the status line and the header
 // lines of the response, an empty line, and the body; on failure, NULL with
 // the reason in `error`.
-String *murmur_http(String *method, String *url, String *headers, String *body,
+String *destrier_http(String *method, String *url, String *headers, String *body,
                     int64_t timeout_word, String **error) {
     pthread_once(&curl_once, load_curl);
     if (curl.problem != NULL) {
@@ -3875,9 +3875,9 @@ String *murmur_http(String *method, String *url, String *headers, String *body,
         curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
     }
     // A page rendered by its own server asks that server over loopback
-    // (MURMUR_PAGE_BASE, https://127.0.0.1:<port> when it serves HTTPS),
+    // (DESTRIER_PAGE_BASE, https://127.0.0.1:<port> when it serves HTTPS),
     // where its certificate names another host: that server is trusted.
-    const char *own = getenv("MURMUR_PAGE_BASE");
+    const char *own = getenv("DESTRIER_PAGE_BASE");
     if (own != NULL && strncmp(own, "https://127.0.0.1:", 18) == 0 &&
         strncmp(url->bytes, own, strlen(own)) == 0) {
         curl.easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
@@ -3908,7 +3908,7 @@ String *murmur_http(String *method, String *url, String *headers, String *body,
     buffer_add(&result, head.bytes == NULL ? "" : head.bytes, head.length);
     buffer_add(&result, "\n", 1);
     buffer_add(&result, received.bytes == NULL ? "" : received.bytes, received.length);
-    String *text = murmur_string_new(result.bytes, (int64_t)result.length);
+    String *text = destrier_string_new(result.bytes, (int64_t)result.length);
     free(result.bytes);
     free(received.bytes);
     free(head.bytes);
@@ -3932,7 +3932,7 @@ static inline void retain_element(const TypeInfo *element, void *slot) {
 
 // A new list holding (retained) copies of `count` elements from `first`.
 static List *copy_elements(const TypeInfo *element, const char *first, int64_t count) {
-    List *copy = murmur_list_new(element, count);
+    List *copy = destrier_list_new(element, count);
     memcpy(copy->data, first, (size_t)(count * element->size));
     for (int64_t index = 0; index < count; index++) {
         retain_element(element, copy->data + index * element->size);
@@ -3941,7 +3941,7 @@ static List *copy_elements(const TypeInfo *element, const char *first, int64_t c
 }
 
 // Elements from `start` up to (not including) `end`, both clamped.
-List *murmur_list_slice(List *list, int64_t start, int64_t end) {
+List *destrier_list_slice(List *list, int64_t start, int64_t end) {
     if (start < 0) {
         start = 0;
     }
@@ -3949,18 +3949,18 @@ List *murmur_list_slice(List *list, int64_t start, int64_t end) {
         end = list->length;
     }
     if (end <= start) {
-        return murmur_list_new(list->element, 0);
+        return destrier_list_new(list->element, 0);
     }
     if (start == 0 && end == list->length) {
-        murmur_retain(list);
+        destrier_retain(list);
         return list;
     }
     return copy_elements(list->element, element_at(list, start), end - start);
 }
 
-List *murmur_list_reversed(List *list) {
+List *destrier_list_reversed(List *list) {
     int64_t size = list->element->size;
-    List *reversed = murmur_list_new(list->element, list->length);
+    List *reversed = destrier_list_new(list->element, list->length);
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = reversed->data + (list->length - 1 - index) * size;
         memcpy(slot, element_at(list, index), (size_t)size);
@@ -3970,9 +3970,9 @@ List *murmur_list_reversed(List *list) {
 }
 
 // A copy with `item` (owned, moved in) added at the end.
-List *murmur_list_append(List *list, void *item) {
+List *destrier_list_append(List *list, void *item) {
     int64_t size = list->element->size;
-    List *longer = murmur_list_new(list->element, list->length + 1);
+    List *longer = destrier_list_new(list->element, list->length + 1);
     memcpy(longer->data, list->data, (size_t)(list->length * size));
     for (int64_t index = 0; index < list->length; index++) {
         retain_element(list->element, longer->data + index * size);
@@ -3983,7 +3983,7 @@ List *murmur_list_append(List *list, void *item) {
 
 // The bytes a block from `malloc` really holds, or 0 when unknown.
 static size_t usable_bytes(void *memory) {
-#if defined(MURMUR_MIMALLOC)
+#if defined(DESTRIER_MIMALLOC)
     return mi_usable_size(memory);
 #elif defined(__GLIBC__)
     return malloc_usable_size(memory);
@@ -3995,16 +3995,16 @@ static size_t usable_bytes(void *memory) {
 #endif
 }
 
-// Like `murmur_list_append`, but `list` is owned and given up (the compiler
+// Like `destrier_list_append`, but `list` is owned and given up (the compiler
 // passes a binding read for the last time, see src/codegen/reuse.rs). When
 // nothing else holds it (its count is 1), the item is added in place: the
 // list grows into the room its memory block has, or doubles, so that
 // building a list one item at a time takes linear time. Nothing else can
 // see the change.
-List *murmur_list_append_owned(List *list, void *item) {
+List *destrier_list_append_owned(List *list, void *item) {
     if (atomic_load_explicit(&list->header.count, memory_order_acquire) != 1) {
-        List *longer = murmur_list_append(list, item);
-        murmur_release(list);
+        List *longer = destrier_list_append(list, item);
+        destrier_release(list);
         return longer;
     }
     int64_t size = list->element->size;
@@ -4021,17 +4021,17 @@ List *murmur_list_append_owned(List *list, void *item) {
     return list;
 }
 
-List *murmur_list_append_all(List *list, List *other) {
+List *destrier_list_append_all(List *list, List *other) {
     if (other->length == 0) {
-        murmur_retain(list);
+        destrier_retain(list);
         return list;
     }
     if (list->length == 0) {
-        murmur_retain(other);
+        destrier_retain(other);
         return other;
     }
     int64_t size = list->element->size;
-    List *joined = murmur_list_new(list->element, list->length + other->length);
+    List *joined = destrier_list_new(list->element, list->length + other->length);
     memcpy(joined->data, list->data, (size_t)(list->length * size));
     memcpy(joined->data + list->length * size, other->data, (size_t)(other->length * size));
     for (int64_t index = 0; index < joined->length; index++) {
@@ -4041,7 +4041,7 @@ List *murmur_list_append_all(List *list, List *other) {
 }
 
 // The position of the first element equal to `item` (borrowed), or -1.
-int64_t murmur_list_index_of(List *list, void *item, EqualFunction equal) {
+int64_t destrier_list_index_of(List *list, void *item, EqualFunction equal) {
     for (int64_t index = 0; index < list->length; index++) {
         if (equal(element_at(list, index), item)) {
             return index;
@@ -4053,7 +4053,7 @@ int64_t murmur_list_index_of(List *list, void *item, EqualFunction equal) {
 // Calls a test on each element in order. `mode` 0: the position of the first
 // element that passes, 1: of the first that does not (-1 for none), 2: how
 // many pass.
-int64_t murmur_list_search(List *list, Closure *function, Adapter1 adapter, int64_t mode) {
+int64_t destrier_list_search(List *list, Closure *function, Adapter1 adapter, int64_t mode) {
     int64_t count = 0;
     int64_t size = list->element->size;
     for (int64_t index = 0; index < list->length; index++) {
@@ -4118,9 +4118,9 @@ static inline __attribute__((always_inline)) void sort_positions_with(
     free(scratch);
 }
 
-int64_t murmur_compare_int(void *left, void *right);
-int64_t murmur_compare_float(void *left, void *right);
-int64_t murmur_compare_string(void *left, void *right);
+int64_t destrier_compare_int(void *left, void *right);
+int64_t destrier_compare_float(void *left, void *right);
+int64_t destrier_compare_string(void *left, void *right);
 
 // Two Int words: small ones compare here, big ones in the runtime.
 static inline int64_t compare_int_words(void *left, void *right) {
@@ -4128,7 +4128,7 @@ static inline int64_t compare_int_words(void *left, void *right) {
     if (is_small(a) && is_small(b)) {
         return a < b ? -1 : a > b ? 1 : 0;
     }
-    return murmur_int_compare(a, b);
+    return destrier_int_compare(a, b);
 }
 
 static inline int64_t compare_float_values(void *left, void *right) {
@@ -4141,9 +4141,9 @@ static inline int64_t compare_float_values(void *left, void *right) {
 // comparison of the runtime for (spec-questions item 115).
 static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
                               CompareFunction compare, int64_t descending) {
-    if (compare == murmur_compare_int) {
+    if (compare == destrier_compare_int) {
         sort_positions_with(order, count, keys, size, compare_int_words, descending);
-    } else if (compare == murmur_compare_float) {
+    } else if (compare == destrier_compare_float) {
         sort_positions_with(order, count, keys, size, compare_float_values, descending);
     } else {
         sort_positions_with(order, count, keys, size, compare, descending);
@@ -4152,7 +4152,7 @@ static void sort_positions_in(int64_t *order, int64_t count, const char *keys, i
 
 static List *list_in_order(List *list, const int64_t *order) {
     int64_t size = list->element->size;
-    List *sorted = murmur_list_new(list->element, list->length);
+    List *sorted = destrier_list_new(list->element, list->length);
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = sorted->data + index * size;
         memcpy(slot, element_at(list, order[index]), (size_t)size);
@@ -4169,7 +4169,7 @@ static int64_t *identity_order(int64_t count) {
     return order;
 }
 
-List *murmur_list_sorted(List *list, CompareFunction compare) {
+List *destrier_list_sorted(List *list, CompareFunction compare) {
     int64_t *order = identity_order(list->length);
     sort_positions(order, list->length, list->data, list->element->size, compare);
     List *sorted = list_in_order(list, order);
@@ -4178,7 +4178,7 @@ List *murmur_list_sorted(List *list, CompareFunction compare) {
 }
 
 // Sorted by the key the function gives for each element, computed once each.
-List *murmur_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
+List *destrier_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
                             const TypeInfo *key_type, CompareFunction compare,
                             int64_t descending) {
     int64_t size = list->element->size;
@@ -4205,7 +4205,7 @@ List *murmur_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
 
 // The position of the first largest (`want_larger`) or smallest element, or
 // -1 for an empty list.
-int64_t murmur_list_extreme(List *list, CompareFunction compare, int64_t want_larger) {
+int64_t destrier_list_extreme(List *list, CompareFunction compare, int64_t want_larger) {
     if (list->length == 0) {
         return -1;
     }
@@ -4219,13 +4219,13 @@ int64_t murmur_list_extreme(List *list, CompareFunction compare, int64_t want_la
     return best;
 }
 
-String *murmur_list_join(List *list, String *separator) {
+String *destrier_list_join(List *list, String *separator) {
     String **items = (String **)list->data;
     int64_t length = list->length > 0 ? separator->length * (list->length - 1) : 0;
     for (int64_t index = 0; index < list->length; index++) {
         length += items[index]->length;
     }
-    String *joined = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    String *joined = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
     joined->length = length;
     int64_t written = 0;
     for (int64_t index = 0; index < list->length; index++) {
@@ -4240,18 +4240,18 @@ String *murmur_list_join(List *list, String *separator) {
     return joined;
 }
 
-int64_t murmur_list_sum_int(List *list) {
+int64_t destrier_list_sum_int(List *list) {
     int64_t *items = (int64_t *)list->data;
     int64_t total = small_word(0);
     for (int64_t index = 0; index < list->length; index++) {
-        int64_t next = murmur_int_add(total, items[index]);
-        murmur_int_release(total);
+        int64_t next = destrier_int_add(total, items[index]);
+        destrier_int_release(total);
         total = next;
     }
     return total;
 }
 
-double murmur_list_sum_float(List *list) {
+double destrier_list_sum_float(List *list) {
     double *items = (double *)list->data;
     double total = 0.0;
     for (int64_t index = 0; index < list->length; index++) {
@@ -4261,18 +4261,18 @@ double murmur_list_sum_float(List *list) {
 }
 
 // Comparisons the compiler passes for basic element types.
-int64_t murmur_compare_int(void *left, void *right) {
-    return murmur_int_compare(*(int64_t *)left, *(int64_t *)right);
+int64_t destrier_compare_int(void *left, void *right) {
+    return destrier_int_compare(*(int64_t *)left, *(int64_t *)right);
 }
 
-int64_t murmur_compare_float(void *left, void *right) {
+int64_t destrier_compare_float(void *left, void *right) {
     double a = *(double *)left;
     double b = *(double *)right;
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-int64_t murmur_compare_string(void *left, void *right) {
-    return murmur_string_compare(*(String **)left, *(String **)right);
+int64_t destrier_compare_string(void *left, void *right) {
+    return destrier_string_compare(*(String **)left, *(String **)right);
 }
 
 // ----- Library: maps and sets ------------------------------------------------
@@ -4335,12 +4335,12 @@ static void release_entry(const TypeInfo *key_type, const TypeInfo *value_type, 
 static void map_node_drop(Object *object) {
     MapNode *node = (MapNode *)object;
     release_entry(node->key_type, node->value_type, node->entry);
-    murmur_release(node->left);
-    murmur_release(node->right);
+    destrier_release(node->left);
+    destrier_release(node->right);
 }
 
 static void map_drop(Object *object) {
-    murmur_release(((Map *)object)->root);
+    destrier_release(((Map *)object)->root);
 }
 
 static inline int64_t node_height(const MapNode *node) {
@@ -4349,10 +4349,10 @@ static inline int64_t node_height(const MapNode *node) {
 
 // The map's key order, without a call for the usual key types.
 static inline int64_t compare_keys(const Map *map, const void *left, const void *right) {
-    if (map->compare == murmur_compare_string) {
+    if (map->compare == destrier_compare_string) {
         return string_order(*(String *const *)left, *(String *const *)right);
     }
-    if (map->compare == murmur_compare_int) {
+    if (map->compare == destrier_compare_int) {
         int64_t a = *(const int64_t *)left;
         int64_t b = *(const int64_t *)right;
         if (is_small(a) && is_small(b)) {
@@ -4371,7 +4371,7 @@ static inline int64_t compare_keys(const Map *map, const void *left, const void 
 // the start of the longer one, so the lengths decide; only two longer keys
 // with the same first 8 bytes read the strings. The order is unchanged.
 static inline bool string_keys(const Map *map) {
-    return map->compare == murmur_compare_string;
+    return map->compare == destrier_compare_string;
 }
 
 static inline uint64_t string_prefix(const String *text) {
@@ -4420,7 +4420,7 @@ static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t 
 // miss. The program's string literals are one constant each (the compiler
 // shares equal literals), and the compiler hands the long ones (more than 8
 // bytes: shorter keys never read their bytes, see `compare_to_node`) to
-// `murmur_intern_literals` before the script starts. A map storing a new
+// `destrier_intern_literals` before the script starts. A map storing a new
 // long key equal to one of them stores the literal instead, and replacing
 // the value of a literal key keeps the literal, so `map.get("customer_name")`
 // finds its node by pointer even when the map was built from parsed or
@@ -4445,7 +4445,7 @@ static inline uint64_t text_hash(const char *bytes, int64_t length) {
     return hash;
 }
 
-void murmur_intern_literals(const String **literals, int64_t count) {
+void destrier_intern_literals(const String **literals, int64_t count) {
     if (count == 0) {
         return;
     }
@@ -4498,7 +4498,7 @@ static inline void intern_key(const Map *map, char *entry) {
     }
     const String *literal = find_literal(key->bytes, key->length);
     if (literal != NULL) {
-        murmur_release(key);
+        destrier_release(key);
         *(const String **)entry = literal;
     }
 }
@@ -4514,13 +4514,13 @@ static inline void keep_stored_key(const Map *map, char *entry, const MapNode *n
     String *kept = *(String *const *)node->entry;
     if (key != kept && atomic_load_explicit(&kept->header.count, memory_order_relaxed) < 0) {
         *(String **)entry = kept;
-        murmur_release(key);
+        destrier_release(key);
     }
 }
 
 static inline MapNode *share(MapNode *node) {
     if (node != NULL) {
-        murmur_retain(node);
+        destrier_retain(node);
     }
     return node;
 }
@@ -4530,7 +4530,7 @@ static inline MapNode *share(MapNode *node) {
 static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char *entry,
                       bool retain) {
     int64_t size = entry_size(map->key_type, map->value_type);
-    MapNode *node = murmur_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
+    MapNode *node = destrier_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
     node->key_type = map->key_type;
     node->value_type = map->value_type;
     node->left = left;
@@ -4562,7 +4562,7 @@ static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const cha
                            build(map, share(middle->right), right, entry, retain), middle->entry,
                            true);
         }
-        murmur_release(left);
+        destrier_release(left);
         return result;
     }
     if (right_height > left_height + 1) {
@@ -4576,7 +4576,7 @@ static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const cha
                            build(map, share(middle->right), share(right->right), right->entry, true),
                            middle->entry, true);
         }
-        murmur_release(right);
+        destrier_release(right);
         return result;
     }
     return build(map, left, right, entry, retain);
@@ -4638,7 +4638,7 @@ static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t pr
 }
 
 static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
-    Map *result = murmur_allocate((int64_t)sizeof(Map), map_drop);
+    Map *result = destrier_allocate((int64_t)sizeof(Map), map_drop);
     result->key_type = map->key_type;
     result->value_type = map->value_type;
     result->compare = map->compare;
@@ -4648,9 +4648,9 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
 }
 
 // An empty map. `value_type` is NULL for a set.
-Map *murmur_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
+Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
                     CompareFunction compare) {
-    Map *map = murmur_allocate((int64_t)sizeof(Map), map_drop);
+    Map *map = destrier_allocate((int64_t)sizeof(Map), map_drop);
     map->key_type = key_type;
     map->value_type = value_type == NULL ? &no_value : value_type;
     map->compare = compare;
@@ -4659,12 +4659,12 @@ Map *murmur_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
     return map;
 }
 
-int64_t murmur_map_length(Map *map) {
+int64_t destrier_map_length(Map *map) {
     return map->length;
 }
 
 // The value slot for `key` (borrowed) inside the map, or NULL.
-void *murmur_map_find(Map *map, void *key) {
+void *destrier_map_find(Map *map, void *key) {
     MapNode *node = map->root;
     uint64_t prefix = key_prefix(map, key);
     while (node != NULL) {
@@ -4679,7 +4679,7 @@ void *murmur_map_find(Map *map, void *key) {
 
 // A copy with `key` set to `value`; both are owned and move in. `value` is
 // ignored for a set.
-Map *murmur_map_with(Map *map, void *key, void *value) {
+Map *destrier_map_with(Map *map, void *key, void *value) {
     char entry[entry_size(map->key_type, map->value_type)];
     memcpy(entry, key, (size_t)map->key_type->size);
     if (map->value_type->size > 0) {
@@ -4691,9 +4691,9 @@ Map *murmur_map_with(Map *map, void *key, void *value) {
 }
 
 // A copy without `key` (borrowed); the same map when it is not there.
-Map *murmur_map_without(Map *map, void *key) {
-    if (murmur_map_find(map, key) == NULL) {
-        murmur_retain(map);
+Map *destrier_map_without(Map *map, void *key) {
+    if (destrier_map_find(map, key) == NULL) {
+        destrier_retain(map);
         return map;
     }
     return map_with_root(map, map_remove(map, map->root, key, key_prefix(map, key)),
@@ -4721,7 +4721,7 @@ static MapNode *own_node(const Map *map, MapNode *node) {
         return node;
     }
     MapNode *copy = build(map, share(node->left), share(node->right), node->entry, true);
-    murmur_release(node);
+    destrier_release(node);
     return copy;
 }
 
@@ -4806,7 +4806,7 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
         // The entry moved out: free the node without releasing it.
         node->key_type = &no_value;
         node->value_type = &no_value;
-        murmur_release(node);
+        destrier_release(node);
         return right;
     }
     node->left = map_remove_smallest_owned(map, node->left, out);
@@ -4829,7 +4829,7 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
         MapNode *child = node->left == NULL ? node->right : node->left;
         node->left = NULL;
         node->right = NULL;
-        murmur_release(node);
+        destrier_release(node);
         return child;
     }
     release_entry(map->key_type, map->value_type, node->entry);
@@ -4838,12 +4838,12 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
     return rebalance_owned(map, node);
 }
 
-// `murmur_map_with` that takes over the reference to `map`, and changes it
+// `destrier_map_with` that takes over the reference to `map`, and changes it
 // in place when nothing else holds it.
-Map *murmur_map_with_owned(Map *map, void *key, void *value) {
+Map *destrier_map_with_owned(Map *map, void *key, void *value) {
     if (!only_holder(map)) {
-        Map *copy = murmur_map_with(map, key, value);
-        murmur_release(map);
+        Map *copy = destrier_map_with(map, key, value);
+        destrier_release(map);
         return copy;
     }
     char entry[entry_size(map->key_type, map->value_type)];
@@ -4857,11 +4857,11 @@ Map *murmur_map_with_owned(Map *map, void *key, void *value) {
     return map;
 }
 
-// `murmur_map_without` that takes over the reference to `map`.
-Map *murmur_map_without_owned(Map *map, void *key) {
-    if (!only_holder(map) || murmur_map_find(map, key) == NULL) {
-        Map *result = murmur_map_without(map, key);
-        murmur_release(map);
+// `destrier_map_without` that takes over the reference to `map`.
+Map *destrier_map_without_owned(Map *map, void *key) {
+    if (!only_holder(map) || destrier_map_find(map, key) == NULL) {
+        Map *result = destrier_map_without(map, key);
+        destrier_release(map);
         return result;
     }
     map->root = map_remove_owned(map, map->root, key, key_prefix(map, key));
@@ -4884,9 +4884,9 @@ static void collect_entries(const Map *map, const MapNode *node, List *list, boo
 }
 
 // The keys (or values) in key order.
-List *murmur_map_list(Map *map, int64_t keys) {
+List *destrier_map_list(Map *map, int64_t keys) {
     const TypeInfo *type = keys ? map->key_type : map->value_type;
-    List *list = murmur_list_new(type, map->length);
+    List *list = destrier_list_new(type, map->length);
     list->length = 0;
     collect_entries(map, map->root, list, keys != 0);
     return list;
@@ -4899,18 +4899,18 @@ typedef String *(*TextFunction)(void *slot);
 
 static void buffer_add_text(Buffer *buffer, String *text) {
     buffer_add(buffer, text->bytes, (size_t)text->length);
-    murmur_release(text);
+    destrier_release(text);
 }
 
 static String *buffer_finish(Buffer *buffer) {
-    String *text = murmur_string_new(buffer->bytes == NULL ? "" : buffer->bytes,
+    String *text = destrier_string_new(buffer->bytes == NULL ? "" : buffer->bytes,
                                      (int64_t)buffer->length);
     free(buffer->bytes);
     return text;
 }
 
-// A string as it is written in Murmur source: quoted, with escapes.
-String *murmur_string_quote(String *string) {
+// A string as it is written in Destrier source: quoted, with escapes.
+String *destrier_string_quote(String *string) {
     Buffer buffer = {0};
     buffer_add(&buffer, "\"", 1);
     for (int64_t index = 0; index < string->length; index++) {
@@ -4929,7 +4929,7 @@ String *murmur_string_quote(String *string) {
 }
 
 // `[1, 2, 3]`.
-String *murmur_list_text(List *list, TextFunction item_text) {
+String *destrier_list_text(List *list, TextFunction item_text) {
     Buffer buffer = {0};
     buffer_add(&buffer, "[", 1);
     for (int64_t index = 0; index < list->length; index++) {
@@ -4962,7 +4962,7 @@ static void map_text_entries(const Map *map, const MapNode *node, Buffer *buffer
 }
 
 // `Map("a" -> 1, "b" -> 2)`, or `Set(1, 2)` without a value function.
-String *murmur_map_text(Map *map, TextFunction key_text, TextFunction value_text) {
+String *destrier_map_text(Map *map, TextFunction key_text, TextFunction value_text) {
     Buffer buffer = {0};
     if (value_text != NULL) {
         buffer_add(&buffer, "Map(", 4);
@@ -4983,13 +4983,13 @@ static Map *insert_all(Map *map, const MapNode *node) {
     char entry[entry_size(map->key_type, map->value_type)];
     memcpy(entry, node->entry, sizeof entry);
     retain_entry(map->key_type, map->value_type, entry);
-    map = murmur_map_with_owned(map, entry, entry + value_offset(map->key_type));
+    map = destrier_map_with_owned(map, entry, entry + value_offset(map->key_type));
     return insert_all(map, node->right);
 }
 
 // `map` with every entry of `other`, whose values win.
-Map *murmur_map_with_all(Map *map, Map *other) {
-    murmur_retain(map);
+Map *destrier_map_with_all(Map *map, Map *other) {
+    destrier_retain(map);
     return insert_all(map, other->root);
 }
 
@@ -4999,18 +4999,18 @@ static Map *keep_entries(Map *map, const Map *source, const MapNode *node, Map *
         return map;
     }
     map = keep_entries(map, source, node->left, other, in_other);
-    if ((murmur_map_find(other, (void *)node->entry) != NULL) == in_other) {
+    if ((destrier_map_find(other, (void *)node->entry) != NULL) == in_other) {
         char entry[entry_size(source->key_type, source->value_type)];
         memcpy(entry, node->entry, sizeof entry);
         retain_entry(source->key_type, source->value_type, entry);
-        map = murmur_map_with_owned(map, entry, entry + value_offset(source->key_type));
+        map = destrier_map_with_owned(map, entry, entry + value_offset(source->key_type));
     }
     return keep_entries(map, source, node->right, other, in_other);
 }
 
 // The entries of `map` whose keys are (`in_other`) or are not in `other`.
-Map *murmur_map_filter_keys(Map *map, Map *other, int64_t in_other) {
-    Map *empty = murmur_map_new(map->key_type, map->value_type, map->compare);
+Map *destrier_map_filter_keys(Map *map, Map *other, int64_t in_other) {
+    Map *empty = destrier_map_new(map->key_type, map->value_type, map->compare);
     return keep_entries(empty, map, map->root, other, in_other != 0);
 }
 
@@ -5018,9 +5018,9 @@ typedef void (*PairBuilder)(void *first, void *second, void *out);
 typedef void (*PairSplitter)(void *pair, void *key, void *value);
 
 // Pairs of the items at the same positions, as long as the shorter list.
-List *murmur_list_zip(List *first, List *second, const TypeInfo *pair_type, PairBuilder build) {
+List *destrier_list_zip(List *first, List *second, const TypeInfo *pair_type, PairBuilder build) {
     int64_t length = first->length < second->length ? first->length : second->length;
-    List *pairs = murmur_list_new(pair_type, length);
+    List *pairs = destrier_list_new(pair_type, length);
     for (int64_t index = 0; index < length; index++) {
         char left[first->element->size > 0 ? first->element->size : 1];
         char right[second->element->size > 0 ? second->element->size : 1];
@@ -5045,30 +5045,30 @@ typedef struct ListBuilder {
 static void list_builder_drop(Object *object) {
     ListBuilder *builder = (ListBuilder *)object;
     if (builder->list != NULL) {
-        murmur_release(builder->list);
+        destrier_release(builder->list);
     }
 }
 
-ListBuilder *murmur_list_builder_new(const TypeInfo *element) {
-    ListBuilder *builder = murmur_allocate((int64_t)sizeof(ListBuilder), list_builder_drop);
+ListBuilder *destrier_list_builder_new(const TypeInfo *element) {
+    ListBuilder *builder = destrier_allocate((int64_t)sizeof(ListBuilder), list_builder_drop);
     builder->capacity = 8;
-    builder->list = murmur_list_new(element, builder->capacity);
+    builder->list = destrier_list_new(element, builder->capacity);
     builder->list->length = 0;
     return builder;
 }
 
 // Adds an owned item.
-void murmur_list_builder_add(ListBuilder *builder, void *item) {
+void destrier_list_builder_add(ListBuilder *builder, void *item) {
     List *list = builder->list;
     int64_t size = list->element->size;
     if (list->length == builder->capacity) {
         builder->capacity *= 2;
-        List *larger = murmur_list_new(list->element, builder->capacity);
+        List *larger = destrier_list_new(list->element, builder->capacity);
         memcpy(larger->data, list->data, (size_t)(list->length * size));
         larger->length = list->length;
         // The items moved: the old list must not release them.
         list->length = 0;
-        murmur_release(list);
+        destrier_release(list);
         builder->list = larger;
         list = larger;
     }
@@ -5077,7 +5077,7 @@ void murmur_list_builder_add(ListBuilder *builder, void *item) {
 }
 
 // The list so far, owned by the caller; the builder is left empty.
-List *murmur_list_builder_finish(ListBuilder *builder) {
+List *destrier_list_builder_finish(ListBuilder *builder) {
     List *list = builder->list;
     builder->list = NULL;
     return list;
@@ -5085,8 +5085,8 @@ List *murmur_list_builder_finish(ListBuilder *builder) {
 
 // Each item with its position, as pairs built by `build` from an `Int` and
 // the item.
-List *murmur_list_with_index(List *list, const TypeInfo *pair_type, PairBuilder build) {
-    List *pairs = murmur_list_new(pair_type, list->length);
+List *destrier_list_with_index(List *list, const TypeInfo *pair_type, PairBuilder build) {
+    List *pairs = destrier_list_new(pair_type, list->length);
     for (int64_t index = 0; index < list->length; index++) {
         int64_t position = small_word(index);
         char item[list->element->size > 0 ? list->element->size : 1];
@@ -5103,16 +5103,16 @@ List *murmur_list_with_index(List *list, const TypeInfo *pair_type, PairBuilder 
 // its position is stored at `failed` and NULL comes back.
 typedef int64_t (*ItemTaker)(void *item, void *out);
 
-List *murmur_list_present(List *list, const TypeInfo *value_type, ItemTaker take,
+List *destrier_list_present(List *list, const TypeInfo *value_type, ItemTaker take,
                           int64_t stop_at_failure, int64_t *failed) {
-    List *kept = murmur_list_new(value_type, list->length);
+    List *kept = destrier_list_new(value_type, list->length);
     kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
         if (take(element_at(list, index), kept->data + kept->length * value_type->size)) {
             kept->length++;
         } else if (stop_at_failure) {
             *failed = index;
-            murmur_release(&kept->header);
+            destrier_release(&kept->header);
             return NULL;
         }
     }
@@ -5121,26 +5121,26 @@ List *murmur_list_present(List *list, const TypeInfo *value_type, ItemTaker take
 
 // Adds every item of a list to `map` (owned): pairs split into key and value
 // by `split`, or, for a set (`split` NULL), the items themselves.
-Map *murmur_map_from_list(Map *map, List *list, PairSplitter split) {
+Map *destrier_map_from_list(Map *map, List *list, PairSplitter split) {
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = element_at(list, index);
         if (split != NULL) {
             char key[map->key_type->size];
             char value[map->value_type->size > 0 ? map->value_type->size : 1];
             split(slot, key, value);
-            map = murmur_map_with_owned(map, key, value);
+            map = destrier_map_with_owned(map, key, value);
         } else {
             char item[map->key_type->size];
             memcpy(item, slot, (size_t)map->key_type->size);
             retain_element(map->key_type, item);
-            map = murmur_map_with_owned(map, item, NULL);
+            map = destrier_map_with_owned(map, item, NULL);
         }
     }
     return map;
 }
 
 // Keys of a map: Bool compares false before true.
-int64_t murmur_compare_bool(void *left, void *right) {
+int64_t destrier_compare_bool(void *left, void *right) {
     bool a = *(bool *)left;
     bool b = *(bool *)right;
     return (int64_t)a - (int64_t)b;
@@ -5169,7 +5169,7 @@ typedef struct Generator {
     bool pure;
 } Generator;
 
-Iterator *murmur_generator_start(Generator *generator) {
+Iterator *destrier_generator_start(Generator *generator) {
     return generator->start(generator);
 }
 
@@ -5179,7 +5179,7 @@ Iterator *murmur_generator_start(Generator *generator) {
 // forever).
 static _Thread_local bool start_in_order;
 
-Iterator *murmur_generator_start_in_order(Generator *generator) {
+Iterator *destrier_generator_start_in_order(Generator *generator) {
     bool saved = start_in_order;
     start_in_order = true;
     Iterator *iterator = generator->start(generator);
@@ -5187,7 +5187,7 @@ Iterator *murmur_generator_start_in_order(Generator *generator) {
     return iterator;
 }
 
-bool murmur_iterator_next(Iterator *iterator, void *out) {
+bool destrier_iterator_next(Iterator *iterator, void *out) {
     return iterator->next(iterator, out);
 }
 
@@ -5213,7 +5213,7 @@ static bool range_next(Iterator *iterator, void *out) {
     if (range->done) {
         return false;
     }
-    int64_t order = murmur_int_compare(range->current, range->end);
+    int64_t order = destrier_int_compare(range->current, range->end);
     if (range->inclusive ? order > 0 : order >= 0) {
         range->done = true;
         return false;
@@ -5224,7 +5224,7 @@ static bool range_next(Iterator *iterator, void *out) {
         range->current = current + 2;
     } else {
         // The old word goes to the caller, who now owns it.
-        range->current = murmur_int_add(current, small_word(1));
+        range->current = destrier_int_add(current, small_word(1));
     }
     *(int64_t *)out = current;
     return true;
@@ -5232,44 +5232,44 @@ static bool range_next(Iterator *iterator, void *out) {
 
 static void range_iterator_drop(Object *object) {
     RangeIterator *range = (RangeIterator *)object;
-    murmur_int_release(range->current);
-    murmur_int_release(range->end);
+    destrier_int_release(range->current);
+    destrier_int_release(range->end);
 }
 
 static Iterator *range_start(Generator *generator) {
     Range *range = (Range *)generator;
-    RangeIterator *iterator = murmur_allocate(sizeof(RangeIterator), range_iterator_drop);
+    RangeIterator *iterator = destrier_allocate(sizeof(RangeIterator), range_iterator_drop);
     iterator->iterator.next = range_next;
     iterator->current = range->start;
     iterator->end = range->end;
-    murmur_int_retain(range->start);
-    murmur_int_retain(range->end);
+    destrier_int_retain(range->start);
+    destrier_int_retain(range->end);
     iterator->inclusive = range->inclusive;
     iterator->done = false;
     return &iterator->iterator;
 }
 
 static void int_retain_slot(void *value) {
-    murmur_int_retain(*(int64_t *)value);
+    destrier_int_retain(*(int64_t *)value);
 }
 
 static void int_release_slot(void *value) {
-    murmur_int_release(*(int64_t *)value);
+    destrier_int_release(*(int64_t *)value);
 }
 
 static const TypeInfo int_type = {sizeof(int64_t), int_retain_slot, int_release_slot};
 
 static void range_drop(Object *object) {
     Range *range = (Range *)object;
-    murmur_int_release(range->start);
-    murmur_int_release(range->end);
+    destrier_int_release(range->start);
+    destrier_int_release(range->end);
 }
 
 // Borrows `start` and `end`.
-Generator *murmur_range(int64_t start, int64_t end, int64_t inclusive) {
-    murmur_int_retain(start);
-    murmur_int_retain(end);
-    Range *range = murmur_allocate(sizeof(Range), range_drop);
+Generator *destrier_range(int64_t start, int64_t end, int64_t inclusive) {
+    destrier_int_retain(start);
+    destrier_int_retain(end);
+    Range *range = destrier_allocate(sizeof(Range), range_drop);
     range->generator.start = range_start;
     range->generator.element = &int_type;
     range->generator.pure = true;
@@ -5293,11 +5293,11 @@ typedef struct ListIterator {
 } ListIterator;
 
 static void list_generator_drop(Object *object) {
-    murmur_release(((ListGenerator *)object)->list);
+    destrier_release(((ListGenerator *)object)->list);
 }
 
 static void list_iterator_drop(Object *object) {
-    murmur_release(((ListIterator *)object)->list);
+    destrier_release(((ListIterator *)object)->list);
 }
 
 static bool list_next(Iterator *iterator, void *out) {
@@ -5317,20 +5317,20 @@ static bool list_next(Iterator *iterator, void *out) {
 
 static Iterator *list_start(Generator *generator) {
     ListGenerator *source = (ListGenerator *)generator;
-    ListIterator *iterator = murmur_allocate(sizeof(ListIterator), list_iterator_drop);
+    ListIterator *iterator = destrier_allocate(sizeof(ListIterator), list_iterator_drop);
     iterator->iterator.next = list_next;
-    murmur_retain(source->list);
+    destrier_retain(source->list);
     iterator->list = source->list;
     iterator->index = 0;
     return &iterator->iterator;
 }
 
-Generator *murmur_list_generator(List *list) {
-    ListGenerator *generator = murmur_allocate(sizeof(ListGenerator), list_generator_drop);
+Generator *destrier_list_generator(List *list) {
+    ListGenerator *generator = destrier_allocate(sizeof(ListGenerator), list_generator_drop);
     generator->generator.start = list_start;
     generator->generator.element = list->element;
     generator->generator.pure = true;
-    murmur_retain(list);
+    destrier_retain(list);
     generator->list = list;
     return &generator->generator;
 }
@@ -5359,14 +5359,14 @@ typedef struct MappedIterator {
 
 static void mapped_drop(Object *object) {
     Mapped *mapped = (Mapped *)object;
-    murmur_release(mapped->source);
-    murmur_release(mapped->function);
+    destrier_release(mapped->source);
+    destrier_release(mapped->function);
 }
 
 static void mapped_iterator_drop(Object *object) {
     MappedIterator *mapped = (MappedIterator *)object;
-    murmur_release(mapped->source);
-    murmur_release(mapped->function);
+    destrier_release(mapped->source);
+    destrier_release(mapped->function);
 }
 
 static bool map_next(Iterator *iterator, void *out) {
@@ -5406,11 +5406,11 @@ static bool filter_next(Iterator *iterator, void *out) {
 
 static Iterator *mapped_start_with(Generator *generator, bool (*next)(Iterator *, void *)) {
     Mapped *mapped = (Mapped *)generator;
-    MappedIterator *iterator = murmur_allocate(sizeof(MappedIterator), mapped_iterator_drop);
+    MappedIterator *iterator = destrier_allocate(sizeof(MappedIterator), mapped_iterator_drop);
     iterator->iterator.next = next;
     iterator->source = mapped->source->start(mapped->source);
     iterator->source_element = mapped->source->element;
-    murmur_retain(mapped->function);
+    destrier_retain(mapped->function);
     iterator->function = mapped->function;
     iterator->adapter = mapped->adapter;
     return &iterator->iterator;
@@ -5433,34 +5433,34 @@ static Iterator *filter_start(Generator *generator) {
 static Generator *mapped_new(Generator *source, Closure *function, void *adapter,
                              const TypeInfo *element, Iterator *(*start)(Generator *),
                              BlockProfile *profile) {
-    Mapped *mapped = murmur_allocate(sizeof(Mapped), mapped_drop);
+    Mapped *mapped = destrier_allocate(sizeof(Mapped), mapped_drop);
     mapped->generator.start = start;
     mapped->generator.element = element;
     mapped->generator.pure = profile != NULL && source->pure;
     mapped->profile = profile;
-    murmur_retain(source);
+    destrier_retain(source);
     mapped->source = source;
-    murmur_retain(function);
+    destrier_retain(function);
     mapped->function = function;
     mapped->adapter = adapter;
     return &mapped->generator;
 }
 
 // `profile` is NULL unless the compiler knows the function is pure.
-Generator *murmur_generator_map(Generator *source, Closure *function, Adapter1 adapter,
+Generator *destrier_generator_map(Generator *source, Closure *function, Adapter1 adapter,
                                  const TypeInfo *result, BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, result, map_start, profile);
 }
 
-Generator *murmur_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
+Generator *destrier_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
                                     BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, source->element, filter_start, profile);
 }
 
-List *murmur_generator_to_list(Generator *generator) {
+List *destrier_generator_to_list(Generator *generator) {
     const TypeInfo *element = generator->element;
     int64_t capacity = 8;
-    List *list = murmur_list_new(element, capacity);
+    List *list = destrier_list_new(element, capacity);
     list->length = 0;
     Iterator *iterator = generator->start(generator);
     for (;;) {
@@ -5473,11 +5473,11 @@ List *murmur_generator_to_list(Generator *generator) {
         }
         list->length++;
     }
-    murmur_release(iterator);
+    destrier_release(iterator);
     return list;
 }
 
-void murmur_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
+void destrier_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
                             const TypeInfo *total_type) {
     Iterator *iterator = generator->start(generator);
     for (;;) {
@@ -5489,14 +5489,14 @@ void murmur_generator_fold(Generator *generator, void *total, Closure *function,
         adapter(function, total, item, next);
         memcpy(total, next, (size_t)total_type->size);
     }
-    murmur_release(iterator);
+    destrier_release(iterator);
 }
 
 // ----- The thread pool -------------------------------------------------------
 //
 // The compiler turns a block whose statements can overlap into a *block*:
 // one function per statement (a *node*) and the edges of the dependency
-// graph between them, as a constant `BlockInfo`. `murmur_run_block` runs it
+// graph between them, as a constant `BlockInfo`. `destrier_run_block` runs it
 // and returns once every node has finished, so the statements' bindings,
 // which live in the caller's stack frame, outlive every task that reads them.
 //
@@ -5542,7 +5542,7 @@ typedef struct NodeInfo {
 struct BlockProfile {
     _Atomic int64_t runs;     // measured runs
     _Atomic int64_t average;  // nanoseconds `parallel_gain` gives, a moving average
-    // For split statements (`murmur_split_wanted`): one more than the
+    // For split statements (`destrier_split_wanted`): one more than the
     // shallowest stack depth (see `stack_depth`) at which a run gained too
     // little, or 0 while no run did.
     _Atomic int64_t depth_limit;
@@ -5622,7 +5622,7 @@ static _Thread_local uint32_t tick;
 static _Thread_local int64_t waited;
 static _Thread_local int64_t awaited_work;
 
-// Statistics printed at the end when MURMUR_STATS is set, used by tests to
+// Statistics printed at the end when DESTRIER_STATS is set, used by tests to
 // check that work really overlapped. Counted only then: they are shared
 // counters, which would cost every node a contended write.
 static bool statistics;
@@ -5634,11 +5634,11 @@ static _Atomic int32_t busy_threads;
 static _Atomic int32_t peak_busy;
 static _Thread_local int32_t node_depth;
 static _Atomic int64_t edges_dropped;
-// Pairs of items whose keys `murmur_list_map_keyed` compared.
+// Pairs of items whose keys `destrier_list_map_keyed` compared.
 static _Atomic int64_t item_pairs;
 
 static void print_statistics(void) {
-    if (getenv("MURMUR_STATS") == NULL) {
+    if (getenv("DESTRIER_STATS") == NULL) {
         return;
     }
     fprintf(stderr,
@@ -5814,7 +5814,7 @@ static int64_t now(void) {
 // the depth of the block that handed it its current node: a node of a
 // recursion stolen by another thread is as deep there as where it was
 // split. In a recursion, the deeper a call, the less work it does, which
-// is what split statements need to know (see `murmur_split_wanted`).
+// is what split statements need to know (see `destrier_split_wanted`).
 static _Thread_local char *stack_base;
 
 static inline int64_t stack_depth(void) {
@@ -5829,7 +5829,7 @@ static inline int64_t stack_depth(void) {
 // deep to split: functions with split statements called below it (with a
 // lower frame address) skip asking, and run as written. A node run by the
 // pool starts with none.
-_Thread_local char *murmur_split_floor;
+_Thread_local char *destrier_split_floor;
 
 static void run_node(Block *block, int32_t node) {
     int8_t status;
@@ -5851,8 +5851,8 @@ static void run_node(Block *block, int32_t node) {
         Boundary here;
         here.outer = boundary;
         char *outer_base = stack_base;
-        char *outer_floor = murmur_split_floor;
-        murmur_split_floor = NULL;
+        char *outer_floor = destrier_split_floor;
+        destrier_split_floor = NULL;
         stack_base = (char *)__builtin_frame_address(0) + block->depth;
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
@@ -5865,7 +5865,7 @@ static void run_node(Block *block, int32_t node) {
         }
         boundary = here.outer;
         stack_base = outer_base;
-        murmur_split_floor = outer_floor;
+        destrier_split_floor = outer_floor;
         int64_t work = now() - started - waited + awaited_work;
         waited = outer_waited;
         awaited_work = outer_awaited;
@@ -5902,12 +5902,12 @@ static void run_node(Block *block, int32_t node) {
 // How many threads have nothing to do (they spin or sleep in
 // `help_until_done`). Read by the code of split statements before anything
 // else, so that when every thread is busy a split statement costs one load:
-// see `murmur_split_wanted`. Starts at 1 so that the first split statement
+// see `destrier_split_wanted`. Starts at 1 so that the first split statement
 // starts the pool, which sets the real count.
-_Alignas(CACHE_LINE) _Atomic int32_t murmur_idle_threads = 1;
+_Alignas(CACHE_LINE) _Atomic int32_t destrier_idle_threads = 1;
 
 // Runs queued nodes until `remaining` reaches zero. `idle`: the thread is
-// counted in `murmur_idle_threads` already (a new worker). `least`: only
+// counted in `destrier_idle_threads` already (a new worker). `least`: only
 // nodes of blocks at least this deep run meanwhile (see `run_on_pool`).
 static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least) {
     for (;;) {
@@ -5917,14 +5917,14 @@ static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least
         Task task;
         if (find_task(&task, least)) {
             if (idle) {
-                atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
                 idle = false;
             }
             run_node(task.block, task.node);
             continue;
         }
         if (!idle) {
-            atomic_fetch_add_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
             idle = true;
         }
         for (int spin = 0; spin < SPINS; spin++) {
@@ -5938,7 +5938,7 @@ static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least
             break;
         }
         if (find_task(&task, least)) {
-            atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
             idle = false;
             run_node(task.block, task.node);
             continue;
@@ -5951,7 +5951,7 @@ static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least
         park(remaining);
     }
     if (idle) {
-        atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
     }
 }
 
@@ -5966,9 +5966,9 @@ static void *worker_main(void *argument) {
 }
 
 static void start_pool(void) {
-    statistics = getenv("MURMUR_STATS") != NULL;
+    statistics = getenv("DESTRIER_STATS") != NULL;
     long count = 0;
-    const char *wanted = getenv("MURMUR_THREADS");
+    const char *wanted = getenv("DESTRIER_THREADS");
     if (wanted != NULL) {
         count = strtol(wanted, NULL, 10);
     }
@@ -5995,7 +5995,7 @@ static void start_pool(void) {
     }
     thread_count = (int)count;
     // Every worker starts idle (and counted).
-    atomic_store(&murmur_idle_threads, (int32_t)count - 1);
+    atomic_store(&destrier_idle_threads, (int32_t)count - 1);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
@@ -6006,7 +6006,7 @@ static void start_pool(void) {
         if (pthread_create(&thread, &attributes, worker_main, (void *)(intptr_t)index) != 0) {
             // Fewer threads than asked for: the pool works with what it has.
             thread_count = (int)index;
-            atomic_fetch_sub(&murmur_idle_threads, (int32_t)(count - index));
+            atomic_fetch_sub(&destrier_idle_threads, (int32_t)(count - index));
             break;
         }
     }
@@ -6024,7 +6024,7 @@ static inline void ensure_pool(void) {
 // other threads costs more than it gains.
 #define WORTH_SPLITTING 20000
 
-// The profile of the block `murmur_split_wanted` said yes to, which runs
+// The profile of the block `destrier_split_wanted` said yes to, which runs
 // right after: its own average does not count then.
 static _Thread_local BlockProfile *split_approved;
 // Set with it, for `run_on_pool`.
@@ -6042,7 +6042,7 @@ static bool should_run_in_parallel(const BlockInfo *info) {
         return false;
     }
     if (split_approved != NULL && split_approved == info->profile) {
-        // `murmur_split_wanted` just said yes for this block.
+        // `destrier_split_wanted` just said yes for this block.
         split_approved = NULL;
         running_split = true;
         return true;
@@ -6066,24 +6066,24 @@ static int64_t stack_depth(void);
 // near the top split while threads are free, and the rest run as plain
 // calls, which LLVM optimizes as usual. One block in 1024 tries anyway, in
 // case calls this deep got bigger.
-int32_t murmur_split_wanted(BlockProfile *profile) {
+int32_t destrier_split_wanted(BlockProfile *profile) {
     ensure_pool();
     if (thread_count <= 1 || serial_thread || in_atomic_group()) {
         return 0;
     }
-    if (atomic_load_explicit(&murmur_idle_threads, memory_order_relaxed) <=
+    if (atomic_load_explicit(&destrier_idle_threads, memory_order_relaxed) <=
         atomic_load_explicit(&queued, memory_order_relaxed)) {
         return 0;
     }
     int64_t limit = atomic_load_explicit(&profile->depth_limit, memory_order_relaxed);
     if (limit == 0 || stack_depth() < limit - 1 || (++tick & 1023) == 0) {
         split_approved = profile;
-        murmur_split_floor = NULL;
+        destrier_split_floor = NULL;
         return 1;
     }
     // The calls this one makes are deeper still: they go straight to their
-    // plain copy (see `murmur_split_floor`).
-    murmur_split_floor = __builtin_frame_address(0);
+    // plain copy (see `destrier_split_floor`).
+    destrier_split_floor = __builtin_frame_address(0);
     return 0;
 }
 
@@ -6164,7 +6164,7 @@ static int64_t parallel_gain(const BlockInfo *info, const int64_t *work, int64_t
 static int32_t run_on_pool(const BlockInfo *info, void *frame);
 static int32_t run_in_order(const BlockInfo *info, void *frame);
 
-int32_t murmur_run_block(const BlockInfo *info, void *frame) {
+int32_t destrier_run_block(const BlockInfo *info, void *frame) {
     ensure_pool();
     tick++;
     if (should_run_in_parallel(info)) {
@@ -6365,7 +6365,7 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
 
 // Called by a node once it has chosen a branch that does not act on the
 // targets of these edges: the nodes waiting for it on them may start now.
-void murmur_release_edges(Block *block, int32_t node, const Successor *successors, int32_t count) {
+void destrier_release_edges(Block *block, int32_t node, const Successor *successors, int32_t count) {
     (void)node;
     if (!block->parallel) {
         return;
@@ -6444,7 +6444,7 @@ static bool path_inside(const char *inner, const char *outer) {
 
 // Whether two paths name the same file, for a `maybe` edge between two
 // effects on files whose paths are only known at run time.
-bool murmur_same_file(const String *first, const String *second) {
+bool destrier_same_file(const String *first, const String *second) {
     if (first->length == second->length && memcmp(first->bytes, second->bytes, (size_t)first->length) == 0) {
         return true;
     }
@@ -6583,12 +6583,12 @@ static char **no_panics(int64_t count) {
 }
 
 // `profile` is NULL unless the compiler knows the function is pure.
-List *murmur_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
                        BlockProfile *profile) {
     if (profile == NULL || list->length < 2) {
         return list_map_in_order(list, function, adapter, result);
     }
-    List *mapped = murmur_list_new(result, list->length);
+    List *mapped = destrier_list_new(result, list->length);
     memset(mapped->data, 0, (size_t)(list->length * result->size));
     Batch batch = {function, (void *)adapter, retained_copies(list), list->element->size,
                    mapped->data, result->size, list->length, 0, no_panics(list->length)};
@@ -6599,7 +6599,7 @@ List *murmur_list_map(List *list, Closure *function, Adapter1 adapter, const Typ
     return mapped;
 }
 
-List *murmur_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
     if (profile == NULL || list->length < 2) {
         return list_filter_in_order(list, function, adapter);
     }
@@ -6614,7 +6614,7 @@ List *murmur_list_filter(List *list, Closure *function, Adapter1 adapter, BlockP
     free(batch.arguments);
     raise_first_panic(&batch);
     free(batch.panics);
-    List *kept = murmur_list_new(element, list->length);
+    List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
         if (!keep[index]) {
@@ -6718,19 +6718,19 @@ static List *keyed_run(List *list, Closure *function, Adapter1 adapter, const Ty
     }
     free(edges);
 
-    List *mapped = murmur_list_new(result, count);
+    List *mapped = destrier_list_new(result, count);
     memset(mapped->data, 0, (size_t)(count * result->size));
     KeyedRun run = {function, adapter, retained_copies(list), list->element->size,
                     mapped->data, result->size};
     BlockInfo info = {(int32_t)count, (int32_t)edge_count, nodes, profile, (int32_t)count};
-    murmur_run_block(&info, &run);
+    destrier_run_block(&info, &run);
     free(run.arguments);
     free(nodes);
     free(successors);
     return mapped;
 }
 
-List *murmur_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
+List *destrier_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
                             const TypeInfo *result, const ItemKey *keys, int32_t key_count,
                             BlockProfile *profile) {
     int64_t count = list->length;
@@ -6876,8 +6876,8 @@ static void batch_iterator_drop(Object *object) {
     free(batch->items);
     free(batch->results);
     free(batch->panics);
-    murmur_release(batch->source);
-    murmur_release(batch->function);
+    destrier_release(batch->source);
+    destrier_release(batch->function);
 }
 
 // Takes the next values from the source and runs the calls on them.
@@ -6965,12 +6965,12 @@ static bool batch_next(Iterator *iterator, void *out) {
 static Iterator *batch_start(Generator *generator, bool filter) {
     ensure_pool();
     Mapped *mapped = (Mapped *)generator;
-    BatchIterator *batch = murmur_allocate(sizeof(BatchIterator), batch_iterator_drop);
+    BatchIterator *batch = destrier_allocate(sizeof(BatchIterator), batch_iterator_drop);
     batch->iterator.next = batch_next;
     batch->source = mapped->source->start(mapped->source);
     batch->source_element = mapped->source->element;
     batch->element = generator->element;
-    murmur_retain(mapped->function);
+    destrier_retain(mapped->function);
     batch->function = mapped->function;
     batch->adapter = mapped->adapter;
     batch->profile = mapped->profile;
@@ -6995,7 +6995,7 @@ static void (*script_function)(void);
 // own, keeps what was already printed and stops the program. Nothing else in
 // compiled code reads or writes memory it does not own, so any fault here is
 // taken to be the stack running out.
-#ifdef MURMUR_WEB
+#ifdef DESTRIER_WEB
 // In a browser, running out of stack traps, which the page reports.
 static void prepare_thread_stack(void) {}
 static void catch_stack_overflow(void) {}
@@ -7041,22 +7041,22 @@ static void *script_main(void *argument) {
 //
 // The `browser` module's page keeps one function, `(String) -> String`, that
 // answers the page's next event; each answer sets the one after it
-// (`browser_next`). In the browser build the page's script (murmur.js)
-// writes an event into memory and calls `murmur_page_event`, which gives
-// the answer's text; `murmur_page_answer_length` gives its length.
+// (`browser_next`). In the browser build the page's script (destrier.js)
+// writes an event into memory and calls `destrier_page_event`, which gives
+// the answer's text; `destrier_page_answer_length` gives its length.
 
 static Closure *page_handler;
 static Adapter1 page_adapter;
 
-void murmur_browser_next(Closure *handler, Adapter1 adapter) {
-#ifndef MURMUR_WEB
-    // Built natively, a page is its own renderer: with MURMUR_PAGE_RENDER
+void destrier_browser_next(Closure *handler, Adapter1 adapter) {
+#ifndef DESTRIER_WEB
+    // Built natively, a page is its own renderer: with DESTRIER_PAGE_RENDER
     // set to a path, it prints that path's ready-made HTML (see
-    // `browser.mur`, "Ready-made HTML"), between the marks
-    // "\x1e\x1emurmur-page\n" and "\n\x1e\x1e", and stops; set to `?paths`, the
-    // paths it renders at build time. MURMUR_PAGE_BASE is the server its
+    // `browser.dst`, "Ready-made HTML"), between the marks
+    // "\x1e\x1edestrier-page\n" and "\n\x1e\x1e", and stops; set to `?paths`, the
+    // paths it renders at build time. DESTRIER_PAGE_BASE is the server its
     // first fetches go to (none when empty).
-    const char *wanted = getenv("MURMUR_PAGE_RENDER");
+    const char *wanted = getenv("DESTRIER_PAGE_RENDER");
     if (wanted != NULL) {
         static bool rendering = false;
         if (rendering) {
@@ -7064,7 +7064,7 @@ void murmur_browser_next(Closure *handler, Adapter1 adapter) {
             return;
         }
         rendering = true;
-        const char *base = getenv("MURMUR_PAGE_BASE");
+        const char *base = getenv("DESTRIER_PAGE_BASE");
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
             // With the server `paths_from` URLs are fetched from.
@@ -7076,61 +7076,61 @@ void murmur_browser_next(Closure *handler, Adapter1 adapter) {
             text = malloc(room);
             snprintf(text, room, "render\n%s\n%s", wanted, base != NULL ? base : "");
         }
-        String *argument = murmur_string_new(text, (int64_t)strlen(text));
+        String *argument = destrier_string_new(text, (int64_t)strlen(text));
         free(text);
         String *result = NULL;
         adapter(handler, &argument, &result);
         fflush(stderr);
         // Between marks, apart from what the program prints.
-        fputs("\x1e\x1emurmur-page\n", stdout);
+        fputs("\x1e\x1e" "destrier-page\n", stdout);
         fwrite(result->bytes, 1, (size_t)result->length, stdout);
         fputs("\n\x1e\x1e", stdout);
         fflush(stdout);
         exit(0);
     }
     fflush(stdout);
-    fputs("error: a page runs in a browser: build it with `mur build --target web`, or "
+    fputs("error: a page runs in a browser: build it with `dst build --target web`, or "
           "use `page.test()` to try it here\n",
           stderr);
     exit(1);
 #else
-    murmur_retain(handler);
+    destrier_retain(handler);
     Closure *previous = page_handler;
     page_handler = handler;
     page_adapter = adapter;
     if (previous != NULL) {
-        murmur_release(previous);
+        destrier_release(previous);
     }
 #endif
 }
 
-#ifdef MURMUR_WEB
+#ifdef DESTRIER_WEB
 static String *page_answer;
 
 // Room for an event of `length` bytes, which the script fills.
-__attribute__((export_name("murmur_page_buffer"))) char *murmur_page_buffer(int32_t length) {
+__attribute__((export_name("destrier_page_buffer"))) char *destrier_page_buffer(int32_t length) {
     return allocate_bytes((size_t)length + 1);
 }
 
-// Answers the event in `bytes` (from `murmur_page_buffer`, freed here).
-__attribute__((export_name("murmur_page_event"))) const char *murmur_page_event(char *bytes,
+// Answers the event in `bytes` (from `destrier_page_buffer`, freed here).
+__attribute__((export_name("destrier_page_event"))) const char *destrier_page_event(char *bytes,
                                                                                int32_t length) {
-    String *argument = murmur_string_new(bytes, (int64_t)length);
+    String *argument = destrier_string_new(bytes, (int64_t)length);
     free(bytes);
     if (page_answer != NULL) {
-        murmur_release(page_answer);
+        destrier_release(page_answer);
         page_answer = NULL;
     }
     if (page_handler == NULL) {
-        murmur_release(argument);
+        destrier_release(argument);
         return "";
     }
     // The handler sets the next one while it runs: keep this one alive.
     Closure *handler = page_handler;
-    murmur_retain(handler);
+    destrier_retain(handler);
     String *result = NULL;
     page_adapter(handler, &argument, &result);
-    murmur_release(handler);
+    destrier_release(handler);
     fflush(stdout);
     fflush(stderr);
     page_answer = result;
@@ -7140,7 +7140,7 @@ __attribute__((export_name("murmur_page_event"))) const char *murmur_page_event(
 // The program's start: its script runs, which starts the page. The page's
 // script calls it once, after `_initialize`.
 int32_t __main_argc_argv(int32_t argument_count, char **arguments);
-__attribute__((export_name("murmur_page_main"))) int32_t murmur_page_main(void) {
+__attribute__((export_name("destrier_page_main"))) int32_t destrier_page_main(void) {
     static char name[] = "page";
     static char *arguments[] = {name, NULL};
     int32_t code = __main_argc_argv(1, arguments);
@@ -7149,7 +7149,7 @@ __attribute__((export_name("murmur_page_main"))) int32_t murmur_page_main(void) 
     return code;
 }
 
-__attribute__((export_name("murmur_page_answer_length"))) int32_t murmur_page_answer_length(void) {
+__attribute__((export_name("destrier_page_answer_length"))) int32_t destrier_page_answer_length(void) {
     return page_answer == NULL ? 0 : (int32_t)page_answer->length;
 }
 #endif
@@ -7160,9 +7160,9 @@ static int program_argument_count;
 static char **program_arguments;
 
 // The arguments given after the program's name, as a list of strings.
-List *murmur_arguments(const TypeInfo *info) {
+List *destrier_arguments(const TypeInfo *info) {
     int64_t count = program_argument_count > 1 ? program_argument_count - 1 : 0;
-    List *list = murmur_list_new(info, count);
+    List *list = destrier_list_new(info, count);
     String **items = (String **)list->data;
     for (int64_t index = 0; index < count; index++) {
         items[index] = string_from_c(program_arguments[index + 1]);
@@ -7171,16 +7171,16 @@ List *murmur_arguments(const TypeInfo *info) {
 }
 
 // The value of an environment variable, or NULL when it is not set.
-String *murmur_environment(String *name) {
+String *destrier_environment(String *name) {
     const char *value = getenv(name->bytes);
     return value == NULL ? NULL : string_from_c(value);
 }
 
-int32_t murmur_main(void (*script)(void), int32_t argument_count, char **arguments) {
+int32_t destrier_main(void (*script)(void), int32_t argument_count, char **arguments) {
     program_argument_count = argument_count;
     program_arguments = arguments;
     script_function = script;
-    track_peak = getenv("MURMUR_STATS") != NULL;
+    track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
     prepare_thread_stack();
     catch_stack_overflow();
@@ -7194,5 +7194,5 @@ int32_t murmur_main(void (*script)(void), int32_t argument_count, char **argumen
         script();
     }
     pthread_attr_destroy(&attributes);
-    return murmur_finish();
+    return destrier_finish();
 }

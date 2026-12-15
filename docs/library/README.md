@@ -1,6 +1,6 @@
 # Standard library reference
 
-Murmur's standard library comes in two parts.
+Destrier's standard library comes in two parts.
 
 **Built in, no import.** Methods on the built-in types, and the few global functions (`print`, `read_line`, `panic`):
 
@@ -15,13 +15,13 @@ Murmur's standard library comes in two parts.
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads checked by their bytes, a media folder, sessions and signing in, CORS, rate limits).
 - [Pages in the browser](browser.md): the `browser` module (Elm-style pages compiled to WebAssembly: HTML and SVG views, events as messages, forms read into a class, commands for fetch, uploads, timers and local storage, routes and links, the page's head, HTML rendered ahead for search engines, `page.test()`).
-- [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `mur admin user add`; a class per table to change columns, checks, permissions, actions and views).
+- [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `dst admin user add`; a class per table to change columns, checks, permissions, actions and views).
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
-- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Murmur, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
+- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English, French and Norwegian, and in any language a program brings; with the server's `languages()` middleware, each request's language).
 
-A file of your project with the same name as a library module (`json.mur`, `path.mur`) makes the import an error until one of them is renamed.
+A file of your project with the same name as a library module (`json.dst`, `path.dst`) makes the import an error until one of them is renamed.
 
-Every value in the library is immutable, like every other Murmur value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`, `MailError`), and every effect (the console, a file, a URL, a database table, the clock, mail) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.
+Every value in the library is immutable, like every other Destrier value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`, `MailError`), and every effect (the console, a file, a URL, a database table, the clock, mail) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.

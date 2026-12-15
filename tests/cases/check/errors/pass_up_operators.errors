@@ -1,12 +1,12 @@
 error: `?` passes `none` up, but this value can fail: it is `Int ! String`
-  --> check/errors/pass_up_operators.mur:19:15
+  --> check/errors/pass_up_operators.dst:19:15
    |
 19 |     parse("1")?
    |               ^ write `!` to pass the failure up
    = help: `?` is for absence (`T?`), `!` is for failure (`T ! E`)
 
 error: `!` passes a failure up, but `String?` cannot fail: it can only be absent
-  --> check/errors/pass_up_operators.mur:23:12
+  --> check/errors/pass_up_operators.dst:23:12
    |
 23 |     find(1)!
    |            ^ write `?` to pass `none` up
@@ -14,14 +14,14 @@ error: `!` passes a failure up, but `String?` cannot fail: it can only be absent
    = help: `!` after a value never means "surely present": to stop when it is absent, write `value ?? panic("...")`
 
 error: `!` needs a value that can fail (`T ! E`), but this is `Int`
-  --> check/errors/pass_up_operators.mur:27:5
+  --> check/errors/pass_up_operators.dst:27:5
    |
 27 |     3!
    |     ^^ nothing to pass up
    = help: remove the `!`; for "not", put it before the value: `!ready`
 
 error: `?` passes `none` up, but this value can fail: it is `String? ! String`
-  --> check/errors/pass_up_operators.mur:31:12
+  --> check/errors/pass_up_operators.dst:31:12
    |
 31 |     load(1)?
    |            ^ write `!` to pass the failure up
@@ -29,73 +29,73 @@ error: `?` passes `none` up, but this value can fail: it is `String? ! String`
    = help: to pass up both the failure and then `none`, write `value!?`
 
 error: `value? { }` tests absence, but this value can fail: it is `Int ! String`
-  --> check/errors/pass_up_operators.mur:42:15
+  --> check/errors/pass_up_operators.dst:42:15
    |
 42 |     a = parsed? { "number" } else { "no number" }
    |               ^ write `!` to test for failure
    = help: `?` is for absence (`T?`), `!` is for failure (`T ! E`): `value! { }` runs on success
 
 error: `value! { }` tests for failure, but `String?` cannot fail: it can only be absent
-  --> check/errors/pass_up_operators.mur:43:13
+  --> check/errors/pass_up_operators.dst:43:13
    |
 43 |     b = name! { "name" } else { "no name" }
    |             ^ write `?` to test for absence
    = help: `!` is for failure (`T ! E`), `?` is for absence (`T?`): `value? { }` runs when there is a value
 
 error: `value!? { }` tests failure and absence, but `Int ! String` cannot be absent
-  --> check/errors/pass_up_operators.mur:44:15
+  --> check/errors/pass_up_operators.dst:44:15
    |
 44 |     c = parsed!? { "both" } else { "neither" }
    |               ^^ write `!` to test only for failure
    = help: `value! { }` runs on success
 
 error: `value ? a : b` tests absence, but this value can fail: it is `Int ! String`
-  --> check/errors/pass_up_operators.mur:46:16
+  --> check/errors/pass_up_operators.dst:46:16
    |
 46 |     e = parsed ? 1 : 2
    |                ^ write `!` to test for failure
    = help: `?` is for absence (`T?`), `!` is for failure (`T ! E`): `value ! a : b` runs on success
 
 error: `value ! a : b` tests for failure, but `String?` cannot fail: it can only be absent
-  --> check/errors/pass_up_operators.mur:47:14
+  --> check/errors/pass_up_operators.dst:47:14
    |
 47 |     f = name ! "yes" : "no"
    |              ^ write `?` to test for absence
    = help: `!` is for failure (`T ! E`), `?` is for absence (`T?`): `value ? a : b` runs when there is a value
 
 error: `value !? a : b` tests for failure, but `String?` cannot fail: it can only be absent
-  --> check/errors/pass_up_operators.mur:48:14
+  --> check/errors/pass_up_operators.dst:48:14
    |
 48 |     g = name !? "yes" : "no"
    |              ^^ write `?` to test for absence
    = help: `!` is for failure (`T ! E`), `?` is for absence (`T?`): `value ? a : b` runs when there is a value
 
 error: `value ! a : b` tests success, but `Int` cannot fail
-  --> check/errors/pass_up_operators.mur:49:9
+  --> check/errors/pass_up_operators.dst:49:9
    |
 49 |     h = 3 ! "yes" : "no"
    |         ^ cannot fail
 
 error: `??` gives a fallback for `none`, but this value can fail: it is `Int ! String`
-  --> check/errors/pass_up_operators.mur:55:9
+  --> check/errors/pass_up_operators.dst:55:9
    |
 55 |     a = parse("1") ?? 0
    |         ^^^^^^^^^^ can fail
    = help: a fallback would hide which failure happened: handle it with `match` and a `Failure(error)` arm, `value! { } else { }`, `value ! a : b`, or pass it up with `!`
 
 error: `??` gives a fallback for `none`, but this value can fail: it is `Int ! String`
-  --> check/errors/pass_up_operators.mur:56:9
+  --> check/errors/pass_up_operators.dst:56:9
    |
 56 |     b = parsed ?? 0
    |         ^^^^^^ can fail
    = help: a fallback would hide which failure happened: handle it with `match` and a `Failure(error)` arm, `value! { } else { }`, `value ! a : b`, or pass it up with `!`
 
 error: `??` gives a fallback for `none`, but this value can fail: it is `Int ! IndexError`
-  --> check/errors/pass_up_operators.mur:57:9
+  --> check/errors/pass_up_operators.dst:57:9
    |
 57 |     c = items[3] ?? 0
    |         ^^^^^^^^ can fail
    = help: a fallback would hide which failure happened: handle it with `match` and a `Failure(error)` arm, `value! { } else { }`, `value ! a : b`, or pass it up with `!`
    = help: to read an item that may be missing, use `.get(index)`, which gives a `T?`
 
-14 errors found in check/errors/pass_up_operators.mur
+14 errors found in check/errors/pass_up_operators.dst

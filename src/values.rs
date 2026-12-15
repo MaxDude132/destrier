@@ -2,7 +2,7 @@
 //! `items.map(print)`, `names.filter(text.contains)` (spec-questions item 80).
 //!
 //! The type checker records each such use with its signature. For each one
-//! this module writes a small Murmur function that calls the built-in, then
+//! this module writes a small Destrier function that calls the built-in, then
 //! points the use at it: a built-in function becomes the wrapper's name, and
 //! `value.method` becomes the wrapper with `value` filled in first (the
 //! closure form local functions are lifted to). The program is then checked
@@ -156,7 +156,7 @@ impl Writer<'_> {
         Some(full)
     }
 
-    /// The type as written in Murmur, or `None` for types that have no
+    /// The type as written in Destrier, or `None` for types that have no
     /// written form (type parameters, `none`, `Never`).
     fn type_text(&mut self, ty: &Type) -> Option<String> {
         Some(match ty {

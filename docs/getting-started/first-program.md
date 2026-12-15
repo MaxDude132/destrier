@@ -1,8 +1,8 @@
 # Your first program
 
-Write this in `hello.mur`:
+Write this in `hello.dst`:
 
-```murmur
+```destrier
 print("Hello, world")
 ```
 
@@ -13,8 +13,8 @@ Hello, world
 and run it:
 
 ```sh
-mur run hello.mur      # compiles to a temporary program and runs it
-mur build hello.mur    # or writes a native program named `hello` next to the file
+dst run hello.dst      # compiles to a temporary program and runs it
+dst build hello.dst    # or writes a native program named `hello` next to the file
 ./hello
 ```
 
@@ -22,7 +22,7 @@ A file is a script: its top-level statements are the program. There is no `main`
 
 ## A slightly bigger program
 
-```murmur
+```destrier
 // Types are shapes: anything with a `name` field fits `Named`.
 type Named = {
     name: String
@@ -84,7 +84,7 @@ Things to know while writing a first script:
 
 Errors point at the exact place and say how to fix it. The compiler keeps going after an error, so one run reports every problem in a file:
 
-```murmur error
+```destrier error
 fun add(a: Int, b: Int) -> Int {
     a + b
 }
@@ -94,28 +94,28 @@ total = add(1, "2")
 
 ```text output
 error: expected `Int`, found `String`
- --> example.mur:5:16
+ --> example.dst:5:16
   |
 5 | total = add(1, "2")
   |                ^^^ argument `b`
 
-1 error found in example.mur
+1 error found in example.dst
 ```
 
 ## Tools you will use while learning
 
 | Command | What it does |
 | --- | --- |
-| `mur check file.mur` | Type checks the program and prints the type inferred for every binding |
-| `mur graph file.mur` | Prints what each statement waits for, and why |
-| `mur format file.mur` | Rewrites the file in the one Murmur style |
-| `MURMUR_THREADS=1 ./program` | Runs a program on one thread (by default, one thread per core) |
-| `MURMUR_STATS=1 ./program` | Prints how much ran in parallel when the program ends |
+| `dst check file.dst` | Type checks the program and prints the type inferred for every binding |
+| `dst graph file.dst` | Prints what each statement waits for, and why |
+| `dst format file.dst` | Rewrites the file in the one Destrier style |
+| `DESTRIER_THREADS=1 ./program` | Runs a program on one thread (by default, one thread per core) |
+| `DESTRIER_STATS=1 ./program` | Prints how much ran in parallel when the program ends |
 
-[The mur command](../tools/commands.md) lists every command.
+[The dst command](../tools/commands.md) lists every command.
 
 ## Programs of several files
 
-`from geometry.shapes import Circle, area` reads `geometry/shapes.mur`, starting from the folder of the script given to `mur`. Only the entry script runs statements; imported files declare functions, classes, enums and types. The [tour](../tutorial.md#modules) explains modules, and [examples/](../../examples) holds complete sample programs: a word counter, a JSON tool, a CSV report, a time zone planner, a URL checker, a lending library on SQLite and a web API.
+`from geometry.shapes import Circle, area` reads `geometry/shapes.dst`, starting from the folder of the script given to `dst`. Only the entry script runs statements; imported files declare functions, classes, enums and types. The [tour](../tutorial.md#modules) explains modules, and [examples/](../../examples) holds complete sample programs: a word counter, a JSON tool, a CSV report, a time zone planner, a URL checker, a lending library on SQLite and a web API.
 
-Next: [A tour of Murmur](../tutorial.md).
+Next: [A tour of Destrier](../tutorial.md).

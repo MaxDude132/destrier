@@ -1,8 +1,8 @@
 error: expected `->` and a return type, found `)`
- --> errors/tuple_type.mur:1:27
+ --> errors/tuple_type.dst:1:27
   |
 1 | fun pair(value: (Int, Int)) -> Int {
   |                           ^ expected `->` and a return type
   = help: a list of types in parentheses is a function type: `(Int, Int) -> Int`; tuples are not in V1
 
-1 error found in errors/tuple_type.mur
+1 error found in errors/tuple_type.dst

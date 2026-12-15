@@ -1,19 +1,19 @@
 error: `author` cannot be exposed
-  --> check/errors/expose.mur:18:20
+  --> check/errors/expose.dst:18:20
    |
 18 |     expose author: User?
    |                    ^^^^^ `User?` is not a class or a shape
    = help: an exposed field must always hold a value: remove `expose` and reach its members through the field
 
 error: `count` cannot be exposed
-  --> check/errors/expose.mur:19:19
+  --> check/errors/expose.dst:19:19
    |
 19 |     expose count: Int
    |                   ^^^ `Int` is not a class or a shape
    = help: only fields whose type is a class, a shape, or a type parameter with a bound can be exposed
 
 error: `city` is exposed by both `address` and `office`
-  --> check/errors/expose.mur:25:20
+  --> check/errors/expose.dst:25:20
    |
 25 |     expose office: Office
    |                    ^^^^^^ also offers `city`
@@ -22,39 +22,39 @@ error: `city` is exposed by both `address` and `office`
    = help: define `city` in `Branch` itself to choose, or reach it through the field: `value.address.city`
 
 error: `Left` exposes itself
-  --> check/errors/expose.mur:36:7
+  --> check/errors/expose.dst:36:7
    |
 36 | class Left {
    |       ^^^^ its exposed fields lead back to this class
    = help: remove `expose` from one of the fields on the way
 
 error: `Right` exposes itself
-  --> check/errors/expose.mur:40:7
+  --> check/errors/expose.dst:40:7
    |
 40 | class Right {
    |       ^^^^^ its exposed fields lead back to this class
    = help: remove `expose` from one of the fields on the way
 
 error: `with` cannot change `name` here
-  --> check/errors/expose.mur:55:25
+  --> check/errors/expose.dst:55:25
    |
 55 |     renamed = card.with(name = "Bo")
    |                         ^^^^ it comes through an exposed field whose type is a shape
    = help: only fields reached through fields of a class type can be changed with `with`
 
 error: a pattern cannot read `name` here
-  --> check/errors/expose.mur:57:16
+  --> check/errors/expose.dst:57:16
    |
 57 |         Card { name, .. } => name
    |                ^^^^ it comes through an exposed field whose type is a shape
    = help: match on the exposed field instead
 
 error: `owner` is changed twice
-  --> check/errors/expose.mur:59:52
+  --> check/errors/expose.dst:59:52
    |
 59 |     twice = account.with(owner = User(name = "A"), name = "B")
    |                                                    ^^^^ changes `owner`
    |                          ^^^^^ also changes it
    = help: change it once, in one argument
 
-8 errors found in check/errors/expose.mur
+8 errors found in check/errors/expose.dst

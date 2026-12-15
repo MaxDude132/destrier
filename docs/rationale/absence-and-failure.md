@@ -12,9 +12,9 @@ Exceptions are invisible in a function's type, they jump over code, and they are
 
 ## Why no wrappers
 
-Rust's `Option` and `Result` are safe but wordy: `Some(x)`, `Ok(x)`, `Err(e)`, `if let Some(user) = maybe`, `.unwrap_or(...)`. The goal was to feel nicer than Rust, so Murmur keeps the safety and hides the wrappers (decided 2026-12-11):
+Rust's `Option` and `Result` are safe but wordy: `Some(x)`, `Ok(x)`, `Err(e)`, `if let Some(user) = maybe`, `.unwrap_or(...)`. The goal was to feel nicer than Rust, so Destrier keeps the safety and hides the wrappers (decided 2026-12-11):
 
-| Rust | Murmur |
+| Rust | Destrier |
 | --- | --- |
 | `Option<User>` | `User?` |
 | `Result<Int, String>` | `Int ! String` |
@@ -55,4 +55,4 @@ Two ways to handle a list of possible failures were both kept (decided 2026-12-1
 
 ## Why `!` and not `?` for failures
 
-Until 2026-12-15, `?` passed both absence and failure up, as Rust's `?` does for `Option` and `Result`. Maxime chose to split them so each symbol says what can happen, matching the types: `T?` uses `?`, `T ! E` uses `!`. Rejected: keeping one operator (a reader cannot tell from `x?` whether the line can fail), and a deprecation period for the old `?` (no outside code exists yet, and `mur fix` converts everything with the types in hand).
+Until 2026-12-15, `?` passed both absence and failure up, as Rust's `?` does for `Option` and `Result`. Maxime chose to split them so each symbol says what can happen, matching the types: `T?` uses `?`, `T ! E` uses `!`. Rejected: keeping one operator (a reader cannot tell from `x?` whether the line can fail), and a deprecation period for the old `?` (no outside code exists yet, and `dst fix` converts everything with the types in hand).

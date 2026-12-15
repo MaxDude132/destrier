@@ -36,12 +36,12 @@ const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 
-/// SQLite (and the other bundled C libraries), compiled when `mur` was built.
-const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
+/// SQLite (and the other bundled C libraries), compiled when `dst` was built.
+const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled.a"));
 
-/// mimalloc, compiled when `mur` was built: every native program allocates
+/// mimalloc, compiled when `dst` was built: every native program allocates
 /// its objects with it (runtime/mimalloc/README.md).
-const ALLOCATOR_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_alloc.a"));
+const ALLOCATOR_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_alloc.a"));
 
 /// Why a build failed.
 pub enum BuildError {
@@ -71,7 +71,7 @@ fn configure_llvm() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let arguments = [
-            c"mur".as_ptr(),
+            c"dst".as_ptr(),
             c"-tailcallopt".as_ptr(),
             c"-align-all-functions=6".as_ptr(),
         ];
@@ -152,8 +152,8 @@ fn optimized_module<'ctx>(
         .run_passes("default<O2>", machine, PassBuilderOptions::create())
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
     // Objects that cannot outlive their function go on the stack (escape.rs),
-    // unless MURMUR_NO_STACK_OBJECTS is set (to compare).
-    if std::env::var_os("MURMUR_NO_STACK_OBJECTS").is_none() {
+    // unless DESTRIER_NO_STACK_OBJECTS is set (to compare).
+    if std::env::var_os("DESTRIER_NO_STACK_OBJECTS").is_none() {
         for _ in 0..crate::escape::ROUNDS {
             // SAFETY: the module is valid and nothing else uses it meanwhile.
             let report = unsafe { crate::escape::stack_allocate(module.as_mut_ptr()) };
@@ -181,13 +181,13 @@ fn optimized_module<'ctx>(
         )
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
     // The optimized IR, for looking at what the compiler made.
-    if let Ok(path) = std::env::var("MURMUR_DUMP_IR") {
+    if let Ok(path) = std::env::var("DESTRIER_DUMP_IR") {
         let _ = module.print_to_file(path);
     }
     Ok(module)
 }
 
-/// The LLVM IR of a program, before optimization, for `mur llvm`.
+/// The LLVM IR of a program, before optimization, for `dst llvm`.
 pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildError> {
     configure_llvm();
     let context = Context::create();
@@ -195,10 +195,10 @@ pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildErro
     Ok(module.print_to_string().to_string())
 }
 
-/// Whether programs keep frame pointers: yes, unless `MURMUR_FRAME_POINTERS`
+/// Whether programs keep frame pointers: yes, unless `DESTRIER_FRAME_POINTERS`
 /// is `0`.
 fn keep_frame_pointers() -> bool {
-    std::env::var("MURMUR_FRAME_POINTERS").map_or(true, |value| value != "0")
+    std::env::var("DESTRIER_FRAME_POINTERS").map_or(true, |value| value != "0")
 }
 
 /// The C compiler's flags that keep the runtime's frame pointers, leaf
@@ -261,7 +261,7 @@ fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
     for (index, (_, bytes)) in files.iter().enumerate() {
         let _ = write!(
             source,
-            "static const unsigned char murmur_frontend_{index}[] = {{"
+            "static const unsigned char destrier_frontend_{index}[] = {{"
         );
         for (at, byte) in bytes.iter().enumerate() {
             if at % 24 == 0 {
@@ -271,18 +271,18 @@ fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
         }
         source.push_str("0};\n");
     }
-    source.push_str("static const WebEmbedded murmur_frontend_files[] = {\n");
+    source.push_str("static const WebEmbedded destrier_frontend_files[] = {\n");
     for (index, (path, bytes)) in files.iter().enumerate() {
         let _ = writeln!(
             source,
-            "    {{\"{}\", murmur_frontend_{index}, {}}},",
+            "    {{\"{}\", destrier_frontend_{index}, {}}},",
             path.replace('\\', "\\\\").replace('"', "\\\""),
             bytes.len()
         );
     }
     let _ = writeln!(
         source,
-        "}};\nstatic const size_t murmur_frontend_count = {};",
+        "}};\nstatic const size_t destrier_frontend_count = {};",
         files.len()
     );
     source
@@ -317,55 +317,55 @@ pub fn build_with(
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     // A program that runs SQL gets the runtime's SQL part, one that serves
     // the server part, and both the bundled libraries (SQLite, Mbed TLS).
-    let uses_sql = module.get_function("murmur_sql_run").is_some();
+    let uses_sql = module.get_function("destrier_sql_run").is_some();
     let uses_server = [
-        "murmur_server_run",
-        "murmur_server_publish",
-        "murmur_server_stream",
-        "murmur_server_fields",
-        "murmur_server_state",
+        "destrier_server_run",
+        "destrier_server_publish",
+        "destrier_server_stream",
+        "destrier_server_fields",
+        "destrier_server_state",
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());
-    let uses_security = module.get_function("murmur_security_run").is_some();
-    let uses_mail = module.get_function("murmur_mail_run").is_some();
+    let uses_security = module.get_function("destrier_security_run").is_some();
+    let uses_mail = module.get_function("destrier_mail_run").is_some();
     // Objects come from mimalloc (runtime/mimalloc), linked below.
-    let mut extra: Vec<std::ffi::OsString> = vec!["-DMURMUR_MIMALLOC".into()];
+    let mut extra: Vec<std::ffi::OsString> = vec!["-DDESTRIER_MIMALLOC".into()];
     let mut source = RUNTIME.to_string();
     if uses_sql {
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
-        extra.push("-DMURMUR_SQL".into());
+        extra.push("-DDESTRIER_SQL".into());
     }
     if uses_server && !embedded.is_empty() {
         source.push_str("\n#include \"frontend.c\"\n");
         std::fs::write(work.path.join("frontend.c"), embedded_source(embedded))
             .map_err(write_error)?;
-        extra.push("-DMURMUR_FRONTEND".into());
+        extra.push("-DDESTRIER_FRONTEND".into());
     }
     if uses_server {
         source.push_str("\n#include \"server.c\"\n");
         std::fs::write(work.path.join("server.c"), SERVER_RUNTIME).map_err(write_error)?;
-        extra.push("-DMURMUR_SERVER".into());
+        extra.push("-DDESTRIER_SERVER".into());
     }
     if uses_security {
         source.push_str("\n#include \"security.c\"\n");
         std::fs::write(work.path.join("security.c"), SECURITY_RUNTIME).map_err(write_error)?;
-        extra.push("-DMURMUR_SECURITY".into());
+        extra.push("-DDESTRIER_SECURITY".into());
     }
     if uses_mail {
         source.push_str("\n#include \"mail.c\"\n");
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
-        extra.push("-DMURMUR_MAIL".into());
+        extra.push("-DDESTRIER_MAIL".into());
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
     if uses_sql || uses_server || uses_security || uses_mail {
-        let library = work.path.join("libmurmur_bundled.a");
+        let library = work.path.join("libdestrier_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
-    let allocator = work.path.join("libmurmur_alloc.a");
+    let allocator = work.path.join("libdestrier_alloc.a");
     std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
     extra.push(allocator.into_os_string());
 
@@ -500,7 +500,7 @@ fn compiled_runtime(
     Ok(in_work)
 }
 
-/// Removes the runtime objects unused for 30 days (those of older `mur`
+/// Removes the runtime objects unused for 30 days (those of older `dst`
 /// versions and compilers).
 fn prune_cache(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -519,25 +519,25 @@ fn prune_cache(folder: &Path) {
     }
 }
 
-/// Where `mur` keeps what it reuses between builds: `MURMUR_CACHE`, or
-/// else `$XDG_CACHE_HOME/murmur`, `~/Library/Caches/murmur` on macOS, or
-/// `~/.cache/murmur`. `MURMUR_CACHE=off` (or an empty value) turns the
+/// Where `dst` keeps what it reuses between builds: `DESTRIER_CACHE`, or
+/// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
+/// `~/.cache/destrier`. `DESTRIER_CACHE=off` (or an empty value) turns the
 /// cache off.
 fn cache_folder() -> Option<PathBuf> {
-    if let Some(folder) = std::env::var_os("MURMUR_CACHE") {
+    if let Some(folder) = std::env::var_os("DESTRIER_CACHE") {
         if folder.is_empty() || folder == "off" {
             return None;
         }
         return Some(PathBuf::from(folder));
     }
     if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
-        return Some(PathBuf::from(folder).join("murmur"));
+        return Some(PathBuf::from(folder).join("destrier"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
     if cfg!(target_os = "macos") {
-        Some(home.join("Library/Caches/murmur"))
+        Some(home.join("Library/Caches/destrier"))
     } else {
-        Some(home.join(".cache/murmur"))
+        Some(home.join(".cache/destrier"))
     }
 }
 
@@ -573,7 +573,7 @@ impl WorkDirectory {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "murmur-{}-{}",
+            "destrier-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -591,7 +591,7 @@ impl Drop for WorkDirectory {
 }
 
 /// What the browser build writes next to the program: the page's script.
-pub const PAGE_SCRIPT: &str = include_str!("../runtime/murmur.js");
+pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
@@ -607,7 +607,7 @@ pub struct Ready<'a> {
 }
 
 /// The page that loads a program built for the browser. `reload` adds the
-/// script `mur dev` uses to reload the page when the program changes.
+/// script `dst dev` uses to reload the page when the program changes.
 /// `head` is the page's head as the program writes it. `root` comes before
 /// the script's and program's file names (`./` beside them, `../` a folder
 /// below, `/` on a server). `ready` is the path's ready-made HTML: its head
@@ -668,7 +668,7 @@ pub fn page_html(
   <body>
     <div id="app">{view}</div>
     <script type="module">
-      import {{ run }} from "{root}murmur.js";
+      import {{ run }} from "{root}destrier.js";
       run("{root}{name}.wasm", document.getElementById("app"));
     </script>{reload}
   </body>
@@ -677,10 +677,10 @@ pub fn page_html(
     )
 }
 
-/// The C compiler for the browser build: `MURMUR_WEB_CC`, or the first
+/// The C compiler for the browser build: `DESTRIER_WEB_CC`, or the first
 /// `clang` found that can target WebAssembly.
 fn web_compiler() -> Result<String, BuildError> {
-    if let Ok(compiler) = std::env::var("MURMUR_WEB_CC") {
+    if let Ok(compiler) = std::env::var("DESTRIER_WEB_CC") {
         return Ok(compiler);
     }
     let candidates = ["clang", "clang-20", "clang-19", "clang-18", "clang-17"];
@@ -697,15 +697,15 @@ fn web_compiler() -> Result<String, BuildError> {
     Err(BuildError::Tool(
         "the browser build needs clang with the WebAssembly target, wasm-ld and wasi-libc \
          (on Debian or Ubuntu: `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the wasi-sdk, with \
-         MURMUR_WEB_CC=<wasi-sdk>/bin/clang); none was found"
+         DESTRIER_WEB_CC=<wasi-sdk>/bin/clang); none was found"
             .to_string(),
     ))
 }
 
 /// Compiles a program to WebAssembly for a browser page: writes
-/// `<name>.wasm`, `murmur.js` and `index.html` into `folder`. The runtime
-/// is its browser build (`-DMURMUR_WEB`, runtime/web.h), linked as a
-/// reactor: the page's script calls `murmur_page_main`, then sends events.
+/// `<name>.wasm`, `destrier.js` and `index.html` into `folder`. The runtime
+/// is its browser build (`-DDESTRIER_WEB`, runtime/web.h), linked as a
+/// reactor: the page's script calls `destrier_page_main`, then sends events.
 pub fn build_web(
     program: &Program,
     checked: &Checked,
@@ -742,9 +742,9 @@ pub fn build_web(
         "--target=wasm32-wasi".into(),
         "-O2".into(),
         "-std=c11".into(),
-        "-DMURMUR_WEB".into(),
+        "-DDESTRIER_WEB".into(),
     ];
-    if let Ok(sysroot) = std::env::var("MURMUR_WASI_SYSROOT") {
+    if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
         flags.push(format!("--sysroot={sysroot}").into());
     }
     let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work, true)?;
@@ -755,7 +755,7 @@ pub fn build_web(
         .arg("-O2")
         .arg("-Wl,-z,stack-size=8388608")
         .arg("-Wl,--strip-debug");
-    if let Ok(sysroot) = std::env::var("MURMUR_WASI_SYSROOT") {
+    if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
         command.arg(format!("--sysroot={sysroot}"));
     }
     let result = command
@@ -784,7 +784,7 @@ pub fn build_web(
             ))
         })
     };
-    write("murmur.js", PAGE_SCRIPT)?;
+    write("destrier.js", PAGE_SCRIPT)?;
     write("index.html", &page_html(name, reload, head, "./", None))?;
     if !program.page_paths.is_empty() {
         // Static hosts (GitHub Pages and others) answer a path they have no

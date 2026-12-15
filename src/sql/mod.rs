@@ -1,7 +1,7 @@
 //! Declared databases: `database Shop on sqlite("shop.db") { table User { ... } }`.
 //!
 //! Before the program is checked, this pass turns each `database` item into
-//! ordinary Murmur: a class per table (its rows, with the model functions
+//! ordinary Destrier: a class per table (its rows, with the model functions
 //! `filter`, `get`, `create`...), a `Query` class per table, and a class for
 //! the database itself (its location, its schema, and one function per raw
 //! statement the program runs). It also rewrites the calls that need the
@@ -396,7 +396,7 @@ struct Generator<'a> {
     top_level: Vec<String>,
 }
 
-/// A Murmur string literal holding `text`.
+/// A Destrier string literal holding `text`.
 fn literal(text: &str) -> String {
     let mut out = String::from("\"");
     for character in text.chars() {
@@ -456,13 +456,13 @@ fn column_text(class: &str, column: &schema::TableColumn, value: &str) -> String
 }
 
 impl Generator<'_> {
-    /// The Murmur type of a column's values: the `time` module's classes
+    /// The Destrier type of a column's values: the `time` module's classes
     /// by their full names.
     fn type_text(&mut self, kind: Kind, optional: bool) -> String {
         let base = match kind {
             Kind::Date => self.name("time.Date"),
             Kind::Instant => self.name("time.Instant"),
-            other => other.murmur().to_string(),
+            other => other.destrier().to_string(),
         };
         if optional { format!("{base}?") } else { base }
     }
@@ -531,9 +531,9 @@ impl Generator<'_> {
         self.source = out;
     }
 
-    /// The call that runs `statement` (Murmur text giving a String) with
-    /// `parameters` (Murmur text giving a List<String>) on the database,
-    /// reaching `tables`, as Murmur giving `sql.Rows ! sql.SqlError`.
+    /// The call that runs `statement` (Destrier text giving a String) with
+    /// `parameters` (Destrier text giving a List<String>) on the database,
+    /// reaching `tables`, as Destrier giving `sql.Rows ! sql.SqlError`.
     fn run(&mut self, schema: usize, tables: &str, statement: &str, parameters: &str) -> String {
         let database = self.name(&self.schemas[schema].name.clone());
         let sql = self.sql();
@@ -2600,7 +2600,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         ))
     }
 
-    /// A Murmur condition as SQL, adding its values to `parameters`.
+    /// A Destrier condition as SQL, adding its values to `parameters`.
     fn condition(
         &mut self,
         expression: &Expression,
@@ -3204,7 +3204,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     format!("`{method}` in a condition is for String columns"),
                     step.span,
                 )
-                .with_label(format!("this column holds {}", column.kind.murmur())),
+                .with_label(format!("this column holds {}", column.kind.destrier())),
             );
             return None;
         }
@@ -3719,8 +3719,8 @@ impl Rewriter<'_, '_> {
                     format!(
                         "column `{}` holds {}, but {} is needed here",
                         column.name,
-                        column.kind.murmur(),
-                        kind.murmur()
+                        column.kind.destrier(),
+                        kind.destrier()
                     ),
                     "of another type",
                     expression.span,
@@ -3747,7 +3747,7 @@ impl Rewriter<'_, '_> {
                                 format!(
                                     "the compiler cannot turn `{}` on {} into SQL",
                                     operator.symbol(),
-                                    kind.murmur()
+                                    kind.destrier()
                                 ),
                                 "in this update",
                                 expression.span,

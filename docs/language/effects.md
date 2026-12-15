@@ -36,9 +36,9 @@ Everything else runs as soon as it can. The result, when nothing fails:
 
 ## Seeing the graph
 
-`mur graph file.mur` prints each function's effects and, for each statement, what it acts on and what it waits for:
+`dst graph file.dst` prints each function's effects and, for each statement, what it acts on and what it waits for:
 
-```murmur
+```destrier
 from files import write_file, read_file
 
 fun fibonacci(n: Int) -> Int {
@@ -110,7 +110,7 @@ Iterations share no bindings, so only effects tie them together:
 - A `for` statement whose body starts with pure bindings doing real work (`value = fibonacci(n)` before `print(value)`) computes them for items ahead, on the pool, and runs the rest item after item.
 - `fold` stays in order, since each step needs the previous total.
 
-```murmur
+```destrier
 from files import append_file, read_file
 
 paths = ["one.txt", "two.txt", "one.txt"]
@@ -139,7 +139,7 @@ Requests to a [web server](../library/server.md) run at the same time. Their wri
 
 | Variable | Effect |
 | --- | --- |
-| `MURMUR_THREADS=n` | Size of the thread pool (one thread per core by default; `1` runs everything in order) |
-| `MURMUR_STATS=1` | Prints, when the program ends, how many statements ran on the pool and how many objects were alive at most |
+| `DESTRIER_THREADS=n` | Size of the thread pool (one thread per core by default; `1` runs everything in order) |
+| `DESTRIER_STATS=1` | Prints, when the program ends, how many statements ran on the pool and how many objects were alive at most |
 
 A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order when the pool is already busy, so small work is not slowed down by scheduling. None of this changes what a program prints. The reasons for these rules are in [Concurrency without async](../rationale/concurrency.md) and [Effects and their order](../rationale/effects.md).

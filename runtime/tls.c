@@ -1,7 +1,7 @@
 // TLS and the hashes Postgres sign-in and websockets need, over the bundled
 // Mbed TLS.
 //
-// Compiled with Mbed TLS when `mur` is built (see build.rs), so that the
+// Compiled with Mbed TLS when `dst` is built (see build.rs), so that the
 // runtime's SQL and server parts (sql.c, server.c), compiled with each
 // program, need none of Mbed TLS's headers: they use only the functions
 // below.
@@ -43,7 +43,7 @@ static void random_start(void) {
     psa_crypto_init();
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&drbg);
-    const unsigned char personal[] = "murmur postgres";
+    const unsigned char personal[] = "destrier postgres";
     random_ready = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, personal,
                                          sizeof personal - 1);
 }
@@ -57,7 +57,7 @@ static int random_bytes(void *argument, unsigned char *out, size_t length) {
     return result;
 }
 
-int murmur_random_bytes(unsigned char *out, size_t length) {
+int destrier_random_bytes(unsigned char *out, size_t length) {
     pthread_once(&random_once, random_start);
     if (random_ready != 0) {
         return -1;
@@ -67,34 +67,34 @@ int murmur_random_bytes(unsigned char *out, size_t length) {
 
 // ----- Hashes -----------------------------------------------------------------------
 
-void murmur_sha256(const unsigned char *input, size_t length, unsigned char out[32]) {
+void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]) {
     mbedtls_sha256(input, length, out, 0);
 }
 
-void murmur_hmac_sha256(const unsigned char *key, size_t key_length,
+void destrier_hmac_sha256(const unsigned char *key, size_t key_length,
                         const unsigned char *input, size_t length, unsigned char out[32]) {
     mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, key_length, input,
                     length, out);
 }
 
-int murmur_pbkdf2_sha256(const unsigned char *password, size_t password_length,
+int destrier_pbkdf2_sha256(const unsigned char *password, size_t password_length,
                          const unsigned char *salt, size_t salt_length, unsigned iterations,
                          unsigned char out[32]) {
     return mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, password, password_length, salt,
                                          salt_length, iterations, 32, out);
 }
 
-void murmur_md5(const unsigned char *input, size_t length, unsigned char out[16]) {
+void destrier_md5(const unsigned char *input, size_t length, unsigned char out[16]) {
     mbedtls_md5(input, length, out);
 }
 
-void murmur_sha1(const unsigned char *input, size_t length, unsigned char out[20]) {
+void destrier_sha1(const unsigned char *input, size_t length, unsigned char out[20]) {
     mbedtls_sha1(input, length, out);
 }
 
 // Base64 of `length` bytes into `out`, which has room for 4 * ((length + 2)
 // / 3) + 1 bytes, ending with a NUL.
-void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room) {
+void destrier_base64(const unsigned char *input, size_t length, char *out, size_t room) {
     size_t written = 0;
     if (mbedtls_base64_encode((unsigned char *)out, room, &written, input, length) != 0) {
         written = 0;
@@ -104,7 +104,7 @@ void murmur_base64(const unsigned char *input, size_t length, char *out, size_t 
 
 // AES-256-GCM, for sealed tokens: `out` gets the ciphertext then the
 // 16-byte tag (`length` + 16 bytes). 0 when done.
-int murmur_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
+int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out) {
     mbedtls_gcm_context gcm;
     mbedtls_gcm_init(&gcm);
@@ -117,9 +117,9 @@ int murmur_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[1
     return result;
 }
 
-// Opens what `murmur_aes_gcm_seal` sealed (`length` + 16 bytes) into `out`
+// Opens what `destrier_aes_gcm_seal` sealed (`length` + 16 bytes) into `out`
 // (`length` bytes). 0 when the tag is right.
-int murmur_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
+int destrier_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out) {
     mbedtls_gcm_context gcm;
     mbedtls_gcm_init(&gcm);
@@ -134,15 +134,15 @@ int murmur_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[1
 
 // ----- TLS ----------------------------------------------------------------------------
 
-typedef struct MurmurTls {
+typedef struct DestrierTls {
     int socket;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config config;
     mbedtls_x509_crt roots;
-} MurmurTls;
+} DestrierTls;
 
 static int tls_send(void *argument, const unsigned char *bytes, size_t length) {
-    MurmurTls *tls = argument;
+    DestrierTls *tls = argument;
     for (;;) {
         ssize_t sent = send(tls->socket, bytes, length, MSG_NOSIGNAL);
         if (sent >= 0) {
@@ -155,7 +155,7 @@ static int tls_send(void *argument, const unsigned char *bytes, size_t length) {
 }
 
 static int tls_receive(void *argument, unsigned char *bytes, size_t length) {
-    MurmurTls *tls = argument;
+    DestrierTls *tls = argument;
     for (;;) {
         ssize_t received = recv(tls->socket, bytes, length, 0);
         if (received >= 0) {
@@ -189,7 +189,7 @@ static const char *const root_files[] = {
     NULL,
 };
 
-void murmur_tls_end(MurmurTls *tls) {
+void destrier_tls_end(DestrierTls *tls) {
     if (tls == NULL) {
         return;
     }
@@ -204,14 +204,14 @@ void murmur_tls_end(MurmurTls *tls) {
 // checks that a trusted authority signed the server's, 2 also that it names
 // `host`. `root_file`, when not NULL, holds the trusted certificates instead
 // of the system's. On failure, returns NULL and sets `*error`.
-MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char *root_file,
+DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const char *root_file,
                             char **error) {
     pthread_once(&random_once, random_start);
     if (random_ready != 0) {
         *error = tls_failure("cannot seed the random generator for TLS", random_ready);
         return NULL;
     }
-    MurmurTls *tls = calloc(1, sizeof(MurmurTls));
+    DestrierTls *tls = calloc(1, sizeof(DestrierTls));
     if (tls == NULL) {
         *error = NULL;
         return NULL;
@@ -225,7 +225,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
                                              MBEDTLS_SSL_PRESET_DEFAULT);
     if (result != 0) {
         *error = tls_failure("cannot set up TLS", result);
-        murmur_tls_end(tls);
+        destrier_tls_end(tls);
         return NULL;
     }
     mbedtls_ssl_conf_rng(&tls->config, random_bytes, NULL);
@@ -237,7 +237,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
                 char doing[512];
                 snprintf(doing, sizeof doing, "cannot read the certificates in %s", root_file);
                 *error = tls_failure(doing, loaded);
-                murmur_tls_end(tls);
+                destrier_tls_end(tls);
                 return NULL;
             }
         } else {
@@ -249,7 +249,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
             if (loaded < 0) {
                 *error = strdup("cannot find the system's trusted certificates to check the "
                                 "server's; give a file with sslrootcert=path");
-                murmur_tls_end(tls);
+                destrier_tls_end(tls);
                 return NULL;
             }
         }
@@ -265,7 +265,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
     }
     if (result != 0) {
         *error = tls_failure("cannot set up TLS", result);
-        murmur_tls_end(tls);
+        destrier_tls_end(tls);
         return NULL;
     }
     mbedtls_ssl_set_bio(&tls->ssl, tls, tls_send, tls_receive, NULL);
@@ -293,7 +293,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
             } else {
                 *error = tls_failure("the TLS handshake failed", result);
             }
-            murmur_tls_end(tls);
+            destrier_tls_end(tls);
             return NULL;
         }
     }
@@ -301,7 +301,7 @@ MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char
 }
 
 // Sends every byte; returns 0, or -1 when the connection failed.
-int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length) {
+int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t length) {
     while (length > 0) {
         int sent = mbedtls_ssl_write(&tls->ssl, bytes, length);
         if (sent == MBEDTLS_ERR_SSL_WANT_READ || sent == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -318,7 +318,7 @@ int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length) {
 
 // Receives some bytes: how many, 0 when the server closed the connection, or
 // -1 when it failed.
-long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length) {
+long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length) {
     for (;;) {
         int received = mbedtls_ssl_read(&tls->ssl, bytes, length);
         if (received == MBEDTLS_ERR_SSL_WANT_READ || received == MBEDTLS_ERR_SSL_WANT_WRITE ||
@@ -333,20 +333,20 @@ long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length) {
 }
 
 // Bytes already received and decrypted, waiting to be read.
-long murmur_tls_pending(MurmurTls *tls) {
+long destrier_tls_pending(DestrierTls *tls) {
     return (long)mbedtls_ssl_get_bytes_avail(&tls->ssl);
 }
 
 // ----- TLS for servers ------------------------------------------------------------
 
 // What every connection of a server shares: its certificate chain and key.
-typedef struct MurmurTlsServer {
+typedef struct DestrierTlsServer {
     mbedtls_ssl_config config;
     mbedtls_x509_crt chain;
     mbedtls_pk_context key;
-} MurmurTlsServer;
+} DestrierTlsServer;
 
-void murmur_tls_server_end(MurmurTlsServer *server) {
+void destrier_tls_server_end(DestrierTlsServer *server) {
     if (server == NULL) {
         return;
     }
@@ -358,13 +358,13 @@ void murmur_tls_server_end(MurmurTlsServer *server) {
 
 // Reads a server's certificate chain and private key (PEM files). On
 // failure, returns NULL and sets `*error`.
-MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key, char **error) {
+DestrierTlsServer *destrier_tls_server_new(const char *certificate, const char *key, char **error) {
     pthread_once(&random_once, random_start);
     if (random_ready != 0) {
         *error = tls_failure("cannot seed the random generator for TLS", random_ready);
         return NULL;
     }
-    MurmurTlsServer *server = calloc(1, sizeof(MurmurTlsServer));
+    DestrierTlsServer *server = calloc(1, sizeof(DestrierTlsServer));
     if (server == NULL) {
         *error = NULL;
         return NULL;
@@ -377,14 +377,14 @@ MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key,
     if (result != 0) {
         snprintf(doing, sizeof doing, "cannot read the certificate %s", certificate);
         *error = tls_failure(doing, result);
-        murmur_tls_server_end(server);
+        destrier_tls_server_end(server);
         return NULL;
     }
     result = mbedtls_pk_parse_keyfile(&server->key, key, NULL, random_bytes, NULL);
     if (result != 0) {
         snprintf(doing, sizeof doing, "cannot read the private key %s", key);
         *error = tls_failure(doing, result);
-        murmur_tls_server_end(server);
+        destrier_tls_server_end(server);
         return NULL;
     }
     result = mbedtls_ssl_config_defaults(&server->config, MBEDTLS_SSL_IS_SERVER,
@@ -398,15 +398,15 @@ MurmurTlsServer *murmur_tls_server_new(const char *certificate, const char *key,
         snprintf(doing, sizeof doing, "cannot use the certificate %s with the key %s",
                  certificate, key);
         *error = tls_failure(doing, result);
-        murmur_tls_server_end(server);
+        destrier_tls_server_end(server);
         return NULL;
     }
     return server;
 }
 
 // Starts TLS on an accepted connection; NULL when the handshake failed.
-MurmurTls *murmur_tls_accept(MurmurTlsServer *server, int socket) {
-    MurmurTls *tls = calloc(1, sizeof(MurmurTls));
+DestrierTls *destrier_tls_accept(DestrierTlsServer *server, int socket) {
+    DestrierTls *tls = calloc(1, sizeof(DestrierTls));
     if (tls == NULL) {
         return NULL;
     }
@@ -415,7 +415,7 @@ MurmurTls *murmur_tls_accept(MurmurTlsServer *server, int socket) {
     mbedtls_ssl_config_init(&tls->config);  // unused: the server's is shared
     mbedtls_x509_crt_init(&tls->roots);
     if (mbedtls_ssl_setup(&tls->ssl, &server->config) != 0) {
-        murmur_tls_end(tls);
+        destrier_tls_end(tls);
         return NULL;
     }
     mbedtls_ssl_set_bio(&tls->ssl, tls, tls_send, tls_receive, NULL);

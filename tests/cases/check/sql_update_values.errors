@@ -1,21 +1,21 @@
 error: the compiler cannot turn `/` on Int into SQL
-  --> check/sql_update_values.mur:13:50
+  --> check/sql_update_values.dst:13:50
    |
 13 |     Book.filter(Book.copies > 0).update(copies = Book.copies / 2)?
    |                                                  ^^^^^^^^^^^^^^^ in this update
    = help: an update may use `+`, `-` and `*` on numbers, `/` on Floats and `+` on Strings; compute anything else in the program
 
 error: column `price` holds Float, but Int is needed here
-  --> check/sql_update_values.mur:14:50
+  --> check/sql_update_values.dst:14:50
    |
 14 |     Book.filter(Book.copies > 0).update(copies = Book.price)?
    |                                                  ^^^^^^^^^^ of another type
 
 error: column `note` may be none
-  --> check/sql_update_values.mur:15:48
+  --> check/sql_update_values.dst:15:48
    |
 15 |     Book.filter(Book.copies > 0).update(note = Book.note + "x")?
    |                                                ^^^^^^^^^ optional
    = help: an update can compute only from required columns
 
-3 errors found in check/sql_update_values.mur
+3 errors found in check/sql_update_values.dst

@@ -2,7 +2,7 @@
 // bundled Mbed TLS for TLS and STARTTLS, and the message's MIME encoding.
 // Compiled into programs that send mail (driver.rs adds it).
 //
-// The module calls `murmur_mail_run` with an operation's name and its
+// The module calls `destrier_mail_run` with an operation's name and its
 // arguments as fields (each its length in characters, `:`, then the text),
 // and gets fields back: "ok" and the server's last reply, or "error", the
 // server's reply code (empty when none) and why.
@@ -21,14 +21,14 @@
 #include <stdarg.h>
 #include <sys/time.h>
 
-typedef struct MurmurTls MurmurTls;
-MurmurTls *murmur_tls_start(int socket, const char *host, int verify, const char *root_file,
+typedef struct DestrierTls DestrierTls;
+DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const char *root_file,
                             char **error);
-int murmur_tls_send(MurmurTls *tls, const unsigned char *bytes, size_t length);
-long murmur_tls_receive(MurmurTls *tls, unsigned char *bytes, size_t length);
-void murmur_tls_end(MurmurTls *tls);
-void murmur_base64(const unsigned char *input, size_t length, char *out, size_t room);
-int murmur_random_bytes(unsigned char *out, size_t length);
+int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t length);
+long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length);
+void destrier_tls_end(DestrierTls *tls);
+void destrier_base64(const unsigned char *input, size_t length, char *out, size_t room);
+int destrier_random_bytes(unsigned char *out, size_t length);
 
 // ----- Growing text ---------------------------------------------------------------------
 
@@ -111,7 +111,7 @@ static size_t mail_fields(const char *bytes, size_t length, char **fields, size_
 
 typedef struct MailConnection {
     int socket;
-    MurmurTls *tls;
+    DestrierTls *tls;
     char buffer[4096];
     size_t start;
     size_t end;
@@ -129,7 +129,7 @@ typedef struct MailConnection {
 
 static void mail_close(MailConnection *connection) {
     if (connection->tls != NULL) {
-        murmur_tls_end(connection->tls);
+        destrier_tls_end(connection->tls);
     }
     if (connection->socket >= 0) {
         close(connection->socket);
@@ -140,7 +140,7 @@ static void mail_close(MailConnection *connection) {
 
 static bool mail_send_bytes(MailConnection *connection, const char *bytes, size_t length) {
     if (connection->tls != NULL) {
-        return murmur_tls_send(connection->tls, (const unsigned char *)bytes, length) == 0;
+        return destrier_tls_send(connection->tls, (const unsigned char *)bytes, length) == 0;
     }
     while (length > 0) {
         ssize_t sent = send(connection->socket, bytes, length, MSG_NOSIGNAL);
@@ -174,7 +174,7 @@ static bool mail_fill(MailConnection *connection) {
     long received;
     for (;;) {
         if (connection->tls != NULL) {
-            received = murmur_tls_receive(connection->tls,
+            received = destrier_tls_receive(connection->tls,
                                           (unsigned char *)connection->buffer + connection->end,
                                           sizeof connection->buffer - connection->end);
         } else {
@@ -351,7 +351,7 @@ static bool mail_connect(MailConnection *connection, const char *host, const cha
 
 static bool mail_tls(MailConnection *connection, const char *roots, MailFailure *failure) {
     char *problem = NULL;
-    connection->tls = murmur_tls_start(connection->socket, connection->host, 2,
+    connection->tls = destrier_tls_start(connection->socket, connection->host, 2,
                                        roots[0] == '\0' ? NULL : roots, &problem);
     if (connection->tls == NULL) {
         mail_fail(failure, 0, "TLS with the mail server %s failed: %s", connection->host,
@@ -427,7 +427,7 @@ static bool mail_is_loopback(int socket) {
 static char *mail_base64_of(const char *bytes, size_t length) {
     size_t room = (length + 2) / 3 * 4 + 1;
     char *out = malloc(room);
-    murmur_base64((const unsigned char *)bytes, length, out, room);
+    destrier_base64((const unsigned char *)bytes, length, out, room);
     return out;
 }
 
@@ -697,7 +697,7 @@ static void mail_random_hex(char *out, size_t bytes) {
     if (bytes > sizeof random) {
         bytes = sizeof random;
     }
-    if (murmur_random_bytes(random, bytes) != 0) {
+    if (destrier_random_bytes(random, bytes) != 0) {
         for (size_t index = 0; index < bytes; index++) {
             random[index] = (unsigned char)rand();
         }
@@ -792,7 +792,7 @@ static bool mail_compose(char **fields, MailAddresses *sender, MailAddresses *to
         mail_part(out, "text/plain", fields[MAIL_TEXT]);
         return true;
     }
-    char boundary[80] = "=_murmur_";
+    char boundary[80] = "=_destrier_";
     mail_random_hex(boundary + strlen(boundary), 12);
     mail_add_c(out, "Content-Type: multipart/alternative; boundary=\"");
     mail_add_c(out, boundary);
@@ -979,7 +979,7 @@ static MailConnection *mail_start(char **fields, MailFailure *failure) {
     return connection;
 }
 
-String *murmur_mail_run(String *operation, String *arguments) {
+String *destrier_mail_run(String *operation, String *arguments) {
     MailText out = {0};
     mail_add(&out, "", 0);
     char *fields[MAIL_FIELD_COUNT] = {0};
@@ -1022,7 +1022,7 @@ String *murmur_mail_run(String *operation, String *arguments) {
     for (size_t index = 0; index < MAIL_FIELD_COUNT; index++) {
         free(fields[index]);
     }
-    String *result = murmur_string_new(out.bytes, (int64_t)out.length);
+    String *result = destrier_string_new(out.bytes, (int64_t)out.length);
     free(out.bytes);
     return result;
 }

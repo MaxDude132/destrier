@@ -1,14 +1,14 @@
 # Deploying a web app
 
-A Murmur program compiles to one native executable. A web app built with the [server module](library/server.md) is deployed like any other compiled server: copy the executable to a machine (or into a container image), give it its settings through environment variables, and run it under something that restarts it and stops it with SIGTERM. The executable links only to the C library, so the machine needs neither `mur` nor a C compiler.
+A Destrier program compiles to one native executable. A web app built with the [server module](library/server.md) is deployed like any other compiled server: copy the executable to a machine (or into a container image), give it its settings through environment variables, and run it under something that restarts it and stops it with SIGTERM. The executable links only to the C library, so the machine needs neither `dst` nor a C compiler.
 
-This page goes through what a production app should do, then a [Dockerfile](#docker), [HTTPS](#https), [reverse proxies](#behind-a-reverse-proxy), [shutting down](#shutting-down), [migrations](#database-migrations) and [running without containers](#without-containers). [deploy/example/app.mur](../deploy/example/app.mur) is a small app that does all of it.
+This page goes through what a production app should do, then a [Dockerfile](#docker), [HTTPS](#https), [reverse proxies](#behind-a-reverse-proxy), [shutting down](#shutting-down), [migrations](#database-migrations) and [running without containers](#without-containers). [deploy/example/app.dst](../deploy/example/app.dst) is a small app that does all of it.
 
 ## A production-ready app
 
 Three things make an app easy to deploy: it reads its settings from the environment, it binds to the address it is told, and it has a health check.
 
-```murmur check
+```destrier check
 from server import Server, Tls
 from sql import connect
 from system import environment
@@ -64,7 +64,7 @@ The names are the app's own choice: the server reads no variable by itself.
 
 `app.test` checks the route without a network:
 
-```murmur
+```destrier
 from server import Server
 from sql import connect
 from http import Request
@@ -105,7 +105,7 @@ print("{response.status} {response.body}")
 
 ## Docker
 
-[deploy/Dockerfile](../deploy/Dockerfile) builds an app in two stages. The first has `mur` and a C compiler, which `mur` uses to link programs, and compiles the app; the second is `debian:bookworm-slim` with the compiled program alone, about 90 MB. Copy `deploy/Dockerfile` next to your app's entry file, with [deploy/example/.dockerignore](../deploy/example/.dockerignore), then:
+[deploy/Dockerfile](../deploy/Dockerfile) builds an app in two stages. The first has `dst` and a C compiler, which `dst` uses to link programs, and compiles the app; the second is `debian:bookworm-slim` with the compiled program alone, about 90 MB. Copy `deploy/Dockerfile` next to your app's entry file, with [deploy/example/.dockerignore](../deploy/example/.dockerignore), then:
 
 ```sh
 docker build -t notes .
@@ -114,16 +114,16 @@ docker run --rm -p 8000:8000 -v notes-data:/data -e DATABASE_URL=sqlite:/data/no
 
 What the Dockerfile does, and the arguments it takes:
 
-- `--build-arg APP=src/main.mur` names the entry file (default `app.mur`). The files it imports, and its `migrations/` folders, are compiled into the program: the image holds no source.
-- `--build-arg MUR_VERSION=0.2.0` installs that release of `mur` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
+- `--build-arg APP=src/main.dst` names the entry file (default `app.dst`). The files it imports, and its `migrations/` folders, are compiled into the program: the image holds no source.
+- `--build-arg MUR_VERSION=0.2.0` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
 - The runtime stage installs `curl`, for the health check, and `ca-certificates`. `curl` brings `libcurl`, which programs using the [http module](library/http.md) load when they run.
-- The program runs as the user `murmur`, in `/app`. `/data` is a volume, owned by that user, for an SQLite database; a Postgres app does not need it.
+- The program runs as the user `destrier`, in `/app`. `/data` is a volume, owned by that user, for an SQLite database; a Postgres app does not need it.
 - `HOST=0.0.0.0` and `PORT=8000` are set, and port 8000 is exposed.
 - `HEALTHCHECK` asks `http://127.0.0.1:$PORT/health` every 30 seconds, so `docker ps` shows the container as `healthy` or `unhealthy`. Change the path if your health check is elsewhere, or delete the line if there is none.
 - The program is started in the exec form, as process 1, so `docker stop` sends SIGTERM to the server itself (see [Shutting down](#shutting-down)).
 - Folders the app serves as files (`Server(files = Map("/assets" -> "public"))`) are read when the app runs, from its working directory: uncomment the `COPY` line for them in the runtime stage.
 
-The images are built for the machine that builds them; `docker buildx build --platform linux/amd64,linux/arm64` builds both kinds of Linux, since `mur` has a release for each.
+The images are built for the machine that builds them; `docker buildx build --platform linux/amd64,linux/arm64` builds both kinds of Linux, since `dst` has a release for each.
 
 [deploy/compose.yaml](../deploy/compose.yaml) runs the example app with Postgres:
 
@@ -232,23 +232,23 @@ A deploy that changes a database's schema brings [migrations](library/sql.md#mig
 
 **`migrate on open`** in the `database` block makes the program apply its pending migrations itself, before its first statement runs, so a new version migrates as it starts. Nothing else is needed, which suits a single instance and SQLite. With several instances on Postgres, a lock makes the instances that start together take turns, and each later one finds nothing left to do. While a migration runs, the new instance is not yet listening, so its health check fails until it is done; give a long migration a long `start-period`.
 
-**`mur migrate`** as a step of the deploy, before the new version starts, keeps migrations out of the app's start, so a failed migration stops the deploy instead of an instance. It needs `mur` and a C compiler, which the build stage of the Dockerfile has:
+**`dst migrate`** as a step of the deploy, before the new version starts, keeps migrations out of the app's start, so a failed migration stops the deploy instead of an instance. It needs `dst` and a C compiler, which the build stage of the Dockerfile has:
 
 ```sh
 docker build --target build -t notes-build .
-docker run --rm -e DATABASE_URL=postgres://... notes-build mur migrate app.mur
+docker run --rm -e DATABASE_URL=postgres://... notes-build dst migrate app.dst
 ```
 
 Run it as a release step of your platform (a Kubernetes Job, a CI step before the rollout, Fly's `release_command`), with the same `DATABASE_URL` as the app.
 
-Either way, the old version keeps running while the migration runs, and until the new version replaces it, so each migration must leave a schema the old version still works with. `mur migrations make` [splits a change](library/sql.md#migrations) that would break it into expand, backfill and contract steps: deploy them one release at a time. A program that starts against a database with a migration it does not know refuses to use it, so rolling back to an older version after a migration does not write to a schema it does not expect; a mistake is fixed by a new migration, not by undoing one.
+Either way, the old version keeps running while the migration runs, and until the new version replaces it, so each migration must leave a schema the old version still works with. `dst migrations make` [splits a change](library/sql.md#migrations) that would break it into expand, backfill and contract steps: deploy them one release at a time. A program that starts against a database with a migration it does not know refuses to use it, so rolling back to an older version after a migration does not write to a schema it does not expect; a mistake is fixed by a new migration, not by undoing one.
 
 ## Without containers
 
-Build the program where `mur` is installed, for the machine it will run on (the same processor, and a C library at least as new; a program built on Ubuntu 22.04 runs on any newer Linux):
+Build the program where `dst` is installed, for the machine it will run on (the same processor, and a C library at least as new; a program built on Ubuntu 22.04 runs on any newer Linux):
 
 ```sh
-mur build app.mur            # writes ./app
+dst build app.dst            # writes ./app
 scp app notes.example.com:/opt/notes/notes
 ```
 
@@ -290,5 +290,5 @@ A new version is the new executable copied over the old one, then `sudo systemct
 - `/health` answers 200 when the app works, and the platform checks it.
 - HTTPS is served by the app (`Tls(...)`, restarted when the certificate is renewed) or by a proxy in front.
 - The server is process 1 in its container (exec-form `CMD`), with more than 10 seconds to stop.
-- Migrations run with `migrate on open` or a `mur migrate` step before the new version starts.
+- Migrations run with `migrate on open` or a `dst migrate` step before the new version starts.
 - `API_DOCS=off`, or `Server(docs = false)`, if the API's documentation should not be public.

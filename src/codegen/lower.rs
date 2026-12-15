@@ -773,7 +773,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Some(previous) => {
                     let joined = self
                         .call_runtime_value(
-                            "murmur_string_concat",
+                            "destrier_string_concat",
                             &[previous.into(), piece.into()],
                         )?
                         .into_pointer_value();
@@ -833,7 +833,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let count = i64_type.const_int(pieces.len() as u64, false);
         let joined =
-            self.call_runtime_value("murmur_string_concat_all", &[array.into(), count.into()])?;
+            self.call_runtime_value("destrier_string_concat_all", &[array.into(), count.into()])?;
         Ok(Value {
             value: joined,
             ty: CType::String,
@@ -847,7 +847,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let info = self.type_info(element)?;
         let length = self.context.i64_type().const_int(length, false);
         Ok(self
-            .call_runtime_value("murmur_list_new", &[info.into(), length.into()])?
+            .call_runtime_value("destrier_list_new", &[info.into(), length.into()])?
             .into_pointer_value())
     }
 
@@ -864,7 +864,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let length = self.list_length(list)?;
         let info = self.type_info(to)?;
         let copy = self
-            .call_runtime_value("murmur_list_new", &[info.into(), length.into()])?
+            .call_runtime_value("destrier_list_new", &[info.into(), length.into()])?
             .into_pointer_value();
         let function = self
             .current_block()
@@ -1128,7 +1128,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let (right_list, right_converted) =
                     self.list_operand(&right_value, &list_type, span)?;
                 let joined =
-                    self.call_runtime_value("murmur_list_append_all", &[left_list, right_list])?;
+                    self.call_runtime_value("destrier_list_append_all", &[left_list, right_list])?;
                 if left_converted {
                     self.release(left_list, &list_type)?;
                 }
@@ -1175,7 +1175,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .i64_type()
                     .const_int((operator == BinaryOperator::RangeInclusive) as u64, false);
                 let generator = self.call_runtime_value(
-                    "murmur_range",
+                    "destrier_range",
                     &[left_value.value, right_value.value, inclusive.into()],
                 )?;
                 Value {
@@ -1221,7 +1221,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             CType::String => {
-                self.call_runtime_value("murmur_string_concat", &[left.value, right.value])?
+                self.call_runtime_value("destrier_string_concat", &[left.value, right.value])?
             }
             _ => unreachable!("checked arithmetic operands"),
         };
@@ -1304,7 +1304,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let bad = self.append_block("to_int.not_finite");
         self.builder.build_conditional_branch(finite, good, bad)?;
         self.builder.position_at_end(good);
-        let integer = self.call_runtime_value("murmur_float_to_int", &[number.into()])?;
+        let integer = self.call_runtime_value("destrier_float_to_int", &[number.into()])?;
         let good_value = self.success(integer, &ty)?;
         let good_end = self.current_block();
         self.builder.position_at_end(bad);
@@ -1362,7 +1362,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "",
             )?,
             CType::String => self
-                .call_runtime_value("murmur_string_equal", &[left.value, right.value])?
+                .call_runtime_value("destrier_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
             CType::Class(_) | CType::Dynamic(_)
@@ -1491,7 +1491,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             )?,
             CType::String => {
                 let order = self
-                    .call_runtime_value("murmur_string_compare", &[left.value, right.value])?
+                    .call_runtime_value("destrier_string_compare", &[left.value, right.value])?
                     .into_int_value();
                 self.builder.build_int_compare(
                     signed,
@@ -1805,7 +1805,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let depth = i64_type.const_int(self.state().atomic_depth as u64, false);
             let tried = self.builder.build_load(i64_type, tries, "tries")?;
             let again = self
-                .call_runtime("murmur_atomic_retry", &[depth.into(), tried])?
+                .call_runtime("destrier_atomic_retry", &[depth.into(), tried])?
                 .expect("a value")
                 .into_int_value();
             let again = self.builder.build_int_compare(
@@ -1836,12 +1836,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // ends the program, which throws their staged effects away anyway.
         if !matches!(self.state().returns, Returns::Script) {
             for _ in 0..self.state().atomic_depth {
-                self.call_runtime("murmur_atomic_abort", &[])?;
+                self.call_runtime("destrier_atomic_abort", &[])?;
             }
         }
         match self.state().returns.clone() {
             Returns::Script => {
-                self.call_runtime("murmur_script_failed", &[value])?;
+                self.call_runtime("destrier_script_failed", &[value])?;
                 self.builder.build_unreachable()?;
             }
             Returns::Node(_) => {
@@ -1904,7 +1904,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(start);
         let writes = self.atomic_writes(block);
         let writes = self.string_literal(&writes);
-        self.call_runtime("murmur_atomic_begin", &[writes.into()])?;
+        self.call_runtime("destrier_atomic_begin", &[writes.into()])?;
         self.state().atomic_depth += 1;
         if outermost {
             let scopes = self.state().scopes.len();
@@ -1927,7 +1927,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let tried = self.builder.build_load(i64_type, tries, "tries")?;
         let again = self
-            .call_runtime("murmur_atomic_end", &[present.into(), tried])?
+            .call_runtime("destrier_atomic_end", &[present.into(), tried])?
             .expect("a value")
             .into_int_value();
         let again =
@@ -2391,7 +2391,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let (source, owned) = self.lower_operand(iterable)?;
         let info = self.type_info(&element)?;
         let builder = self
-            .call_runtime_value("murmur_list_builder_new", &[info.into()])?
+            .call_runtime_value("destrier_list_builder_new", &[info.into()])?
             .into_pointer_value();
         self.push_scope();
         // Bound like a generator: an object released at the end of the
@@ -2410,7 +2410,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             body,
             Some((builder, (*element).clone())),
         )?;
-        let list = self.call_runtime_value("murmur_list_builder_finish", &[builder.into()])?;
+        let list = self.call_runtime_value("destrier_list_builder_finish", &[builder.into()])?;
         self.pop_scope()?;
         Ok(Value {
             value: list,
@@ -2437,7 +2437,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let converted = self.convert(value, element, body.span)?;
                 let slot = self.entry_alloca(element)?;
                 self.builder.build_store(slot, converted)?;
-                self.call_runtime("murmur_list_builder_add", &[(*builder).into(), slot.into()])?;
+                self.call_runtime(
+                    "destrier_list_builder_add",
+                    &[(*builder).into(), slot.into()],
+                )?;
                 Ok(())
             }
         }
@@ -2495,9 +2498,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 // A loop that may stop early takes items one at a time, so
                 // nothing is computed for items after the one it stops at.
                 let start = if super::pipeline::body_may_leave(body) {
-                    "murmur_generator_start_in_order"
+                    "destrier_generator_start_in_order"
                 } else {
-                    "murmur_generator_start"
+                    "destrier_generator_start"
                 };
                 let iterator = self.call_runtime_value(start, &[source.value])?;
                 self.bind(" iterator", iterator, source.ty.clone(), true);
@@ -2508,7 +2511,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.build_unconditional_branch(header)?;
                 self.builder.position_at_end(header);
                 let more = self
-                    .call_runtime_value("murmur_iterator_next", &[iterator, slot.into()])?
+                    .call_runtime_value("destrier_iterator_next", &[iterator, slot.into()])?
                     .into_int_value();
                 self.builder
                     .build_conditional_branch(more, body_start, exit)?;
@@ -2651,7 +2654,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         let generator = match &source.ty {
-            CType::List(_) => self.call_runtime_value("murmur_list_generator", &[source.value])?,
+            CType::List(_) => {
+                self.call_runtime_value("destrier_list_generator", &[source.value])?
+            }
             _ => {
                 self.retain(source.value, &source.ty)?;
                 source.value
@@ -2673,7 +2678,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.null().into()
         };
         let mapped = self.call_runtime_value(
-            "murmur_generator_map",
+            "destrier_generator_map",
             &[
                 generator,
                 closure.into(),
@@ -2683,7 +2688,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
         )?;
         self.release(generator, &CType::Generator(Rc::new(element)))?;
-        self.call_runtime("murmur_release", &[closure.into()])?;
+        self.call_runtime("destrier_release", &[closure.into()])?;
         Ok(Value {
             value: mapped,
             ty: CType::Generator(Rc::new(result_type)),

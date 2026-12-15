@@ -1,5 +1,5 @@
 error: a form cannot fill the field `taken`
-  --> check/page_form_class.mur:7:12
+  --> check/page_form_class.dst:7:12
    |
  7 |     taken: Map<String, String>
    |            ^^^^^^^^^^^^^^^^^^^ not a form value
@@ -8,17 +8,17 @@ error: a form cannot fill the field `taken`
    = help: a form in the page gives texts, numbers, true or false, dates, enums without fields, and lists of them
 
 error: the form's message takes the form's class only
-  --> check/page_form_class.mur:23:30
+  --> check/page_form_class.dst:23:30
    |
 23 |         form([on_submit_form(Msg.Two)], []),
    |                              ^^^^^^^ 2 values
    = help: give a message variant holding the form's class, `Msg.Saved` for `Saved { login: Login }`, or a function taking one: `fun saved(login: Login) -> Msg`
 
 error: a form is read into a class
-  --> check/page_form_class.mur:16:16
+  --> check/page_form_class.dst:16:16
    |
 16 | fun make(text: String) -> Msg {
    |                ^^^^^^ not a class
    = help: declare a class with a field for each named input of the form
 
-3 errors found in check/page_form_class.mur
+3 errors found in check/page_form_class.dst

@@ -1,8 +1,8 @@
 error: unknown name `height`
- --> check/errors/default_uses_later.mur:1:23
+ --> check/errors/default_uses_later.dst:1:23
   |
 1 | fun area(width: Int = height, height: Int = 1) -> Int {
   |                       ^^^^^^ comes later
   = help: a default value can only use what comes before it: move `height` before `width`
 
-1 error found in check/errors/default_uses_later.mur
+1 error found in check/errors/default_uses_later.dst

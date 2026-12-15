@@ -2,8 +2,8 @@ name: Release
 
 # Pushing a tag `vX.Y.Z` (matching the version in Cargo.toml) publishes the
 # release `vX.Y.Z`. Every push to main replaces the `nightly` prerelease.
-# Both build `mur` for four platforms, check each build with
-# scripts/check-release.sh, and attach `mur-<version>-<platform>.tar.gz`
+# Both build `dst` for four platforms, check each build with
+# scripts/check-release.sh, and attach `dst-<version>-<platform>.tar.gz`
 # archives and a SHA256SUMS file. A pull request that changes how releases
 # are built, or a manual run, builds and checks everything but publishes
 # nothing.
@@ -42,7 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux builds run in an Ubuntu 22.04 container so that `mur` needs
+          # Linux builds run in an Ubuntu 22.04 container so that `dst` needs
           # only glibc 2.35 or newer, whatever the runner's own system is.
           - platform: linux-x86_64
             runner: ubuntu-24.04
@@ -59,7 +59,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     env:
-      # Programs and `mur` run on macOS 11 and newer.
+      # Programs and `dst` run on macOS 11 and newer.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Install build tools (Linux)
@@ -86,14 +86,14 @@ jobs:
             fi
             {
               echo "NAME=$version"
-              echo "EXPECTED=mur $version"
+              echo "EXPECTED=dst $version"
             } >> "$GITHUB_ENV"
           else
             build="nightly $(echo "$GITHUB_SHA" | cut -c1-7) $(date -u +%Y-%m-%d)"
             {
               echo "NAME=nightly"
-              echo "MURMUR_BUILD=$build"
-              echo "EXPECTED=mur $version ($build)"
+              echo "DESTRIER_BUILD=$build"
+              echo "EXPECTED=dst $version ($build)"
             } >> "$GITHUB_ENV"
           fi
 
@@ -123,14 +123,14 @@ jobs:
         with:
           key: ${{ matrix.platform }}
 
-      - name: Build mur
+      - name: Build dst
         shell: bash
         run: |
           export LLVM_SYS_181_PREFIX=$HOME/llvm
           if [ "$RUNNER_OS" = Linux ]; then
             # LLVM needs the C++ library, and inkwell always asks for libffi.
             # A folder holding only their static archives makes `-lstdc++`
-            # and `-lffi` link those into mur (macOS has both in the system).
+            # and `-lffi` link those into dst (macOS has both in the system).
             mkdir -p "$HOME/static"
             ln -sf "$(g++ -print-file-name=libstdc++.a)" "$HOME/static/"
             ln -sf "$(gcc -print-file-name=libffi.a)" "$HOME/static/"
@@ -141,20 +141,20 @@ jobs:
       - name: Check the build
         shell: bash
         run: |
-          # Without its symbol table, mur is about 15% smaller.
-          strip target/release/mur
-          scripts/check-release.sh target/release/mur "$EXPECTED"
+          # Without its symbol table, dst is about 15% smaller.
+          strip target/release/dst
+          scripts/check-release.sh target/release/dst "$EXPECTED"
 
       - name: Package
         shell: bash
         run: |
-          folder=mur-$NAME-${{ matrix.platform }}
+          folder=dst-$NAME-${{ matrix.platform }}
           mkdir -p "dist/$folder"
-          cp target/release/mur README.md "dist/$folder/"
+          cp target/release/dst README.md "dist/$folder/"
           tar -czf "dist/$folder.tar.gz" -C dist "$folder"
       - uses: actions/upload-artifact@v4
         with:
-          name: mur-${{ matrix.platform }}
+          name: dst-${{ matrix.platform }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -179,11 +179,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "Murmur ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+            --title "Destrier ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
       - name: Replace the nightly release
         if: github.ref == 'refs/heads/main'
         run: |
           gh release delete nightly --cleanup-tag --yes || true
           gh release create nightly dist/* --target "$GITHUB_SHA" --prerelease \
-            --title "Murmur nightly" \
+            --title "Destrier nightly" \
             --notes "Built from $GITHUB_SHA on $(date -u +%Y-%m-%d). Rebuilt on every push to main."

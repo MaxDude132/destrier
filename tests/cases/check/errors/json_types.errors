@@ -1,29 +1,29 @@
 error: `(Int) -> Int` cannot be read from or written as JSON
-  --> check/errors/json_types.mur:22:15
+  --> check/errors/json_types.dst:22:15
    |
 22 | print(to_json(twice))
    |               ^^^^^ not JSON
    = help: JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values, and classes and enums made of those, not `(Int) -> Int`
 
 error: `Scores` cannot be read from or written as JSON
-  --> check/errors/json_types.mur:23:16
+  --> check/errors/json_types.dst:23:16
    |
 23 | scores = parse<Scores>("\{}")!
    |                ^^^^^^ not JSON
    = help: field `by_player`: JSON object keys are text, so a map needs `String` keys, not `Int`
 
 error: `parse` takes one type argument
-  --> check/errors/json_types.mur:24:8
+  --> check/errors/json_types.dst:24:8
    |
 24 | both = parse<Int, String>("1")?
    |        ^^^^^ expected one type
    = help: write the type to read, as in `parse<User>(text)`
 
 error: `first` takes no type arguments
-  --> check/errors/json_types.mur:25:9
+  --> check/errors/json_types.dst:25:9
    |
 25 | other = first<Int>([1])
    |         ^^^^^ type arguments given here
    = help: only `parse` of the `json` module takes one: `parse<User>(text)`
 
-4 errors found in check/errors/json_types.mur
+4 errors found in check/errors/json_types.dst

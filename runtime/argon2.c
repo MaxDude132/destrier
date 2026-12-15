@@ -1,8 +1,8 @@
 // Argon2id (RFC 9106) and the BLAKE2b hash it is built on (RFC 7693), for
 // `security.hash_password`.
 //
-// Compiled with the bundled libraries when `mur` is built (see build.rs);
-// the runtime's security part (security.c) calls `murmur_argon2id` only.
+// Compiled with the bundled libraries when `dst` is built (see build.rs);
+// the runtime's security part (security.c) calls `destrier_argon2id` only.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -154,7 +154,7 @@ static void blake2b_finish(Blake2b *state, unsigned char *out) {
 }
 
 // BLAKE2b of `length` bytes, `out_length` (1 to 64) bytes long.
-void murmur_blake2b(const void *input, size_t length, unsigned char *out, size_t out_length) {
+void destrier_blake2b(const void *input, size_t length, unsigned char *out, size_t out_length) {
     Blake2b state;
     blake2b_start(&state, out_length);
     blake2b_add(&state, input, length);
@@ -194,13 +194,13 @@ static void argon2_long_hash(unsigned char *out, uint32_t out_length, const void
     out += 32;
     uint32_t left = out_length - 32;
     while (left > 64) {
-        murmur_blake2b(v, 64, v, 64);
+        destrier_blake2b(v, 64, v, 64);
         memcpy(out, v, 32);
         out += 32;
         left -= 32;
     }
     unsigned char last[64];
-    murmur_blake2b(v, 64, last, left);
+    destrier_blake2b(v, 64, last, left);
     memcpy(out, last, left);
 }
 
@@ -366,7 +366,7 @@ static void argon2_add32(Blake2b *state, uint32_t value) {
 // Argon2id with `passes` passes over `memory_kib` KiB in `lanes` lanes,
 // giving a `tag_length`-byte tag. 0 when done, -1 when the parameters are
 // out of range or memory is short.
-int murmur_argon2id(const unsigned char *password, size_t password_length,
+int destrier_argon2id(const unsigned char *password, size_t password_length,
                     const unsigned char *salt, size_t salt_length, const unsigned char *secret,
                     size_t secret_length, const unsigned char *data, size_t data_length,
                     uint32_t passes, uint32_t memory_kib, uint32_t lanes, unsigned char *tag,

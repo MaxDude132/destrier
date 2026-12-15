@@ -1,9 +1,9 @@
-//! Checks `mur format` on every case file that parses: formatting keeps the
+//! Checks `dst format` on every case file that parses: formatting keeps the
 //! syntax tree, keeps every comment, and formatting twice changes nothing.
-//! Also runs the formatter's own cases in `tests/format`: each `name.mur`
-//! must format to `name.formatted` (`MURMUR_BLESS=1` records them).
+//! Also runs the formatter's own cases in `tests/format`: each `name.dst`
+//! must format to `name.formatted` (`DESTRIER_BLESS=1` records them).
 
-use murmur::{format, lexer, parser, tree};
+use destrier::{format, lexer, parser, tree};
 use std::path::{Path, PathBuf};
 
 fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -11,7 +11,7 @@ fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
         let path = entry.expect("readable entry").path();
         if path.is_dir() {
             collect(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "mur") {
+        } else if path.extension().is_some_and(|extension| extension == "dst") {
             files.push(path);
         }
     }
@@ -92,7 +92,7 @@ fn format_cases() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("format");
-    let bless = std::env::var_os("MURMUR_BLESS").is_some();
+    let bless = std::env::var_os("DESTRIER_BLESS").is_some();
     let mut files = Vec::new();
     collect(&root, &mut files);
     assert!(!files.is_empty());
@@ -122,13 +122,13 @@ fn format_cases() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// The ```murmur blocks of a Markdown file.
-fn murmur_blocks(text: &str) -> Vec<String> {
+/// The ```destrier blocks of a Markdown file.
+fn destrier_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
         match &mut current {
-            None if line.trim_start().starts_with("```murmur") => current = Some(String::new()),
+            None if line.trim_start().starts_with("```destrier") => current = Some(String::new()),
             Some(block) if line.trim_start().starts_with("```") => {
                 blocks.push(std::mem::take(block));
                 current = None;
@@ -166,7 +166,7 @@ fn formatting_keeps_examples_and_documentation() {
     documents.sort();
     for document in &documents {
         let text = std::fs::read_to_string(document).expect("readable document");
-        for (number, block) in murmur_blocks(&text).into_iter().enumerate() {
+        for (number, block) in destrier_blocks(&text).into_iter().enumerate() {
             sources.push((
                 format!("{} block {}", document.display(), number + 1),
                 block,

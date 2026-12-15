@@ -1,8 +1,8 @@
 error: a handler can read only one body
-  --> check/errors/server_two_bodies.mur:10:22
+  --> check/errors/server_two_bodies.dst:10:22
    |
 10 | fun add(first: Note, second: Note) -> Note {
    |                      ^^^^^^ a second body
    = help: put both in one class
 
-1 error found in check/errors/server_two_bodies.mur
+1 error found in check/errors/server_two_bodies.dst

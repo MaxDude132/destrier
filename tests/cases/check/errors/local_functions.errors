@@ -1,5 +1,5 @@
 error: `value` is already bound
- --> check/errors/local_functions.mur:2:16
+ --> check/errors/local_functions.dst:2:16
   |
 2 |     fun helper(value: Int) -> Int {
   |                ^^^^^ bound again here
@@ -8,14 +8,14 @@ error: `value` is already bound
   = help: bindings never change, so a name still in scope cannot be bound again; choose a new name
 
 error: unknown name `later`
- --> check/errors/local_functions.mur:9:13
+ --> check/errors/local_functions.dst:9:13
   |
 9 |     early = later(1)
   |             ^^^^^ not found
   = help: functions only see their parameters, bindings and local functions declared above the use, and top-level declarations
 
 error: `half` returns `Int`, but its body ends with `String`
-  --> check/errors/local_functions.mur:18:9
+  --> check/errors/local_functions.dst:18:9
    |
 18 |         "half"
    |         ^^^^^^ this is `String`
@@ -23,17 +23,17 @@ error: `half` returns `Int`, but its body ends with `String`
    |                              ^^^ return type declared here
 
 error: `self` is only available in methods
-  --> check/errors/local_functions.mur:25:9
+  --> check/errors/local_functions.dst:25:9
    |
 25 |         self.value
    |         ^^^^ no `self` here
    = help: add `self` as the first parameter of the method
 
 error: `outer_helper` cannot be used inside a function declared in it
-  --> check/errors/local_functions.mur:34:13
+  --> check/errors/local_functions.dst:34:13
    |
 34 |             outer_helper(step) + base
    |             ^^^^^^^^^^^^ its body is not finished here
    = help: a function declared inside `outer_helper` cannot call it; move this function out of `outer_helper`, next to it
 
-5 errors found in check/errors/local_functions.mur
+5 errors found in check/errors/local_functions.dst

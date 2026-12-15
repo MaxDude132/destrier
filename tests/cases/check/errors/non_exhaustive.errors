@@ -1,5 +1,5 @@
 error: `.name` on a value that may be absent
-  --> check/errors/non_exhaustive.mur:14:18
+  --> check/errors/non_exhaustive.dst:14:18
    |
 14 |     user => user.name
    |                  ^^^^ the value is `User?`
@@ -7,24 +7,24 @@ error: `.name` on a value that may be absent
    = help: check presence first: `value? { value.field }`, `value ? value.field : fallback`, or use `value?`
 
 error: `match` does not cover every case
-  --> check/errors/non_exhaustive.mur:17:11
+  --> check/errors/non_exhaustive.dst:17:11
    |
 17 | b = match parse_age("1") {
    |           ^^^^^^^^^^^^^^ missing other `Int` values
    = help: add arms for the missing cases, or end with `_ => ...`
 
 error: `match` does not cover every case
-  --> check/errors/non_exhaustive.mur:22:11
+  --> check/errors/non_exhaustive.dst:22:11
    |
 22 | c = match true {
    |           ^^^^ missing `false`
    = help: add arms for the missing cases, or end with `_ => ...`
 
 error: this arm can never run
-  --> check/errors/non_exhaustive.mur:28:5
+  --> check/errors/non_exhaustive.dst:28:5
    |
 28 |     0 => "zero"
    |     ^ unreachable
    = help: the arms above already cover every case
 
-4 errors found in check/errors/non_exhaustive.mur
+4 errors found in check/errors/non_exhaustive.dst

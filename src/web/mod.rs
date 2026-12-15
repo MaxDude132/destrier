@@ -4,7 +4,7 @@
 //! Before the program is checked, [`annotations`] turns annotated functions
 //! into plain ones and collects the routes attached to apps; then the app
 //! declarations (`app = Server(...)`) and the routes become ordinary
-//! Murmur functions (see [`generate`]).
+//! Destrier functions (see [`generate`]).
 
 pub mod admin;
 pub mod annotations;

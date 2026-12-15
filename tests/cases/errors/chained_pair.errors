@@ -1,8 +1,8 @@
 error: pairs cannot be chained
- --> errors/chained_pair.mur:1:15
+ --> errors/chained_pair.dst:1:15
   |
 1 | pair = 1 -> 2 -> 3
   |               ^^ second `->`
   = help: group them with parentheses, as in `(a -> b) -> c`
 
-1 error found in errors/chained_pair.mur
+1 error found in errors/chained_pair.dst

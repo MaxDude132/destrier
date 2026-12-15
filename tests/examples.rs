@@ -1,15 +1,15 @@
 //! Runs the sample programs in `examples/` and compares what they print with
 //! `tests/examples/<name>.output`. A `tests/examples/<name>.input` file is
 //! given to the program on standard input. Programs run from the repository
-//! root, as the examples' comments say, with `MURMUR_CHECK_LEAKS` set, and
+//! root, as the examples' comments say, with `DESTRIER_CHECK_LEAKS` set, and
 //! get the lines of `tests/examples/<name>.arguments` as their arguments.
 //!
-//! `fetch_status.mur` is run against a small server started by the test; the
+//! `fetch_status.dst` is run against a small server started by the test; the
 //! server's address and the timings it prints are left out of the comparison.
 //!
 //! Pages (examples that import `browser`) are tried by tests/browser.rs.
 //!
-//! To record the current output, run `MURMUR_BLESS=1 cargo test --test
+//! To record the current output, run `DESTRIER_BLESS=1 cargo test --test
 //! examples` and review the diff.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,12 +19,12 @@ use std::process::{Command, Stdio};
 
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let bless = std::env::var_os("MURMUR_BLESS").is_some();
+    let bless = std::env::var_os("DESTRIER_BLESS").is_some();
     let mut names: Vec<String> = std::fs::read_dir(root.join("examples"))
         .expect("examples/ is readable")
         .filter_map(|entry| {
             let path = entry.ok()?.path();
-            if path.extension()? != "mur" {
+            if path.extension()? != "dst" {
                 return None;
             }
             // Pages run in a browser: tests/browser.rs tries them.
@@ -80,17 +80,17 @@ fn check(root: &Path, name: &str, bless: bool) -> Result<(), String> {
     .lines()
     .map(str::to_string)
     .collect();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mur"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dst"))
         .arg("run")
-        .arg(format!("examples/{name}.mur"))
+        .arg(format!("examples/{name}.dst"))
         .args(&program_arguments)
         .current_dir(root)
-        .env("MURMUR_CHECK_LEAKS", "1")
+        .env("DESTRIER_CHECK_LEAKS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("the mur binary runs");
+        .expect("the dst binary runs");
     child
         .stdin
         .take()
@@ -113,7 +113,7 @@ fn check(root: &Path, name: &str, bless: bool) -> Result<(), String> {
         std::fs::write(&expected_path, &actual).expect("the expectation is written");
     }
     let expected = std::fs::read_to_string(&expected_path).map_err(|_| {
-        format!("no tests/examples/{name}.output: run with MURMUR_BLESS=1 to record it")
+        format!("no tests/examples/{name}.output: run with DESTRIER_BLESS=1 to record it")
     })?;
     if expected != actual {
         return Err(format!(

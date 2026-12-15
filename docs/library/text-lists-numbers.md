@@ -38,7 +38,7 @@ The global functions are here too:
 
 Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\t`, `\"`, `\\` and `\{`.
 
-```murmur
+```destrier
 line = "  Hello, Wörld!  "
 text = line.trim()
 print(text.length())
@@ -121,7 +121,7 @@ Some methods only exist for some items:
 
 Methods taking a function take a named function or a local function; there are no anonymous lambdas.
 
-```murmur
+```destrier
 class Person {
     name: String
     age: Int
@@ -177,7 +177,7 @@ print(adult ? adult.name : "nobody")` line works because the top level of a scri
 
 A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold` and `to_list()`. A generator can be consumed only once; call `to_list()` to keep the items.
 
-```murmur
+```destrier
 fun text(number: Int) -> String { "{number}" }
 fun add(total: Int, number: Int) -> Int { total + number }
 
@@ -202,7 +202,7 @@ print((1..=100).fold(0, add))
 | `absolute()` | `Int` |
 | `minimum(other)`, `maximum(other)` | `Int` |
 
-```murmur
+```destrier
 big = 9223372036854775807 + 1
 print(big)
 print(big * big)
@@ -241,7 +241,7 @@ A 64-bit floating point number, written `2.5`, or with an exponent: `1.5e3`, `2e
 | `power(exponent)` | `Float` | |
 | `minimum(other)`, `maximum(other)` | `Float` | |
 
-```murmur
+```destrier
 print(2.0.square_root())
 print(2.5.round())
 print((-2.5).floor())

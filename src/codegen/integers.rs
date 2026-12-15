@@ -31,7 +31,7 @@ impl<'ctx> Generator<'ctx, '_> {
         }
         let raw = self.context.i64_type().const_int(value as u64, true);
         Ok(self
-            .call_runtime_value("murmur_int_from_i64", &[raw.into()])?
+            .call_runtime_value("destrier_int_from_i64", &[raw.into()])?
             .into_int_value())
     }
 
@@ -39,7 +39,7 @@ impl<'ctx> Generator<'ctx, '_> {
     pub(super) fn int_literal_text(&mut self, digits: &str) -> Result<IntValue<'ctx>> {
         let text = self.c_string(digits)?;
         Ok(self
-            .call_runtime_value("murmur_int_from_text", &[text.into()])?
+            .call_runtime_value("destrier_int_from_text", &[text.into()])?
             .into_int_value())
     }
 
@@ -154,9 +154,9 @@ impl<'ctx> Generator<'ctx, '_> {
             ),
         };
         let runtime = match operator {
-            BinaryOperator::Add => "murmur_int_add",
-            BinaryOperator::Subtract => "murmur_int_subtract",
-            _ => "murmur_int_multiply",
+            BinaryOperator::Add => "destrier_int_add",
+            BinaryOperator::Subtract => "destrier_int_subtract",
+            _ => "destrier_int_multiply",
         };
         let small = self.both_small(a, b)?;
         let fast_block = self.block_here("int.fast");
@@ -202,9 +202,9 @@ impl<'ctx> Generator<'ctx, '_> {
     ) -> Result<IntValue<'ctx>> {
         let divide = operator == BinaryOperator::Divide;
         let name = if divide {
-            "murmur_int_divide"
+            "destrier_int_divide"
         } else {
-            "murmur_int_remainder"
+            "destrier_int_remainder"
         };
         // Two small numbers divide here, truncating like the runtime (and
         // C). Their quotient always fits in 64 bits; it fits in a small
@@ -279,7 +279,7 @@ impl<'ctx> Generator<'ctx, '_> {
                         .build_int_compare(IntPredicate::EQ, a, b, "")?
                         .into())
                 },
-                |this| this.call_runtime_value("murmur_int_equal", &[a.into(), b.into()]),
+                |this| this.call_runtime_value("destrier_int_equal", &[a.into(), b.into()]),
             )?
             .into_int_value())
     }
@@ -300,7 +300,7 @@ impl<'ctx> Generator<'ctx, '_> {
                 |this| Ok(this.builder.build_int_compare(predicate, a, b, "")?.into()),
                 |this| {
                     let order = this
-                        .call_runtime_value("murmur_int_compare", &[a.into(), b.into()])?
+                        .call_runtime_value("destrier_int_compare", &[a.into(), b.into()])?
                         .into_int_value();
                     Ok(this
                         .builder
@@ -328,9 +328,9 @@ impl<'ctx> Generator<'ctx, '_> {
             .builder
             .build_int_to_ptr(word, self.pointer_type(), "")?;
         let function = self.runtime(if release {
-            "murmur_release"
+            "destrier_release"
         } else {
-            "murmur_retain"
+            "destrier_retain"
         });
         let call = self.builder.build_call(function, &[pointer.into()], "")?;
         // Big numbers are rare: this count stays a call when the others

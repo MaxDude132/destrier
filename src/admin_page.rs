@@ -2,7 +2,7 @@
 //! (see [`crate::web::admin`]) and built for the browser with the server
 //! that serves it, at `/admin`.
 //!
-//! The program is a few lines of generated Murmur starting the page that
+//! The program is a few lines of generated Destrier starting the page that
 //! the `admin` module holds: the tables' description as a `Schema`, a
 //! class per table for its rows, and the functions calling the `view_...`
 //! methods of the tables' admin classes. Those classes are copied from the
@@ -35,7 +35,7 @@ const LIBRARY: [&str; 14] = [
 ];
 
 /// The files a server keeps to serve its admin, when the program has one:
-/// `/admin/index.html`, `/admin/murmur.js` and `/admin/admin.wasm`.
+/// `/admin/index.html`, `/admin/destrier.js` and `/admin/admin.wasm`.
 pub fn embedded_files(
     program: &Program,
     sources: &SourceMap,
@@ -57,7 +57,7 @@ pub fn embedded_files(
     let page_head = build(&spec, program, sources, &work.path, reload, false)?;
     let mut files = Vec::new();
     for (served, file) in [
-        ("/admin/murmur.js".to_string(), "murmur.js".to_string()),
+        ("/admin/destrier.js".to_string(), "destrier.js".to_string()),
         (format!("/admin/{NAME}.wasm"), format!("{NAME}.wasm")),
     ] {
         let bytes = std::fs::read(work.path.join(&file))
@@ -71,7 +71,7 @@ pub fn embedded_files(
     Ok(files)
 }
 
-/// Checks the admin's page without building it (`mur check`): its view
+/// Checks the admin's page without building it (`dst check`): its view
 /// methods must be ones a page can run.
 pub fn check(program: &Program, sources: &SourceMap) -> Result<(), String> {
     let spec = match crate::web::admin::describe(program) {
@@ -117,7 +117,7 @@ fn build(
         return Err(render_all(&problems, server_sources));
     }
     let (text, names) = page_source(spec, &copier);
-    let entry = folder.join(format!("{NAME}_page.mur"));
+    let entry = folder.join(format!("{NAME}_page.dst"));
     std::fs::write(&entry, &text)
         .map_err(|error| format!("error: cannot write the admin's page: {error}\n"))?;
     let path = entry.to_string_lossy().into_owned();
@@ -169,7 +169,7 @@ fn item_name(item: &Item) -> Option<String> {
     }
 }
 
-/// Murmur text for a string literal.
+/// Destrier text for a string literal.
 fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for character in text.chars() {

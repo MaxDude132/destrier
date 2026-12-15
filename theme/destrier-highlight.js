@@ -1,0 +1,50 @@
+// Syntax colors for ```destrier blocks on the documentation site.
+// mdBook bundles highlight.js 10, which does not know Destrier, so this
+// registers the language and colors the blocks again once the page loads.
+(function () {
+    if (typeof hljs === "undefined") {
+        return;
+    }
+    hljs.registerLanguage("destrier", function (hljs) {
+        var interpolation = {
+            className: "subst",
+            begin: /\{/,
+            end: /\}/,
+            keywords: "",
+        };
+        var string = {
+            className: "string",
+            begin: /"/,
+            end: /"/,
+            contains: [{ begin: /\\[\\"ntr{]/ }, interpolation],
+        };
+        interpolation.contains = [string, hljs.C_NUMBER_MODE];
+        return {
+            name: "Destrier",
+            aliases: ["dst"],
+            keywords: {
+                keyword:
+                    "fun class enum type match if else for in return fail atomic from import " +
+                    "private expose is database table view trigger on migrate open after " +
+                    "destructive data unique cascade clear restrict",
+                literal: "true false none self",
+                built_in:
+                    "Int Float Bool String Unit List Map Set Pair Generator Never print " +
+                    "read_line panic",
+            },
+            contains: [
+                hljs.C_LINE_COMMENT_MODE,
+                hljs.C_BLOCK_COMMENT_MODE,
+                string,
+                { className: "number", begin: /\b\d+(\.\d+)?([eE][+-]?\d+)?\b/ },
+                { className: "meta", begin: /@[A-Za-z_][\w.]*/ },
+                { className: "title", begin: /\b[A-Z][A-Za-z0-9]*\b/, relevance: 0 },
+                { className: "operator", begin: /\?\?|->|=>|\.\.=?|\.\.\./, relevance: 0 },
+            ],
+        };
+    });
+    document.querySelectorAll("code.language-destrier").forEach(function (block) {
+        block.textContent = block.textContent;
+        hljs.highlightBlock(block);
+    });
+})();

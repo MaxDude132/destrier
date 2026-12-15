@@ -1,29 +1,29 @@
 error: `match` does not cover every case
-  --> check/errors/generic_enums.mur:16:11
+  --> check/errors/generic_enums.dst:16:11
    |
 16 |     match maybe {
    |           ^^^^^ missing `Maybe.Nothing`
    = help: add arms for the missing cases, or end with `_ => ...`
 
 error: `Maybe` needs 1 type argument
-  --> check/errors/generic_enums.mur:21:7
+  --> check/errors/generic_enums.dst:21:7
    |
 21 | bare: Maybe = Maybe.Nothing
    |       ^^^^^ given 0
    = help: write `Maybe<T>`
 
 error: expected `Maybe<Int>`, found `Maybe.Just<String>`
-  --> check/errors/generic_enums.mur:22:21
+  --> check/errors/generic_enums.dst:22:21
    |
 22 | wrong: Maybe<Int> = Maybe.Just("text")
    |                     ^^^^^^^^^^^^^^^^^^ `wrong` is declared as `Maybe<Int>`
    = help: only the variants of `Maybe<Int>` fit it
 
 error: `Dog` does not fit `{ name: String }`, the bound of `T`
-  --> check/errors/generic_enums.mur:23:7
+  --> check/errors/generic_enums.dst:23:7
    |
 23 | dog = Labeled.Named(Dog(3))
    |       ^^^^^^^^^^^^^^^^^^^^^ bound not met
    = help: `Dog` has no field `name`
 
-4 errors found in check/errors/generic_enums.mur
+4 errors found in check/errors/generic_enums.dst

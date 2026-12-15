@@ -2723,7 +2723,7 @@ fn carries_effects(ty: &Type) -> bool {
     }
 }
 
-/// Values that can have methods written in Murmur.
+/// Values that can have methods written in Destrier.
 /// A list whose items are like `element`.
 fn list_of(element: Abstract) -> Abstract {
     Abstract {
@@ -2927,7 +2927,7 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
 
 // ----- Printing --------------------------------------------------------------
 
-/// The graph as text, printed by `mur graph`.
+/// The graph as text, printed by `dst graph`.
 pub fn print(graph: &ProgramGraph, source: &SourceMap) -> String {
     let mut out = String::new();
     // Functions of library modules are left out: they are not the

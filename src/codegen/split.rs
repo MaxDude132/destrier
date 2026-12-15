@@ -45,7 +45,7 @@ use crate::types::Type;
 use std::collections::{HashMap, HashSet};
 
 /// The name of the condition of a split statement, which code generation
-/// turns into a call of `murmur_split_wanted`. Not a name a program can
+/// turns into a call of `destrier_split_wanted`. Not a name a program can
 /// write.
 pub const GATE: &str = "split#wanted";
 
@@ -61,7 +61,7 @@ pub struct Split {
 /// The program with its statements split, and the checked information
 /// extended for the new names; `None` when nothing was split.
 pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Option<Split> {
-    if std::env::var("MURMUR_SPLIT").is_ok_and(|value| value == "0") {
+    if std::env::var("DESTRIER_SPLIT").is_ok_and(|value| value == "0") {
         return None;
     }
     let mut classes = HashSet::new();
@@ -232,7 +232,7 @@ impl Splitter<'_> {
     /// its own, which the dependency graph and the pool handle like any
     /// other; the second is the statement as written, which runs when the
     /// pool has no idle thread or the block's profile says the parts are too
-    /// small (see `murmur_split_wanted` in the runtime).
+    /// small (see `destrier_split_wanted` in the runtime).
     fn gate(&mut self, expression: &mut Expression) {
         if has_blocks(expression) {
             return;

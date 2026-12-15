@@ -1,12 +1,12 @@
 # Formatting
 
 ```sh
-mur format app.mur          # rewrite one file
-mur format src              # every .mur file in a folder
-mur format --check .        # list files that are not formatted; exit code 1 if any
+dst format app.dst          # rewrite one file
+dst format src              # every .dst file in a folder
+dst format --check .        # list files that are not formatted; exit code 1 if any
 ```
 
-`mur format` has no options: every Murmur file is laid out the same way, like `gofmt`. There is no configuration file to agree on, and a diff only ever shows real changes.
+`dst format` has no options: every Destrier file is laid out the same way, like `gofmt`. There is no configuration file to agree on, and a diff only ever shows real changes.
 
 The style:
 
@@ -21,4 +21,4 @@ The style:
 
 The formatter never changes what a program means: the repository's tests format every test program and check that the syntax tree and the comments are the same, and that formatting twice changes nothing.
 
-Run `mur format --check .` in CI to keep a project formatted. Editors format through the [language server](editors.md).
+Run `dst format --check .` in CI to keep a project formatted. Editors format through the [language server](editors.md).

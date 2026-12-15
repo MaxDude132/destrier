@@ -1,6 +1,6 @@
 # HTTP
 
-```murmur
+```destrier
 from http import get, post, put, delete, send, Request, Response, HttpError
 ```
 
@@ -16,9 +16,9 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | `delete(url)` | `Response ! HttpError` |
 | `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
 
-Murmur has no default parameter values, so the four plain functions send no headers and use a 30 second timeout. Use `send` with a `Request` for anything else.
+Destrier has no default parameter values, so the four plain functions send no headers and use a 30 second timeout. Use `send` with a `Request` for anything else.
 
-```murmur network
+```destrier network
 from http import get
 from json import parse
 
@@ -46,10 +46,10 @@ requests
 
 A missing page is a failure that can be matched on:
 
-```murmur network
+```destrier network
 from http import get
 
-print(match get("https://pypi.org/pypi/no-such-package-for-murmur-docs/json") {
+print(match get("https://pypi.org/pypi/no-such-package-for-destrier-docs/json") {
     Failure(error) => "failed with {error.status ?? 0}: {error.message}"
     page => "found it ({page.status})"
 })
@@ -73,7 +73,7 @@ A `Request` describes a request for `send`. Start from one of its functions, the
 
 Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: String` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)), 30 seconds unless given: `Request("OPTIONS", url, Map(), "")` is a whole request.
 
-```murmur check
+```destrier check
 from http import send, Request
 from time import Duration
 
@@ -100,7 +100,7 @@ print("{saved.status} {saved.reason}")
 - When the server answered with a status of 400 or more, `status` and `body` hold its answer and `message` is the status line, like `404 Not Found`, or `status 404` when the server sends no reason phrase (HTTP/2 never does).
 - When no answer came (no connection, a bad URL, a timeout), `status` and `body` are `none` and `message` says what went wrong.
 
-```murmur check
+```destrier check
 from http import post, HttpError
 
 fun explain(error: HttpError) -> String {
@@ -127,7 +127,7 @@ Each URL, exactly as written and query included, is a target:
 - `get`, `post`, `put` and `delete` with a literal URL, or a name bound to one, have their target known when compiling. `send(request)` learns its URL only when it runs, so it waits for earlier requests that might share it.
 - Inside an [`atomic` block](../tutorial.md#atomic-blocks), requests happen right away, and a failed block does not undo them: the server has already seen them.
 
-```murmur check
+```destrier check
 from http import get
 
 // Both requests start at once; the prints still come out in this order.
