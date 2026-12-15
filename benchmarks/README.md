@@ -20,6 +20,7 @@ To see where a benchmark spends its time, build it and run it under perf
 | `effects` | 20,000 ordered prints with pure work around them, two files written on their own targets |
 | `reference_counts` | short-lived strings, objects and lists, `with` copies, a map rebuilt key by key |
 | `library_json` | `to_json` and `parse` / `parse<T>` on 40,000 objects |
+| `short_lived` | small objects and local functions that never leave the function making them (stack objects, spec item 116) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.

@@ -4,7 +4,8 @@
 //! tree defined in [`syntax`], and [`checker`] checks its types, using the
 //! type representation in [`types`]. [`codegen`] turns the checked program
 //! into LLVM IR, and [`driver`] compiles that and links it with the runtime
-//! into a native program. [`graph`] infers each function's effects and builds
+//! into a native program, after [`escape`] puts objects that cannot outlive
+//! their function on the stack. [`graph`] infers each function's effects and builds
 //! the dependency graph the parallel runtime will run (see the README). Before
 //! both, [`lift`] moves local functions to the top level.
 
@@ -15,6 +16,7 @@ pub mod defaults;
 pub mod diagnostic;
 pub mod driver;
 pub mod enums;
+pub mod escape;
 pub mod failures;
 pub mod fix;
 pub mod format;

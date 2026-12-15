@@ -1,0 +1,132 @@
+// Objects that cannot outlive the function making them live in its stack
+// frame (src/escape.rs); every other object stays on the heap. Either way
+// the program prints the same and frees everything (the leak check).
+class Vector {
+    x: Float
+    y: Float
+}
+
+class Labelled {
+    name: String
+    tags: List<String>
+}
+
+class Couple {
+    first: Labelled
+    second: Labelled
+}
+
+fun length(vector: Vector) -> Float {
+    (vector.x * vector.x + vector.y * vector.y).square_root()
+}
+
+// Read by a helper, then dropped: on the stack.
+fun distance(ax: Float, ay: Float, bx: Float, by: Float) -> Float {
+    difference = Vector(bx - ax, by - ay)
+    length(difference)
+}
+
+fun describe(item: Labelled) -> String {
+    "{item.name} ({item.tags.join(", ")})"
+}
+
+// Holds counted fields: they are released when the object is dropped.
+fun shown(n: Int) -> String {
+    item = Labelled("item {n}", ["a{n}", "b"])
+    other = Labelled("other", item.tags.append("c"))
+    "{describe(item)} / {describe(other)}"
+}
+
+class Frame {
+    corner: Vector
+    size: Vector
+    label: Labelled
+}
+
+fun area(frame: Frame) -> Float {
+    frame.size.x * frame.size.y + frame.label.name.length().to_float()
+}
+
+// Objects held by another one that is itself dropped in the function.
+fun framed(n: Int) -> Float {
+    corner = Vector(n.to_float(), 1.0)
+    frame = Frame(corner, Vector(2.0, 3.0), Labelled("frame {n}", ["f"]))
+    area(frame) + length(corner)
+}
+
+// Returned on one path only: stays on the heap.
+fun chosen(n: Int) -> Labelled {
+    first = Labelled("first", ["x"])
+    second = Labelled("second {n}", [])
+    if n > 2 { second } else { first }
+}
+
+// Kept inside another object and a list: stays on the heap.
+fun paired(n: Int) -> Int {
+    left = Labelled("left", ["l"])
+    right = Labelled("right {n}", ["r"])
+    pair = Couple(left, right)
+    items = [left, right, pair.first]
+    items.length() + pair.second.name.length()
+}
+
+// A local function handed to eager methods, which only borrow it.
+fun scaled(items: List<Int>, factor: Int) -> Int {
+    fun times(item: Int) -> Int {
+        item * factor
+    }
+    fun keep(item: Int) -> Bool {
+        item > factor
+    }
+    fun add(total: Int, item: Int) -> Int {
+        total + item + factor
+    }
+    items.map(times).filter(keep).fold(0, add)
+}
+
+// A local function kept by a lazy generator, read after the call returns.
+fun later(factor: Int) -> Generator<Int> {
+    fun times(item: Int) -> Int {
+        item * factor
+    }
+    (0..5).map(times)
+}
+
+// Made again in each pass of a loop.
+fun looped(n: Int) -> Int {
+    for step in 0..n {
+        point = Vector(step.to_float(), 1.0)
+        print(length(point))
+    }
+    n
+}
+
+// Several statements that can overlap: values cross the block's frame.
+fun overlapping(n: Int) -> Int {
+    a = Labelled("a {n}", ["x", "y"])
+    b = Labelled("b {n}", ["z"])
+    first = scaled([1, 2, 3, 4], a.tags.length())
+    second = scaled([5, 6, 7, 8], b.tags.length())
+    first + second + describe(a).length()
+}
+
+// Deep recursion with an object in each frame.
+fun depth(n: Int, total: Float) -> Float {
+    if n == 0 {
+        return total
+    }
+    point = Vector(n.to_float(), 2.0)
+    depth(n - 1, total + length(point))
+}
+
+print(distance(0.0, 0.0, 3.0, 4.0))
+print(framed(4))
+print(shown(7))
+print(chosen(2).name)
+print(chosen(3).name)
+print(paired(4))
+print(scaled([1, 2, 3, 4, 5, 6], 3))
+print(later(3).to_list())
+print(looped(3))
+print(overlapping(9))
+print(depth(100000, 0.0).floor())
