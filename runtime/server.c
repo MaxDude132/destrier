@@ -2,17 +2,18 @@
 //
 // Included at the end of runtime.c (with MURMUR_SERVER defined) in programs
 // that use the `server` module. `app.serve(...)` calls `murmur_server_run`,
-// which listens, and answers each connection on a thread of its own:
-// HTTP/1.1 with keep-alive, HTTPS over the bundled Mbed TLS (tls.c),
-// static files, streamed answers and websockets.
+// which listens and answers connections with an event loop (see "The event
+// loop"): HTTP/1.1 with keep-alive, HTTPS over the bundled Mbed TLS (tls.c),
+// static files, streamed answers and websockets. An open connection that
+// waits costs no thread: only requests being answered do.
 //
 // Requests cross to Murmur as text made of fields, each written as its
 // length in characters, `:`, then the text (see library/server.mur): the
 // generated `answer` function reads them and gives the response the same
 // way.
 //
-// A handler's statements run in order on its connection's thread: the
-// thread pool is left to the script. Handlers are atomic, so their writes
+// A handler's statements run in order on the server thread that took its
+// request: the thread pool is left to the script. Handlers are atomic, so their writes
 // to files, their prints and their publishes wait for the end of the
 // handler; requests that write the same file take turns, in the order they
 // arrived (see "Order of writes across requests").
@@ -30,6 +31,20 @@
 #include <stdarg.h>
 #include <strings.h>
 #include <sys/socket.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+#include <sys/epoll.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
+    defined(MURMUR_KQUEUE)
+// MURMUR_KQUEUE: kqueue on Linux too, through libkqueue (to test it there).
+#include <sys/event.h>
+#else
+#error "the web server needs epoll or kqueue"
+#endif
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -53,6 +68,13 @@ void murmur_base64(const unsigned char *input, size_t length, char *out, size_t 
 #define WEB_IDLE_MILLISECONDS 60000
 #define WEB_READ_MILLISECONDS 30000
 #define WEB_DRAIN_SECONDS 10
+#define WEB_PING_MILLISECONDS 30000  // a quiet websocket is pinged
+
+// What a connection's server thread must look at (WebConnection.wanted).
+#define WEB_WANT_READ 1u   // the socket is readable
+#define WEB_WANT_TOPIC 2u  // topic messages wait
+#define WEB_WANT_TIME 4u   // its deadline passed
+#define WEB_WANT_STOP 8u   // the server stops
 
 // ----- Growing text -------------------------------------------------------------
 
@@ -335,7 +357,12 @@ static size_t web_body_limit = WEB_BODY_LIMIT;
 // Connections still open, so that stopping waits for them.
 static pthread_mutex_t web_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t web_changed = PTHREAD_COND_INITIALIZER;
-static int64_t web_active = 0;
+static int64_t web_active = 0;   // open connections
+static int64_t web_workers = 0;  // server threads, under `web_lock`
+// The server was asked to stop: no new requests start.
+static _Atomic bool web_closing = false;
+// The server threads end.
+static _Atomic bool web_leaving = false;
 static _Atomic int64_t web_next_connection = 1;
 
 typedef struct WebMessage {
@@ -362,11 +389,30 @@ typedef struct WebConnection {
     // The files of the request's uploads, deleted once it is answered.
     char **uploads;
     size_t upload_count;
-    // Websocket: topic messages waiting, and a pipe that wakes the thread.
-    pthread_mutex_t queue_lock;
+    // Websocket: which socket of the app, its handler's state, the message
+    // being received (in pieces) and the topic messages waiting.
+    bool websocket;
+    size_t socket_index;
+    char *socket_state;
+    WebText socket_message;
+    bool in_message;
     WebMessage *messages;
     WebMessage *last_message;
-    int wake[2];
+    // The event loop (see there). `lock` guards the fields below it, and
+    // `messages`.
+    bool incomplete;  // the bytes buffered end inside a request or frame
+    bool parsing;     // reading from the buffer only
+    bool continued;   // "100 Continue" was sent for the request buffered
+    bool ended;       // the client closed its side
+    bool handshaken;  // TLS
+    int64_t deadline; // when a quiet connection is closed (or pinged)
+    pthread_mutex_t lock;
+    uint32_t slot;
+    uint32_t generation;
+    bool in_use;
+    bool busy;      // a server thread has it, or it waits in the ready queue
+    bool armed;     // the poller will report it readable
+    unsigned wanted;  // WEB_WANT_*: what the thread that has it must look at
 } WebConnection;
 
 // The connection whose request this thread answers.
@@ -382,8 +428,7 @@ static void web_stop_signal(int signal) {
 }
 
 static bool web_stopping(void) {
-    struct pollfd watch = {web_stop[0], POLLIN, 0};
-    return poll(&watch, 1, 0) > 0;
+    return atomic_load(&web_closing);
 }
 
 static void web_close_on_exec(int descriptor) {
@@ -604,6 +649,8 @@ static void web_leave(WebConnection *connection, const char *topic) {
     pthread_mutex_unlock(&web_topics_lock);
 }
 
+static void web_want(WebConnection *connection, unsigned wanted);
+
 static void web_deliver(const char *topic, const char *text) {
     pthread_mutex_lock(&web_topics_lock);
     for (WebMember *member = web_members; member != NULL; member = member->next) {
@@ -615,17 +662,15 @@ static void web_deliver(const char *topic, const char *text) {
         message->topic = copy_text(topic);
         message->text = copy_text(text);
         message->next = NULL;
-        pthread_mutex_lock(&connection->queue_lock);
+        pthread_mutex_lock(&connection->lock);
         if (connection->last_message == NULL) {
             connection->messages = message;
         } else {
             connection->last_message->next = message;
         }
         connection->last_message = message;
-        pthread_mutex_unlock(&connection->queue_lock);
-        char byte = 1;
-        ssize_t written = write(connection->wake[1], &byte, 1);
-        (void)written;
+        pthread_mutex_unlock(&connection->lock);
+        web_want(connection, WEB_WANT_TOPIC);
     }
     pthread_mutex_unlock(&web_topics_lock);
 }
@@ -713,36 +758,21 @@ static bool web_send_text(WebConnection *connection, WebText *text) {
     return web_send(connection, text->bytes, text->length);
 }
 
-// Waits until the connection has bytes to read: 1, or 0 after
-// `milliseconds`, or -1 when the server stops (if `watch_stop`) or the
-// connection failed.
-static int web_wait(WebConnection *connection, int milliseconds, bool watch_stop) {
-    if (connection->tls != NULL && murmur_tls_pending(connection->tls) > 0) {
-        return 1;
-    }
-    struct pollfd watch[2] = {{connection->socket, POLLIN, 0}, {web_stop[0], POLLIN, 0}};
-    for (;;) {
-        int ready = poll(watch, watch_stop ? 2 : 1, milliseconds);
-        if (ready < 0 && errno == EINTR) {
-            continue;
-        }
-        if (ready < 0) {
-            return -1;
-        }
-        if (ready == 0) {
-            return 0;
-        }
-        if (watch_stop && (watch[1].revents & POLLIN)) {
-            return -1;
-        }
-        return 1;
-    }
+// Whether the socket has bytes to read now.
+static bool web_readable_now(WebConnection *connection) {
+    struct pollfd watch = {connection->socket, POLLIN, 0};
+    int ready;
+    do {
+        ready = poll(&watch, 1, 0);
+    } while (ready < 0 && errno == EINTR);
+    return ready > 0;
 }
 
-// Receives more bytes into the buffer. False when the connection ended,
-// failed, timed out or the server stops (if `watch_stop`).
-static bool web_fill(WebConnection *connection, int milliseconds, bool watch_stop) {
-    if (connection->failed) {
+// Takes the bytes that have arrived into the buffer, without waiting for
+// more. Sets `ended` when the client closed its side, `failed` when the
+// connection broke. True when bytes came.
+static bool web_take(WebConnection *connection) {
+    if (connection->failed || connection->ended) {
         return false;
     }
     if (connection->start > 0) {
@@ -751,58 +781,73 @@ static bool web_fill(WebConnection *connection, int milliseconds, bool watch_sto
         connection->end -= connection->start;
         connection->start = 0;
     }
-    if (connection->capacity - connection->end < 16384) {
-        connection->capacity = connection->capacity == 0 ? 32768 : connection->capacity * 2;
-        connection->buffer = realloc(connection->buffer, connection->capacity);
-        if (connection->buffer == NULL) {
-            out_of_memory();
-        }
+    bool took = false;
+    // Enough for the largest request allowed: what is beyond waits in the
+    // socket until the buffer is read.
+    size_t most = web_body_limit + WEB_HEAD_LIMIT + 65536;
+    if (most < WEB_MESSAGE_LIMIT + 65536) {
+        most = WEB_MESSAGE_LIMIT + 65536;
     }
-    long received;
-    size_t room = connection->capacity - connection->end;
-    if (connection->tls != NULL) {
-        if (web_wait(connection, milliseconds, watch_stop) != 1) {
-            return false;
-        }
-        received = murmur_tls_receive(connection->tls,
-                                      (unsigned char *)connection->buffer + connection->end, room);
-    } else {
-        // What has already arrived is taken without a poll first: with
-        // keep-alive, the next request is often there.
-        do {
-            received = (long)recv(connection->socket, connection->buffer + connection->end, room,
-                                  MSG_DONTWAIT);
-        } while (received < 0 && errno == EINTR);
-        if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (web_wait(connection, milliseconds, watch_stop) != 1) {
-                return false;
+    while (connection->end < most) {
+        if (connection->capacity - connection->end < 16384) {
+            connection->capacity = connection->capacity == 0 ? 32768 : connection->capacity * 2;
+            connection->buffer = realloc(connection->buffer, connection->capacity);
+            if (connection->buffer == NULL) {
+                out_of_memory();
             }
-            do {
-                received =
-                    (long)recv(connection->socket, connection->buffer + connection->end, room, 0);
-            } while (received < 0 && errno == EINTR);
         }
+        size_t room = connection->capacity - connection->end;
+        long received;
+        if (connection->tls != NULL) {
+            // Mbed TLS reads a whole record, waiting (SO_RCVTIMEO at most)
+            // for the rest of one that has started to arrive.
+            if (murmur_tls_pending(connection->tls) == 0 && !web_readable_now(connection)) {
+                break;
+            }
+            received = murmur_tls_receive(connection->tls,
+                                          (unsigned char *)connection->buffer + connection->end,
+                                          room);
+        } else {
+            do {
+                received = (long)recv(connection->socket, connection->buffer + connection->end,
+                                      room, MSG_DONTWAIT);
+            } while (received < 0 && errno == EINTR);
+            if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            }
+        }
+        if (received == 0) {
+            connection->ended = true;
+            break;
+        }
+        if (received < 0) {
+            connection->failed = true;
+            break;
+        }
+        connection->end += (size_t)received;
+        took = true;
     }
-    if (received <= 0) {
-        connection->failed = true;
-        return false;
-    }
-    connection->end += (size_t)received;
-    return true;
+    return took;
+}
+
+// The requests and frames are read from the buffer only: when it ends too
+// soon, `incomplete` is set and the reader gives up, to start again once
+// more bytes came (see `web_read_request`).
+static bool web_fill(WebConnection *connection) {
+    connection->incomplete = true;
+    return false;
 }
 
 static size_t web_buffered(WebConnection *connection) {
     return connection->end - connection->start;
 }
 
-// Makes sure `length` bytes are buffered.
+// Whether `length` bytes are buffered.
 static bool web_need(WebConnection *connection, size_t length) {
-    while (web_buffered(connection) < length) {
-        if (!web_fill(connection, WEB_READ_MILLISECONDS, false)) {
-            return false;
-        }
+    if (web_buffered(connection) >= length) {
+        return true;
     }
-    return true;
+    return web_fill(connection);
 }
 
 // ----- Requests -------------------------------------------------------------------------
@@ -928,8 +973,7 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
             if (line_end != NULL) {
                 break;
             }
-            if (web_buffered(connection) > 1024 ||
-                !web_fill(connection, WEB_READ_MILLISECONDS, false)) {
+            if (web_buffered(connection) > 1024 || !web_fill(connection)) {
                 *status = 400;
                 return false;
             }
@@ -956,8 +1000,7 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
                 char *end;
                 while ((end = memmem(connection->buffer + connection->start,
                                      web_buffered(connection), "\r\n", 2)) == NULL) {
-                    if (web_buffered(connection) > WEB_HEAD_LIMIT ||
-                        !web_fill(connection, WEB_READ_MILLISECONDS, false)) {
+                    if (web_buffered(connection) > WEB_HEAD_LIMIT || !web_fill(connection)) {
                         *status = 400;
                         return false;
                     }
@@ -982,9 +1025,9 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
     }
 }
 
-// Reads the next request. Returns 1, 0 when the connection ends quietly,
-// or an HTTP status to refuse it with.
-static int web_read_request(WebConnection *connection, WebRequest *request) {
+// Reads the next request from the buffer. Returns 1, 0 when the buffer
+// does not hold all of it yet, or an HTTP status to refuse it with.
+static int web_parse_request(WebConnection *connection, WebRequest *request) {
     char *head_end;
     for (;;) {
         // Empty lines before a request are allowed.
@@ -1002,11 +1045,8 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
         if (web_buffered(connection) > WEB_HEAD_LIMIT) {
             return 431;
         }
-        bool waiting = web_buffered(connection) == 0;
-        if (!web_fill(connection, waiting ? WEB_IDLE_MILLISECONDS : WEB_READ_MILLISECONDS,
-                      waiting)) {
-            return waiting ? 0 : 400;
-        }
+        web_fill(connection);
+        return 0;
     }
     char *head = connection->buffer + connection->start;
     size_t head_length = (size_t)(head_end - head) + 4;
@@ -1107,9 +1147,10 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
         length = (size_t)parsed;
     }
     if ((chunked || length > 0) && web_has_token(web_header(request, "expect"), "100-continue") &&
-        !connection->http10) {
+        !connection->http10 && !connection->continued) {
         static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
         web_send(connection, go_on, sizeof go_on - 1);
+        connection->continued = true;
     }
     if (chunked) {
         WebText body = {0};
@@ -1129,6 +1170,24 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
         connection->start += length;
     }
     return 1;
+}
+
+// Reads the next request from the buffer: 1, 0 when it is not all there
+// yet (the buffer is left as it was), or an HTTP status to refuse it with.
+static int web_read_request(WebConnection *connection, WebRequest *request) {
+    size_t start = connection->start;
+    connection->incomplete = false;
+    int read = web_parse_request(connection, request);
+    if (read != 1 && connection->incomplete) {
+        connection->start = start;
+        web_request_free(request);
+        memset(request, 0, sizeof *request);
+        return 0;
+    }
+    if (read == 1) {
+        connection->continued = false;
+    }
+    return read;
 }
 
 // ----- Calling Murmur ------------------------------------------------------------------
@@ -2802,11 +2861,27 @@ static void web_send_close(WebConnection *connection, int code) {
     web_send_frame(connection, 8, payload, 2);
 }
 
-// Reads one frame: gives its opcode (and sets `payload`, which the caller
-// frees, `length` and `final`), -1 when the connection failed or broke the
-// protocol, -2 when the frame is too large.
+// Reads one frame from the buffer: gives its opcode (and sets `payload`,
+// which the caller frees, `length` and `final`), -1 when the client broke
+// the protocol, -2 when the frame is too large, -3 when the buffer does not
+// hold all of it yet.
+static int web_parse_frame(WebConnection *connection, char **payload, size_t *length,
+                           bool *final);
+
 static int web_read_frame(WebConnection *connection, char **payload, size_t *length,
                           bool *final) {
+    size_t start = connection->start;
+    connection->incomplete = false;
+    int opcode = web_parse_frame(connection, payload, length, final);
+    if (opcode == -1 && connection->incomplete) {
+        connection->start = start;
+        return -3;
+    }
+    return opcode;
+}
+
+static int web_parse_frame(WebConnection *connection, char **payload, size_t *length,
+                           bool *final) {
     if (!web_need(connection, 2)) {
         return -1;
     }
@@ -2972,15 +3047,16 @@ static bool web_wants_socket(WebRequest *request) {
            web_header(request, "sec-websocket-key") != NULL;
 }
 
-// Runs a websocket connection until either side closes it.
-static void web_socket(WebConnection *connection, WebRequest *request, size_t index) {
+// Answers a websocket's upgrade request and gives `on_open` the request.
+// False when the connection should close (refused, or `on_open` closed it).
+static bool web_socket_open(WebConnection *connection, WebRequest *request, size_t index) {
     const char *version = web_header(request, "sec-websocket-version");
     if (version == NULL || strcmp(version, "13") != 0) {
         static const char refusal[] =
             "HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\ncontent-length: "
             "0\r\nconnection: close\r\n\r\n";
         web_send(connection, refusal, sizeof refusal - 1);
-        return;
+        return false;
     }
     WebText key = {0};
     web_add_c(&key, web_header(request, "sec-websocket-key"));
@@ -2999,7 +3075,7 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
     free(upgrade.bytes);
     if (opened == NULL) {
         web_refuse(connection, 500, "Internal Server Error");
-        return;
+        return false;
     }
     {
         WebFields step = web_fields(opened->bytes, (size_t)opened->length);
@@ -3010,7 +3086,7 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
             murmur_release(answer);
             web_fields_free(&step);
             murmur_release(opened);
-            return;
+            return false;
         }
         web_fields_free(&step);
     }
@@ -3023,134 +3099,124 @@ static void web_socket(WebConnection *connection, WebRequest *request, size_t in
     free(head.bytes);
     if (!open) {
         murmur_release(opened);
-        return;
+        return false;
     }
-    if (pipe(connection->wake) != 0) {
-        connection->wake[0] = connection->wake[1] = -1;
-        murmur_release(opened);
-        web_send_close(connection, 1011);
-        return;
+    connection->websocket = true;
+    connection->socket_index = index;
+    connection->socket_state = copy_text("");
+    // From here, `close` runs when the connection ends (see `web_end`).
+    return web_socket_apply(connection, "open", &connection->socket_state, opened);
+}
+
+// Gives the topic messages waiting to the handler. False when the
+// connection should close.
+static bool web_socket_topics(WebConnection *connection) {
+    pthread_mutex_lock(&connection->lock);
+    WebMessage *messages = connection->messages;
+    connection->messages = connection->last_message = NULL;
+    pthread_mutex_unlock(&connection->lock);
+    bool open = true;
+    while (messages != NULL) {
+        WebMessage *next = messages->next;
+        if (open) {
+            open = web_socket_event(connection, connection->socket_index, "topic",
+                                    &connection->socket_state, messages->text,
+                                    strlen(messages->text), messages->topic);
+        }
+        free(messages->topic);
+        free(messages->text);
+        free(messages);
+        messages = next;
     }
-    web_close_on_exec(connection->wake[0]);
-    web_close_on_exec(connection->wake[1]);
-    fcntl(connection->wake[1], F_SETFL, O_NONBLOCK);
-    char *state = copy_text("");
-    open = web_socket_apply(connection, "open", &state, opened);
-    WebText message = {0};
-    bool in_message = false;
-    while (open && !connection->failed) {
-        bool readable = connection->tls != NULL && murmur_tls_pending(connection->tls) > 0;
-        if (!readable) {
-            struct pollfd watch[3] = {
-                {connection->socket, POLLIN, 0},
-                {connection->wake[0], POLLIN, 0},
-                {web_stop[0], POLLIN, 0},
-            };
-            int ready = poll(watch, 3, 30000);
-            if (ready < 0 && errno == EINTR) {
-                continue;
-            }
-            if (ready < 0) {
-                break;
-            }
-            if (ready == 0) {
-                // Keeps proxies from closing a quiet connection.
-                open = web_send_frame(connection, 9, "", 0);
-                continue;
-            }
-            if (watch[2].revents & POLLIN) {
-                web_send_close(connection, 1001);
-                break;
-            }
-            if (watch[1].revents & POLLIN) {
-                char drained[64];
-                while (read(connection->wake[0], drained, sizeof drained) == (ssize_t)sizeof drained) {
-                }
-                pthread_mutex_lock(&connection->queue_lock);
-                WebMessage *messages = connection->messages;
-                connection->messages = connection->last_message = NULL;
-                pthread_mutex_unlock(&connection->queue_lock);
-                while (messages != NULL) {
-                    WebMessage *next = messages->next;
-                    if (open) {
-                        open = web_socket_event(connection, index, "topic", &state, messages->text,
-                                                strlen(messages->text), messages->topic);
-                    }
-                    free(messages->topic);
-                    free(messages->text);
-                    free(messages);
-                    messages = next;
-                }
-            }
-            readable = (watch[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-        }
-        if (!readable || !open) {
-            continue;
-        }
+    return open;
+}
+
+// Answers the frames buffered. False when the connection should close.
+static bool web_socket_frames(WebConnection *connection) {
+    size_t index = connection->socket_index;
+    WebText *message = &connection->socket_message;
+    for (;;) {
         char *payload = NULL;
         size_t length = 0;
         bool final = false;
         int opcode = web_read_frame(connection, &payload, &length, &final);
+        if (opcode == -3) {
+            return true;
+        }
         if (opcode == -2) {
             web_send_close(connection, 1009);
-            break;
+            return false;
         }
         if (opcode < 0) {
-            break;
+            return false;
         }
+        bool open = true;
         if (opcode == 8) {
             if (length >= 2) {
                 web_send_frame(connection, 8, payload, 2);
             } else {
                 web_send_frame(connection, 8, "", 0);
             }
-            free(payload);
-            break;
-        }
-        if (opcode == 9) {
-            web_send_frame(connection, 10, payload, length);
+            open = false;
+        } else if (opcode == 9) {
+            open = web_send_frame(connection, 10, payload, length);
         } else if (opcode == 10) {
             // A pong: nothing to do.
         } else if (opcode == 0 || opcode == 1 || opcode == 2) {
-            if ((opcode == 0) != in_message || message.length + length > WEB_MESSAGE_LIMIT) {
-                web_send_close(connection, opcode == 0 || opcode == 1 || opcode == 2 ? 1002 : 1009);
-                free(payload);
-                break;
-            }
-            web_add(&message, payload, length);
-            in_message = !final;
-            if (final) {
-                open = web_socket_event(connection, index, "message", &state,
-                                        message.bytes == NULL ? "" : message.bytes, message.length,
-                                        "");
-                message.length = 0;
+            if ((opcode == 0) != connection->in_message ||
+                message->length + length > WEB_MESSAGE_LIMIT) {
+                web_send_close(connection, 1002);
+                open = false;
+            } else {
+                web_add(message, payload, length);
+                connection->in_message = !final;
+                if (final) {
+                    open = web_socket_event(connection, index, "message",
+                                            &connection->socket_state,
+                                            message->bytes == NULL ? "" : message->bytes,
+                                            message->length, "");
+                    message->length = 0;
+                }
             }
         } else {
             web_send_close(connection, 1002);
-            free(payload);
-            break;
+            open = false;
         }
         free(payload);
-    }
-    free(message.bytes);
-    web_leave(connection, NULL);
-    web_socket_event(connection, index, "close", &state, "", 0, "");
-    web_leave(connection, NULL);
-    free(state);
-    pthread_mutex_lock(&connection->queue_lock);
-    WebMessage *messages = connection->messages;
-    connection->messages = connection->last_message = NULL;
-    pthread_mutex_unlock(&connection->queue_lock);
-    while (messages != NULL) {
-        WebMessage *next = messages->next;
-        free(messages->topic);
-        free(messages->text);
-        free(messages);
-        messages = next;
+        if (!open || connection->failed) {
+            return false;
+        }
     }
 }
 
-// ----- A connection's thread ------------------------------------------------------------
+// Does what a websocket's server thread was given it for. False when the
+// connection should close.
+static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
+    if (wanted & WEB_WANT_STOP) {
+        web_send_close(connection, 1001);
+        return false;
+    }
+    bool open = true;
+    if (wanted & WEB_WANT_TOPIC) {
+        open = web_socket_topics(connection);
+    }
+    if (open && (wanted & WEB_WANT_READ)) {
+        web_take(connection);
+        open = web_socket_frames(connection);
+        if (open && (connection->ended || connection->failed)) {
+            open = false;
+        }
+    }
+    int64_t moment = now();
+    if (open && (wanted & WEB_WANT_TIME) && moment >= connection->deadline) {
+        // Keeps proxies from closing a quiet connection.
+        open = web_send_frame(connection, 9, "", 0);
+    }
+    connection->deadline = moment + (int64_t)WEB_PING_MILLISECONDS * 1000000;
+    return open;
+}
+
+// ----- Logging ---------------------------------------------------------------------------
 
 // One line on standard error per request, written with one call: no lock
 // on `stderr` for the connections' threads to wait on.
@@ -3194,22 +3260,81 @@ static void web_flush_output(void) {
     fflush(stdout);
 }
 
-static void *web_connection_main(void *argument) {
-    WebConnection *connection = argument;
-    serial_thread = true;
-    prepare_thread_stack();
-    if (web_tls != NULL) {
+// Answers a request (not a websocket's). Gives its status for the log, and
+// clears `keep_alive` when the connection must close after it.
+static int web_answer_request(WebConnection *connection, WebRequest *request, bool *keep_alive) {
+    int status = 0;
+    if (web_static(connection, request, *keep_alive, &status)) {
+        return status;
+    }
+    web_turn_begin();
+    WebText text = {0};
+    web_request_text(connection, request, &text);
+    String *response = web_call(&text);
+    free(text.bytes);
+    if (response == NULL) {
+        status = 500;
+        if (!connection->stream_started) {
+            web_refuse(connection, 500, "Internal Server Error");
+        }
+        *keep_alive = false;
+    } else if (connection->stream_started) {
+        status = 200;
+        if (connection->http10) {
+            *keep_alive = false;
+        } else {
+            static const char last[] = "0\r\n\r\n";
+            web_send(connection, last, sizeof last - 1);
+        }
+        murmur_release(response);
+    } else {
+#ifdef MURMUR_FRONTEND
+        int page_status = 0;
+        if (web_response_status(response) == 404) {
+            page_status = web_page_route(connection, request, *keep_alive);
+        }
+        if (page_status != 0) {
+            status = page_status;
+        } else {
+            status = web_send_response(connection, response, *keep_alive);
+        }
+#else
+        status = web_send_response(connection, response, *keep_alive);
+#endif
+        murmur_release(response);
+    }
+    web_turn_end();
+    web_delete_uploads(connection);
+    return status;
+}
+
+// Answers the requests buffered, one after the other. False when the
+// connection should close.
+static bool web_http_serve(WebConnection *connection, unsigned wanted) {
+    if (web_tls != NULL && !connection->handshaken) {
+        // The client's hello has come; the rest of the handshake waits
+        // (SO_RCVTIMEO at most) on this thread.
         connection->tls = murmur_tls_accept(web_tls, connection->socket);
         if (connection->tls == NULL) {
-            connection->failed = true;
+            return false;
         }
+        connection->handshaken = true;
     }
-    web_current = connection;
-    while (!connection->failed) {
+    if (wanted & WEB_WANT_READ) {
+        web_take(connection);
+    }
+    for (;;) {
+        if (connection->failed) {
+            return false;
+        }
         WebRequest request = {0};
         int read = web_read_request(connection, &request);
         if (read == 0) {
-            web_request_free(&request);
+            // Not all there: what came while the last one was answered,
+            // without a round through the poller.
+            if (!connection->ended && web_take(connection)) {
+                continue;
+            }
             break;
         }
         int64_t started = now();
@@ -3218,12 +3343,11 @@ static void *web_connection_main(void *argument) {
             web_log(connection, request.method != NULL ? request.method : "-",
                     request.path != NULL ? request.path : "-", read, started);
             web_request_free(&request);
-            break;
+            return false;
         }
-        bool keep_alive = request.keep_alive && !web_stopping();
+        bool keep_alive = request.keep_alive && !web_stopping() && !connection->ended;
         connection->head_only = strcmp(request.method, "HEAD") == 0;
         connection->stream_started = false;
-        int status = 0;
         if (web_wants_socket(&request)) {
             size_t index = 0;
             while (index < web_sockets.count &&
@@ -3232,76 +3356,633 @@ static void *web_connection_main(void *argument) {
             }
             if (index < web_sockets.count) {
                 web_log(connection, "WEBSOCKET", request.path, 101, started);
-                web_socket(connection, &request, index);
+                bool open = web_socket_open(connection, &request, index);
                 web_request_free(&request);
-                break;
+                if (open) {
+                    // Frames may have come with the upgrade request.
+                    open = web_socket_frames(connection);
+                    connection->deadline = now() + (int64_t)WEB_PING_MILLISECONDS * 1000000;
+                }
+                return open;
             }
         }
-        if (!web_static(connection, &request, keep_alive, &status)) {
-            web_turn_begin();
-            WebText text = {0};
-            web_request_text(connection, &request, &text);
-            String *response = web_call(&text);
-            free(text.bytes);
-            if (response == NULL) {
-                status = 500;
-                if (connection->stream_started) {
-                    keep_alive = false;
-                } else {
-                    web_refuse(connection, 500, "Internal Server Error");
-                    keep_alive = false;
-                }
-            } else if (connection->stream_started) {
-                status = 200;
-                if (connection->http10) {
-                    keep_alive = false;
-                } else {
-                    static const char last[] = "0\r\n\r\n";
-                    web_send(connection, last, sizeof last - 1);
-                }
-                murmur_release(response);
-            } else {
-#ifdef MURMUR_FRONTEND
-                int page_status = 0;
-                if (web_response_status(response) == 404) {
-                    page_status = web_page_route(connection, &request, keep_alive);
-                }
-                if (page_status != 0) {
-                    status = page_status;
-                } else {
-                    status = web_send_response(connection, response, keep_alive);
-                }
-#else
-                status = web_send_response(connection, response, keep_alive);
-#endif
-                murmur_release(response);
-            }
-            web_turn_end();
-            web_delete_uploads(connection);
-        }
+        int status = web_answer_request(connection, &request, &keep_alive);
         web_log(connection, request.method, request.path, status, started);
         web_flush_output();
         web_request_free(&request);
         if (!keep_alive) {
+            return false;
+        }
+    }
+    // What is left: a request not all there yet, or nothing.
+    int64_t moment = now();
+    bool waiting = web_buffered(connection) == 0;
+    if (connection->ended || (wanted & WEB_WANT_STOP)) {
+        return false;
+    }
+    if ((wanted & WEB_WANT_TIME) && moment >= connection->deadline) {
+        if (!waiting) {
+            web_refuse(connection, 400, web_reason(400));
+        }
+        return false;
+    }
+    if (wanted & WEB_WANT_READ) {
+        connection->deadline =
+            moment + (int64_t)(waiting ? WEB_IDLE_MILLISECONDS : WEB_READ_MILLISECONDS) * 1000000;
+    }
+    return true;
+}
+
+// ----- The event loop ---------------------------------------------------------------------
+//
+// Every open connection waits in one poller (epoll on Linux, kqueue on macOS
+// and the BSDs), reported once (EPOLLONESHOT, EV_DISPATCH) when it can be
+// read. The server threads all wait on the poller: the one that takes a
+// connection reads what came, and when that makes a whole request, answers
+// it there and then (the handler runs on that thread), then hands the
+// connection back to the poller. A connection that waits, for its next
+// request or for the rest of one, holds no thread, and a slow client holds
+// nobody up.
+//
+// There is a thread per core. A handler can wait long (on a database, a
+// fetch, a file claimed by another request, a sleep) and hold its thread:
+// so when no thread waits on the poller, a thread that has been on one
+// connection for a while and was seen waiting twice in a row (not running
+// or ready to run: the system says) gets a new thread to stand in for it.
+// The thread that waits for the signal to stop looks, every
+// WEB_STUCK_MILLISECONDS. Threads with nothing to do for a while end, down
+// to one per core. Threads busy computing get no others: there would be
+// more threads than cores.
+//
+// A connection is had by one thread at a time (`busy`). What else needs it
+// (topic messages for a websocket, a deadline, the server stopping) is
+// noted in `wanted`; if nobody has it, the connection goes to the ready
+// queue, which the poller reports through a pipe. The thread that has it
+// looks at `wanted` again before giving it back.
+//
+// Connections live in slots that are never freed; the poller is given a
+// slot's number and generation, so a report about a connection that has
+// since closed is recognized and dropped.
+
+#define WEB_SLOTS_PER_CHUNK 1024
+#define WEB_CHUNKS 4096  // up to 4 million connections
+#define WEB_TOKEN_LISTENER 1u
+#define WEB_TOKEN_READY 2u
+#define WEB_MOST_WORKERS 4096
+#define WEB_IDLE_WORKER_ROUNDS 30  // a thread with nothing to do for 30 s ends
+#define WEB_STUCK_MILLISECONDS 10
+
+static WebConnection *web_chunks[WEB_CHUNKS];
+static _Atomic uint32_t web_slot_count = 0;  // slots made (grown under `web_lock`)
+static uint32_t *web_free_slots = NULL;
+static uint32_t web_free_count = 0;
+static uint32_t web_free_room = 0;
+static int web_poller = -1;
+static int web_listener = -1;
+static int web_ready_pipe[2] = {-1, -1};
+static pthread_mutex_t web_ready_lock = PTHREAD_MUTEX_INITIALIZER;
+static WebConnection **web_ready = NULL;  // from `web_ready_first` to `web_ready_count`
+static size_t web_ready_first = 0;
+static size_t web_ready_count = 0;
+static size_t web_ready_room = 0;
+static _Atomic int web_waiting = 0;  // threads waiting on the poller
+// When each thread took what it works on, 0 while it waits; by thread
+// number, under `web_lock` for `web_worker_used`.
+static _Atomic int64_t web_busy_since[WEB_MOST_WORKERS];
+static bool web_worker_used[WEB_MOST_WORKERS];
+// How the system names each thread, and how often in a row it was seen
+// waiting on the same connection.
+#if defined(__linux__)
+static _Atomic int64_t web_worker_system_id[WEB_MOST_WORKERS];
+#elif defined(__APPLE__)
+static _Atomic mach_port_t web_worker_system_id[WEB_MOST_WORKERS];
+#endif
+static int web_worker_waits[WEB_MOST_WORKERS];
+static int64_t web_worker_seen_since[WEB_MOST_WORKERS];
+static int web_worker_numbers = 0;  // numbers ever given
+static int web_least_workers = 1;
+
+static WebConnection *web_slot(uint32_t slot) {
+    return &web_chunks[slot / WEB_SLOTS_PER_CHUNK][slot % WEB_SLOTS_PER_CHUNK];
+}
+
+static uint64_t web_token(WebConnection *connection) {
+    return ((uint64_t)connection->generation << 32) | ((uint64_t)connection->slot + 3);
+}
+
+static bool web_poller_open(void) {
+#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+    web_poller = epoll_create1(EPOLL_CLOEXEC);
+#else
+    web_poller = kqueue();
+    if (web_poller >= 0) {
+        web_close_on_exec(web_poller);
+    }
+#endif
+    return web_poller >= 0;
+}
+
+// Asks the poller to report `descriptor` once when it can be read: for the
+// first time (`first`), or again.
+static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
+#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    event.events = EPOLLIN | EPOLLONESHOT;
+    event.data.u64 = token;
+    return epoll_ctl(web_poller, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, descriptor, &event) == 0;
+#else
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)descriptor, EVFILT_READ,
+           first ? (EV_ADD | EV_DISPATCH) : (EV_ENABLE | EV_DISPATCH), 0, 0,
+           (void *)(uintptr_t)token);
+    return kevent(web_poller, &event, 1, NULL, 0, NULL) == 0;
+#endif
+}
+
+static void web_poller_forget(int descriptor) {
+#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    epoll_ctl(web_poller, EPOLL_CTL_DEL, descriptor, &event);
+#else
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)descriptor, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent(web_poller, &event, 1, NULL, 0, NULL);
+#endif
+}
+
+// Waits for one report: 1 (and its token), 0 after `milliseconds`.
+static int web_poller_wait(uint64_t *token, int milliseconds) {
+#if defined(__linux__) && !defined(MURMUR_KQUEUE)
+    struct epoll_event event;
+    int got = epoll_wait(web_poller, &event, 1, milliseconds);
+    if (got == 1) {
+        *token = event.data.u64;
+    }
+#else
+    struct kevent event;
+    struct timespec limit = {milliseconds / 1000, (long)(milliseconds % 1000) * 1000000};
+    int got = kevent(web_poller, NULL, 0, &event, 1, &limit);
+    if (got == 1) {
+        *token = (uint64_t)(uintptr_t)event.udata;
+    }
+#endif
+    return got == 1 ? 1 : 0;
+}
+
+// A slot for a new connection, cleared. NULL when there are too many.
+static WebConnection *web_slot_take(void) {
+    pthread_mutex_lock(&web_lock);
+    if (web_free_count == 0) {
+        if (web_slot_count >= (uint32_t)WEB_SLOTS_PER_CHUNK * WEB_CHUNKS) {
+            pthread_mutex_unlock(&web_lock);
+            return NULL;
+        }
+        size_t chunk = web_slot_count / WEB_SLOTS_PER_CHUNK;
+        web_chunks[chunk] = calloc(WEB_SLOTS_PER_CHUNK, sizeof(WebConnection));
+        if (web_chunks[chunk] == NULL) {
+            out_of_memory();
+        }
+        if (web_free_room < web_slot_count + WEB_SLOTS_PER_CHUNK) {
+            web_free_room = web_slot_count + WEB_SLOTS_PER_CHUNK;
+            web_free_slots = realloc(web_free_slots, web_free_room * sizeof(uint32_t));
+            if (web_free_slots == NULL) {
+                out_of_memory();
+            }
+        }
+        // Handed out lowest first.
+        for (uint32_t index = WEB_SLOTS_PER_CHUNK; index > 0; index--) {
+            uint32_t slot = web_slot_count + index - 1;
+            WebConnection *connection = web_slot(slot);
+            connection->slot = slot;
+            pthread_mutex_init(&connection->lock, NULL);
+            web_free_slots[web_free_count++] = slot;
+        }
+        atomic_store(&web_slot_count, web_slot_count + WEB_SLOTS_PER_CHUNK);
+    }
+    uint32_t slot = web_free_slots[--web_free_count];
+    web_active++;
+    pthread_mutex_unlock(&web_lock);
+    return web_slot(slot);
+}
+
+// Puts a connection that nobody has (it is now `busy`) in the ready queue.
+static void web_ready_push(WebConnection *connection) {
+    pthread_mutex_lock(&web_ready_lock);
+    if (web_ready_count == web_ready_room && web_ready_first > 0) {
+        web_ready_count -= web_ready_first;
+        memmove(web_ready, web_ready + web_ready_first, web_ready_count * sizeof(WebConnection *));
+        web_ready_first = 0;
+    }
+    if (web_ready_count == web_ready_room) {
+        web_ready_room = web_ready_room == 0 ? 64 : web_ready_room * 2;
+        web_ready = realloc(web_ready, web_ready_room * sizeof(WebConnection *));
+        if (web_ready == NULL) {
+            out_of_memory();
+        }
+    }
+    web_ready[web_ready_count++] = connection;
+    pthread_mutex_unlock(&web_ready_lock);
+    char byte = 1;
+    ssize_t written = write(web_ready_pipe[1], &byte, 1);
+    (void)written;  // a full pipe is readable anyway
+}
+
+// Something needs a connection: the thread that has it looks, or it goes to
+// the ready queue.
+static void web_want(WebConnection *connection, unsigned wanted) {
+    pthread_mutex_lock(&connection->lock);
+    if (!connection->in_use) {
+        pthread_mutex_unlock(&connection->lock);
+        return;
+    }
+    connection->wanted |= wanted;
+    if (connection->busy) {
+        pthread_mutex_unlock(&connection->lock);
+        return;
+    }
+    connection->busy = true;
+    pthread_mutex_unlock(&connection->lock);
+    web_ready_push(connection);
+}
+
+// Closes a connection this thread has, and frees its slot.
+static void web_end(WebConnection *connection) {
+    if (connection->websocket) {
+        web_leave(connection, NULL);
+        web_socket_event(connection, connection->socket_index, "close",
+                         &connection->socket_state, "", 0, "");
+        web_leave(connection, NULL);
+        web_flush_output();
+    }
+    // A program it started (a page's renderer) may share the socket, so
+    // the poller is told, not left to see the socket closed.
+    web_poller_forget(connection->socket);
+    murmur_tls_end(connection->tls);
+    close(connection->socket);
+    pthread_mutex_lock(&connection->lock);
+    WebMessage *messages = connection->messages;
+    char *buffer = connection->buffer;
+    char *state = connection->socket_state;
+    char *message = connection->socket_message.bytes;
+    uint32_t slot = connection->slot;
+    // What is before the lock is cleared; the slot's number stays, and
+    // its generation changes.
+    memset(connection, 0, offsetof(WebConnection, lock));
+    connection->socket = -1;
+    connection->generation++;
+    connection->in_use = false;
+    connection->busy = false;
+    connection->armed = false;
+    connection->wanted = 0;
+    pthread_mutex_unlock(&connection->lock);
+    while (messages != NULL) {
+        WebMessage *next = messages->next;
+        free(messages->topic);
+        free(messages->text);
+        free(messages);
+        messages = next;
+    }
+    free(buffer);
+    free(state);
+    free(message);
+    pthread_mutex_lock(&web_lock);
+    web_free_slots[web_free_count++] = slot;
+    web_active--;
+    pthread_cond_broadcast(&web_changed);
+    pthread_mutex_unlock(&web_lock);
+}
+
+// Does what a connection this thread has needs, until nothing more does,
+// then gives it back to the poller (or closes it).
+static void web_serve(WebConnection *connection) {
+    web_current = connection;
+    for (;;) {
+        pthread_mutex_lock(&connection->lock);
+        unsigned wanted = connection->wanted;
+        connection->wanted = 0;
+        if (wanted == 0) {
+            if (!connection->armed) {
+                connection->armed = true;
+                if (!web_poller_watch(connection->socket, web_token(connection), false)) {
+                    connection->armed = false;
+                    pthread_mutex_unlock(&connection->lock);
+                    web_end(connection);
+                    break;
+                }
+            }
+            connection->busy = false;
+            pthread_mutex_unlock(&connection->lock);
+            break;
+        }
+        pthread_mutex_unlock(&connection->lock);
+        bool open = connection->websocket ? web_socket_serve(connection, wanted)
+                                          : web_http_serve(connection, wanted);
+        if (!open) {
+            web_end(connection);
             break;
         }
     }
     web_current = NULL;
-    murmur_tls_end(connection->tls);
-    close(connection->socket);
-    if (connection->wake[0] >= 0) {
-        close(connection->wake[0]);
-        close(connection->wake[1]);
+}
+
+static void web_address(struct sockaddr_storage *peer, char *out, size_t room);
+
+static void web_accept(void) {
+    for (int accepted = 0; accepted < 64 && !atomic_load(&web_closing); accepted++) {
+        struct sockaddr_storage peer;
+        socklen_t peer_length = sizeof peer;
+        int client = accept(web_listener, (struct sockaddr *)&peer, &peer_length);
+        if (client < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EMFILE || errno == ENFILE) {
+                struct timespec pause = {0, 10000000};
+                nanosleep(&pause, NULL);
+            }
+            break;
+        }
+        web_close_on_exec(client);
+        // Accepted sockets do not take the listener's O_NONBLOCK on Linux,
+        // but do on macOS: reads never wait (MSG_DONTWAIT), sends do.
+        fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK);
+        int yes = 1;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+#ifdef SO_NOSIGPIPE
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+#endif
+        struct timeval limit = {WEB_READ_MILLISECONDS / 1000, 0};
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+        if (web_tls != NULL) {
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        }
+        WebConnection *connection = web_slot_take();
+        if (connection == NULL) {
+            close(client);
+            continue;
+        }
+        pthread_mutex_lock(&connection->lock);
+        connection->socket = client;
+        connection->id = atomic_fetch_add(&web_next_connection, 1);
+        connection->in_use = true;
+        connection->armed = true;
+        connection->deadline = now() + (int64_t)WEB_IDLE_MILLISECONDS * 1000000;
+        web_address(&peer, connection->address, sizeof connection->address);
+        bool watched = web_poller_watch(client, web_token(connection), true);
+        if (!watched) {
+            connection->armed = false;
+            connection->busy = true;
+        }
+        pthread_mutex_unlock(&connection->lock);
+        if (!watched) {
+            web_end(connection);
+        }
     }
-    pthread_mutex_destroy(&connection->queue_lock);
-    free(connection->buffer);
-    free(connection);
+    pthread_mutex_lock(&web_lock);
+    if (!atomic_load(&web_closing)) {
+        web_poller_watch(web_listener, WEB_TOKEN_LISTENER, false);
+    }
+    pthread_mutex_unlock(&web_lock);
+}
+
+// Takes one connection from the ready queue.
+static void web_take_ready(void) {
+    char drained[256];
+    while (read(web_ready_pipe[0], drained, sizeof drained) > 0) {
+    }
+    pthread_mutex_lock(&web_ready_lock);
+    WebConnection *connection = NULL;
+    if (web_ready_first < web_ready_count) {
+        connection = web_ready[web_ready_first++];
+    }
+    if (web_ready_first == web_ready_count) {
+        web_ready_first = web_ready_count = 0;
+    }
+    bool more = web_ready_count > 0;
+    pthread_mutex_unlock(&web_ready_lock);
+    if (more) {
+        char byte = 1;
+        ssize_t written = write(web_ready_pipe[1], &byte, 1);
+        (void)written;
+    }
+    web_poller_watch(web_ready_pipe[0], WEB_TOKEN_READY, false);
+    if (connection != NULL) {
+        web_serve(connection);
+    }
+}
+
+static void web_take_readable(uint64_t token) {
+    uint32_t slot = (uint32_t)(token & 0xFFFFFFFFu) - 3;
+    uint32_t generation = (uint32_t)(token >> 32);
+    if (slot >= atomic_load(&web_slot_count)) {
+        return;
+    }
+    WebConnection *connection = web_slot(slot);
+    pthread_mutex_lock(&connection->lock);
+    if (!connection->in_use || connection->generation != generation) {
+        pthread_mutex_unlock(&connection->lock);
+        return;  // it closed since
+    }
+    connection->armed = false;
+    connection->wanted |= WEB_WANT_READ;
+    if (connection->busy) {
+        pthread_mutex_unlock(&connection->lock);
+        return;
+    }
+    connection->busy = true;
+    pthread_mutex_unlock(&connection->lock);
+    web_serve(connection);
+}
+
+static void *web_worker_main(void *argument);
+
+// Starts a server thread, unless there are many already.
+static void web_add_worker(void) {
+    pthread_mutex_lock(&web_lock);
+    if (web_workers >= WEB_MOST_WORKERS || atomic_load(&web_leaving)) {
+        pthread_mutex_unlock(&web_lock);
+        return;
+    }
+    web_workers++;
+    intptr_t number = 0;
+    while (web_worker_used[number]) {
+        number++;
+    }
+    web_worker_used[number] = true;
+    atomic_store(&web_busy_since[number], 0);
+    if (number >= web_worker_numbers) {
+        web_worker_numbers = (int)number + 1;
+    }
+    pthread_mutex_unlock(&web_lock);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
+    pthread_t thread;
+    bool started = pthread_create(&thread, &attributes, web_worker_main, (void *)number) == 0;
+    pthread_attr_destroy(&attributes);
+    if (!started) {
+        pthread_mutex_lock(&web_lock);
+        web_worker_used[number] = false;
+        web_workers--;
+        pthread_cond_broadcast(&web_changed);
+        pthread_mutex_unlock(&web_lock);
+    }
+}
+
+// Whether a server thread waits (sleeping, on a lock, on the network):
+// neither running nor ready to.
+static bool web_worker_waits_now(int number) {
+#if defined(__linux__)
+    int64_t id = atomic_load(&web_worker_system_id[number]);
+    if (id == 0) {
+        return false;
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%" PRId64 "/stat", id);
+    int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+    if (descriptor < 0) {
+        return false;
+    }
+    char stat[512];
+    ssize_t length = read(descriptor, stat, sizeof stat - 1);
+    close(descriptor);
+    if (length <= 0) {
+        return false;
+    }
+    stat[length] = '\0';
+    // "id (name) state ...": the name may hold anything, so from the last ')'.
+    char *close_name = strrchr(stat, ')');
+    return close_name != NULL && close_name[1] == ' ' && close_name[2] != 'R';
+#elif defined(__APPLE__)
+    mach_port_t port = atomic_load(&web_worker_system_id[number]);
+    if (port == MACH_PORT_NULL) {
+        return false;
+    }
+    thread_basic_info_data_t information;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&information, &count) !=
+        KERN_SUCCESS) {
+        return false;
+    }
+    return information.run_state != TH_STATE_RUNNING;
+#else
+    (void)number;
+    return true;  // no way to tell: a long handler is taken to wait
+#endif
+}
+
+// Starts threads for those that wait in a handler, when no thread waits on
+// the poller.
+static void web_look_at_workers(void) {
+    pthread_mutex_lock(&web_lock);
+    int numbers = web_worker_numbers;
+    pthread_mutex_unlock(&web_lock);
+    bool starved = atomic_load(&web_waiting) == 0;
+    int64_t moment = now();
+    int stuck = 0;
+    for (int number = 0; number < numbers; number++) {
+        int64_t since = atomic_load(&web_busy_since[number]);
+        if (since == 0 || since != web_worker_seen_since[number] ||
+            moment - since < (int64_t)WEB_STUCK_MILLISECONDS * 1000000 || !starved) {
+            web_worker_seen_since[number] = since;
+            web_worker_waits[number] = 0;
+            continue;
+        }
+        if (!web_worker_waits_now(number)) {
+            web_worker_waits[number] = 0;
+            continue;
+        }
+        // Counted once: then it has its stand-in.
+        if (++web_worker_waits[number] == 2) {
+            stuck++;
+        }
+    }
+    for (int index = 0; index < stuck; index++) {
+        web_add_worker();
+    }
+}
+
+// Leaves the thread's number for another thread.
+static void web_worker_done(intptr_t number, bool counted) {
     serial_thread_end();
     pthread_mutex_lock(&web_lock);
-    web_active--;
+    web_worker_used[number] = false;
+    atomic_store(&web_busy_since[number], 0);
+#if defined(__linux__) || defined(__APPLE__)
+    atomic_store(&web_worker_system_id[number], 0);
+#endif
+    if (counted) {
+        web_workers--;
+    }
     pthread_cond_broadcast(&web_changed);
     pthread_mutex_unlock(&web_lock);
+}
+
+static void *web_worker_main(void *argument) {
+    intptr_t number = (intptr_t)argument;
+#if defined(__linux__)
+    atomic_store(&web_worker_system_id[number], (int64_t)syscall(SYS_gettid));
+#elif defined(__APPLE__)
+    atomic_store(&web_worker_system_id[number], pthread_mach_thread_np(pthread_self()));
+#endif
+    serial_thread = true;
+    prepare_thread_stack();
+    int idle = 0;
+    while (!atomic_load(&web_leaving)) {
+        atomic_fetch_add(&web_waiting, 1);
+        uint64_t token = 0;
+        int got = web_poller_wait(&token, 1000);
+        atomic_fetch_sub(&web_waiting, 1);
+        if (got == 0) {
+            if (++idle < WEB_IDLE_WORKER_ROUNDS) {
+                continue;
+            }
+            idle = 0;
+            pthread_mutex_lock(&web_lock);
+            bool leave = web_workers > web_least_workers;
+            if (leave) {
+                web_workers--;  // counted out now: two threads never both leave the last one
+            }
+            pthread_mutex_unlock(&web_lock);
+            if (leave) {
+                web_worker_done(number, false);
+                return NULL;
+            }
+            continue;
+        }
+        idle = 0;
+        atomic_store(&web_busy_since[number], now());
+        if (token == WEB_TOKEN_LISTENER) {
+            web_accept();
+        } else if (token == WEB_TOKEN_READY) {
+            web_take_ready();
+        } else {
+            web_take_readable(token);
+        }
+        atomic_store(&web_busy_since[number], 0);
+    }
+    web_worker_done(number, true);
     return NULL;
+}
+
+// Gives each connection nobody has that `wanted` concerns to a thread: the
+// quiet ones whose deadline passed, or all (`everyone`).
+static void web_sweep(unsigned wanted, bool everyone) {
+    uint32_t count = atomic_load(&web_slot_count);
+    int64_t moment = now();
+    for (uint32_t slot = 0; slot < count; slot++) {
+        WebConnection *connection = web_slot(slot);
+        pthread_mutex_lock(&connection->lock);
+        bool due = connection->in_use && (everyone || (!connection->busy &&
+                                                       connection->deadline <= moment));
+        pthread_mutex_unlock(&connection->lock);
+        if (due) {
+            web_want(connection, wanted);
+        }
+    }
 }
 
 // ----- Listening ------------------------------------------------------------------------
@@ -3423,9 +4104,36 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
     if (problem == NULL && pipe(web_stop) != 0) {
         problem = web_problem("cannot listen: %s", strerror(errno));
     }
+    if (problem == NULL && (pipe(web_ready_pipe) != 0 || !web_poller_open())) {
+        problem = web_problem("cannot listen: %s", strerror(errno));
+    }
+    if (problem == NULL) {
+        web_close_on_exec(web_ready_pipe[0]);
+        web_close_on_exec(web_ready_pipe[1]);
+        fcntl(web_ready_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(web_ready_pipe[1], F_SETFL, O_NONBLOCK);
+        fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
+        if (!web_poller_watch(listener, WEB_TOKEN_LISTENER, true) ||
+            !web_poller_watch(web_ready_pipe[0], WEB_TOKEN_READY, true)) {
+            problem = web_problem("cannot listen: %s", strerror(errno));
+        }
+    }
     if (problem != NULL) {
         if (listener >= 0) {
             close(listener);
+        }
+        for (int end = 0; end < 2; end++) {
+            if (web_stop[end] >= 0) {
+                close(web_stop[end]);
+            }
+            if (web_ready_pipe[end] >= 0) {
+                close(web_ready_pipe[end]);
+            }
+            web_stop[end] = web_ready_pipe[end] = -1;
+        }
+        if (web_poller >= 0) {
+            close(web_poller);
+            web_poller = -1;
         }
         murmur_tls_server_end(web_tls);
         web_tls = NULL;
@@ -3458,62 +4166,41 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
             web_tls != NULL ? "https" : "http", host->bytes[0] == '\0' ? "0.0.0.0" : host->bytes,
             bound_port);
 
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
+    web_listener = listener;
+    atomic_store(&web_closing, false);
+    atomic_store(&web_leaving, false);
+    web_least_workers = thread_count > 2 ? thread_count : 2;
+    for (int index = 0; index < web_least_workers; index++) {
+        web_add_worker();
+    }
+    // Deadlines are looked at every second, and stuck threads more often,
+    // here, while this thread waits for the signal to stop.
+    int64_t swept = now();
     for (;;) {
-        struct pollfd watch[2] = {{listener, POLLIN, 0}, {web_stop[0], POLLIN, 0}};
-        int ready = poll(watch, 2, -1);
+        struct pollfd watch = {web_stop[0], POLLIN, 0};
+        int ready = poll(&watch, 1, WEB_STUCK_MILLISECONDS);
         if (ready < 0 && errno == EINTR) {
             continue;
         }
-        if (ready < 0 || (watch[1].revents & POLLIN)) {
+        if (ready != 0) {
             break;
         }
-        struct sockaddr_storage peer;
-        socklen_t peer_length = sizeof peer;
-        int client = accept(listener, (struct sockaddr *)&peer, &peer_length);
-        if (client < 0) {
-            if (errno == EMFILE || errno == ENFILE) {
-                struct timespec pause = {0, 10000000};
-                nanosleep(&pause, NULL);
-            }
-            continue;
-        }
-        web_close_on_exec(client);
-        int yes = 1;
-        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
-#ifdef SO_NOSIGPIPE
-        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
-#endif
-        struct timeval send_limit = {WEB_READ_MILLISECONDS / 1000, 0};
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof send_limit);
-        WebConnection *connection = allocate_bytes(sizeof(WebConnection));
-        memset(connection, 0, sizeof(WebConnection));
-        connection->socket = client;
-        connection->id = atomic_fetch_add(&web_next_connection, 1);
-        connection->wake[0] = connection->wake[1] = -1;
-        pthread_mutex_init(&connection->queue_lock, NULL);
-        web_address(&peer, connection->address, sizeof connection->address);
-        pthread_mutex_lock(&web_lock);
-        web_active++;
-        pthread_mutex_unlock(&web_lock);
-        pthread_t thread;
-        if (pthread_create(&thread, &attributes, web_connection_main, connection) != 0) {
-            close(client);
-            pthread_mutex_destroy(&connection->queue_lock);
-            free(connection);
-            pthread_mutex_lock(&web_lock);
-            web_active--;
-            pthread_mutex_unlock(&web_lock);
+        web_look_at_workers();
+        if (now() - swept >= 1000000000LL) {
+            swept = now();
+            web_sweep(WEB_WANT_TIME, false);
         }
     }
-    pthread_attr_destroy(&attributes);
-    close(listener);
     fprintf(stderr, "server: stopping\n");
-
-    // The requests already started finish, for a while.
+    // The listener stops being watched; it is closed once the threads that
+    // could still be taking a connection from it are done.
+    pthread_mutex_lock(&web_lock);
+    atomic_store(&web_closing, true);
+    web_poller_forget(listener);
+    pthread_mutex_unlock(&web_lock);
+    // Quiet connections close (websockets hear "going away"); the requests
+    // already started finish, for a while.
+    web_sweep(WEB_WANT_STOP, true);
     struct timespec limit;
     clock_gettime(CLOCK_REALTIME, &limit);
     limit.tv_sec += WEB_DRAIN_SECONDS;
@@ -3525,15 +4212,36 @@ String *murmur_server_run(String *host, int64_t port_word, String *certificate, 
     }
     bool finished = web_active == 0;
     pthread_mutex_unlock(&web_lock);
+    if (finished) {
+        // The threads end within a second (their wait on the poller).
+        atomic_store(&web_leaving, true);
+        clock_gettime(CLOCK_REALTIME, &limit);
+        limit.tv_sec += 3;
+        pthread_mutex_lock(&web_lock);
+        while (web_workers > 0) {
+            if (pthread_cond_timedwait(&web_changed, &web_lock, &limit) != 0) {
+                break;
+            }
+        }
+        finished = web_workers == 0;
+        pthread_mutex_unlock(&web_lock);
+    }
 
+    close(listener);
+    web_listener = -1;
     sigaction(SIGINT, &old_interrupt, NULL);
     sigaction(SIGTERM, &old_terminate, NULL);
     sigaction(SIGPIPE, &old_pipe, NULL);
     if (finished) {
-        // Connections that did not finish still use these.
+        // Threads that did not finish still use these.
         close(web_stop[0]);
         close(web_stop[1]);
         web_stop[0] = web_stop[1] = -1;
+        close(web_ready_pipe[0]);
+        close(web_ready_pipe[1]);
+        web_ready_pipe[0] = web_ready_pipe[1] = -1;
+        close(web_poller);
+        web_poller = -1;
         murmur_tls_server_end(web_tls);
         web_tls = NULL;
         web_fields_free(&web_mounts);

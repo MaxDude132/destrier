@@ -101,13 +101,16 @@ python3 benchmarks/server/run.py --seconds 10 database json
 | `database` | `GET /items/{id}`: one SQLite row by key, ids 1 to 1000 in turn, 64 connections |
 | `connections` | `GET /json` on 1,000 keep-alive connections |
 | `websocket` | a websocket echoing 32-character messages, 64 sockets |
+| `idle` | `GET /json` on 64 connections while 10,000 more stay open and send nothing; prints the app's threads and memory |
 | `body_text` | `POST /echo`: a 1 MB text body, sent back, 16 connections |
 | `body_json` | `POST /upload`: a 1 MB JSON body read into a class, 16 connections |
 
 The client runs on half the cores (`LOAD_THREADS` to change it) and the app
 on the others, so the numbers are what one machine serves itself, not what
 the server could do alone. Each connection sends its next request as soon as
-the last answer is in.
+the last answer is in. The last column is the app's CPU time per request
+(from /proc), which does not depend on how the app and the client share the
+cores.
 
 ### Results
 
@@ -159,10 +162,8 @@ docs/spec-questions.md):
   when the handler printed; a keep-alive connection reads the next request
   without a `poll` first when it has already arrived.
 
-Not changed: each connection still has a thread of its own. With 1,000
-connections the server holds 1,000 threads, which works (`connections`
-above) but costs memory and scheduling; an event loop handing requests to
-the pool would be the next step if that matters.
+Not changed then: each connection still had a thread of its own (see
+"An event loop" below).
 
 ### Reading JSON bodies faster (item 106)
 
@@ -180,6 +181,31 @@ Same machine, `main` (d32d905) against this change, median of 3 runs of 5 s:
 `parse<T>` of the body alone went from 44 to 13 ms on one thread. The other
 scenarios did not change beyond run-to-run noise (`body_text` moves between
 about 850 and 1,500 from one run to the next on this container).
+
+### An event loop (item 112)
+
+Connections now wait in epoll (kqueue on macOS) instead of holding a thread
+each; a request is answered on one of a thread per core, and a handler that
+waits gets a thread standing in for it. Same machine, `main` (f2c8dd2)
+against this change, one run of the whole table each (median of 3 runs of
+5 s per scenario); "cpu" is the app's CPU time per request in microseconds:
+
+| Scenario | Per second before | after | p99 ms before | after | cpu before | after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json` | 99,075 | 127,974 | 3.45 | 4.43 | 28.6 | 18.6 |
+| `database` | 62,072 | 70,180 | 5.38 | 5.41 | 49.7 | 33.0 |
+| `connections` | 90,445 | 132,923 | 23.55 | 12.75 | 31.6 | 17.1 |
+| `websocket` | 118,042 | 157,624 | 2.83 | 4.32 | 23.1 | 15.1 |
+| `idle` | 95,298 | 133,043 | 3.65 | 4.45 | 29.8 | 17.7 |
+| `body_text` | 859 | 1,054 | 42.2 | 28.9 | 3,923 | 2,254 |
+| `body_json` | 360 | 355 | 79.8 | 63.3 | 9,689 | 7,465 |
+
+With the 10,000 quiet connections of `idle` open, the app had 10,005 threads
+and 199 MB resident before, 9 threads and 8 MB after. The 1 MB bodies come
+in at the same rate for less CPU: with 4 threads instead of 16 the app takes
+a smaller share of the 4 cores it shares with the load client. The p99 of
+the small requests is a little higher: an answer now and then waits for a
+thread that is answering another connection.
 
 ## Build settings: optimization level, LTO, PGO
 

@@ -811,7 +811,7 @@ server: 127.0.0.1 GET /items/1 200 0.2 ms
 
 `host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.
 
-Each connection is answered on a thread of its own; HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to `body_limit` bytes (32 MB unless the server says otherwise), and websocket messages up to 16 MB.
+Connections wait in an event loop (epoll on Linux, kqueue on macOS), so an open connection that sends nothing, or sends a request slowly, holds no thread; a request is answered on one of the server's threads once all of it has come. There is a thread per core, and when a handler waits (on a database, another service, a `sleep`) another thread stands in for it, so waiting handlers do not hold up the others. HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to `body_limit` bytes (32 MB unless the server says otherwise), and websocket messages up to 16 MB.
 
 The folders given in `files` are served as they are: `Server(files = Map("/assets" -> "public"))` answers `/assets/app.css` with `public/app.css` (a folder's `index.html` for the folder itself), with a content type from the file's extension. A path that would leave the folder (`..`) is never served. Paths that are not files go to the routes.
 
@@ -825,7 +825,7 @@ The folders given in `files` are served as they are: `Server(files = Map("/asset
 
 Each handler runs as an [atomic block](../tutorial.md#atomic-blocks): when it fails or panics, its database changes are rolled back, the files it wrote are left as they were, what it printed is dropped and its publishes are not sent. When it succeeds, all of them happen. `atomic = false` on the route turns this off, for a handler that should keep what it did before failing, or that uses two databases (an atomic group may touch only one).
 
-Requests run at the same time, each on its own thread; inside one request, the handler's statements run in order. Two requests that write the same file take turns, in the order they arrived: the later one waits for the earlier one to finish, so an `append_file` from each is never lost. When the earlier request comes second to a file the later one already wrote, the later one gives way: it is undone and runs again. Databases order the requests' writes to a table with their own transactions.
+Requests run at the same time, on the server's threads; inside one request, the handler's statements run in order. Two requests that write the same file take turns, in the order they arrived: the later one waits for the earlier one to finish, so an `append_file` from each is never lost. When the earlier request comes second to a file the later one already wrote, the later one gives way: it is undone and runs again. Databases order the requests' writes to a table with their own transactions.
 
 ## Testing
 

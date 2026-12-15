@@ -6,12 +6,19 @@
 Builds app.mur with the release `mur` (run `cargo build --release` first)
 and load.c with `cc`, starts the app on a free port, and runs each scenario
 below against it with keep-alive connections. Prints requests (or websocket
-messages) per second, latency percentiles in milliseconds and errors: the
-run with the median rate of N runs. Linux only (load.c uses epoll).
+messages) per second, latency percentiles in milliseconds, errors, and the
+app's CPU time per request in microseconds (from /proc: the load client
+shares the machine, so the rate also depends on how the two share the
+cores): the run with the median rate of N runs. Linux only (load.c uses epoll).
+
+The `idle` scenario first opens 10,000 connections that send nothing and
+stay open, then prints the server's threads and memory (from /proc) under
+the table.
 """
 
 import argparse
 import os
+import resource
 import socket
 import subprocess
 import sys
@@ -35,6 +42,10 @@ SCENARIOS = {
     "websocket": (
         "websocket echo of 32-character messages, 64 sockets",
         ["websocket", "64", "/echo", "32"],
+    ),
+    "idle": (
+        "GET /json, 64 connections, while 10,000 more stay open and quiet",
+        ["http", "64", "GET", "/json"],
     ),
     "body_text": (
         "POST /echo, a 1 MB text body sent back, 16 connections",
@@ -63,6 +74,38 @@ def wait_for(port, process):
         except OSError:
             time.sleep(0.05)
     sys.exit("the app did not listen")
+
+
+IDLE_CONNECTIONS = 10_000
+
+
+def open_quiet(port):
+    """Opens IDLE_CONNECTIONS connections to the app that send nothing."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = IDLE_CONNECTIONS + 1024
+    if soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(wanted, hard), hard))
+    quiet = []
+    for _ in range(IDLE_CONNECTIONS):
+        quiet.append(socket.create_connection(("127.0.0.1", port)))
+    time.sleep(1)  # the server takes them in
+    return quiet
+
+
+def server_use(process):
+    """The app's threads and resident memory in MB, from /proc."""
+    with open(f"/proc/{process.pid}/status") as status:
+        fields = dict(line.split(":", 1) for line in status if ":" in line)
+    threads = int(fields["Threads"].strip())
+    memory = int(fields["VmRSS"].split()[0]) / 1024
+    return threads, memory
+
+
+def server_cpu(process):
+    """The app's CPU time so far, in seconds, from /proc."""
+    with open(f"/proc/{process.pid}/stat") as stat:
+        fields = stat.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 def write_bodies(folder):
@@ -97,8 +140,14 @@ def main():
         bodies = write_bodies(folder)
         port = free_port()
         # The app logs each request on standard error; the log goes nowhere.
+        # The app may need a socket for each quiet connection.
+        def more_files():
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(IDLE_CONNECTIONS + 4096, hard), hard))
+
         app = subprocess.Popen(
             [os.path.join(folder, "app")],
+            preexec_fn=more_files,
             cwd=folder,
             env=dict(os.environ, PORT=str(port)),
             stdout=subprocess.DEVNULL,
@@ -108,27 +157,43 @@ def main():
             wait_for(port, app)
             print(
                 f"{'scenario':<12} {'per s':>9} {'p50 ms':>8} {'p90 ms':>8} {'p99 ms':>8}"
-                f" {'max ms':>8} {'errors':>6}"
+                f" {'max ms':>8} {'errors':>6} {'cpu us':>7}"
             )
+            notes = []
             for name in names:
+                quiet = open_quiet(port) if name == "idle" else []
+                if quiet:
+                    threads, memory = server_use(app)
+                    notes.append(
+                        f"idle: with {IDLE_CONNECTIONS:,} quiet connections open, the app had"
+                        f" {threads} threads and {memory:.0f} MB resident"
+                    )
                 kind, connections, *rest = SCENARIOS[name][1]
                 rest = [bodies.get(part, part) for part in rest]
                 command = [load, kind, "127.0.0.1", str(port), connections, str(arguments.seconds)]
                 results = []
                 for _ in range(arguments.runs):
+                    cpu = server_cpu(app)
                     done = subprocess.run(command + rest, capture_output=True, text=True)
+                    cpu = server_cpu(app) - cpu
                     if done.returncode != 0:
                         sys.exit(f"{name}: {done.stderr.strip()}")
-                    results.append([float(part) for part in done.stdout.split()])
+                    result = [float(part) for part in done.stdout.split()]
+                    count = result[0] * arguments.seconds
+                    results.append(result + [cpu * 1e6 / count if count else 0.0])
                     if app.poll() is not None:
                         sys.exit(f"{name}: the app stopped")
                 results.sort(key=lambda result: result[0])
-                rate, p50, p90, p99, most, errors = results[len(results) // 2]
+                rate, p50, p90, p99, most, errors, cpu = results[len(results) // 2]
                 print(
                     f"{name:<12} {rate:>9.0f} {p50:>8.2f} {p90:>8.2f} {p99:>8.2f}"
-                    f" {most:>8.1f} {errors:>6.0f}",
+                    f" {most:>8.1f} {errors:>6.0f} {cpu:>7.1f}",
                     flush=True,
                 )
+                for connection in quiet:
+                    connection.close()
+            for note in notes:
+                print(note)
         finally:
             app.terminate()
             app.wait()
