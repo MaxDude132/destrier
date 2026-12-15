@@ -685,6 +685,23 @@ fun on_submit<M>(message: M) -> Attribute<M> {
     Attribute.Event("submit", Handler.Message(message))
 }
 
+// A key pressed while the element, or something in it, has the focus:
+// `on_key(Msg.Key)` gets `"Enter"`, `"Escape"`, `"ArrowDown"` or `"k"`,
+// after `Mod+` when Control (or ⌘ on a Mac) is held, `Alt+`, and `Shift+`
+// for keys that are not characters (`"Mod+k"`, `"Shift+Tab"`). On the
+// view's outermost element it also hears the keys pressed while nothing
+// has the focus: shortcuts for the whole page.
+fun on_key<M>(make: (String) -> M) -> Attribute<M> {
+    Attribute.Event("keydown", Handler.Value(make))
+}
+
+// Stops the browser's own action for these keys, pressed on the element or
+// in it (`prevent_keys(["Mod+k"])`: no address bar search), as `on_key`
+// names them.
+fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
+    Attribute.Property("data-keys", keys.join(" "))
+}
+
 // A form sent, its named fields read into a class: with
 //
 //     class Login {
@@ -905,6 +922,21 @@ fun fetch<M>(
     headers: Map<String, String> = Map(),
 ) -> Command<M> {
     Command.Fetch(method, url, body, headers, done)
+}
+
+// Sends the file chosen in the page's file input with the id `input`
+// (`element("input", [kind("file"), attribute("id", "photo")], [])`) to
+// `url`, as a form with the file under `field`: a POST the server reads
+// with `Form<...>` and an `Upload` or `Image` field. No file chosen sends an
+// empty form.
+fun upload<M>(
+    url: String,
+    input: String,
+    done: (Fetched) -> M,
+    field: String = "file",
+    headers: Map<String, String> = Map(),
+) -> Command<M> {
+    Command.Fetch("POST", url, "", headers.with("x-murmur-upload", "{input} {field}"), done)
 }
 
 // `message` after `milliseconds`.

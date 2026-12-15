@@ -33,7 +33,7 @@ pub fn document(
     };
     let mut paths = Map::new();
     let mut schemes: Map<String, Value> = Map::new();
-    for placed in &gathered.routes {
+    for placed in gathered.routes.iter().filter(|placed| placed.docs) {
         let mut parameters = Vec::new();
         let mut body = None;
         let mut security: Vec<Value> = Vec::new();

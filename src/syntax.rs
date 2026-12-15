@@ -74,6 +74,9 @@ pub enum AppKind {
     /// `app = Page(...)` of the `browser` module: a page whose routes are
     /// functions annotated `@app.route(path)`.
     Page,
+    /// `admin = Admin(Shop, ...)` of the `admin` module: the admin pages of
+    /// a database, served by the server whose `admin` setting names it.
+    Admin,
 }
 
 /// `name = Server(arguments)` or `name = Router(arguments)` at the top

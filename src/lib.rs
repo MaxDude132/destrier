@@ -8,6 +8,7 @@
 //! the dependency graph the parallel runtime will run (see the README). Before
 //! both, [`lift`] moves local functions to the top level.
 
+pub mod admin_page;
 pub mod checker;
 pub mod codegen;
 pub mod defaults;

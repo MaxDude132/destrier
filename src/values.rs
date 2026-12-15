@@ -85,7 +85,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         return (checked, problems);
     }
     let base = sources.end() + 1;
-    let (mut generated, errors) = parser::parse_program_at(&writer.source, base);
+    let (mut generated, errors) = parser::parse_generated_at(&writer.source, base);
     sources
         .files
         .push(SourceFile::new(GENERATED_FILE, writer.source.clone()).at(base));

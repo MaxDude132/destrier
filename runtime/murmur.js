@@ -141,6 +141,8 @@ function create(node, send, svg) {
       : document.createElement(tag);
   element.__murmur = {};
   setAttributes(element, {}, attributes, send);
+  // `autofocus` works for elements the program adds, not only on load.
+  if (attributes.autofocus === true) setTimeout(() => element.focus(), 0);
   if (Array.isArray(children)) {
     const inside = element.namespaceURI === SVG && tag !== "foreignObject";
     for (const child of children) element.appendChild(create(child, send, inside));
@@ -210,6 +212,25 @@ function chooseValue(element, attributes) {
   }
 }
 
+// A key as the program gets it: `Enter`, `k`, `Mod+k` (Control, or ⌘ on a
+// Mac), `Alt+ArrowUp`, `Shift+Tab`.
+function keyName(happened) {
+  const parts = [];
+  if (happened.ctrlKey || happened.metaKey) parts.push("Mod");
+  if (happened.altKey) parts.push("Alt");
+  const key = happened.key || "";
+  if (happened.shiftKey && key.length > 1) parts.push("Shift");
+  parts.push(key.length === 1 ? key.toLowerCase() : key);
+  return parts.join("+");
+}
+
+// Whether the element asks for the browser's own action for `key` to be
+// stopped (`prevent_keys([...])`, kept in `data-keys`).
+function keysStopped(element, key) {
+  const keys = element.getAttribute && element.getAttribute("data-keys");
+  return keys ? keys.split(" ").includes(key) : false;
+}
+
 function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
@@ -230,6 +251,12 @@ function setAttributes(element, old, attributes, send) {
           if (id === undefined) return;
           if (event === "submit") happened.preventDefault();
           const target = happened.target;
+          if (event === "keydown" || event === "keyup") {
+            const key = keyName(happened);
+            if (keysStopped(element, key)) happened.preventDefault();
+            send(`event ${id}\n${key}`);
+            return;
+          }
           const given =
             event === "submit"
               ? JSON.stringify(formFields(element))
@@ -409,6 +436,19 @@ function perform(command, send, replay) {
         break;
       }
       const headers = { ...command.headers };
+      // `upload(...)`: the file of an input, sent as a form.
+      const upload = headers["x-murmur-upload"];
+      if (upload !== undefined) {
+        delete headers["x-murmur-upload"];
+        const [input, field] = upload.split(" ");
+        const form = new FormData();
+        const chosen = document.getElementById(input);
+        if (chosen && chosen.files && chosen.files.length > 0) form.append(field, chosen.files[0]);
+        fetch(command.url, { method: "POST", headers, body: form })
+          .then(async (response) => send(`fetched ${command.id}\n${response.status}\n${await response.text()}`))
+          .catch((error) => send(`fetched ${command.id}\n0\n${error.message || error}`));
+        break;
+      }
       const hasType = Object.keys(headers).some((name) => name.toLowerCase() === "content-type");
       if (command.body !== "" && !hasType) headers["content-type"] = "application/json";
       fetch(command.url, {
@@ -577,6 +617,16 @@ export async function run(url, root) {
     }
   }
   followLinks(root, send);
+  // Keys pressed when nothing has the focus go to the view's outermost
+  // element, when it listens for them (`on_key`).
+  if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {
+    if (happened.target !== document.body && happened.target !== document.documentElement) return;
+    const first = root.firstElementChild;
+    if (!first || !first.__murmur || first.__murmur.keydown === undefined) return;
+    const key = keyName(happened);
+    if (keysStopped(first, key)) happened.preventDefault();
+    send(`event ${first.__murmur.keydown}\n${key}`);
+  });
   send(`start\n${programUrl(new URL(location.href))}`);
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,

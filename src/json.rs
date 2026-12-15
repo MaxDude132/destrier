@@ -44,7 +44,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         calls.insert(request.span, generator.full_name(&entry));
     }
     let base = sources.end() + 1;
-    let (mut generated, errors) = parser::parse_program_at(&generator.source, base);
+    let (mut generated, errors) = parser::parse_generated_at(&generator.source, base);
     sources
         .files
         .push(SourceFile::new(GENERATED_FILE, generator.source.clone()).at(base));
@@ -299,7 +299,7 @@ impl Generator<'_> {
                 let template = self.name(crate::checker::TRANSLATED_CLASS);
                 let _ = class;
                 format!(
-                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)!), \"\", none)\n        }}\n        _ => {template}({values}(value, path)?, \"\", none)\n    }}"
+                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)!), \"\", none)\n        }}\n        _ => {template}({values}(value, path)!, \"\", none)\n    }}"
                 )
             }
             // The `time` module's values are text, as their `parse` reads.
