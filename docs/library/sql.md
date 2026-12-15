@@ -79,6 +79,8 @@ database Name on location {
 | `on delete clear` | their `user_id` becomes `none` (the field must be optional: `user: User?`) |
 | `on delete restrict` (the default) | the delete fails while orders refer to it |
 
+**Many-to-many relations.** A field whose type is a `List` of another table's rows links each row to any number of those, and each of those to any number of rows: `technologies: List<Technology>` in table `Project`. It is no column: the links are rows of a link table, made for the relation (see [Many-to-many relations](#many-to-many-relations)).
+
 **Views and triggers** are SQL, which the compiler reads to know which tables they reach (see [Effects](#effects-run-in-order-per-table)). A view can be read in raw SQL. A trigger's body is one or more statements separated by `;`, and may use `new` and `old`:
 
 ```murmur check
@@ -204,7 +206,8 @@ A condition is a Murmur expression about the table's columns, written with the t
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
 - `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
 - On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included) and `is_empty()`.
-- Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep.
+- Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep; through [relations](#conditions-through-relations), about some related row.
+- One of several values: `ids.contains(User.id)`, `["Ana", "Ben"].contains(User.name)`, with a list of values of the column's type (not for enum columns). An empty list matches no row.
 - Values may be any expression that does not mention the table: `User.age > limit + 1`.
 
 ```murmur
@@ -285,6 +288,123 @@ run()!
 ```
 
 This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+
+## Many-to-many relations
+
+A relation links rows of two tables both ways: a project uses several technologies, and a technology is used by several projects.
+
+```text
+name: List<Table> [through LinkTable] [back other_name]
+```
+
+```murmur
+from sql import sqlite, SqlError
+
+database Site on sqlite(":memory:") {
+    table Technology {
+        name: String unique
+    }
+    table Project {
+        title: String
+        technologies: List<Technology> back projects
+    }
+}
+
+fun names(technologies: List<Technology>) -> String {
+    technologies.map(name_of).join(", ")
+}
+
+fun name_of(technology: Technology) -> String {
+    technology.name
+}
+
+fun run() -> Unit ! SqlError {
+    rust = Technology.create("Rust")!
+    go = Technology.create("Go")!
+    site = Project.create("Site")!
+    tool = Project.create("Tool")!
+    site.technologies.add(rust)!
+    site.technologies.add(go)!
+    tool.technologies.set([rust])!
+    print(names(site.technologies.all()!))
+    print(rust.projects.count()!)
+    // Two queries in all: the projects, then their technologies.
+    for project in Project.order_by(Project.title).all()! {
+        print("{project.title}: {names(project.technologies.all()!)}")
+    }
+    print(Project.filter(Project.technologies.name == "Go").count()!)
+}
+
+run()!
+```
+
+```text output
+Rust, Go
+2
+Site: Rust, Go
+Tool: Rust
+1
+```
+
+**The link table.** Without `through`, the relation gets a table of its own, which the program never names: `project_technologies` (the table's SQL name, `_`, the relation's name), with an `id`, `project_id` and `technology_id`, both `on delete cascade`, and the pair unique. Deleting a project or a technology deletes its links. For a relation of a table with itself (`friends: List<Person>`), the columns are `from_person_id` and `to_person_id`. Raw SQL reads it by that name.
+
+**`through`** names a table of the database to hold the links instead, for links with data of their own. It must refer once to each of the two tables (for a table with itself, twice: first to the row the relation starts from), and its other columns are given to `add`:
+
+```murmur check
+from sql import sqlite, SqlError
+
+database Studio on sqlite(":memory:") {
+    table Person {
+        name: String
+    }
+    table Project {
+        title: String
+        people: List<Person> through Role
+    }
+    table Role {
+        project: Project on delete cascade
+        person: Person on delete cascade
+        title: String
+        hours: Int = 0
+    }
+}
+
+fun staff(project: Project, ana: Person) -> Unit ! SqlError {
+    project.people.add(ana, "lead", hours = 12)!
+}
+```
+
+The link table is an ordinary table too: `Role.filter(Role.hours > 10)`.
+
+**`back`** names the relation on the other table's rows: with `back projects`, `technology.projects` reads it from a technology, with everything below. Without `back`, only the declaring table reads it.
+
+### Reading and changing links
+
+`project.technologies` is a query of the related rows, in the order they were linked: it is narrowed and run like any query (`filter`, `exclude`, `order_by`, `limit`, `skip`, then `all`, `first`, `get`, `count`, `exists`), and it changes the links:
+
+| Method | Gives | Does |
+| --- | --- | --- |
+| `add(row)` | `Unit ! SqlError` | Links `row`; a link already there is left as it is. With `through`, the link table's other columns follow, by position or name |
+| `remove(row)` | `Unit ! SqlError` | Removes the link to `row` |
+| `set(rows)` | `Unit ! SqlError` | Leaves exactly these links: removes the others, adds those missing, keeps those there (and their `through` columns). Not given when a `through` table has required columns |
+| `clear()` | `Unit ! SqlError` | Removes every link of the row |
+
+The rows themselves are never deleted by these: `technology.delete()` deletes a technology (and its links).
+
+In a `for` loop over a list of rows, `project.technologies.all()` (or `first`, `count`, `exists`) on the loop's row is read from one query made before the loop for every row of the list, as [references](#references-are-fetched) are; if the loop writes either table, each is read again on its own.
+
+### Conditions through relations
+
+A condition follows a relation like a reference: `Project.filter(Project.technologies.name == "Rust")` gives the projects with at least one technology named Rust, each once.
+
+- Within one condition, everything said through a relation is about the same related row: `filter(Project.technologies.name == "Rust" && Project.technologies.stable)` needs one technology that is both. Said in two `filter` calls, each may be about a different one.
+- `Project.technologies == rust` and `!=` compare the related row; `Project.technologies == none` gives the rows with no link at all.
+- `exclude(...)` gives the rows for which no related row matches: `Project.exclude(Project.technologies.name == "Rust")` is every project without Rust, including those with no technology.
+- Back names work the same way: `Technology.filter(Technology.projects.title == "Site")`.
+
+### Migrations
+
+`mur migrations make` writes a relation as a step like a column's, `add Project.technologies: List<Technology> back projects`, and the made link table is created, renamed and dropped with it: renaming the table that declares it, or the relation, keeps the links. Dropping it (`destructive drop Project.technologies`) drops them. Changing what a relation links (its table, or its `through`) is a drop and an add.
 
 ## Raw SQL
 
@@ -523,3 +643,4 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 - Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.
+- Sorting by the rows of a relation (`order_by(Project.technologies.name)`), and relations in `update` values.

@@ -17,10 +17,51 @@ pub struct Schema {
     /// The name as written, for messages and for run-time errors.
     pub short: String,
     pub location: Expression,
+    /// The declared tables, then a link table for each many-to-many
+    /// relation declared without `through`.
     pub tables: Vec<Table>,
     pub views: Vec<View>,
     pub triggers: Vec<Trigger>,
+    /// Many-to-many relations: `technologies: List<Technology>`.
+    pub relations: Vec<ManyRelation>,
     pub span: Span,
+}
+
+/// A many-to-many relation, `technologies: List<Technology> back projects`
+/// in table `Project`: rows of the link table each tie a project to a
+/// technology.
+#[derive(Clone, Debug)]
+pub struct ManyRelation {
+    /// The table declaring it.
+    pub owner: usize,
+    /// Its name on the owner's rows: `technologies`.
+    pub name: String,
+    /// The table of the related rows.
+    pub target: usize,
+    /// The link table: made for the relation, or given with `through`.
+    pub link: usize,
+    /// The link table's column holding the owner's id (`project_id`), and
+    /// the one holding the related row's (`technology_id`).
+    pub from: String,
+    pub to: String,
+    /// Its name on the related rows, given with `back`.
+    pub back: Option<String>,
+    /// Whether the link table was declared (`through`).
+    pub through: bool,
+}
+
+/// One way of reading a relation: from the owner (`project.technologies`)
+/// or back from the related rows (`technology.projects`).
+#[derive(Clone, Debug)]
+pub struct Side {
+    pub relation: usize,
+    /// The rows this side starts from, and those it gives.
+    pub near: usize,
+    pub far: usize,
+    /// The link table's column holding the near row's id, and the far's.
+    pub near_column: String,
+    pub far_column: String,
+    pub link: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +74,10 @@ pub struct Table {
     pub sql: String,
     /// `id` first, then the declared columns in order.
     pub columns: Vec<TableColumn>,
+    /// Columns whose values are unique together: a made link table's two.
+    pub unique_together: Vec<Vec<String>>,
+    /// For a link table made for a relation: the relation's index.
+    pub made_for: Option<usize>,
     pub span: Span,
 }
 
@@ -195,8 +240,11 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
         tables: Vec::new(),
         views: Vec::new(),
         triggers: Vec::new(),
+        relations: Vec::new(),
         span: database.span,
     };
+    // Relations, read once every table is known.
+    let mut pending: Vec<(usize, &crate::syntax::Column, String)> = Vec::new();
     let mut sql_names: HashMap<String, Span> = HashMap::new();
     let mut claim = |name: &str, span: Span, errors: &mut Vec<Diagnostic>| {
         if let Some(earlier) = sql_names.get(name) {
@@ -235,6 +283,22 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         .with_help("the database assigns each row its `id: Int`; leave it out"),
                 );
                 continue;
+            }
+            if let Some(target) = relation_target(&field.type_expression) {
+                pending.push((schema.tables.len(), column, target.to_string()));
+                continue;
+            }
+            for (word, given) in [("through", &column.through), ("back", &column.back)] {
+                if let Some(given) = given {
+                    errors.push(
+                        Diagnostic::error(
+                            format!("only a many-to-many relation has `{word}`"),
+                            given.span,
+                        )
+                        .with_label("this column is not a relation")
+                        .with_help("a relation is declared as `name: List<Table>`"),
+                    );
+                }
             }
             let (base, optional) = match &field.type_expression.kind {
                 TypeKind::Optional(inner) => (inner.as_ref(), true),
@@ -360,9 +424,23 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             short,
             sql,
             columns,
+            unique_together: Vec::new(),
+            made_for: None,
             span: table.span,
         });
     }
+    for (owner, column, target_name) in pending {
+        read_relation(
+            &mut schema,
+            owner,
+            column,
+            &target_name,
+            &table_index,
+            &mut claim,
+            &mut errors,
+        );
+    }
+    check_relation_names(&schema, &mut errors);
 
     // Views and triggers are read against the tables (and earlier views).
     for member in &database.members {
@@ -490,6 +568,237 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
     }
 }
 
+/// The table a relation column relates to: `Technology` for
+/// `technologies: List<Technology>`.
+pub fn relation_target(type_expression: &TypeExpression) -> Option<&str> {
+    match &type_expression.kind {
+        TypeKind::Named { name, arguments } if name.name == "List" && arguments.len() == 1 => {
+            match &arguments[0].kind {
+                TypeKind::Named { name, arguments } if arguments.is_empty() => {
+                    Some(name.name.as_str())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reads `name: List<Target> [through Link] [back name]` in table `owner`:
+/// the relation, and the link table made for it when none is given.
+fn read_relation(
+    schema: &mut Schema,
+    owner: usize,
+    column: &crate::syntax::Column,
+    target_name: &str,
+    table_index: &HashMap<&str, usize>,
+    claim: &mut dyn FnMut(&str, Span, &mut Vec<Diagnostic>),
+    errors: &mut Vec<Diagnostic>,
+) {
+    let field = &column.field;
+    let name = field.name.name.clone();
+    let Some(&target) = table_index.get(target_name) else {
+        errors.push(
+            Diagnostic::error(
+                format!("the database has no table `{target_name}`"),
+                field.type_expression.span,
+            )
+            .with_label("a relation's rows are a table's")
+            .with_help(
+                "a many-to-many relation is `name: List<Table>`, with a table of the same database",
+            ),
+        );
+        return;
+    };
+    let mut fail = |message: String, span: Span, label: &str| {
+        errors.push(Diagnostic::error(message, span).with_label(label.to_string()));
+    };
+    if column.unique {
+        fail(
+            "a relation cannot be `unique`".to_string(),
+            field.name.span,
+            "each pair of rows is linked once already",
+        );
+    }
+    if let Some((_, span)) = column.on_delete {
+        fail(
+            "a relation has no delete action".to_string(),
+            span,
+            "deleting a row removes its links",
+        );
+    }
+    if field.default.is_some() {
+        fail(
+            "a relation cannot have a default".to_string(),
+            field.name.span,
+            "add the links after creating the row",
+        );
+    }
+    let owner_short = schema.tables[owner].short.clone();
+    let target_short = schema.tables[target].short.clone();
+    let relation_index = schema.relations.len();
+    let (link, from, to) = match &column.through {
+        Some(through) => {
+            let Some(&link) = table_index.get(through.name.as_str()) else {
+                fail(
+                    format!("the database has no table `{}`", through.name),
+                    through.span,
+                    "not one of its tables",
+                );
+                return;
+            };
+            // Its references to the two tables: the first to the owner,
+            // the other to the related rows (the same table, for a
+            // relation of a table with itself).
+            let references: Vec<(usize, String)> = schema.tables[link]
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    column
+                        .reference
+                        .as_ref()
+                        .map(|reference| (reference.table, column.name.clone()))
+                })
+                .collect();
+            let to_owner: Vec<&String> = references
+                .iter()
+                .filter(|(table, _)| *table == owner)
+                .map(|(_, column)| column)
+                .collect();
+            let to_target: Vec<&String> = references
+                .iter()
+                .filter(|(table, _)| *table == target)
+                .map(|(_, column)| column)
+                .collect();
+            let pair = if owner == target {
+                (to_owner.len() == 2).then(|| (to_owner[0].clone(), to_owner[1].clone()))
+            } else {
+                (to_owner.len() == 1 && to_target.len() == 1)
+                    .then(|| (to_owner[0].clone(), to_target[0].clone()))
+            };
+            let Some((from, to)) = pair else {
+                errors.push(
+                    Diagnostic::error(
+                        format!(
+                            "table `{}` must refer once to `{owner_short}` and once to `{target_short}` to link them",
+                            schema.tables[link].short
+                        ),
+                        through.span,
+                    )
+                    .with_label("the table linking the rows")
+                    .with_help(if owner == target {
+                        format!("give it two references to `{owner_short}`: the first is the row the relation starts from")
+                    } else {
+                        format!("give it `{}: {owner_short}` and `{}: {target_short}`", snake_case(&owner_short), snake_case(&target_short))
+                    }),
+                );
+                return;
+            };
+            if schema.tables[link].made_for.is_some() || link == owner || link == target {
+                fail(
+                    "a relation's link table must be a table of its own".to_string(),
+                    through.span,
+                    "not a link table",
+                );
+                return;
+            }
+            (link, from, to)
+        }
+        None => {
+            let (from_name, to_name) = if owner == target {
+                let base = snake_case(&owner_short);
+                (format!("from_{base}"), format!("to_{base}"))
+            } else {
+                (snake_case(&owner_short), snake_case(&target_short))
+            };
+            let sql = format!("{}_{}", schema.tables[owner].sql, name);
+            claim(&sql, field.name.span, errors);
+            let reference = |name: &str, table: usize| TableColumn {
+                name: format!("{name}_id"),
+                kind: Kind::Int,
+                optional: false,
+                unique: false,
+                default: None,
+                reference: Some(Reference {
+                    name: name.to_string(),
+                    table,
+                    on_delete: OnDelete::Cascade,
+                }),
+                enumeration: None,
+            };
+            let from = format!("{from_name}_id");
+            let to = format!("{to_name}_id");
+            schema.tables.push(Table {
+                class: format!("{}#{}", schema.tables[owner].class, name),
+                short: format!("{owner_short}.{name}"),
+                sql,
+                columns: vec![
+                    TableColumn {
+                        name: "id".to_string(),
+                        kind: Kind::Int,
+                        optional: false,
+                        unique: false,
+                        default: None,
+                        reference: None,
+                        enumeration: None,
+                    },
+                    reference(&from_name, owner),
+                    reference(&to_name, target),
+                ],
+                unique_together: vec![vec![from.clone(), to.clone()]],
+                made_for: Some(relation_index),
+                span: field.name.span,
+            });
+            (schema.tables.len() - 1, from, to)
+        }
+    };
+    schema.relations.push(ManyRelation {
+        owner,
+        name,
+        target,
+        link,
+        from,
+        to,
+        back: column.back.as_ref().map(|back| back.name.clone()),
+        through: column.through.is_some(),
+    });
+}
+
+/// A relation's names must not be taken by a column or another relation
+/// of the same table.
+fn check_relation_names(schema: &Schema, errors: &mut Vec<Diagnostic>) {
+    let mut names: HashMap<(usize, String), ()> = HashMap::new();
+    for (table, found) in schema.tables.iter().enumerate() {
+        for column in &found.columns {
+            names.insert((table, column.name.clone()), ());
+            if let Some(reference) = &column.reference {
+                names.insert((table, reference.name.clone()), ());
+            }
+        }
+    }
+    for relation in &schema.relations {
+        let mut taken = vec![(relation.owner, relation.name.clone())];
+        if let Some(back) = &relation.back {
+            taken.push((relation.target, back.clone()));
+        }
+        for (table, name) in taken {
+            if names.insert((table, name.clone()), ()).is_some() {
+                errors.push(
+                    Diagnostic::error(
+                        format!(
+                            "table `{}` already has a column or relation named `{name}`",
+                            schema.tables[table].short
+                        ),
+                        schema.span,
+                    )
+                    .with_label("in this database")
+                    .with_help("give the relation (or its `back` name) another name"),
+                );
+            }
+        }
+    }
+}
+
 /// A problem in SQL text inside a string literal, pointing into it when
 /// the literal is plain text.
 pub fn sql_problem(problem: &analyze::Problem, literal: &Expression) -> Diagnostic {
@@ -549,6 +858,51 @@ impl Table {
 }
 
 impl Schema {
+    /// The relations a table's rows read by name: those it declares, and
+    /// those named back to it.
+    pub fn sides(&self, table: usize) -> Vec<(String, Side)> {
+        let mut found = Vec::new();
+        for (index, relation) in self.relations.iter().enumerate() {
+            if relation.owner == table {
+                found.push((
+                    relation.name.clone(),
+                    Side {
+                        relation: index,
+                        near: relation.owner,
+                        far: relation.target,
+                        near_column: relation.from.clone(),
+                        far_column: relation.to.clone(),
+                        link: relation.link,
+                    },
+                ));
+            }
+            if relation.target == table
+                && let Some(back) = &relation.back
+            {
+                found.push((
+                    back.clone(),
+                    Side {
+                        relation: index,
+                        near: relation.target,
+                        far: relation.owner,
+                        near_column: relation.to.clone(),
+                        far_column: relation.from.clone(),
+                        link: relation.link,
+                    },
+                ));
+            }
+        }
+        found
+    }
+
+    /// The relation a table's rows read as `name`.
+    pub fn side(&self, table: usize, name: &str) -> Option<Side> {
+        self.sides(table)
+            .into_iter()
+            .find(|(found, _)| found == name)
+            .map(|(_, side)| side)
+    }
+
     /// The tables and views, for reading statements.
     pub fn catalog(&self) -> Catalog {
         let mut catalog = Catalog::default();
@@ -645,6 +999,19 @@ impl Schema {
                     && !found.contains(&reference.table)
                 {
                     found.push(reference.table);
+                }
+            }
+            // The rows related to them: a relation is read from either side,
+            // named back or not.
+            for relation in &self.relations {
+                let current = found[index];
+                if relation.owner != current && relation.target != current {
+                    continue;
+                }
+                for table in [relation.link, relation.owner, relation.target] {
+                    if !found.contains(&table) {
+                        found.push(table);
+                    }
                 }
             }
             index += 1;
@@ -826,6 +1193,11 @@ impl Schema {
         let mut lines = Vec::new();
         for table in &self.tables {
             lines.push(format!("relation {} r", table.sql));
+            for columns in &table.unique_together {
+                let mut names = columns.clone();
+                names.sort();
+                lines.push(format!("constraint {} u ({})", table.sql, names.join(",")));
+            }
             for column in &table.columns {
                 let ty = match column.kind {
                     Kind::Int => "bigint",
@@ -890,11 +1262,15 @@ impl Schema {
 
     pub fn create_table(&self, index: usize, postgres: bool) -> String {
         let table = &self.tables[index];
-        let parts: Vec<String> = table
+        let mut parts: Vec<String> = table
             .columns
             .iter()
             .map(|column| self.column_definition(column, postgres))
             .collect();
+        for columns in &table.unique_together {
+            let names: Vec<String> = columns.iter().map(|name| quote(name)).collect();
+            parts.push(format!("UNIQUE ({})", names.join(", ")));
+        }
         format!("CREATE TABLE {} ({})", quote(&table.sql), parts.join(", "))
     }
 
