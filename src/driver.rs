@@ -137,6 +137,29 @@ fn optimized_module<'ctx>(
     module
         .run_passes("default<O2>", machine, PassBuilderOptions::create())
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
+    // Objects that cannot outlive their function go on the stack (escape.rs),
+    // unless MURMUR_NO_STACK_OBJECTS is set (to compare).
+    if std::env::var_os("MURMUR_NO_STACK_OBJECTS").is_none() {
+        for _ in 0..crate::escape::ROUNDS {
+            // SAFETY: the module is valid and nothing else uses it meanwhile.
+            let report = unsafe { crate::escape::stack_allocate(module.as_mut_ptr()) };
+            if report.moved == 0 {
+                break;
+            }
+            // Fold the local counts, forward the fields, drop dead objects.
+            module
+                .run_passes(
+                    crate::escape::CLEANUP,
+                    machine,
+                    PassBuilderOptions::create(),
+                )
+                .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
+        }
+    }
+    // The optimized IR, for looking at what the compiler made.
+    if let Ok(path) = std::env::var("MURMUR_DUMP_IR") {
+        let _ = module.print_to_file(path);
+    }
     Ok(module)
 }
 
