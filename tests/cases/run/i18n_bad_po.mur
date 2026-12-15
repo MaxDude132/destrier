@@ -1,0 +1,29 @@
+// What a .po text that cannot be read gives.
+from i18n import parse_po, PluralRule, read_translations
+
+fun show(text: String) {
+    match parse_po(text) {
+        Failure(error) => print(error)
+        catalog => print("read {catalog.language}")
+    }
+}
+
+show("msgid \"a\"\nmsgstr \"b\"\nmsgstr[1] \"c\"")
+show("msgid \"a\"\nmsgstr[1] \"b\"")
+show("msgstr \"b\"")
+show("msgid \"a\"\nmsgstr b")
+show("msgid \"a\"\nmsgstr \"\\q\"")
+show("hello \"a\"")
+show("\"a\"")
+show("msgid \"a\"")
+show("msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=n >;\\n\"")
+show("msgid \"\"\nmsgstr \"Plural-Forms: plural=n != 1;\\n\"")
+show("msgid \"\"\nmsgstr \"Language: de\\n\"")
+match PluralRule.parse("nplurals=2; plural=(n != 1") {
+    Failure(error) => print(error)
+    _ => print("parsed")
+}
+match read_translations("no_such_folder", "en") {
+    Failure(error) => print(error)
+    _ => print("read")
+}

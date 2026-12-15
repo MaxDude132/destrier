@@ -382,7 +382,7 @@ Rendering ahead has limits worth knowing:
 
 A page runs in the browser's sandbox, on one thread, so:
 
-- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http` and `security`. Ask a server instead, with `fetch`.
+- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http`, `security` and `mail`. Ask a server instead, with `fetch`.
 - Everything else works: text, lists, maps and sets, `json`, `random` (seeded from the browser's random source), `path`, and `time` (`now()` reads the browser's clock; named time zones are not available, since they are read from the system's files).
 - `print` writes to the browser's console, and a panic shows its message at the bottom of the page and in the console; the page keeps its last state and keeps answering events.
 - Statements still run as soon as their inputs are ready, in the same order rules as anywhere else, but on one thread: there are no worker threads in a page.

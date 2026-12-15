@@ -24,6 +24,7 @@
   - [JSON](library/json.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
+  - [Translations and dates in other languages](library/i18n.md)
 
 # Building applications
 
@@ -31,6 +32,7 @@
 - [Web servers](library/server.md)
 - [Pages in the browser](library/browser.md)
 - [Security](library/security.md)
+- [Sending email](library/mail.md)
 - [Deploying a web app](deployment.md)
 
 # Tools

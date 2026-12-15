@@ -931,6 +931,8 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
             result = sqlite3_bind_int64(prepared, index, body[0] == '1');
             break;
         case 't':
+        case 'd':  // a date, `YYYY-MM-DD`
+        case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;
@@ -1791,6 +1793,12 @@ static char *postgres_sign_in(Postgres *postgres, Address *address) {
     out_text(postgres, address->name);
     out_text(postgres, "client_encoding");
     out_text(postgres, "UTF8");
+    // Dates and instants come back as `2026-12-14` and
+    // `2026-12-14 09:30:00.25+00`.
+    out_text(postgres, "DateStyle");
+    out_text(postgres, "ISO, YMD");
+    out_text(postgres, "TimeZone");
+    out_text(postgres, "UTC");
     out_text(postgres, "application_name");
     out_text(postgres, "murmur");
     out_byte(postgres, 0);
@@ -2157,6 +2165,12 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                 case 't':
                     type = 25;
                     break;
+                case 'd':
+                    type = 1082;  // date
+                    break;
+                case 's':
+                    type = 1184;  // timestamptz
+                    break;
                 default:
                     type = 0;
                     break;
@@ -2183,6 +2197,13 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                 text_add_c(&postgres->out, word);
                 break;
             }
+            case 's':
+                // An instant's text is in UTC: say so, whatever the
+                // session's time zone.
+                out_32(postgres, (uint32_t)(value->length - 1 + 3));
+                text_add(&postgres->out, value->bytes + 1, (size_t)(value->length - 1));
+                text_add_c(&postgres->out, "+00");
+                break;
             default:
                 out_32(postgres, (uint32_t)(value->length - 1));
                 text_add(&postgres->out, value->bytes + 1, (size_t)(value->length - 1));

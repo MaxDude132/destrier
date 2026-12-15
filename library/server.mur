@@ -19,6 +19,7 @@ from json import to_json, JsonError
 from time import Duration, now
 from files import read_file, write_file
 from security import seal, unseal, random_token
+from i18n import best_language, language_code, Translations, Catalog
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -42,6 +43,10 @@ class Server {
     // `frontend = "web/app.mur"`, from this file's folder. Its files
     // (`/index.html`, `/murmur.js`, `/<name>.wasm`) are kept in the program.
     frontend: String = ""
+    // The program's translations, for handlers' `t: Translation`
+    // parameters: `translations = read_translations("locale", "en") ??
+    // panic(...)`. Read once, when the server starts.
+    translations: Translations? = none
 }
 
 // A group of routes declared in a file of its own:
@@ -124,6 +129,21 @@ class SignOut {
 // parameter: `token: Bearer`, a `String` inside the handler. A request
 // without one gets a 401.
 class Bearer {
+    value: String
+}
+
+// The catalog of the request's language, as a handler's parameter:
+// `t: Translation`, a `Catalog` inside the handler, so that `t.text("Hello")`
+// answers in the language the `languages(...)` middleware picked. Needs the
+// server's `translations` setting.
+class Translation {
+    value: Catalog
+}
+
+// The language to answer in, as a handler's parameter: `lang: Language`, a
+// `String` inside the handler ("fr"), as the `languages(...)` middleware
+// picked it. Give it to `Translations.language(lang)` for its catalog.
+class Language {
     value: String
 }
 
@@ -222,6 +242,8 @@ class Context {
     parameters: Map<String, String>
     // Each query parameter's values, in order.
     query: Map<String, List<String>>
+    // The server's `translations` setting.
+    translations: Translations? = none
 }
 
 // A route's answer when it cannot run the handler: a 422 for problems
@@ -342,7 +364,13 @@ class App {
                 "the body is larger than {self.settings.body_limit} bytes",
             )
         }
-        response = self.through(context, 0, context.request)
+        translations = self.settings.translations
+        // `languages()` with no list speaks the translations' languages.
+        spoken = translations? { translations.languages().join(",") } else { "" }
+        given = context.request.with(
+            attributes = context.request.attributes.with("languages", spoken),
+        )
+        response = self.through(context.with(translations = translations), 0, given)
         if response.headers.contains_key("x-murmur-sign-in") ||
             response.headers.contains_key("x-murmur-sign-out") {
             panic(
@@ -425,7 +453,13 @@ class App {
     fun socket_raw(given: List<String>) -> String {
         index = (given.get(2) ?? "0").to_int() ?? 0
         match self.sockets.get(index) {
-            none => field("") + field("1") + field("") + field("") + field("") + field("") + field("")
+            none => field("") +
+                field("1") +
+                field("") +
+                field("") +
+                field("") +
+                field("") +
+                field("")
             socket => {
                 opening = context_of(fields(given.get(7) ?? ""))
                 values = path_values(socket.path.split("/"), opening.path.split("/")) ?? Map()
@@ -474,7 +508,8 @@ fun sure<T>(ready: Bool, value: T ! Problem) -> T {
 fun problems_of<T>(value: T ! Problem) -> List<Problem> {
     none_found: List<Problem> = []
     match value {
-        Failure(problem) => [Problem(problem.location, problem.field, problem.message)] + problem.also
+        Failure(problem) => [Problem(problem.location, problem.field, problem.message)] +
+            problem.also
         _ => none_found
     }
 }
@@ -953,6 +988,106 @@ fun security_headers(
     layer
 }
 
+// The language of each request, for handlers' `lang: Language` and
+// `t: Translation` parameters. With no `supported` list, the languages of
+// the server's `translations`. It is the first of these that names one of
+// `supported`: the `query`
+// parameter (`?lang=fr`, which also sets the cookie so that the choice
+// stays), the `cookie`, the `Accept-Language` header, and last `default`
+// (the first supported language when left out). The response says which
+// language it is in (`content-language`) and that it depends on those
+// headers (`vary`).
+fun languages(
+    supported: List<String> = [],
+    default: String? = none,
+    cookie: String = "language",
+    query: String = "lang",
+    max_age: Duration = Duration.of_days(365),
+) -> (Request, (Request) -> Response) -> Response {
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        spoken = if supported.is_empty() {
+            (request.attributes.get("languages") ?? "").split(",").filter(is_named)
+        } else {
+            supported
+        }
+        if spoken.is_empty() {
+            panic(
+                "server: languages() needs a list of languages, or the server's `translations` setting",
+            )
+        }
+        fallback = default ?? spoken.first() ?? ""
+        fun known(language: String?) -> String? {
+            wanted = language ?? return none
+            fun same(other: String) -> Bool {
+                language_code(other) == language_code(wanted)
+            }
+            spoken.find(same)
+        }
+        split = request.url.index_of("?")
+        query_text = split ? request.url.slice(split + 1, request.url.length()) : ""
+        asked = query_of(query_text).get(query) ?? []
+        from_query = known(asked.first())
+        from_cookie = known(cookies_of(request).get(cookie))
+        from_header = best_language(request.headers.get("accept-language") ?? "", spoken)
+        language = from_query ?? from_cookie ?? from_header ?? fallback
+        response = next(request.with(attributes = request.attributes.with("language", language)))
+        vary = response.headers.get("vary")
+        headers = response
+            .headers
+            .with("content-language", response.headers.get("content-language") ?? language)
+            .with(
+                "vary",
+                vary? { "{vary}, accept-language, cookie" } else { "accept-language, cookie" },
+            )
+        answered = response.with(headers = headers)
+        from_query? {
+            https = request.attributes.get("scheme") ?? "http" == "https"
+            answered.with_cookie(
+                cookie,
+                from_query,
+                max_age = max_age,
+                http_only = false,
+                secure = https,
+            )
+        } else {
+            answered
+        }
+    }
+    layer
+}
+
+private fun is_named(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// The catalog of the language the `languages(...)` middleware picked, for a
+// `Translation` parameter.
+fun read_translation(context: Context) -> Catalog ! Failed {
+    language = read_language(context)?
+    translations = context.translations ??
+        fail Failed(
+            response = problem(
+                500,
+                "Internal Server Error",
+                "a handler reads a Translation, but the server has no `translations` setting",
+            ),
+        )
+    translations.language(language)
+}
+
+// The language the `languages(...)` middleware picked, for a `Language`
+// parameter.
+fun read_language(context: Context) -> String ! Failed {
+    context.request.attributes.get("language") ??
+        fail Failed(
+            response = problem(
+                500,
+                "Internal Server Error",
+                "a handler reads a Language, but the server has no `languages(...)` middleware",
+            ),
+        )
+}
+
 // ----- Forms, sign-in and authentication -----------------------------------
 
 // The body of a form, as the JSON of the class it is read into, whose
@@ -962,7 +1097,9 @@ fun form_json(context: Context, kinds: String) -> String {
     request = context.request
     multipart = request.attributes.get("form")
     // Texts and files, by name.
-    texts = multipart? { part_texts(fields(multipart), "text") } else {
+    texts = multipart? {
+        part_texts(fields(multipart), "text")
+    } else {
         pairs_of(fields(server_state("form", field(request.body))))
     }
     no_files: Map<String, List<String>> = Map()

@@ -47,12 +47,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let ordered = order_arguments(names, arguments, span)?;
         let mut values: Vec<Option<Value<'ctx>>> = vec![None; names.len()];
         let mut never = false;
+        // The arguments already evaluated are held in a scope of their own
+        // while the next ones are: an early exit inside a later argument
+        // (`f(items, read()?)`) then releases them with the other locals.
+        // The call takes them over, so the scope ends without releasing.
+        self.push_scope();
         for (slot, expression) in ordered {
             let value =
                 self.lower_with_hint(expression, hints.get(slot).and_then(|hint| hint.as_ref()))?;
             never |= value.ty == CType::Never;
+            if value.ty != CType::Never {
+                self.bind("", value.value, value.ty.clone(), true);
+            }
             values[slot] = Some(value);
         }
+        self.state().scopes.pop();
         if never {
             return Ok(None);
         }
@@ -1014,7 +1023,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
-            "server_state" | "security_run" => vec!["operation".into(), "arguments".into()],
+            "server_state" | "security_run" | "mail_run" => {
+                vec!["operation".into(), "arguments".into()]
+            }
             "server_stream" => vec!["connection".into(), "text".into()],
             "sql_run" => vec![
                 "name".into(),
@@ -1088,8 +1099,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "now" => {
                 let nanoseconds = self.call_runtime_value("murmur_now", &[])?;
+                // By name, not by the call's type: generated code may wrap
+                // the call in another with the same span (a database
+                // value's encoding).
+                let class = self
+                    .checked
+                    .types
+                    .classes
+                    .iter()
+                    .position(|class| class.name == "time.Instant")
+                    .expect("`now` comes from the time module");
                 let ty = self
-                    .concretize(&self.checked.expression_types[&span].clone())
+                    .concretize(&Type::Class(class))
                     .expect("Instant is concrete");
                 let CType::Class(instant) = ty.clone() else {
                     unreachable!("now gives an Instant")
@@ -1183,13 +1204,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run") => {
+            short @ ("server_state" | "security_run" | "mail_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
-                let runtime = if short == "server_state" {
-                    "murmur_server_state"
-                } else {
-                    "murmur_security_run"
+                let runtime = match short {
+                    "server_state" => "murmur_server_state",
+                    "security_run" => "murmur_security_run",
+                    _ => "murmur_mail_run",
                 };
                 let result =
                     self.call_runtime_value(runtime, &[operation.value, arguments.value])?;

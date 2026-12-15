@@ -32,6 +32,9 @@ const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 /// The runtime's security part: password hashes and sealed tokens.
 const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
+/// The runtime's mail part: an SMTP client.
+const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
+
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
 
@@ -214,6 +217,7 @@ pub fn build_with(
     .iter()
     .any(|name| module.get_function(name).is_some());
     let uses_security = module.get_function("murmur_security_run").is_some();
+    let uses_mail = module.get_function("murmur_mail_run").is_some();
     let mut extra = Vec::new();
     let mut source = RUNTIME.to_string();
     if uses_sql {
@@ -237,8 +241,13 @@ pub fn build_with(
         std::fs::write(work.path.join("security.c"), SECURITY_RUNTIME).map_err(write_error)?;
         extra.push("-DMURMUR_SECURITY".into());
     }
+    if uses_mail {
+        source.push_str("\n#include \"mail.c\"\n");
+        std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
+        extra.push("-DMURMUR_MAIL".into());
+    }
     std::fs::write(&runtime, source).map_err(write_error)?;
-    if uses_sql || uses_server || uses_security {
+    if uses_sql || uses_server || uses_security || uses_mail {
         let library = work.path.join("libmurmur_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
@@ -304,7 +313,9 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/murmur.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 6] = ["files", "system", "sql", "server", "http", "security"];
+pub const NOT_IN_BROWSER: [&str; 7] = [
+    "files", "system", "sql", "server", "http", "security", "mail",
+];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,
 /// if any, and tags) and the view's.

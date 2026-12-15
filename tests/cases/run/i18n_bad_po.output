@@ -1,0 +1,13 @@
+line 3: `msgstr[1]` needs a msgid_plural before it
+line 2: `msgstr[1]` needs a msgid_plural before it
+line 1: `msgstr` before any msgid
+line 2: expected a string in double quotes, found `b`
+line 2: unknown escape `\q`
+line 1: unknown keyword `hello`
+line 1: a string with no keyword before it
+line 1: an entry with no msgstr
+expected a value in the plural expression, found the end
+Plural-Forms has no nplurals: `plural=n != 1;`
+read de
+expected `)` in the plural expression, found the end
+no_such_folder: cannot list the folder
