@@ -488,6 +488,9 @@ function perform(command, send, replay) {
     case "back":
       history.back();
       break;
+    case "status":
+      // Only for the HTML a server or the build renders: nothing to do here.
+      break;
     case "meta": {
       const name = command.name;
       let tag = [...document.head.getElementsByTagName("meta")].find(

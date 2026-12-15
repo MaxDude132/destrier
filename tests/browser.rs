@@ -984,8 +984,40 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     assert_eq!(shown[0], "<h1>Not found</h1>");
 }
 
+/// The page server of `tests/browser/blog.mur`: a post's text, 404 for
+/// `gone`, and a new address for `old`.
+const BLOG_SERVER: &str = r#"from server import Server, text_response, json_response
+from http import Response
+
+app = Server(frontend = "web/blog.mur")
+
+@app.get("/api/paths")
+fun paths() -> Response {
+    json_response(200, "[\"/blog/hello\", \"/blog/old\"]")
+}
+
+@app.get("/api/posts/{slug}")
+fun post(slug: String) -> Response {
+    if slug == "gone" {
+        text_response(404, "no such post")
+    } else if slug == "old" {
+        text_response(200, "moved:/blog/new")
+    } else {
+        text_response(200, "the text of {slug}")
+    }
+}
+
+app.serve(port = 0)!
+"#;
+
 /// A GET asking for HTML, as a browser's.
 fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
+    let (status, _, body) = get_html_head(port, path);
+    (status, body)
+}
+
+/// A GET asking for HTML: the status line, the whole head and the body.
+fn get_html_head(port: u16, path: &str) -> (String, String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1004,6 +1036,7 @@ fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
     let head = String::from_utf8_lossy(&answer[..split]).into_owned();
     (
         head.lines().next().unwrap_or("").to_string(),
+        head.clone(),
         answer[split + 4..].to_vec(),
     )
 }
@@ -1019,11 +1052,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
         &root().join("tests/browser/blog.mur"),
         &work.join("web/blog.mur"),
     );
-    std::fs::write(
-        work.join("site.mur"),
-        "from server import Server\n\napp = Server(frontend = \"web/blog.mur\")\n\n@app.get(\"/api/posts/{slug}\")\nfun post(slug: String) -> String {\n    \"the text of {slug}\"\n}\n\napp.serve(port = 0)!\n",
-    )
-    .unwrap();
+    std::fs::write(work.join("site.mur"), BLOG_SERVER).unwrap();
     let built = mur(&work, &["build", "site.mur"]);
     assert!(
         built.status.success(),
@@ -1064,8 +1093,180 @@ fn a_server_renders_a_deep_link_with_its_content() {
     assert!(page.contains(r#""url":"/api/posts/hello""#), "{page}");
     let (_, body) = get_html(port, "/blog/second");
     assert!(String::from_utf8_lossy(&body).contains("<p>the text of second</p>"));
+    // A post the server does not have: the page's `status(404)`, with its
+    // not-found view, so search engines do not index it.
+    let (status, head, body) = get_html_head(port, "/blog/gone");
+    assert!(status.contains("404"), "{status}");
+    assert!(!head.to_lowercase().contains("location:"), "{head}");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(page.contains("<h1>Not found</h1>"), "{page}");
+    assert!(page.contains("<title>Not found</title>"), "{page}");
+    // A page that forgets `status(404)`: its fetch's 404 makes the answer a
+    // 404 anyway, not a soft 404.
+    let (status, _, body) = get_html_head(port, "/plain/gone");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<h1>Not found</h1>"));
+    let (status, _, _) = get_html_head(port, "/plain/hello");
+    assert!(status.contains("200"), "{status}");
+    // A post that moved: `status(301)` then `replace(url)` is a redirect.
+    let (status, head, _) = get_html_head(port, "/blog/old");
+    assert!(status.contains("301"), "{status}");
+    assert!(
+        head.to_lowercase().contains("location: /blog/new\r\n")
+            || head.to_lowercase().ends_with("location: /blog/new"),
+        "{head}"
+    );
+    // The same page built as static files, its posts and their content
+    // fetched from this server (`--api`), the paths from `paths_from`.
+    let built = mur(
+        &work,
+        &[
+            "build",
+            "--target",
+            "web",
+            "--api",
+            &format!("http://127.0.0.1:{port}"),
+            "web/blog.mur",
+        ],
+    );
     let _ = child.kill();
     let _ = child.wait();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let post = std::fs::read_to_string(work.join("web/blog-web/blog/hello/index.html")).unwrap();
+    assert!(
+        post.contains("<h1>Post hello</h1><p>the text of hello</p>"),
+        "{post}"
+    );
+    assert!(
+        post.contains("<title>Post: the text of hello</title>"),
+        "{post}"
+    );
+    let moved = std::fs::read_to_string(work.join("web/blog-web/blog/old/index.html")).unwrap();
+    assert!(
+        moved.contains(r#"<meta http-equiv="refresh" content="0; url=/blog/new">"#),
+        "{moved}"
+    );
+    let _ = child.wait();
+}
+
+#[test]
+fn a_static_build_renders_paths_from_a_data_folder() {
+    if !tools() {
+        return;
+    }
+    let work = work("static-data");
+    copy(
+        &root().join("tests/browser/blog.mur"),
+        &work.join("blog.mur"),
+    );
+    let posts = work.join("content/api/posts");
+    std::fs::create_dir_all(&posts).unwrap();
+    std::fs::write(
+        work.join("content/api/paths.json"),
+        r#"["/blog/hello", "/blog/second", "/blog/old", "/blog/older"]"#,
+    )
+    .unwrap();
+    // Moved posts: one to a post that is built, one to one that is not.
+    std::fs::write(posts.join("old.json"), "moved:/blog/hello").unwrap();
+    std::fs::write(posts.join("older.json"), "moved:/blog/lost").unwrap();
+    std::fs::write(posts.join("hello.json"), "the text of hello").unwrap();
+    // A file named as the path is, without `.json`.
+    std::fs::write(posts.join("second"), "plain").unwrap();
+    // `paths_from` needs somewhere to fetch from.
+    let alone = mur(&work, &["build", "--target", "web", "blog.mur"]);
+    let said = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        !alone.status.success() && said.contains("`/api/paths`") && said.contains("--data"),
+        "{said}"
+    );
+    let built = mur(
+        &work,
+        &["build", "--target", "web", "--data", "content", "blog.mur"],
+    );
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{said}");
+    // A redirect to a path the build does not hold, and data the site
+    // will not have, are said.
+    assert!(
+        said.contains("`/blog/older` redirects to `/blog/lost`") && !said.contains("`/blog/old` "),
+        "{said}"
+    );
+    assert!(said.contains("--copy-data"), "{said}");
+    let folder = work.join("blog-web");
+    let redirects = std::fs::read_to_string(folder.join("_redirects")).unwrap();
+    assert!(
+        redirects.contains("/blog/old /blog/hello 301\n")
+            && redirects.contains("/blog/older /blog/lost 301\n"),
+        "{redirects}"
+    );
+    assert!(!folder.join("api").exists());
+    let post = std::fs::read_to_string(folder.join("blog/hello/index.html")).unwrap();
+    assert!(
+        post.contains("<h1>Post hello</h1><p>the text of hello</p>"),
+        "{post}"
+    );
+    assert!(
+        post.contains(r#"<meta name="description" content="the text of hello">"#),
+        "{post}"
+    );
+    // The answers go with the page, for the browser to start from.
+    assert!(post.contains(r#""url":"/api/posts/hello""#), "{post}");
+    let second = std::fs::read_to_string(folder.join("blog/second/index.html")).unwrap();
+    assert!(second.contains("<p>plain</p>"), "{second}");
+    // With the site's address, and the data copied for later fetches:
+    // `hello.json` is also `hello`, the path a static host answers.
+    let built = mur(
+        &work,
+        &[
+            "build",
+            "--target",
+            "web",
+            "--data",
+            "content",
+            "--copy-data",
+            "--site",
+            "https://example.com",
+            "blog.mur",
+        ],
+    );
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        built.status.success() && !said.contains("--copy-data"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("api/posts/hello")).unwrap(),
+        "the text of hello"
+    );
+    assert!(folder.join("api/posts/hello.json").is_file());
+    assert!(folder.join("api/posts/second").is_file());
+    let moved = std::fs::read_to_string(folder.join("blog/old/index.html")).unwrap();
+    assert!(
+        moved.contains(r#"<link rel="canonical" href="https://example.com/blog/hello">"#),
+        "{moved}"
+    );
+    // A listed post with no file is a build error that names it.
+    std::fs::write(
+        work.join("content/api/paths.json"),
+        r#"["/blog/hello", "/blog/gone"]"#,
+    )
+    .unwrap();
+    let failed = mur(
+        &work,
+        &["build", "--target", "web", "--data", "content", "blog.mur"],
+    );
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success()
+            && said.contains("`/blog/gone`")
+            && said.contains("GET /api/posts/gone")
+            && said.contains("404"),
+        "{said}"
+    );
 }
 
 #[test]

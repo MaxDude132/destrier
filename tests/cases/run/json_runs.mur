@@ -1,4 +1,4 @@
-// The JSON reader's native tokens (spec items 106 and 107) at their edges:
+// The JSON reader's native tokens (spec items 106 and 108) at their edges:
 // carriage returns, tabs, characters of several bytes, escapes next to
 // plain text, a control character inside a string, and numbers cut short
 // by other characters.
