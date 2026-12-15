@@ -974,6 +974,8 @@ fn accounts_table(name: &str, span: Span) -> Table {
         },
         unique,
         on_delete: None,
+        through: None,
+        back: None,
     };
     Table {
         name: identifier(name),

@@ -702,12 +702,6 @@ fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
     Attribute.Property("data-keys", keys.join(" "))
 }
 
-// Gives the element the focus when it appears: a search box opened by a
-// shortcut.
-fun autofocus<M>() -> Attribute<M> {
-    Attribute.Flag("autofocus", true)
-}
-
 // A form sent, its named fields read into a class: with
 //
 //     class Login {
