@@ -1,0 +1,26 @@
+// Float arithmetic: a 600 x 400 Mandelbrot set, up to 200 steps per point.
+fun escape(cr: Float, ci: Float, zr: Float, zi: Float, steps: Int) -> Int {
+    if steps == 200 || zr * zr + zi * zi > 4.0 {
+        steps
+    } else {
+        escape(cr, ci, zr * zr - zi * zi + cr, 2.0 * zr * zi + ci, steps + 1)
+    }
+}
+
+fun row(y: Int) -> Int {
+    ci = y.to_float() / 200.0 - 1.0
+    fun point(total: Int, x: Int) -> Int {
+        total + escape(x.to_float() / 200.0 - 2.0, ci, 0.0, 0.0, 0)
+    }
+    (0..600).fold(0, point)
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+print((0..400).fold(0, add_row))
+
+fun add_row(total: Int, y: Int) -> Int {
+    total + row(y)
+}
