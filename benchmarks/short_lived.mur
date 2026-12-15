@@ -1,0 +1,51 @@
+// Short-lived objects: small value classes made, read by helpers and dropped
+// in every step, and a local function handed to `fold` for every row. None
+// of them outlives the call that makes it, so all can live on the stack.
+class Vector {
+    x: Float
+    y: Float
+}
+
+class Box {
+    corner: Vector
+    size: Vector
+}
+
+fun dot(a: Vector, b: Vector) -> Float {
+    a.x * b.x + a.y * b.y
+}
+
+fun length(vector: Vector) -> Float {
+    dot(vector, vector).square_root()
+}
+
+fun distance(a: Vector, b: Vector) -> Float {
+    length(Vector(b.x - a.x, b.y - a.y))
+}
+
+fun area(box: Box) -> Float {
+    box.size.x * box.size.y
+}
+
+fun step(total: Float, n: Int) -> Float {
+    f = n.to_float()
+    start = Vector(f, f * 2.0)
+    end = Vector(f * 3.0, 1.0)
+    box = Box(start, Vector(2.0, f))
+    total + distance(start, end) + area(box)
+}
+
+fun row(y: Int) -> Int {
+    offset = y * 3
+    fun cell(total: Int, x: Int) -> Int {
+        total + x + offset
+    }
+    (0..20).fold(0, cell)
+}
+
+fun add_row(total: Int, y: Int) -> Int {
+    total + row(y)
+}
+
+print((0..3000000).fold(0.0, step).floor())
+print((0..1000000).fold(0, add_row))

@@ -179,6 +179,21 @@ void murmur_retain(void *value) {
     atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
 }
 
+// An object the compiler put in the stack frame of the function that made
+// it, because nothing can hold it once that function returns (src/escape.rs):
+// its count starts at STACK_OBJECT + 1, so that it is never 1 (never reused
+// in place), and its drop runs when the count comes back to STACK_OBJECT, at
+// the very moment a heap object would be freed, but its memory is not
+// freed. It is dropped at once, even inside another drop, since its frame
+// may end as soon as this release returns.
+#define STACK_OBJECT ((int64_t)1 << 48)
+
+static void drop_stack_object(Object *object) {
+    if (object->drop != NULL) {
+        object->drop(object);
+    }
+}
+
 // Objects whose count reached zero, waiting for their drop to run. Dropping
 // one releases its children, which land here instead of recursing.
 static _Thread_local Object **pending;
@@ -191,7 +206,11 @@ void murmur_release(void *value) {
     if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
         return;
     }
-    if (atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel) != 1) {
+    int64_t previous = atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel);
+    if (previous != 1) {
+        if (previous == STACK_OBJECT + 1) {
+            drop_stack_object(object);
+        }
         return;
     }
     if (pending_count == pending_capacity) {
