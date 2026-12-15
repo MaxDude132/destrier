@@ -8,11 +8,11 @@ enum Job {
     fun run() -> Unit ! FileError {
         match self {
             Job.Print { text } => print(text)
-            Job.Save { path, text } => write_file(path, text)?
+            Job.Save { path, text } => write_file(path, text)!
         }
     }
 }
 fun go(job: Job) -> Unit ! FileError { job.run() }
 job = Job.Print(text = "hi")
-job.run()?
-go(Job.Save(path = "enums.txt", text = "x"))?
+job.run()!
+go(Job.Save(path = "enums.txt", text = "x"))!

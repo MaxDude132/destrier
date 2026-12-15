@@ -4,7 +4,7 @@ from json import parse, to_json, Json, JsonError
 
 value = parse(
     "\{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"x\", true, null, 1.5e3, -0.25], \"nested\": \{\"a\": \{}}, \"text\": \"caf\\u00e9 \\ud83d\\ude00 \\\"q\\\" \\n\"}",
-)?
+)!
 print(value)
 print(value.get("name").as_text() ?? "?")
 print(value.get("tags").at(3).as_int() ?? -1)
@@ -44,7 +44,7 @@ class User {
 
 user = parse<User>(
     "\{\"name\": \"Ada\", \"age\": 36, \"score\": 9.5, \"admin\": true, \"tags\": [\"a\", \"b\"], \"address\": \{\"city\": \"Paris\"}, \"extra\": \{\"x\": 1}, \"raw\": [1, \{\"y\": null}]}",
-)?
+)!
 print(user.name)
 print(user.address.city)
 print(user.nickname ?? "no nickname")
@@ -73,17 +73,17 @@ class Box<T> {
 
 tree = parse<Node>(
     "\{\"label\": \"root\", \"children\": [\{\"label\": \"leaf\", \"children\": []}]}",
-)?
+)!
 print(to_json(tree))
 box = Box(content = 5, labels = Set("b", "a"))
 print(to_json(box))
-back = parse<Box<Int>>(to_json(box))?
+back = parse<Box<Int>>(to_json(box))!
 print(back.content)
 
 // Escapes, numbers without a JSON form, and a map at the top.
 print(to_json("tab\there \"quoted\" back\\slash"))
 print(to_json([0.0 / 0.0, 1.0 / 0.0, 12345678901234567890.0, 0.1]))
 print(to_json(Map("b" -> [true], "a" -> [false, true])))
-print(to_json(parse("  [ ]  ")?))
+print(to_json(parse("  [ ]  ")!))
 optional: Int? = none
 print(to_json(optional))

@@ -4,8 +4,8 @@ from files import read_file, write_file
 
 print("before")
 atomic {
-    write_file("/tmp/murmur-atomic-failure.txt", "x")?
+    write_file("/tmp/murmur-atomic-failure.txt", "x")!
     print("held")
-    read_file("/tmp/murmur-no-such-dir/missing.txt")?
+    read_file("/tmp/murmur-no-such-dir/missing.txt")!
 }
 print("never")

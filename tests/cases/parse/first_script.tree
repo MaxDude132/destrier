@@ -62,7 +62,7 @@ Binding max
     Argument name
       String "Max"
     Argument age
-      PassUp ?
+      PassUp !
         Call
           Name parse_age
           Argument

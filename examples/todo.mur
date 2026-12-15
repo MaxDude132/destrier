@@ -33,11 +33,11 @@ class Todo {
         match command {
             Command.Add { text } => Todo(self.tasks.append(Task(text, false)))
             Command.Done { number } => {
-                task = self.task(number)?
+                task = self.task(number)!
                 Todo(self.replaced(number, Task(task.text, true)))
             }
             Command.Drop { number } => {
-                self.task(number)?
+                self.task(number)!
                 Todo(self.tasks.take(number - 1).append_all(self.tasks.skip(number)))
             }
             Command.List => self

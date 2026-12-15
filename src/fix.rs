@@ -1,0 +1,183 @@
+//! `mur fix`: applies the fixes the compiler suggests (see
+//! [`Diagnostic::fixes`]) to files, until none is left.
+//!
+//! It turns `value?` on a value that can fail into `value!`, the operator
+//! that passes failures up since spec item 100: the change needs the types,
+//! because `?` on an optional stays `?`. In Markdown files, it fixes the
+//! code of each ```` ```murmur ```` block.
+
+use crate::diagnostic::Diagnostic;
+use crate::modules;
+use crate::source::Span;
+use std::path::Path;
+
+/// The most rounds of checking and fixing for one file: a fix can uncover
+/// another, such as `(x?)?` on a `T? ! E`.
+const ROUNDS: usize = 8;
+
+/// The text with every fix applied, and how many were applied. `path` is
+/// where the file is (imports are found from its folder).
+pub fn fix_murmur(path: &Path, text: &str) -> (String, usize) {
+    let root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+    let formatted = crate::format::format(text).is_ok_and(|formatted| formatted == text);
+    let mut text = text.to_string();
+    let mut applied = 0;
+    for _ in 0..ROUNDS {
+        let (fixes, count) = fixes_for(path, &text, &root);
+        if fixes.is_empty() {
+            break;
+        }
+        applied += count;
+        text = apply(&text, fixes);
+    }
+    // Some fixes write a `match` on one column: a file that was in the
+    // Murmur style is put back in it.
+    if formatted
+        && applied > 0
+        && let Ok(again) = crate::format::format(&text)
+    {
+        text = again;
+    }
+    (text, applied)
+}
+
+/// The text of a Markdown file with the code of every ```` ```murmur ````
+/// block fixed, and how many fixes were applied.
+pub fn fix_markdown(path: &Path, text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut applied = 0;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        let fence = line.trim_start();
+        if !fence.starts_with("```murmur") {
+            continue;
+        }
+        let indent = &line[..line.len() - fence.len()];
+        let mut code = String::new();
+        let mut closing = None;
+        for line in lines.by_ref() {
+            if line.trim_start().starts_with("```") {
+                closing = Some(line);
+                break;
+            }
+            code.push_str(line.strip_prefix(indent).unwrap_or(line));
+        }
+        let (fixed, count) = fix_murmur(&path.with_extension("mur"), &code);
+        applied += count;
+        for line in fixed.split_inclusive('\n') {
+            if !line.trim().is_empty() {
+                out.push_str(indent);
+            }
+            out.push_str(line);
+        }
+        if let Some(closing) = closing {
+            out.push_str(closing);
+        }
+    }
+    (out, applied)
+}
+
+/// The edits of the diagnostics that fall inside the entry file, and how
+/// many diagnostics they fix.
+fn fixes_for(path: &Path, text: &str, root: &Path) -> (Vec<(Span, String)>, usize) {
+    let shown = path.display().to_string();
+    let diagnostics: Vec<Diagnostic> =
+        match modules::load_with(&shown, text.to_string(), root, &|file| {
+            std::fs::read_to_string(file)
+        }) {
+            Ok(mut loaded) => crate::json::check(&mut loaded.program, &mut loaded.sources).1,
+            Err((diagnostics, _)) => diagnostics,
+        };
+    // A diagnostic's fixes go in together or not at all, and never
+    // overlap another's: the rest waits for the next round.
+    let mut kept: Vec<(Span, String)> = Vec::new();
+    let mut count = 0;
+    for diagnostic in diagnostics {
+        let fixes = diagnostic.fixes();
+        if fixes.is_empty() || fixes.iter().any(|(span, _)| span.end > text.len()) {
+            continue;
+        }
+        let clashes = fixes.iter().any(|(span, _)| {
+            kept.iter().any(|(other, _)| {
+                span.start < other.end && other.start < span.end
+                    || span.start == other.start && (span.is_empty() || other.is_empty())
+            })
+        });
+        if !clashes {
+            kept.extend(tidy(text, fixes.to_vec()));
+            count += 1;
+        }
+    }
+    kept.sort_by_key(|(span, _)| (span.start, span.end));
+    (kept, count)
+}
+
+/// A fix that wraps code in parentheses drops them where the code stands
+/// alone (after `=`, `(`, `,`, `=>` or at the start of a line, and before
+/// the end of the line, `)`, `,` or `}`), and the lines of a `match` it
+/// writes are indented like the line it starts on.
+fn tidy(text: &str, mut fixes: Vec<(Span, String)>) -> Vec<(Span, String)> {
+    let wraps = fixes.len() >= 2
+        && fixes[0].0.is_empty()
+        && fixes[0].1.starts_with('(')
+        && fixes
+            .last()
+            .is_some_and(|(span, text)| span.is_empty() && text.ends_with(')'));
+    if wraps {
+        let start = fixes[0].0.start;
+        let end = fixes.last().map_or(start, |(span, _)| span.end);
+        let before = text[..start].trim_end_matches([' ', '\t']);
+        let after = text[end..].trim_start_matches([' ', '\t']);
+        let alone_before = before.is_empty()
+            || before.ends_with(['=', '(', ',', '\n', '{'])
+            || before.ends_with("=>")
+            || before.ends_with("return");
+        let alone_after = after.is_empty() || after.starts_with(['\n', ')', ',', '}', '/']);
+        if alone_before && alone_after {
+            fixes[0].1.remove(0);
+            if let Some(last) = fixes.last_mut() {
+                last.1.pop();
+            }
+        }
+    }
+    let line_start = |position: usize| text[..position].rfind('\n').map_or(0, |at| at + 1);
+    for (span, replacement) in &mut fixes {
+        if !replacement.contains('\n') {
+            continue;
+        }
+        let line = &text[line_start(span.start)..];
+        let indent: String = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let mut lines = replacement.split('\n');
+        let mut out = lines.next().unwrap_or_default().to_string();
+        for next in lines {
+            out.push('\n');
+            out.push_str(&indent);
+            if !next.starts_with(['}', ')']) && !next.is_empty() {
+                out.push_str("    ");
+            }
+            out.push_str(next);
+        }
+        *replacement = out;
+    }
+    fixes
+}
+
+/// `text` with each span replaced; the spans are sorted and do not overlap.
+fn apply(text: &str, fixes: Vec<(Span, String)>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0;
+    for (span, replacement) in fixes {
+        out.push_str(&text[position..span.start]);
+        out.push_str(&replacement);
+        position = span.end;
+    }
+    out.push_str(&text[position..]);
+    out
+}

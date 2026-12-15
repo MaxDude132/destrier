@@ -109,7 +109,7 @@ class JsonError {
 fun parse(text: String) -> Json ! JsonError {
     characters = text.characters()
     start = skip_space(characters, 0)
-    parsed = value_at(characters, start)?
+    parsed = value_at(characters, start)!
     end = skip_space(characters, parsed.next)
     if end < characters.length() {
         fail JsonError(
@@ -157,7 +157,7 @@ private fun value_at(characters: List<String>, position: Int) -> Parsed<Json> ! 
         "\{" => object_at(characters, skip_space(characters, position + 1), [])
         "[" => array_at(characters, skip_space(characters, position + 1), [])
         "\"" => {
-            text = text_at(characters, position + 1, [])?
+            text = text_at(characters, position + 1, [])!
             parsed(Json.Text(text.value), text.next)
         }
         "t" => word_at(characters, position, "true", Json.Boolean(true))
@@ -286,13 +286,13 @@ private fun text_at(
     if escaped != "u" {
         fail failure(characters, position + 1, "an escape like \\n or \\u00e9")
     }
-    code = hexadecimal(characters, position + 2)?
+    code = hexadecimal(characters, position + 2)!
     if code >= 55296 &&
         code < 56320 &&
         characters.get(position + 6) ?? "" == "\\" &&
         characters.get(position + 7) ?? "" == "u" {
         // A surrogate pair: two escapes for one character.
-        low = hexadecimal(characters, position + 8)?
+        low = hexadecimal(characters, position + 8)!
         if low >= 56320 && low < 57344 {
             joined = 65536 + (code - 55296) * 1024 + (low - 56320)
             return text_at(characters, position + 12, pieces.append(character_of(joined)))
@@ -330,7 +330,7 @@ private fun array_at(
     if characters.get(position) ?? "" == "]" && items.is_empty() {
         return parsed(Json.Array(items), position + 1)
     }
-    item = value_at(characters, position)?
+    item = value_at(characters, position)!
     after = skip_space(characters, item.next)
     match characters.get(after) ?? "" {
         "," => array_at(characters, skip_space(characters, after + 1), items.append(item.value))
@@ -350,12 +350,12 @@ private fun object_at(
     if characters.get(position) ?? "" != "\"" {
         fail failure(characters, position, "a key in quotes")
     }
-    key = text_at(characters, position + 1, [])?
+    key = text_at(characters, position + 1, [])!
     colon = skip_space(characters, key.next)
     if characters.get(colon) ?? "" != ":" {
         fail failure(characters, colon, "`:`")
     }
-    value = value_at(characters, skip_space(characters, colon + 1))?
+    value = value_at(characters, skip_space(characters, colon + 1))!
     after = skip_space(characters, value.next)
     entry = key.value -> value.value
     match characters.get(after) ?? "" {
@@ -419,7 +419,10 @@ private fun number_text(value: Float) -> String {
 
 private fun whole(value: Float) -> Int? {
     if value.floor() == value && value.absolute() < 9007199254740992.0 {
-        value.to_int() ?? none
+        match value.to_int() {
+            Failure(_) => none
+            succeeded => succeeded
+        }
     } else {
         none
     }

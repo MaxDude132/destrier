@@ -50,7 +50,10 @@ fun hello(name: String, loud: Bool = false, agent: Header<String>? = none) -> St
 
 @app.post("/users")
 fun create(user: User) -> User {
-    append_file("users.log", "{user.name}\n") ?? ()
+    match append_file("users.log", "{user.name}\n") {
+        Failure(_) => ()
+        _ => ()
+    }
     publish("room", "new user {user.name}")
     user
 }
@@ -67,7 +70,10 @@ fun count(to: Int = 5) -> Generator<String> {
 
 @app.get("/boom")
 fun boom() -> String {
-    write_file("boom.txt", "should not exist") ?? ()
+    match write_file("boom.txt", "should not exist") {
+        Failure(_) => ()
+        _ => ()
+    }
     panic("kaboom")
 }
 
@@ -121,7 +127,7 @@ class Room {
 }
 
 tls = if (environment("TEST_TLS") ?? "").is_empty() { none } else { Tls("cert.pem", "key.pem") }
-app.serve(port = 0, tls = tls)?
+app.serve(port = 0, tls = tls)!
 "#;
 
 /// A running server, stopped when dropped.

@@ -98,14 +98,14 @@ fun main() -> () ! TokenError {
     secret = "a secret of thirty-two characters!"
     token = encode_jwt(to_json(Claims("ada", true)), secret, expires_in = Duration.of_minutes(15))
     print(token.split(".").length())
-    claims = decode_jwt(token, secret)?
+    claims = decode_jwt(token, secret)!
     match parse<Claims>(claims) {
         Failure(error) => print(error.message)
         found => print("{found.sub} {found.admin}")
     }
 }
 
-main()?
+main()!
 ```
 
 ```text output

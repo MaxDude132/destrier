@@ -74,7 +74,7 @@ fun report(entry: Pair<String, Float>) -> String {
     "{entry.first.pad_end(6)} {entry.second.to_string_with(2).pad_start(8)}"
 }
 
-lines = read_file("examples/data/sales.csv")?.lines().skip(1)
+lines = read_file("examples/data/sales.csv")!.lines().skip(1)
 rows = lines.with_index().map(to_row)
 no_totals: Map<String, Float> = Map()
 totals = rows.fold(no_totals, add_sale)

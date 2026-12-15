@@ -781,7 +781,9 @@ fun form_json(fields: String, kinds: String) -> String {
             }
         }
     }
-    pairs = ((parse(fields) ?? Json.Null).as_array() ?? []).map(pair).present()
+    parsed = parse(fields)
+    given = parsed ! parsed : Json.Null
+    pairs = (given.as_array() ?? []).map(pair).present()
     fun entry(kind_of: String) -> String {
         colon = kind_of.index_of(":") ?? return ""
         name = kind_of.slice(0, colon)
@@ -864,14 +866,23 @@ class Fetched {
 
     // The body as JSON.
     fun json() -> Json {
-        parse(self.body) ?? Json.Null
+        match parse(self.body) {
+            Failure(_) => Json.Null
+            succeeded => succeeded
+        }
     }
 }
 
 // Work for the page, given back by `update` (or the page's first `run`).
 // What it gives comes back as a message.
 enum Command<M> {
-    Fetch { method: String, url: String, body: String, headers: Map<String, String>, done: (Fetched) -> M }
+    Fetch {
+        method: String
+        url: String
+        body: String
+        headers: Map<String, String>
+        done: (Fetched) -> M
+    }
     After { milliseconds: Int, message: M }
     Save { key: String, value: String }
     Load { key: String, done: (String?) -> M }
@@ -979,7 +990,9 @@ class Page<S, M> {
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
     fun start() -> () {
-        browser_next(page_handler(Running(self, self.state, [], Map(), 0, locate(self.routes, "/"))))
+        browser_next(
+            page_handler(Running(self, self.state, [], Map(), 0, locate(self.routes, "/"))),
+        )
     }
 
     // The page without a browser, for tests: send it messages and look at
@@ -1020,7 +1033,11 @@ class Location {
             url_part(each)
         }
         path = self.path.split("/").map(segment).join("/")
-        query = if self.query.is_empty() { "" } else { "?" + self.query.entries().map(pair).join("&") }
+        query = if self.query.is_empty() {
+            ""
+        } else {
+            "?" + self.query.entries().map(pair).join("&")
+        }
         fragment = if self.fragment.is_empty() { "" } else { "#" + self.fragment }
         "{path}{query}{fragment}"
     }
@@ -1067,7 +1084,10 @@ fun location_of(url: String) -> Location {
         }
         match each.index_of("=") {
             none => found.with(url_decode(each), "")
-            at => found.with(url_decode(each.slice(0, at)), url_decode(each.slice(at + 1, each.length())))
+            at => found.with(
+                url_decode(each.slice(0, at)),
+                url_decode(each.slice(at + 1, each.length())),
+            )
         }
     }
     fun segment(each: String) -> String {
@@ -1075,7 +1095,11 @@ fun location_of(url: String) -> Location {
     }
     shown_path = if path.is_empty() { "/" } else { path }
     empty: Map<String, String> = Map()
-    Location(shown_path.split("/").map(segment).join("/"), query_text.split("&").fold(empty, add), fragment)
+    Location(
+        shown_path.split("/").map(segment).join("/"),
+        query_text.split("&").fold(empty, add),
+        fragment,
+    )
 }
 
 // The `{name}` values of a URL's path (percent-encoded, as in a URL) that
@@ -1091,14 +1115,24 @@ fun route_params(route: String, path: String) -> Map<String, String>? {
 }
 
 // The values of `wanted`'s `{name}` parts from `index` on, added to `found`.
-private fun fill_params(wanted: List<String>, given: List<String>, index: Int, found: Map<String, String>) -> Map<String, String>? {
+private fun fill_params(
+    wanted: List<String>,
+    given: List<String>,
+    index: Int,
+    found: Map<String, String>,
+) -> Map<String, String>? {
     if index >= wanted.length() {
         return found
     }
     part = url_decode(given.get(index) ?? "")
     pattern = wanted.get(index) ?? ""
     if pattern.starts_with("\{") && pattern.ends_with("}") {
-        fill_params(wanted, given, index + 1, found.with(pattern.slice(1, pattern.length() - 1), part))
+        fill_params(
+            wanted,
+            given,
+            index + 1,
+            found.with(pattern.slice(1, pattern.length() - 1), part),
+        )
     } else if pattern == part {
         fill_params(wanted, given, index + 1, found)
     } else {
@@ -1114,8 +1148,16 @@ private fun has_text(part: String) -> Bool {
 // `&`, `=`, `+`, `"` and spaces are percent-encoded (other characters go
 // as they are; the browser encodes them).
 fun url_part(text: String) -> String {
-    text.replace("%", "%25").replace(" ", "%20").replace("/", "%2F").replace("?", "%3F")
-        .replace("#", "%23").replace("&", "%26").replace("=", "%3D").replace("+", "%2B").replace("\"", "%22")
+    text
+        .replace("%", "%25")
+        .replace(" ", "%20")
+        .replace("/", "%2F")
+        .replace("?", "%3F")
+        .replace("#", "%23")
+        .replace("&", "%26")
+        .replace("=", "%3D")
+        .replace("+", "%2B")
+        .replace("\"", "%22")
 }
 
 // A query from names and values (`?page=2&tag=go`), leaving out the
@@ -1136,9 +1178,20 @@ fun url_decode(text: String) -> String {
     if !text.contains("%") {
         return text
     }
-    text.replace("%20", " ").replace("%2F", "/").replace("%2f", "/").replace("%3F", "?").replace("%3f", "?")
-        .replace("%23", "#").replace("%26", "&").replace("%3D", "=").replace("%3d", "=").replace("%2B", "+")
-        .replace("%2b", "+").replace("%22", "\"").replace("%25", "%")
+    text
+        .replace("%20", " ")
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%3F", "?")
+        .replace("%3f", "?")
+        .replace("%23", "#")
+        .replace("%26", "&")
+        .replace("%3D", "=")
+        .replace("%3d", "=")
+        .replace("%2B", "+")
+        .replace("%2b", "+")
+        .replace("%22", "\"")
+        .replace("%25", "%")
 }
 
 // The URL of a route function: `url_for(post, slug = "hello")` gives
@@ -1317,11 +1370,12 @@ private fun choose_option<M>(html: Html<M>, chosen: String) -> Html<M> {
 
 private fun attributes_text<M>(attributes: List<Attribute<M>>) -> String {
     fun shown(found: String, each: Attribute<M>) -> String {
-        found + match each {
-            Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
-            Attribute.Flag { name, on } => if on { " {name}" } else { "" }
-            Attribute.Event { name, handler } => ""
-        }
+        found +
+            (match each {
+                Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
+                Attribute.Flag { name, on } => if on { " {name}" } else { "" }
+                Attribute.Event { name, handler } => ""
+            })
     }
     attributes.fold("", shown)
 }
@@ -1496,7 +1550,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         fun route_path(route: PageRoute<S, M>) -> String {
             route.path
         }
-        return Reacted(running, (running.page.paths + running.page.routes.filter(fixed).map(route_path)).join("\n"))
+        return Reacted(
+            running,
+            (running.page.paths + running.page.routes.filter(fixed).map(route_path)).join("\n"),
+        )
     }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
@@ -1546,7 +1603,12 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
 // The first answer also tells the script which URLs the page shows itself
 // (a click on a link to one changes the page without loading it): the
 // paths of its routes, or every URL when it has `opened` and no routes.
-private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>, starting: Bool) -> Reacted<S, M> {
+private fun render<S, M>(
+    running: Running<S, M>,
+    state: S,
+    run: List<Command<M>>,
+    starting: Bool,
+) -> Reacted<S, M> {
     html = page_view(running.page, state, running.location)
     handlers = handlers_of(html)
     view = node(html, 0).json
@@ -1566,20 +1628,26 @@ private fun render<S, M>(running: Running<S, M>, state: S, run: List<Command<M>>
         _ => running.page.routes.is_empty()
     }
     answer = if starting {
-        object([
-            "view" -> view,
-            "run" -> array_json(numbered.map(command)),
-            "routes" -> array_json(running.page.routes.map(route_path)),
-            "every" -> bool_json(every),
-        ])
+        object(
+            [
+                "view" -> view,
+                "run" -> array_json(numbered.map(command)),
+                "routes" -> array_json(running.page.routes.map(route_path)),
+                "every" -> bool_json(every),
+            ],
+        )
     } else {
-        object([
-            "view" -> view,
-            "run" -> array_json(numbered.map(command)),
-        ])
+        object(["view" -> view, "run" -> array_json(numbered.map(command))])
     }
     Reacted(
-        Running(running.page, state, handlers, waiting, running.next_id + run.length(), running.location),
+        Running(
+            running.page,
+            state,
+            handlers,
+            waiting,
+            running.next_id + run.length(),
+            running.location,
+        ),
         answer.to_string(),
     )
 }
@@ -1596,7 +1664,10 @@ private fun node<M>(html: Html<M>, first: Int) -> Node {
         Html.Text { text } => Node(text_json(text), 0)
         Html.UnsafeHtml { tag, attributes, markup } => {
             own = attributes_json(attributes, first)
-            Node(array_json([text_json(tag), own.json, object(["html" -> text_json(markup)])]), own.count)
+            Node(
+                array_json([text_json(tag), own.json, object(["html" -> text_json(markup)])]),
+                own.count,
+            )
         }
         Html.Element { tag, attributes, children } => {
             own = attributes_json(attributes, first)
@@ -1617,11 +1688,20 @@ private fun attributes_json<M>(attributes: List<Attribute<M>>, first: Int) -> No
     fun attribute_json(found: Node, each: Attribute<M>) -> Node {
         fields = found.json.as_object() ?? []
         match each {
-            Attribute.Property { name, value } => Node(object(fields.append(name -> text_json(value))), found.count)
-            Attribute.Flag { name, on } => Node(object(fields.append(name -> bool_json(on))), found.count)
+            Attribute.Property { name, value } => Node(
+                object(fields.append(name -> text_json(value))),
+                found.count,
+            )
+            Attribute.Flag { name, on } => Node(
+                object(fields.append(name -> bool_json(on))),
+                found.count,
+            )
             Attribute.Event { name, handler } => {
                 id = first + found.count
-                Node(object(fields.append("on:{name}" -> number_json(id.to_float()))), found.count + 1)
+                Node(
+                    object(fields.append("on:{name}" -> number_json(id.to_float()))),
+                    found.count + 1,
+                )
             }
         }
     }
@@ -1659,30 +1739,30 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             fun header(each: Pair<String, String>) -> Pair<String, Json> {
                 each.first -> text_json(each.second)
             }
-            object([
-                "do" -> text_json("fetch"),
-                "id" -> number,
-                "method" -> text_json(method),
-                "url" -> text_json(url),
-                "body" -> text_json(body),
-                "headers" -> object(headers.entries().map(header)),
-            ])
+            object(
+                [
+                    "do" -> text_json("fetch"),
+                    "id" -> number,
+                    "method" -> text_json(method),
+                    "url" -> text_json(url),
+                    "body" -> text_json(body),
+                    "headers" -> object(headers.entries().map(header)),
+                ],
+            )
         }
-        Command.After { milliseconds, message } => object([
-            "do" -> text_json("after"),
-            "id" -> number,
-            "milliseconds" -> number_json(milliseconds.to_float()),
-        ])
-        Command.Save { key, value } => object([
-            "do" -> text_json("save"),
-            "key" -> text_json(key),
-            "value" -> text_json(value),
-        ])
-        Command.Load { key, done } => object([
-            "do" -> text_json("load"),
-            "id" -> number,
-            "key" -> text_json(key),
-        ])
+        Command.After { milliseconds, message } => object(
+            [
+                "do" -> text_json("after"),
+                "id" -> number,
+                "milliseconds" -> number_json(milliseconds.to_float()),
+            ],
+        )
+        Command.Save { key, value } => object(
+            ["do" -> text_json("save"), "key" -> text_json(key), "value" -> text_json(value)],
+        )
+        Command.Load { key, done } => object(
+            ["do" -> text_json("load"), "id" -> number, "key" -> text_json(key)],
+        )
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
@@ -1757,7 +1837,11 @@ private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> St
         }
     }
     settled = settle(page, Settled(first.state, "", no_metas, empty), first.run, base)
-    title = if settled.title.is_empty() { page.head.title } else { settled.title.replace("\n", " ") }
+    title = if settled.title.is_empty() {
+        page.head.title
+    } else {
+        settled.title.replace("\n", " ")
+    }
     tags = settled.metas.fold(page.head.tags, with_meta)
     head = head_text(page.head.with(title = title, tags = tags))
     // `head_text` ends each tag with a line break.
@@ -1775,7 +1859,8 @@ private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> St
 // such as `og:title`) holding `meta.second`, as the page's script does it.
 private fun with_meta(tags: List<HeadTag>, meta: Pair<String, String>) -> List<HeadTag> {
     fun names(attribute: Pair<String, String>) -> Bool {
-        (attribute.first == "name" || attribute.first == "property") && attribute.second == meta.first
+        (attribute.first == "name" || attribute.first == "property") &&
+            attribute.second == meta.first
     }
     fun same(tag: HeadTag) -> Bool {
         tag.tag == "meta" && !attribute_matches(tag.attributes, names).is_empty()
@@ -1798,17 +1883,27 @@ private fun with_meta(tags: List<HeadTag>, meta: Pair<String, String>) -> List<H
     }
 }
 
-private fun attribute_matches(attributes: List<Pair<String, String>>, wanted: (Pair<String, String>) -> Bool) -> List<Pair<String, String>> {
+private fun attribute_matches(
+    attributes: List<Pair<String, String>>,
+    wanted: (Pair<String, String>) -> Bool,
+) -> List<Pair<String, String>> {
     attributes.filter(wanted)
 }
 
 // Runs `run` ahead of time: its titles, and its fetches (each one's message
 // updating the state, whose own commands run in turn).
-private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Command<M>>, base: String) -> Settled<S> {
+private fun settle<S, M>(
+    page: Page<S, M>,
+    settled: Settled<S>,
+    run: List<Command<M>>,
+    base: String,
+) -> Settled<S> {
     fun each(found: Settled<S>, command: Command<M>) -> Settled<S> {
         match command {
             Command.Title { text } => found.with(title = text)
-            Command.Meta { name, content } => found.with(metas = found.metas.append(name -> content))
+            Command.Meta { name, content } => found.with(
+                metas = found.metas.append(name -> content),
+            )
             Command.Fetch { method, url, body, headers, done } => {
                 if base.is_empty() || found.replay.length() >= fetch_limit() {
                     found
@@ -1816,14 +1911,21 @@ private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Comman
                     fetched = fetch_ahead(method, url, body, headers, base)
                     step = page.update(found.state, done(fetched))
                     shown = if fetched.status == 0 { fetched.problem } else { fetched.body }
-                    entry = object([
-                        "method" -> text_json(method),
-                        "url" -> text_json(url),
-                        "body" -> text_json(body),
-                        "status" -> number_json(fetched.status.to_float()),
-                        "text" -> text_json(shown),
-                    ])
-                    settle(page, found.with(state = step.state, replay = found.replay.append(entry)), step.run, base)
+                    entry = object(
+                        [
+                            "method" -> text_json(method),
+                            "url" -> text_json(url),
+                            "body" -> text_json(body),
+                            "status" -> number_json(fetched.status.to_float()),
+                            "text" -> text_json(shown),
+                        ],
+                    )
+                    settle(
+                        page,
+                        found.with(state = step.state, replay = found.replay.append(entry)),
+                        step.run,
+                        base,
+                    )
                 }
             }
             _ => found
@@ -1833,7 +1935,13 @@ private fun settle<S, M>(page: Page<S, M>, settled: Settled<S>, run: List<Comman
 }
 
 // A fetch made by the renderer: a path (`/api/posts`) goes to `base`.
-private fun fetch_ahead(method: String, url: String, body: String, headers: Map<String, String>, base: String) -> Fetched {
+private fun fetch_ahead(
+    method: String,
+    url: String,
+    body: String,
+    headers: Map<String, String>,
+    base: String,
+) -> Fetched {
     full = if url.starts_with("/") { base + url } else { url }
     fun typed(found: Bool, each: Pair<String, String>) -> Bool {
         found || each.first.lowercase() == "content-type"

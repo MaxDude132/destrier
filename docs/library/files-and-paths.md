@@ -24,12 +24,12 @@ A failure is a `FileError { path, message }`, whose `to_string()` gives `path: m
 ```murmur
 from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder
 
-create_folder("notes")?
-write_file("notes/todo.txt", "buy milk\n")?
-append_file("notes/todo.txt", "call Ada\n")?
-print(read_file("notes/todo.txt")?.lines().join(", "))
-print(list_folder("notes")?.join(" "))
-delete_file("notes/todo.txt")?
+create_folder("notes")!
+write_file("notes/todo.txt", "buy milk\n")!
+append_file("notes/todo.txt", "call Ada\n")!
+print(read_file("notes/todo.txt")!.lines().join(", "))
+print(list_folder("notes")!.join(" "))
+delete_file("notes/todo.txt")!
 print(file_exists("notes/todo.txt"))
 
 match read_file("missing.txt") {
@@ -60,14 +60,17 @@ from files import write_file, read_file, file_exists
 
 fun replace_both(text: String) -> Unit ! FileError {
     atomic {
-        write_file("a.txt", text)?
-        write_file("missing-folder/b.txt", text)?     // fails: no such folder
+        write_file("a.txt", text)!
+        write_file("missing-folder/b.txt", text)!     // fails: no such folder
     }
 }
 
-write_file("a.txt", "old")?
-replace_both("new") ?? print("not replaced")
-print(read_file("a.txt")?)
+write_file("a.txt", "old")!
+match replace_both("new") {
+    Failure(_) => print("not replaced")
+    succeeded => succeeded
+}
+print(read_file("a.txt")!)
 ```
 
 ```text output

@@ -34,7 +34,7 @@ The rules:
 - A default is any expression. It can use the parameters or fields before it, and a method's default can use `self`.
 - It is worked out at each call that leaves the argument out, after the arguments the call gives. A default with an effect has it at each such call, and its effects are ordered like any other (a default that names a file orders calls by that file).
 - Parameters and fields with defaults come after all the others. Positional arguments come first, then named ones, so naming a later parameter skips the ones in between.
-- `?` in a default passes a failure up from the function being called, as it would in its body.
+- `!` in a default passes a failure up from the function being called, as it would in its body.
 - `with` copies keep the copied values: a field left out of `with` keeps its value, not its default.
 
 A required parameter after a defaulted one is an error:

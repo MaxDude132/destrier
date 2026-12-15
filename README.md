@@ -14,7 +14,7 @@ fun parse_age(text: String) -> Int ! String {
 // top-level statements are the program: there is no main function
 a = fibonacci(30)          // these two run in parallel
 b = fibonacci(31)
-max = User(name = "Max", age = parse_age("30")?)
+max = User(name = "Max", age = parse_age("30")!)
 print(max.greeting())
 print("fibonacci sum: {a + b}")
 ```
@@ -114,7 +114,7 @@ fun parse_age(text: String) -> Int ! String {
 
 a = fibonacci(30)          // these two run at the same time
 b = fibonacci(31)
-max = User(name = "Max", age = parse_age("30")?)   // `?` passes a failure up
+max = User(name = "Max", age = parse_age("30")!)   // `?` passes a failure up
 print(max.greeting())
 print(describe(max))
 print("fibonacci sum: {a + b}")
@@ -264,9 +264,9 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 from files import append_file, list_folder, create_folder
 from path import join, extension
 
-create_folder("logs")?                            // makes missing parents too
-append_file(join("logs", "today.txt"), "started\n")?
-for name in list_folder("logs")? {                // names, sorted
+create_folder("logs")!                            // makes missing parents too
+append_file(join("logs", "today.txt"), "started\n")!
+for name in list_folder("logs")! {                // names, sorted
     print("{name}: {extension(name) ?? "folder"}")
 }
 ```
@@ -284,10 +284,10 @@ class User {
     email: String?
 }
 
-user = parse<User>("\{\"name\": \"Ada\", \"tags\": [\"admin\"]}")?
+user = parse<User>("\{\"name\": \"Ada\", \"tags\": [\"admin\"]}")!
 print(user.email ?? "no email")                       // no email
 print(to_json(user))                                  // {"name":"Ada","tags":["admin"],"email":null}
-print(parse("[1, 2]")?.at(1).as_int() ?? 0)            // 2
+print(parse("[1, 2]")!.at(1).as_int() ?? 0)            // 2
 ```
 
 HTTP requests give `Response ! HttpError`. A status of 400 or more is a failure too, which keeps the status and the body. `get`, `post`, `put` and `delete` cover the common cases and take optional `headers` and `timeout` (`get(url, headers = Map("Accept" -> "text/plain"), timeout = Duration.of_seconds(5))`), and `send(request)` takes a `Request` with any method, headers and timeout. Requests to the same URL, query included, keep their order, though GETs and HEADs may overlap. Requests to different URLs run concurrently. Requests go through libcurl, which the program loads when it makes its first request. See item 70.
@@ -301,10 +301,10 @@ class Repository {
     stargazers_count: Int
 }
 
-found = get("https://api.github.com/repos/rust-lang/rust")?
-print(parse<Repository>(found.body)?.stargazers_count)
+found = get("https://api.github.com/repos/rust-lang/rust")!
+print(parse<Repository>(found.body)!.stargazers_count)
 request = Request.get("https://example.com/").with_header("Accept", "text/html")
-print(send(request)?.header("content-type") ?? "unknown")
+print(send(request)!.header("content-type") ?? "unknown")
 ```
 
 Times are values as well. `now()` reads the clock once every statement above it in its block is done, and `sleep(duration)` pauses its block: everything written above it happens first and everything below waits for it. Zones come from the system's zone database. See items 68 and 78.
@@ -312,10 +312,10 @@ Times are values as well. `now()` reads the clock once every statement above it 
 ```murmur
 from time import now, Instant, Date, Zone
 
-paris = Zone.named("Europe/Paris")?
+paris = Zone.named("Europe/Paris")!
 print(now().in_zone(paris))                          // 2026-12-13T16:04:01.25+01:00
-print(Date.of(2024, 2, 29)?.plus_years(1))           // 2025-02-28
-print(Instant.parse("2026-07-01T12:00:00Z")?.in_zone(paris).time())   // 14:00:00
+print(Date.of(2024, 2, 29)!.plus_years(1))           // 2025-02-28
+print(Instant.parse("2026-07-01T12:00:00Z")!.in_zone(paris).time())   // 14:00:00
 ```
 
 Random numbers are values too: a generator never changes, and each draw gives a `Draw` holding the `value` and the generator to draw from `next`. The same seed gives the same numbers on every run, whatever the number of threads; `Random.from_system()` seeds from the operating system. The generator is not meant for secrets. See item 67.
@@ -344,12 +344,12 @@ database Shop on sqlite("shop.db") {
     }
 }
 
-ana = User.create("Ana", "ana@example.com")?
-Order.create(ana.id, 40.0)?
-for order in Order.filter(Order.total > 10.0 && Order.user.name.starts_with("A")).all()? {
-    print("{order.total} for {order.user?.name}")         // the users come in one query
+ana = User.create("Ana", "ana@example.com")!
+Order.create(ana.id, 40.0)!
+for order in Order.filter(Order.total > 10.0 && Order.user.name.starts_with("A")).all()! {
+    print("{order.total} for {order.user!.name}")         // the users come in one query
 }
-print(Shop.query("SELECT count(*) AS orders FROM \"order\" WHERE total > {10.0}")?.length())
+print(Shop.query("SELECT count(*) AS orders FROM \"order\" WHERE total > {10.0}")!.length())
 ```
 
 ## Building
@@ -379,6 +379,7 @@ mur llvm program.mur     # print the generated LLVM IR
 mur --version            # print the version (nightly builds add their commit and date)
 mur format program.mur   # rewrite files (or every .mur file in a folder) in the Murmur style
 mur format --check src   # list the files that are not formatted; exit code 1 if any
+mur fix src              # apply the compiler's fixes, such as `?` to `!` on a value that can fail
 mur lsp                  # the language server, for editors (see Editor support)
 mur migrations make program.mur  # write the migrations of its databases' changed schemas
 mur migrate program.mur  # apply its databases' pending migrations (docs/library/sql.md)
@@ -463,7 +464,7 @@ Each function is compiled once per combination of concrete classes passed to it,
 The runtime starts one thread per core (or `MURMUR_THREADS`). In a block where a statement doing real work (a call to a function of the program or to a function value, a loop, a file operation) does not depend on every other statement, each statement of the block becomes a task: a function of its own that reads the bindings it needs from the block's frame, on the stack of the function running the block, and stores the binding it makes there. A statement is queued once every statement it waits for in the graph has finished, so a thread never waits in the middle of one; a thread waiting for a whole block to finish runs other queued statements meanwhile, and idle threads steal work from each other. The block ends once all its statements are done, and its bindings then belong to the enclosing scope as usual. Other blocks run in order, as before, and so does the value of a function's last statement, so that tail calls stay tail calls.
 
 - **Ordering.** Effects on the same target follow the graph's edges. A `maybe` edge for a target that only some branches of an `if`, `match` or presence block act on is released as soon as the statement picks a branch that does not act on it. A `maybe` edge between two files whose paths are only known at run time (bindings or parameters) is released as soon as both paths are known and turn out to differ. Other `maybe` edges (functions passed as arguments, paths built inside an expression) are kept: the later statement waits.
-- **Leaving early.** When a statement leaves the function (`?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
+- **Leaving early.** When a statement leaves the function (`!`, `?`, `return`, `fail`), the earliest such statement in source order wins: statements written before it still run, statements after it that have not started are skipped, and effects already running on other targets finish (spec item 43). A panic waits the same way for the statements before it, then stops the program.
 - **Recursion.** A statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` stops the recursion with any number of threads.
 - **Granularity.** A block whose runs take less than about 20 microseconds stops using the pool after a few runs, and a block runs in order whenever the pool already has more queued statements than threads, so deep recursion does not flood the queues.
 - **Loops.** `map` and `filter` with a function that acts on no target, and `for` expressions with such a body, compute many items at once on the pool (a list in chunks, a generator a window of items ahead). A `for` statement whose first lines are pure bindings doing real work (`value = fibonacci(n)`) computes them for items ahead of the loop, and runs the rest of the body (`print(value)`) item after item, in order. `map` with a top-level function that has effects, and a `for` statement over a list whose body has effects, run their items at the same time when the items act on different files or URLs (the item itself names its file or URL), keeping the order between items that share one (spec item 79); a body that prints runs its items in order. `fold` stays in order. A panic in an item computed ahead is raised when the loop reaches that item, so the output is the same as with one thread.

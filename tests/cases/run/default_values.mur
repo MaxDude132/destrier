@@ -19,7 +19,7 @@ fun first<T>(items: List<T>, fallback: T? = none) -> T? {
 }
 
 // A default that can fail passes the failure up from the caller's call.
-fun pick(items: List<Int>, value: Int = items[0]?) -> Int ! IndexError {
+fun pick(items: List<Int>, value: Int = items[0]!) -> Int ! IndexError {
     value + 1
 }
 
@@ -75,8 +75,8 @@ numbers: List<Int> = []
 print(first(numbers) ?? 0)
 print(first(numbers, 7) ?? 0)
 print(first([5]) ?? 0)
-print(pick([41])?)
-print(pick([], value = 9)?)
+print(pick([41])!)
+print(pick([], value = 9)!)
 print(Request("a.example").describe())
 print(Request("b.example", "POST").describe(label = "send"))
 print(Request("c.example", retries = 5).describe())

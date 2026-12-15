@@ -11,26 +11,26 @@ database Shop on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    alice = User.create("Alice")?
-    bob = User.create("Bob")?
-    Order.create(alice.id, 1.0)?
-    Order.create(bob.id, 2.0)?
-    Order.create(alice.id, 3.0)?
-    first = Order.first()?
+    alice = User.create("Alice")!
+    bob = User.create("Bob")!
+    Order.create(alice.id, 1.0)!
+    Order.create(bob.id, 2.0)!
+    Order.create(alice.id, 3.0)!
+    first = Order.first()!
     first? {
-        print("first by {first.user?.name}")
+        print("first by {first.user!.name}")
     }
-    for order in Order.order_by(Order.total).all()? {
-        print("{order.total} {order.user?.name}")
+    for order in Order.order_by(Order.total).all()! {
+        print("{order.total} {order.user!.name}")
     }
-    orders = Order.all()?
+    orders = Order.all()!
     for order in orders {
         if order.total > 2.5 {
-            renamed = order.user?.with(name = "Al").save()?
+            renamed = order.user!.with(name = "Al").save()!
             print("renamed {renamed.name}")
         }
-        print("again {order.user?.name}")
+        print("again {order.user!.name}")
     }
 }
 
-run()?
+run()!

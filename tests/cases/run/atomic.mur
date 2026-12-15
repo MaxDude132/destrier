@@ -3,15 +3,15 @@ from files import read_file, write_file
 
 fun save_pair(first: String, second: String) -> Unit ! FileError {
     atomic {
-        write_file("/tmp/murmur-atomic-pair-1.txt", first)?
+        write_file("/tmp/murmur-atomic-pair-1.txt", first)!
         print("wrote the first file")
-        write_file(second, "second")?
+        write_file(second, "second")!
         print("wrote the second file")
     }
 }
 
 fun exists(path: String) -> String {
-    read_file(path) ? "{path} exists" : "{path} is missing"
+    read_file(path) ! "{path} exists" : "{path} is missing"
 }
 
 fun add(total: Int, number: Int) -> Int {
@@ -28,28 +28,28 @@ print(exists("/tmp/murmur-atomic-pair-1.txt"))
 // A block whose value is a failure is cancelled too.
 outcome = atomic {
     print("held, then dropped")
-    write_file("/tmp/murmur-atomic-dropped.txt", "x")?
+    write_file("/tmp/murmur-atomic-dropped.txt", "x")!
     write_file("/tmp/murmur-no-such-dir/other.txt", "y")
 }
-print(outcome ? "committed" : "not committed")
+print(outcome ! "committed" : "not committed")
 print(exists("/tmp/murmur-atomic-dropped.txt"))
 
 // Success: prints come out and files appear when the block ends. Reads inside
 // see the block's own writes.
 path = "/tmp/murmur-atomic-kept.txt"
 total = atomic {
-    write_file(path, "first")?
-    print("inside: {read_file(path)?}")
+    write_file(path, "first")!
+    print("inside: {read_file(path)!}")
     inner = atomic {
-        write_file(path, "nested")?
+        write_file(path, "nested")!
         write_file("/tmp/murmur-no-such-dir/inner.txt", "z")
     }
-    print(inner ? "inner committed" : "inner cancelled")
-    print("after inner: {read_file(path)?}")
+    print(inner ! "inner committed" : "inner cancelled")
+    print("after inner: {read_file(path)!}")
     atomic {
-        write_file(path, "second")?
+        write_file(path, "second")!
     }
     [1, 2, 3].fold(0, add)
 }
 print("total {total}")
-print("outside: {read_file(path)?}")
+print("outside: {read_file(path)!}")

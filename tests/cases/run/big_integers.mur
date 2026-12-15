@@ -13,7 +13,7 @@ print(-largest_word - 2)
 print(largest_word * largest_word)
 huge = factorial(40)
 print(huge)
-print((huge / factorial(38))?)
+print((huge / factorial(38))!)
 print(huge % 1000000007)
 print(-huge / 7)
 print(-huge % 7)
@@ -24,9 +24,12 @@ print(huge == factorial(40))
 print(huge > factorial(39))
 print(-huge < 0)
 print(huge.to_float())
-print(1000000000000000000000000.0.to_int() ?? 0)
+print(match 1000000000000000000000000.0.to_int() {
+    Failure(_) => 0
+    succeeded => succeeded
+})
 print("-98765432109876543210".to_int() ?? 0)
-print([1, 2][huge] ?? -1)
+print([1, 2].get(huge) ?? -1)
 print(match huge - huge + 5 {
     0 => "zero"
     1..=9 => "small"

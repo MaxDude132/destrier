@@ -13,31 +13,31 @@ database Library on sqlite(":memory:") {
 }
 
 fun run() -> Unit ! SqlError {
-    tolkien = Author.create("Tolkien", born = 1892)?
-    anonymous = Author.create("Anonymous")?
-    Book.create(tolkien.id, "The Hobbit", pages = 310)?
-    Book.create(tolkien.id, "Silmarillion")?
-    Book.create(anonymous.id, "Beowulf", pages = 90)?
+    tolkien = Author.create("Tolkien", born = 1892)!
+    anonymous = Author.create("Anonymous")!
+    Book.create(tolkien.id, "The Hobbit", pages = 310)!
+    Book.create(tolkien.id, "Silmarillion")!
+    Book.create(anonymous.id, "Beowulf", pages = 90)!
     minimum = 95
-    rows = Library.query("SELECT a.name AS author, b.title, b.pages FROM book b JOIN author a ON a.id = b.author_id WHERE b.pages > {minimum} ORDER BY b.pages DESC")?
+    rows = Library.query("SELECT a.name AS author, b.title, b.pages FROM book b JOIN author a ON a.id = b.author_id WHERE b.pages > {minimum} ORDER BY b.pages DESC")!
     for row in rows {
         print("{row.title} by {row.author}: {row.pages}")
     }
-    totals = Library.query("SELECT author_id, count(*) AS books, sum(pages) AS pages FROM book GROUP BY author_id ORDER BY author_id")?
+    totals = Library.query("SELECT author_id, count(*) AS books, sum(pages) AS pages FROM book GROUP BY author_id ORDER BY author_id")!
     for total in totals {
         print("author {total.author_id}: {total.books} books, {total.pages ?? 0} pages")
     }
-    unknown = Library.query("SELECT name, born FROM author WHERE born IS NULL")?
+    unknown = Library.query("SELECT name, born FROM author WHERE born IS NULL")!
     for row in unknown {
         print("born unknown: {row.name}")
     }
-    changed = Library.execute("UPDATE book SET pages = pages + {10} WHERE title LIKE {"The %"}")?
+    changed = Library.execute("UPDATE book SET pages = pages + {10} WHERE title LIKE {"The %"}")!
     print("changed {changed}")
-    Library.execute("DELETE FROM book WHERE pages < {100}")?
-    Library.execute("VACUUM", tables = [])?
-    print(Book.count()?)
-    gone = Author.filter(Author.name == "Tolkien").delete()?
-    print("authors deleted {gone}, books left {Book.count()?}")
+    Library.execute("DELETE FROM book WHERE pages < {100}")!
+    Library.execute("VACUUM", tables = [])!
+    print(Book.count()!)
+    gone = Author.filter(Author.name == "Tolkien").delete()!
+    print("authors deleted {gone}, books left {Book.count()!}")
 }
 
-run()?
+run()!

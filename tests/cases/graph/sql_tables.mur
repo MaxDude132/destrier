@@ -12,10 +12,10 @@ database Shop on sqlite(":memory:") {
 
 // Reads of one table overlap; a write waits for earlier reads and writes.
 fun run() -> Unit ! SqlError {
-    users = User.count()?
-    orders = Order.count()?
-    names = User.all()?
-    ana = User.create("ana")?
-    Order.create(ana.id, 3.5)?
+    users = User.count()!
+    orders = Order.count()!
+    names = User.all()!
+    ana = User.create("ana")!
+    Order.create(ana.id, 3.5)!
     print("{users} {orders} {names.length()}")
 }
