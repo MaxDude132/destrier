@@ -1,0 +1,28 @@
+// Dates, times and names in English and French.
+from i18n import Catalog, names_for, format
+from time import Date, Time, DateTime, Weekday
+
+day = Date.of(2026, 3, 1)?
+evening = Time.of(19, 5, 3)?
+morning = Time.of(0, 30, 0)?
+for language in ["en", "fr", "fr-CA", "de"] {
+    t = Catalog.empty(language)
+    print("--- {language}")
+    for style in ["full", "long", "medium", "short"] {
+        print(t.date(day, style = style))
+    }
+    print(t.date(day))
+    print(t.date(day, "d MMMM y"))
+    print(t.date(day, "EEE d MMM yy, 'week of' EEEE"))
+    print(t.time(evening))
+    print(t.time(morning, style = "medium"))
+    print(t.time(evening, "HH'h'mm"))
+    print(t.date_time(DateTime(date = day, time = evening), style = "long"))
+    print(t.month_name(8))
+    print(t.month_name(8, short = true))
+    print(t.month_name(13))
+    print(t.weekday_name(Weekday.Wednesday))
+    print(t.weekday_name(Weekday.Wednesday, short = true))
+}
+print(format("yyyy-MM-dd'T'HH:mm:ss '''quoted''' a", day, evening, names_for("en")))
+print(format("h a", day, morning, names_for("en")))

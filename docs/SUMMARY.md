@@ -24,6 +24,7 @@
   - [JSON](library/json.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
+  - [Translations and dates in other languages](library/i18n.md)
 
 # Building applications
 

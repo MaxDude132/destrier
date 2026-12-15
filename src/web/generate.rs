@@ -48,6 +48,11 @@ pub enum Source {
     Bearer { optional: bool },
     /// `server.Basic`: the user name and password of HTTP basic auth.
     Basic { optional: bool },
+    /// `server.Language`: the language the `languages(...)` middleware
+    /// picked for the request.
+    Language,
+    /// `server.Translation`: that language's catalog.
+    Translation,
 }
 
 /// A parameter as the generated code sees it.
@@ -271,13 +276,36 @@ fn marker(type_expression: &TypeExpression) -> Option<(&'static str, TypeExpress
         };
         return Some((location, arguments[0].clone()));
     }
-    // `Bearer` is a `String` inside the handler.
+    // `Translation` is an `i18n.Catalog` inside the handler.
     if let TypeKind::Named { name, arguments } = &type_expression.kind
         && arguments.is_empty()
-        && name.name == "server.Bearer"
+        && name.name == "server.Translation"
     {
         return Some((
-            "bearer",
+            "translation",
+            TypeExpression {
+                kind: TypeKind::Named {
+                    name: Identifier {
+                        name: "i18n.Catalog".to_string(),
+                        span: name.span,
+                    },
+                    arguments: Vec::new(),
+                },
+                span: type_expression.span,
+            },
+        ));
+    }
+    // `Bearer` and `Language` are a `String` inside the handler.
+    if let TypeKind::Named { name, arguments } = &type_expression.kind
+        && arguments.is_empty()
+        && (name.name == "server.Bearer" || name.name == "server.Language")
+    {
+        return Some((
+            if name.name == "server.Bearer" {
+                "bearer"
+            } else {
+                "language"
+            },
             TypeExpression {
                 kind: TypeKind::Named {
                     name: Identifier {
@@ -759,7 +787,9 @@ impl Generator {
                     | Source::Form(_)
                     | Source::SignedIn { .. }
                     | Source::Bearer { .. }
-                    | Source::Basic { .. } => {
+                    | Source::Basic { .. }
+                    | Source::Language
+                    | Source::Translation => {
                         let same = |known: &Input| {
                             known.name == input.name
                                 && std::mem::discriminant(&known.source)
@@ -820,6 +850,10 @@ impl Generator {
                 Source::SignedIn { optional }
             } else if location == Some("bearer") {
                 Source::Bearer { optional }
+            } else if location == Some("language") {
+                Source::Language
+            } else if location == Some("translation") {
+                Source::Translation
             } else if location.is_none() && plain == "server.Basic" {
                 Source::Basic { optional }
             } else if location == Some("form") {
@@ -967,6 +1001,14 @@ impl Generator {
                         writeln!(out, "    {binding} = {reader}(context)?").unwrap();
                     }
                 }
+                Source::Language | Source::Translation => {
+                    let reader = if matches!(input.source, Source::Language) {
+                        self.server("read_language")
+                    } else {
+                        self.server("read_translation")
+                    };
+                    writeln!(out, "    {binding} = {reader}(context)?").unwrap();
+                }
                 _ => {}
             }
         }
@@ -977,7 +1019,11 @@ impl Generator {
                     passed.push("context.request".to_string());
                     continue;
                 }
-                Source::SignedIn { .. } | Source::Bearer { .. } | Source::Basic { .. } => {
+                Source::SignedIn { .. }
+                | Source::Bearer { .. }
+                | Source::Basic { .. }
+                | Source::Language
+                | Source::Translation => {
                     passed.push(binding);
                     continue;
                 }
