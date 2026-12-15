@@ -4747,6 +4747,18 @@ impl Checker {
             "local_zone" => (Vec::new(), Type::String),
             "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
+            "json_quoted" => (vec![("text".to_string(), Type::String)], Type::String),
+            "json_tokens" => (
+                vec![("text".to_string(), Type::String)],
+                Type::List(Box::new(Type::String)),
+            ),
+            "json_token_position" => (
+                vec![
+                    ("text".to_string(), Type::String),
+                    ("index".to_string(), Type::Int),
+                ],
+                Type::Int,
+            ),
             "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
             "server_run" => {

@@ -290,6 +290,25 @@ String *murmur_string_concat(String *left, String *right) {
     return string;
 }
 
+// The pieces of an interpolated string joined at once, without the strings
+// in between that joining them two by two would make. Releases the pieces.
+String *murmur_string_concat_all(String **pieces, int64_t count) {
+    int64_t length = 0;
+    for (int64_t index = 0; index < count; index++) {
+        length += pieces[index]->length;
+    }
+    String *string = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    string->length = length;
+    int64_t written = 0;
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(string->bytes + written, pieces[index]->bytes, (size_t)pieces[index]->length);
+        written += pieces[index]->length;
+        murmur_release(pieces[index]);
+    }
+    string->bytes[length] = '\0';
+    return string;
+}
+
 bool murmur_string_equal(String *left, String *right) {
     return left->length == right->length &&
            memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
@@ -362,13 +381,62 @@ int64_t murmur_string_length(String *string) {
 
 // The shortest text that reads back as the same number, always with a
 // decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
+// Whether `value` printed with `precision` significant digits reads back as
+// itself; the text is left in `text`.
+static bool float_round_trips(double value, int precision, char *text, size_t size) {
+    snprintf(text, size, "%.*g", precision, value);
+    return strtod(text, NULL) == value;
+}
+
+// The fewest significant digits that read back as `value`, found without
+// trying each count in turn; 0 when not found that way. Only for a value
+// whose neighbours are equally far on both sides (its significand is not a
+// power of two): then more digits never stop reading back, so the count is
+// the fewest when it reads back and one digit fewer does not.
+static int float_fewest_digits(double value) {
+    double magnitude = fabs(value);
+    if (!isfinite(value) || magnitude < 1e-5 || magnitude >= 1e15 || value == floor(value)) {
+        return 0;
+    }
+    int exponent;
+    double fraction = frexp(magnitude, &exponent);
+    if (fraction == 0.5) {
+        return 0;
+    }
+    // A guess: the fewest decimals d with round(value * 10^d) / 10^d giving
+    // the value back.
+    double scale = 1.0;
+    for (int decimals = 1; decimals <= 17; decimals++) {
+        scale *= 10.0;
+        if (round(value * scale) / scale == value) {
+            int leading = (int)floor(log10(magnitude));
+            int digits = leading + 1 + decimals;
+            if (digits < 1 || digits > 17) {
+                return 0;
+            }
+            char text[64];
+            if (!float_round_trips(value, digits, text, sizeof text)) {
+                return 0;
+            }
+            if (digits > 1 && float_round_trips(value, digits - 1, text, sizeof text)) {
+                return 0;
+            }
+            return digits;
+        }
+    }
+    return 0;
+}
+
 String *murmur_float_to_string(double value) {
     char text[64];
-    int precision = 1;
-    for (; precision <= 17; precision++) {
+    int precision = float_fewest_digits(value);
+    if (precision > 0) {
         snprintf(text, sizeof text, "%.*g", precision, value);
-        if (strtod(text, NULL) == value) {
-            break;
+    } else {
+        for (precision = 1; precision <= 17; precision++) {
+            if (float_round_trips(value, precision, text, sizeof text)) {
+                break;
+            }
         }
     }
     // Whole numbers below 10^17 keep all their digits: 40.0, not 4e+01.
@@ -859,9 +927,20 @@ int64_t murmur_int_remainder(int64_t a, int64_t b) {
 
 String *murmur_int_to_string(int64_t word) {
     if (is_small(word)) {
-        char text[32];
-        snprintf(text, sizeof text, "%" PRId64, small_value(word));
-        return string_from_c(text);
+        // Digits written from the end, without printf.
+        char text[24];
+        char *end = text + sizeof text;
+        char *cursor = end;
+        int64_t value = small_value(word);
+        uint64_t magnitude = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+        do {
+            *--cursor = (char)('0' + magnitude % 10);
+            magnitude /= 10;
+        } while (magnitude != 0);
+        if (value < 0) {
+            *--cursor = '-';
+        }
+        return murmur_string_new(cursor, end - cursor);
     }
     // Peel off nine decimal digits at a time.
     BigInt *big = big_of(word);
@@ -1917,10 +1996,21 @@ static int64_t find_bytes(const String *string, const String *part, int64_t from
     if (part->length == 0) {
         return from <= string->length ? from : -1;
     }
-    for (int64_t index = from; index + part->length <= string->length; index++) {
-        if (memcmp(string->bytes + index, part->bytes, (size_t)part->length) == 0) {
+    // Only where the first byte matches is the rest compared: memchr finds
+    // those many bytes at a time.
+    char first = part->bytes[0];
+    int64_t last = string->length - part->length;
+    int64_t index = from;
+    while (index <= last) {
+        const char *found = memchr(string->bytes + index, first, (size_t)(last - index + 1));
+        if (found == NULL) {
+            return -1;
+        }
+        index = found - string->bytes;
+        if (memcmp(found + 1, part->bytes + 1, (size_t)part->length - 1) == 0) {
             return index;
         }
+        index++;
     }
     return -1;
 }
@@ -1979,7 +2069,8 @@ __attribute__((constructor)) static void make_ascii_strings(void) {
     }
 }
 
-static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, int64_t length) {
+// Adds a string the caller made or retained.
+static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piece) {
     if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
         int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
         List *grown = murmur_list_new(info, capacity);
@@ -1995,12 +2086,16 @@ static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, 
         pieces->list = grown;
         pieces->capacity = capacity;
     }
-    String *piece = length == 1 && (unsigned char)bytes[0] < 0x80
-                        ? (String *)&ascii_strings[(unsigned char)bytes[0]]
-                        : murmur_string_new(bytes, length);
     memcpy(pieces->list->data + pieces->list->length * (int64_t)sizeof(String *), &piece,
            sizeof(String *));
     pieces->list->length++;
+}
+
+static void pieces_add(Pieces *pieces, const TypeInfo *info, const char *bytes, int64_t length) {
+    String *piece = length == 1 && (unsigned char)bytes[0] < 0x80
+                        ? (String *)&ascii_strings[(unsigned char)bytes[0]]
+                        : murmur_string_new(bytes, length);
+    pieces_add_string(pieces, info, piece);
 }
 
 static List *pieces_finish(Pieces *pieces, const TypeInfo *info) {
@@ -2194,6 +2289,23 @@ static uint32_t change_case(uint32_t code, bool upper) {
 }
 
 String *murmur_string_case(String *string, int64_t upper) {
+    // ASCII text keeps its length: each byte is mapped in place.
+    int64_t ascii = 0;
+    while (ascii < string->length && (unsigned char)string->bytes[ascii] < 0x80) {
+        ascii++;
+    }
+    if (ascii == string->length) {
+        String *result = murmur_allocate((int64_t)sizeof(String) + string->length + 1, NULL);
+        result->length = string->length;
+        char from = upper ? 'a' : 'A';
+        for (int64_t index = 0; index < string->length; index++) {
+            char byte = string->bytes[index];
+            // Flips the case bit of letters in the range.
+            result->bytes[index] = (char)((unsigned char)(byte - from) < 26 ? byte ^ 0x20 : byte);
+        }
+        result->bytes[string->length] = '\0';
+        return result;
+    }
     // A changed letter never needs more bytes than it had, except ÿ to Ÿ (2
     // bytes each); a buffer twice as long is always enough.
     char *buffer = allocate_bytes((size_t)string->length * 2 + 1);
@@ -2884,6 +2996,552 @@ String *murmur_string_of_code(int64_t word) {
     char bytes[4];
     int64_t length = encode_character((uint32_t)code, bytes);
     return murmur_string_new(bytes, length);
+}
+
+// ----- Library: JSON -----------------------------------------------------------
+//
+// The json module's reader and writer are written in Murmur (library/
+// json.mur); these functions do the work per character for them. A
+// character is what `String.characters` gives (a byte and the continuation
+// bytes after it), compared as the Murmur code compared them, so that what
+// is read and written, and every message about text that is not JSON, stay
+// the same.
+
+// Where the character starting at `start` ends.
+static int64_t json_character_end(const String *text, int64_t start) {
+    int64_t end = start + 1;
+    while (end < text->length && is_continuation(text->bytes[end])) {
+        end++;
+    }
+    return end;
+}
+
+// Whether the character [start, end) is the ASCII character `wanted`.
+static inline bool json_is(const String *text, int64_t start, int64_t end, char wanted) {
+    return end - start == 1 && text->bytes[start] == wanted;
+}
+
+// The character's code, as `code_of` gives it.
+static int64_t json_code(const String *text, int64_t start, int64_t end) {
+    int64_t length;
+    return decode_character(text->bytes + start, end - start, &length);
+}
+
+// Writes the quoted text to `out` when it is not NULL; returns its length.
+static int64_t json_quote_into(const String *text, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    int64_t written = 1;
+    if (out != NULL) {
+        out[0] = '"';
+    }
+    int64_t index = 0;
+    while (index < text->length) {
+        unsigned char byte = (unsigned char)text->bytes[index];
+        // Plain ASCII: itself.
+        if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
+            int64_t run = index + 1;
+            while (run < text->length) {
+                unsigned char next = (unsigned char)text->bytes[run];
+                if (next < 32 || next >= 0x80 || next == '"' || next == '\\') {
+                    break;
+                }
+                run++;
+            }
+            if (out != NULL) {
+                memcpy(out + written, text->bytes + index, (size_t)(run - index));
+            }
+            written += run - index;
+            index = run;
+            continue;
+        }
+        int64_t end = json_character_end(text, index);
+        int64_t code = json_code(text, index, end);
+        char escape[6];
+        const char *piece = escape;
+        int64_t length = 2;
+        escape[0] = '\\';
+        if (json_is(text, index, end, '"')) {
+            escape[1] = '"';
+        } else if (json_is(text, index, end, '\\')) {
+            escape[1] = '\\';
+        } else if (json_is(text, index, end, '\n')) {
+            escape[1] = 'n';
+        } else if (json_is(text, index, end, '\t')) {
+            escape[1] = 't';
+        } else if (code < 32) {
+            memcpy(escape, "\\u00", 4);
+            escape[4] = code < 16 ? '0' : '1';
+            escape[5] = hex[code % 16];
+            length = 6;
+        } else {
+            piece = text->bytes + index;
+            length = end - index;
+        }
+        if (out != NULL) {
+            memcpy(out + written, piece, (size_t)length);
+        }
+        written += length;
+        index = end;
+    }
+    if (out != NULL) {
+        out[written] = '"';
+    }
+    return written + 1;
+}
+
+// The text in quotes with `"`, `\`, line breaks, tabs and other control
+// characters escaped, as JSON writes a string.
+String *murmur_json_quoted(String *text) {
+    int64_t length = json_quote_into(text, NULL);
+    String *result = murmur_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    result->length = length;
+    json_quote_into(text, result->bytes);
+    result->bytes[length] = '\0';
+    return result;
+}
+
+// Splitting JSON text into tokens, for the reader: `{`, `}`, `[`, `]`, `:`,
+// `,`, `true`, `false`, `null`, a number's text (checked against JSON's
+// grammar), or `"` followed by a string's decoded text. Text that cannot
+// start a token ends the list with a last token: `!` followed by the
+// message for a string that cannot be read, or `?` for anything else (the
+// reader then says what it expected there).
+#define JSON_SEEN 512
+#define JSON_SEEN_LENGTH 32
+
+typedef struct JsonScan {
+    const String *text;
+    int64_t at;         // byte offset
+    int64_t character;  // characters before `at`
+    Pieces pieces;
+    const TypeInfo *info;
+    int64_t count;  // tokens added
+    // When only looking for where the token at `wanted` starts (`info` is
+    // NULL): its character offset, once found.
+    int64_t wanted;
+    int64_t found;
+    char *buffer;
+    int64_t buffer_length;
+    int64_t buffer_capacity;
+    // Short strings already made, shared by later tokens with the same
+    // text: the keys of objects repeat, often their values too.
+    String *seen[JSON_SEEN];
+} JsonScan;
+
+static void json_add(JsonScan *scan, const char *bytes, int64_t length, int64_t character) {
+    if (scan->count == scan->wanted) {
+        scan->found = character;
+    }
+    scan->count++;
+    if (scan->info == NULL) {
+        return;
+    }
+    if (length <= 1 || length > JSON_SEEN_LENGTH) {
+        pieces_add(&scan->pieces, scan->info, bytes, length);
+        return;
+    }
+    // FNV-1a.
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    String **slot = &scan->seen[hash % JSON_SEEN];
+    String *seen = *slot;
+    if (seen == NULL || seen->length != length || memcmp(seen->bytes, bytes, (size_t)length) != 0) {
+        if (seen != NULL) {
+            murmur_release(seen);
+        }
+        seen = murmur_string_new(bytes, length);
+        *slot = seen;
+    }
+    murmur_retain(seen);
+    pieces_add_string(&scan->pieces, scan->info, seen);
+}
+
+static void json_scan_done(JsonScan *scan) {
+    free(scan->buffer);
+    for (int index = 0; index < JSON_SEEN; index++) {
+        if (scan->seen[index] != NULL) {
+            murmur_release(scan->seen[index]);
+        }
+    }
+}
+
+// Advances one character.
+static void json_step(JsonScan *scan) {
+    scan->at = json_character_end(scan->text, scan->at);
+    scan->character++;
+}
+
+static bool json_space(const JsonScan *scan, int64_t start, int64_t end) {
+    return json_is(scan->text, start, end, ' ') || json_is(scan->text, start, end, '\n') ||
+           json_is(scan->text, start, end, '\t') || json_code(scan->text, start, end) == 13;
+}
+
+static void json_buffer_add(JsonScan *scan, const char *bytes, int64_t length) {
+    if (scan->buffer_length + length > scan->buffer_capacity) {
+        int64_t capacity = scan->buffer_capacity == 0 ? 64 : scan->buffer_capacity * 2;
+        while (capacity < scan->buffer_length + length) {
+            capacity *= 2;
+        }
+        scan->buffer = realloc(scan->buffer, (size_t)capacity);
+        if (scan->buffer == NULL) {
+            out_of_memory();
+        }
+        scan->buffer_capacity = capacity;
+    }
+    memcpy(scan->buffer + scan->buffer_length, bytes, (size_t)length);
+    scan->buffer_length += length;
+}
+
+// Adds the failure `!` token with its message: `prefix`, then the
+// character at the scan's position in backquotes (or "the end of the
+// text"), then `suffix` and the position, as `failure` in json.mur writes
+// it. Without `with_character`, only `prefix` and the position.
+static void json_failure(JsonScan *scan, int64_t token_start, const char *prefix,
+                         bool with_character) {
+    int64_t at = scan->at;
+    const char *found = "";
+    int64_t found_length = 0;
+    const char *quote = "";
+    if (with_character) {
+        if (at >= scan->text->length) {
+            found = "the end of the text";
+            found_length = (int64_t)strlen(found);
+        } else {
+            found = scan->text->bytes + at;
+            found_length = json_character_end(scan->text, at) - at;
+            quote = "`";
+        }
+    }
+    const char *between = with_character ? " at character " : "";
+    char number[24];
+    snprintf(number, sizeof number, "%" PRId64, scan->character + 1);
+    int64_t length = (int64_t)(strlen(prefix) + 2 * strlen(quote) + strlen(between) +
+                               strlen(number)) +
+                     found_length;
+    char *message = allocate_bytes((size_t)length + 1);
+    snprintf(message, (size_t)length + 1, "%s%s%.*s%s%s%s", prefix, quote, (int)found_length,
+             found, quote, between, number);
+    json_add(scan, "!", 1, token_start);
+    json_add(scan, message, length, token_start);
+    free(message);
+}
+
+// The failure `failure` in json.mur makes for the scan's position.
+static void json_fail(JsonScan *scan, int64_t token_start, const char *expected) {
+    char prefix[64];
+    snprintf(prefix, sizeof prefix, "expected %s, found ", expected);
+    json_failure(scan, token_start, prefix, true);
+}
+
+// Reads four hexadecimal digits at the scan's position; -1 when there are
+// not four.
+static int64_t json_hexadecimal(JsonScan *scan) {
+    int64_t value = 0;
+    int64_t at = scan->at;
+    for (int count = 0; count < 4; count++) {
+        if (at >= scan->text->length) {
+            return -1;
+        }
+        int64_t end = json_character_end(scan->text, at);
+        if (end - at != 1) {
+            return -1;
+        }
+        char digit = scan->text->bytes[at];
+        int64_t number = digit >= '0' && digit <= '9'   ? digit - '0'
+                         : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
+                         : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10
+                                                        : -1;
+        if (number < 0) {
+            return -1;
+        }
+        value = value * 16 + number;
+        at = end;
+    }
+    return value;
+}
+
+// Moves `count` characters ahead.
+static void json_skip(JsonScan *scan, int count) {
+    for (int index = 0; index < count && scan->at < scan->text->length; index++) {
+        json_step(scan);
+    }
+}
+
+// A string, from its opening quote. False when it cannot be read: the
+// failure was added.
+static bool json_string(JsonScan *scan) {
+    const String *text = scan->text;
+    int64_t token_start = scan->character;
+    json_step(scan);
+    scan->buffer_length = 0;
+    for (;;) {
+        // A run of characters that stand for themselves.
+        int64_t run = scan->at;
+        int64_t characters = 0;
+        while (scan->at < text->length) {
+            unsigned char byte = (unsigned char)text->bytes[scan->at];
+            if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
+                scan->at++;
+                characters++;
+                continue;
+            }
+            int64_t end = json_character_end(text, scan->at);
+            if (json_is(text, scan->at, end, '"') || json_is(text, scan->at, end, '\\') ||
+                json_code(text, scan->at, end) < 32) {
+                break;
+            }
+            scan->at = end;
+            characters++;
+        }
+        json_buffer_add(scan, text->bytes + run, scan->at - run);
+        scan->character += characters;
+        if (scan->at >= text->length) {
+            json_fail(scan, token_start, "a closing `\"`");
+            return false;
+        }
+        int64_t end = json_character_end(text, scan->at);
+        if (json_is(text, scan->at, end, '"')) {
+            json_step(scan);
+            json_add(scan, "\"", 1, token_start);
+            json_add(scan, scan->buffer, scan->buffer_length, token_start);
+            return true;
+        }
+        if (!json_is(text, scan->at, end, '\\')) {
+            // A control character.
+            json_failure(scan, token_start,
+                         "a line break or control character inside a string, at character ",
+                         false);
+            return false;
+        }
+        json_step(scan);
+        if (scan->at >= text->length) {
+            json_fail(scan, token_start, "an escape");
+            return false;
+        }
+        end = json_character_end(text, scan->at);
+        const char *simple = NULL;
+        if (end - scan->at == 1) {
+            switch (text->bytes[scan->at]) {
+            case '"': simple = "\""; break;
+            case '\\': simple = "\\"; break;
+            case '/': simple = "/"; break;
+            case 'n': simple = "\n"; break;
+            case 't': simple = "\t"; break;
+            case 'b': simple = "\b"; break;
+            case 'f': simple = "\f"; break;
+            case 'r': simple = "\r"; break;
+            default: break;
+            }
+        }
+        if (simple != NULL) {
+            json_buffer_add(scan, simple, 1);
+            json_step(scan);
+            continue;
+        }
+        if (!json_is(text, scan->at, end, 'u')) {
+            json_fail(scan, token_start, "an escape like \\n or \\u00e9");
+            return false;
+        }
+        json_step(scan);
+        int64_t code = json_hexadecimal(scan);
+        if (code < 0) {
+            json_fail(scan, token_start, "four hexadecimal digits");
+            return false;
+        }
+        json_skip(scan, 4);
+        if (code >= 0xD800 && code < 0xDC00 && scan->at < text->length &&
+            json_is(text, scan->at, json_character_end(text, scan->at), '\\')) {
+            int64_t backslash = scan->at;
+            int64_t backslash_character = scan->character;
+            json_step(scan);
+            if (scan->at < text->length &&
+                json_is(text, scan->at, json_character_end(text, scan->at), 'u')) {
+                json_step(scan);
+                int64_t low = json_hexadecimal(scan);
+                if (low < 0) {
+                    json_fail(scan, token_start, "four hexadecimal digits");
+                    return false;
+                }
+                if (low >= 0xDC00 && low < 0xE000) {
+                    json_skip(scan, 4);
+                    code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
+                    char bytes[4];
+                    json_buffer_add(scan, bytes, encode_character((uint32_t)code, bytes));
+                    continue;
+                }
+            }
+            // Not a pair: the lone half stands alone, the escape after it
+            // is read next.
+            scan->at = backslash;
+            scan->character = backslash_character;
+        }
+        if (code >= 0xD800 && code < 0xE000) {
+            code = 0xFFFD;
+        }
+        char bytes[4];
+        json_buffer_add(scan, bytes, encode_character((uint32_t)code, bytes));
+    }
+}
+
+static bool json_number_character(char byte) {
+    return (byte >= '0' && byte <= '9') || byte == '+' || byte == '-' || byte == '.' ||
+           byte == 'e' || byte == 'E';
+}
+
+static bool json_digits(const char *bytes, int64_t length) {
+    if (length == 0) {
+        return false;
+    }
+    for (int64_t index = 0; index < length; index++) {
+        if (bytes[index] < '0' || bytes[index] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// JSON's number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+static bool json_number_text(const char *bytes, int64_t length) {
+    if (length > 0 && bytes[0] == '-') {
+        bytes++;
+        length--;
+    }
+    int64_t exponent = 0;
+    while (exponent < length && bytes[exponent] != 'e' && bytes[exponent] != 'E') {
+        exponent++;
+    }
+    int64_t point = 0;
+    while (point < exponent && bytes[point] != '.') {
+        point++;
+    }
+    const char *integer = bytes;
+    int64_t integer_length = point;
+    if (!json_digits(integer, integer_length) || (integer[0] == '0' && integer_length > 1)) {
+        return false;
+    }
+    if (point < exponent && !json_digits(bytes + point + 1, exponent - point - 1)) {
+        return false;
+    }
+    if (exponent < length) {
+        const char *digits = bytes + exponent + 1;
+        int64_t count = length - exponent - 1;
+        if (count > 0 && (digits[0] == '+' || digits[0] == '-')) {
+            digits++;
+            count--;
+        }
+        if (!json_digits(digits, count)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Scans the text; stops early once the token `scan->wanted` is found when
+// only counting.
+static void json_scan(JsonScan *scan) {
+    const String *text = scan->text;
+    while (scan->at < text->length) {
+        if (scan->info == NULL && scan->found >= 0) {
+            return;
+        }
+        int64_t end = json_character_end(text, scan->at);
+        if (json_space(scan, scan->at, end)) {
+            scan->at = end;
+            scan->character++;
+            continue;
+        }
+        int64_t start = scan->at;
+        int64_t token_start = scan->character;
+        char first = end - start == 1 ? text->bytes[start] : 0;
+        switch (first) {
+        case '{':
+        case '}':
+        case '[':
+        case ']':
+        case ':':
+        case ',':
+            json_add(scan, text->bytes + start, 1, token_start);
+            json_step(scan);
+            continue;
+        case '"':
+            if (!json_string(scan)) {
+                return;
+            }
+            continue;
+        case 't':
+        case 'f':
+        case 'n': {
+            const char *word = first == 't' ? "true" : first == 'f' ? "false" : "null";
+            int64_t length = (int64_t)strlen(word);
+            // Its characters must be the word's, one byte each.
+            int64_t at = start;
+            int64_t count = 0;
+            while (count < length && at < text->length) {
+                int64_t next = json_character_end(text, at);
+                if (next - at != 1 || text->bytes[at] != word[count]) {
+                    break;
+                }
+                at = next;
+                count++;
+            }
+            if (count < length) {
+                json_add(scan, "?", 1, token_start);
+                return;
+            }
+            json_add(scan, word, length, token_start);
+            scan->at = at;
+            scan->character += length;
+            continue;
+        }
+        default: {
+            int64_t at = start;
+            int64_t count = 0;
+            while (at < text->length) {
+                int64_t next = json_character_end(text, at);
+                if (next - at != 1 || !json_number_character(text->bytes[at])) {
+                    break;
+                }
+                at = next;
+                count++;
+            }
+            if (!json_number_text(text->bytes + start, at - start)) {
+                json_add(scan, "?", 1, token_start);
+                return;
+            }
+            json_add(scan, text->bytes + start, at - start, token_start);
+            scan->at = at;
+            scan->character += count;
+            continue;
+        }
+        }
+    }
+}
+
+List *murmur_json_tokens(String *text, const TypeInfo *info) {
+    JsonScan scan = {.text = text, .info = info, .wanted = -1, .found = -1};
+    json_scan(&scan);
+    json_scan_done(&scan);
+    return pieces_finish(&scan.pieces, info);
+}
+
+// The character offset where the token at `index` of `murmur_json_tokens`
+// starts; past the last token, the length of the text in characters.
+int64_t murmur_json_token_position(String *text, int64_t index_word) {
+    int64_t index = is_small(index_word) ? small_value(index_word) : INT64_MAX;
+    JsonScan scan = {.text = text, .info = NULL, .wanted = index, .found = -1};
+    json_scan(&scan);
+    json_scan_done(&scan);
+    if (scan.found >= 0) {
+        return scan.found;
+    }
+    // Characters as `String.characters` counts them.
+    int64_t count = 0;
+    for (int64_t at = 0; at < text->length; at = json_character_end(text, at)) {
+        count++;
+    }
+    return count;
 }
 
 // ----- Library: HTTP ---------------------------------------------------------

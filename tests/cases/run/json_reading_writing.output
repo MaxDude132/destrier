@@ -1,0 +1,395 @@
+error $: expected a value, found the end of the text at character 1
+error $: expected a value, found the end of the text at character 2
+error $: expected a key in quotes, found the end of the text at character 2
+error $: expected a value, found `}` at character 1
+error $: expected a value, found the end of the text at character 2
+error $: expected a value, found `]` at character 1
+ok [] | []
+ok {} | {}
+ok [] | []
+error $: expected a value, found `]` at character 4
+error $: expected a value, found `,` at character 2
+error $: expected `,` or `]`, found `2` at character 4
+error $: expected `:`, found `}` at character 5
+error $: expected a value, found `}` at character 6
+error $: expected a key in quotes, found `}` at character 8
+error $: expected a key in quotes, found `a` at character 2
+error $: expected `:`, found `1` at character 6
+error $: expected `,` or `}`, found `"` at character 8
+error $: unexpected `}` after the value, at character 8
+error $: unexpected `]` after the value, at character 4
+error $: unexpected `2` after the value, at character 3
+error $: expected a closing `"`, found the end of the text at character 5
+error $: expected an escape, found the end of the text at character 4
+error $: expected an escape like \n or \u00e9, found `q` at character 3
+error $: expected four hexadecimal digits, found `1` at character 4
+error $: expected four hexadecimal digits, found `1` at character 4
+ok "�" | "�"
+ok "�A" | "�A"
+ok "😀" | "😀"
+error $: expected four hexadecimal digits, found `Z` at character 10
+ok "�" | "�"
+error $: expected a closing `"`, found the end of the text at character 10
+error $: expected an escape, found the end of the text at character 9
+ok "\u0000" | "\u0000"
+error $: a line break or control character inside a string, at character 5
+error $: a line break or control character inside a string, at character 6
+error $: a line break or control character inside a string, at character 2
+error $: expected a value, found `t` at character 1
+ok true | true
+error $: unexpected `x` after the value, at character 5
+error $: expected a value, found `n` at character 1
+ok null | null
+ok false | false
+error $: expected a value, found `f` at character 1
+error $: expected a value, found `f` at character 1
+error $: expected a value, found `t` at character 1
+error $: expected a value, found `n` at character 1
+error $: expected a value, found `0` at character 1
+error $: expected a value, found `-` at character 1
+error $: expected a value, found `-` at character 1
+error $: expected a value, found `+` at character 1
+error $: expected a value, found `1` at character 1
+error $: expected a value, found `.` at character 1
+error $: expected a value, found `1` at character 1
+error $: expected a value, found `1` at character 1
+ok 100000 | 100000
+ok 1e-05 | 1e-05
+ok 0 | 0
+ok 0 | 0
+ok 1500 | 1500
+error $: expected a value, found `1` at character 1
+error $: expected a value, found `1` at character 1
+ok 1.2345678901234567e+19 | 1.2345678901234567e+19
+ok 9007199254740992.0 | 9007199254740992.0
+error $: expected a value, found `1` at character 1
+error $: expected a value, found `1` at character 1
+error $: expected a value, found `-` at character 1
+error $: expected a value, found `1` at character 2
+error $: expected a value, found `t` at character 2
+ok {"é":"ü"} | {
+ "é": "ü"
+}
+ok "café" | "café"
+error $: expected a value, found `é` at character 1
+error $: expected a value, found `é` at character 2
+error $: expected a value, found `é` at character 6
+error $: expected a value, found `é` at character 4
+error $: expected `,` or `]`, found `é` at character 4
+error $: expected `,` or `}`, found `é` at character 8
+error $: expected a key in quotes, found `é` at character 2
+error $: expected an escape like \n or \u00e9, found `é` at character 3
+ok "ꯍ" | "ꯍ"
+ok "ꯍ" | "ꯍ"
+ok "/\u0008\u000c\n\u000d\t\"\\" | "/\u0008\u000c\n\u000d\t\"\\"
+ok [[[[[]]]]] | [
+ [
+  [
+   [
+    []
+   ]
+  ]
+ ]
+]
+ok [{},{}] | [
+ {},
+ {}
+]
+ok {"a":[1,{"b":null}],"c":"d"} | {
+ "a": [
+  1,
+  {
+   "b": null
+  }
+ ],
+ "c": "d"
+}
+ok [1,2] | [
+ 1,
+ 2
+]
+error $: expected a value, found `` at character 4
+ok [1,2] | [
+ 1,
+ 2
+]
+ok ["a","b"] | [
+ "a",
+ "b"
+]
+ok {"k":"v"} | {
+ "k": "v"
+}
+ok {"":""} | {
+ "": ""
+}
+error $: a line break or control character inside a string, at character 2
+error $: a line break or control character inside a string, at character 2
+ok "" | ""
+ok [true,false,null] | [
+ true,
+ false,
+ null
+]
+error $: expected `,` or `]`, found `f` at character 6
+error $: expected `,` or `}`, found the end of the text at character 9
+error $: expected `,` or `]`, found the end of the text at character 5
+error $: expected a value, found the end of the text at character 6
+error $: expected `:`, found the end of the text at character 5
+error $: expected a closing `"`, found the end of the text at character 3
+error $: expected a closing `"`, found the end of the text at character 3
+error $: expected a value, found `x` at character 1
+error $: expected a value, found `?` at character 1
+error $: expected a value, found `!` at character 1
+ok "!" | "!"
+error $: expected a closing `"`, found the end of the text at character 6
+ok [":"] | [
+ ":"
+]
+ok {"a":1,"a":2} | {
+ "a": 1,
+ "a": 2
+}
+ok [-0.0015,0,0,100] | [
+ -0.0015,
+ 0,
+ 0,
+ 100
+]
+error $: unexpected `c` after the value, at character 5
+ok "éé" | "éé"
+ok "😀" | "😀"
+error $: expected a value, found `😀` at character 2
+ok "𐀀" | "𐀀"
+error $: expected a value, found `A` at character 10
+error $: expected a value, found `}` at character 75
+error $: expected `,` or `]`, found `[` at character 53
+error $: expected four hexadecimal digits, found `0` at character 26
+error $: expected `:`, found `e` at character 7
+error $: expected `,` or `]`, found `:` at character 54
+error $: expected a value, found `.` at character 104
+error $: expected a value, found `n` at character 69
+error $: expected `,` or `]`, found `b` at character 55
+error $: expected a key in quotes, found `,` at character 32
+ok {"name":"Ada \"x\" \\ é","n":[2,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  2,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a value, found `f` at character 75
+error $: expected a value, found `0` at character 55
+error $: expected a value, found `r` at character 63
+error $: expected a value, found `t` at character 63
+error $: expected `,` or `]`, found `é` at character 61
+error $: expected `:`, found `"` at character 9
+error $: expected a value, found `3` at character 49
+error $: expected `:`, found `"` at character 8
+ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,300100000000,true,null,false],"o":{"k":"\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  300100000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "\n"
+ },
+ "e": [],
+ "f": {}
+}
+ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,3000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  3000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a key in quotes, found `9` at character 112
+error $: expected `:`, found `n` at character 113
+error $: expected `,` or `}`, found `n` at character 33
+error $: expected a value, found `r` at character 63
+error $: expected a key in quotes, found `[` at character 39
+error $: expected a value, found `t` at character 69
+error $: expected a value, found `:` at character 41
+error $: expected `,` or `}`, found `n` at character 52
+error $: expected `,` or `]`, found `}` at character 51
+error $: expected `:`, found `A` at character 11
+ok {"name":"Ada \"x\"9\\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\"9\\ é",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a value, found `f` at character 75
+error $: expected a value, found `f` at character 75
+error $: expected a key in quotes, found `t` at character 33
+error $: expected `,` or `}`, found `1` at character 62
+error $: expected an escape like \n or \u00e9, found ` ` at character 19
+error $: expected `,` or `]`, found `n` at character 68
+error $: expected a value, found `:` at character 47
+error $: expected a value, found `+` at character 39
+error $: expected a value, found `n` at character 69
+error $: expected four hexadecimal digits, found `0` at character 26
+error $: expected `,` or `]`, found `n` at character 68
+ok {"n{me":"Ada \"x\" \\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "n{me": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a value, found `f` at character 75
+error $: expected four hexadecimal digits, found `0` at character 26
+ok {"name":"Ada \"x\" \\ 뀎9","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ 뀎9",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected `,` or `]`, found `-` at character 80
+error $: expected a key in quotes, found `+` at character 117
+error $: expected `,` or `}`, found the end of the text at character 118
+error $: a line break or control character inside a string, at character 12
+error $: expected `,` or `]`, found `0` at character 53
+ok {"nme":"Ada \"x\" \\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "nme": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a value, found `f` at character 75
+error $: expected a value, found `n` at character 69
+ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "": [],
+ "f": {}
+}
+ok {"nme":"Ada \"x\" \\ é","n":[1,-2.5,3000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "nme": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  3000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+error $: expected a value, found `t` at character 63
+error $: expected a value, found `:` at character 107
+ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,30000020000,true,null,false],"oe":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  30000020000,
+  true,
+  null,
+  false
+ ],
+ "oe": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"v\n"},"e":[],"f":{}} | {
+ "name": "Ada \"x\" \\ é",
+ "n": [
+  1,
+  -2.5,
+  30000000000,
+  true,
+  null,
+  false
+ ],
+ "o": {
+  "k": "v\n"
+ },
+ "e": [],
+ "f": {}
+}
+"quote \" backslash \\ newline \n tab \t \u0001\u001f\u000d é 😀 /"
+[0.1,0,1e+21,1.5e-07,2,9007199254740992.0,null,null]
+[0,-1,4.611686018427388e+18,-1.2345678901234567e+19]
+{"name":"Ada \"the\" first","count":3,"big":-9007199254740991,"ratio":0.75,"flags":[true,false],"nothing":null,"something":7,"scores":{"a\"b":1.5,"line\nbreak":2},"labels":["x","y"],"shapes":[{"type":"Circle","radius":1.5},{"type":"Square","side":2,"label":null},{"type":"Square","side":3,"label":"big"},{"type":"Empty"}],"color":"Green","raw":{"k":[1,"two",null,{}]},"day":"2026-12-15","nested":[[1,2],[],[3]],"empty":[]}
+true
+true

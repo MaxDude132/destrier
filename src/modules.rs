@@ -71,7 +71,17 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
         true,
     ),
     ("json", &["to_json"], false),
-    ("json", &["code_of", "character_of"], true),
+    (
+        "json",
+        &[
+            "code_of",
+            "character_of",
+            "json_quoted",
+            "json_tokens",
+            "json_token_position",
+        ],
+        true,
+    ),
     ("files", &FILE_FUNCTIONS, false),
     ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),

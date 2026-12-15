@@ -1054,6 +1054,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
+            "json_quoted" | "json_tokens" => vec!["text".into()],
+            "json_token_position" => vec!["text".into(), "index".into()],
             _ => return Ok(None),
         };
         let hints = vec![None; names.len()];
@@ -1151,6 +1153,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: text,
                     ty: CType::String,
+                }
+            }
+            "json_quoted" => {
+                let text = values[0].clone();
+                let quoted = self.call_runtime_value("murmur_json_quoted", &[text.value])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: quoted,
+                    ty: CType::String,
+                }
+            }
+            "json_tokens" => {
+                let text = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let tokens =
+                    self.call_runtime_value("murmur_json_tokens", &[text.value, info.into()])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: tokens,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "json_token_position" => {
+                let [text, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let position = self
+                    .call_runtime_value("murmur_json_token_position", &[text.value, index.value])?
+                    .into_int_value();
+                self.release(text.value, &CType::String)?;
+                self.release(index.value, &CType::Int)?;
+                Value {
+                    value: self.int_from_count(position)?.into(),
+                    ty: CType::Int,
                 }
             }
             "server_run" => {
