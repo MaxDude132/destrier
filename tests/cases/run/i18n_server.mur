@@ -1,0 +1,69 @@
+// The language of each request on a server: the languages() middleware,
+// and handlers reading `Language` and `Translation`.
+from server import Server, Language, Translation, languages
+from http import Request
+from i18n import read_translations
+from time import Date
+from files import write_file, create_folder
+
+// The settings are read when the app is first used, after this.
+create_folder("/tmp/murmur-i18n-server/fr/LC_MESSAGES")?
+write_file(
+    "/tmp/murmur-i18n-server/fr/LC_MESSAGES/django.po",
+    "# French translations of the i18n test.\n#, fuzzy\nmsgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: site\\n\"\n\"Language: fr\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Plural-Forms: nplurals=2; plural=(n > 1);\\n\"\n\n#: templates/home.html:3\nmsgid \"Hello\"\nmsgstr \"Bonjour\"\n\nmsgctxt \"month\"\nmsgid \"May\"\nmsgstr \"Mai\"\n\nmsgid \"May\"\nmsgstr \"Peut-être\"\n\n#, fuzzy\nmsgid \"Old\"\nmsgstr \"Vieux\"\n\nmsgid \"Untranslated\"\nmsgstr \"\"\n\n#, python-format\nmsgid \"Hello %(name)s\"\nmsgstr \"Bonjour %(name)s\"\n\nmsgid \"one project\"\nmsgid_plural \"\{n} projects\"\nmsgstr[0] \"\{n} projet\"\nmsgstr[1] \"\{n} projets\"\n\nmsgid \"\"\n\"A long text \"\n\"on two lines\"\nmsgstr \"\"\n\"Un long texte \"\n\"sur deux lignes, \\\"cité\\\"\\n\"\n\"et\\tune tabulation\"\n\n#~ msgid \"Gone\"\n#~ msgstr \"Parti\"\n",
+)?
+write_file(
+    "/tmp/murmur-i18n-server/fr/LC_MESSAGES/extra.po",
+    "msgid \"\"\nmsgstr \"Language: fr\\n\"\n\nmsgid \"Blog\"\nmsgstr \"Blogue\"\n\nmsgid \"Hello\"\nmsgstr \"Salut\"\n",
+)?
+
+app = Server(
+    title = "Site",
+    translations = read_translations("/tmp/murmur-i18n-server", "en") ??
+        panic("cannot read the translations"),
+    middleware = [languages()],
+)
+
+@app.get("/")
+fun home(lang: Language, t: Translation) -> String {
+    day = Date.of(2026, 12, 14) ?? Date(year = 2026, month = 12, day = 14)
+    "{lang}: {t.text("Hello")}, {t.plural("one project", "\{n} projects", 2)}, {t.date(day, style = "long")}"
+}
+
+fun show(request: Request) {
+    response = app.test(request)
+    language = response.headers.get("content-language") ?? "-"
+    cookie = response.headers.get("set-cookie") ?? "-"
+    print(
+        "{response.status} {response.body} | {language} | {response.headers.get("vary") ?? "-"} | {cookie}",
+    )
+}
+
+show(Request.get("/"))
+show(Request.get("/").with_header("Accept-Language", "fr-CA,fr;q=0.9,en;q=0.5"))
+show(Request.get("/").with_header("Accept-Language", "pl, fr;q=0.5"))
+show(Request.get("/").with_header("Accept-Language", "fr").with_header("Cookie", "language=en"))
+show(Request.get("/?lang=fr").with_header("Cookie", "language=en"))
+show(Request.get("/?lang=de").with_header("Accept-Language", "fr"))
+
+// A fixed list, with its own default.
+listed = Server(middleware = [languages(["en", "fr"], default = "fr")])
+
+@listed.get("/")
+fun which(lang: Language) -> String {
+    lang
+}
+
+print(listed.test(Request.get("/")).body)
+print(listed.test(Request.get("/").with_header("Accept-Language", "en-GB")).body)
+
+// Without the middleware, a handler reading the language is a server error.
+bare = Server()
+
+@bare.get("/")
+fun missing(lang: Language) -> String {
+    lang
+}
+
+answer = bare.test(Request.get("/"))
+print("{answer.status} {answer.body}")

@@ -107,5 +107,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A page's head: `Head` given to `Page`, written into index.html at build time; `set_meta` command | 2026-12-14 | [item 91](spec-questions.md#item-91) |
 | `mail` module: SMTP over TLS/STARTTLS; in atomic code the final SMTP step waits for commit | 2026-12-14 | [item 93](spec-questions.md#item-93) |
 | `Date` and `Instant` database columns (DATE/TIMESTAMPTZ in Postgres, text in SQLite); dates as ISO text in JSON | 2026-12-14 | [item 94](spec-questions.md#item-94) |
+| Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 95](spec-questions.md#item-95) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

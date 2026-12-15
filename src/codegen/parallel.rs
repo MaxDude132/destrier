@@ -688,6 +688,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let next = self.append_block("exit.next");
                 self.builder.build_conditional_branch(leaves, leave, next)?;
                 self.builder.position_at_end(leave);
+                // The block's last statement may have run alongside the
+                // statement that left; its value (zero when it did not run)
+                // is no one's now.
+                if let (Some(result_ty), Some(result_slot)) = (&result_type, result) {
+                    let unused =
+                        self.builder
+                            .build_load(self.llvm_type(result_ty), result_slot, "")?;
+                    self.release(unused, result_ty)?;
+                }
                 let value = self.builder.build_load(self.llvm_type(ty), *slot, "")?;
                 self.leave_with_exit_value(value)?;
                 self.builder.position_at_end(next);
