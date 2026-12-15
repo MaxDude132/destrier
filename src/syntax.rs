@@ -102,6 +102,10 @@ pub struct Database {
     /// `migrate on open` among the members: the program applies the
     /// database's pending migrations before it first uses it.
     pub migrate_on_open: Option<Span>,
+    /// `languages ["en", "fr"]` among the members: the languages of its
+    /// `Translated<T>` columns, the first being the default. The list
+    /// literal, and the span of the whole line.
+    pub languages: Option<(Expression, Span)>,
     pub span: Span,
 }
 

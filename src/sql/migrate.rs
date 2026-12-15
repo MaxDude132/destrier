@@ -112,6 +112,7 @@ pub struct Replayed {
 /// A table being followed through a file's steps: its name now, its name
 /// when the file started (none for a table the file creates), and its
 /// columns the same way, by field name.
+#[derive(Clone)]
 struct Followed {
     name: String,
     origin: Option<String>,
@@ -125,6 +126,8 @@ pub fn empty_state(database: &Database) -> Database {
         location: database.location.clone(),
         members: Vec::new(),
         migrate_on_open: None,
+        // The languages are the declaration's: migrations never change them.
+        languages: database.languages.clone(),
         span: database.span,
     }
 }
@@ -166,6 +169,21 @@ pub fn base_type_name(type_expression: &TypeExpression) -> Option<&str> {
         TypeKind::Named { name, arguments } if arguments.is_empty() => Some(&name.name),
         // A many-to-many relation: the table of its rows.
         _ => schema::relation_target(base),
+    }
+}
+
+/// The `T` of a `Translated<T>` column's type.
+pub fn translated_inner(type_expression: &TypeExpression) -> Option<&TypeExpression> {
+    match &type_expression.kind {
+        TypeKind::Named { name, arguments }
+            if matches!(name.name.as_str(), "Translated" | "sql.Translated") =>
+        {
+            match arguments.as_slice() {
+                [inner] => Some(inner),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -391,7 +409,13 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
             }
             let before = base_type_name(&found.columns[index].field.type_expression);
             let after = base_type_name(&column.field.type_expression);
-            if before != after {
+            fn translated(type_expression: &TypeExpression) -> Option<Option<&str>> {
+                translated_inner(type_expression).map(base_type_name)
+            }
+            if before != after
+                || translated(&found.columns[index].field.type_expression)
+                    != translated(&column.field.type_expression)
+            {
                 return Err(Diagnostic::error(
                     format!(
                         "`change` keeps a column's type: `{}` holds {}",
@@ -650,6 +674,91 @@ fn drop_constraint(table: &str, column: &str, kind: char) -> String {
 /// What one step does on Postgres, from the schema before it to the schema
 /// after it. Views and triggers are recreated for the whole file instead.
 fn postgres_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<String> {
+    let (first, then) = translation_step(before, after, step);
+    let mut statements = first;
+    statements.extend(postgres_table_step(before, after, step));
+    statements.extend(then);
+    statements
+}
+
+/// What one step does to the translation table of the table it changes,
+/// on Postgres: the statements before the table's own and after them.
+fn translation_step(
+    before: &Schema,
+    after: &Schema,
+    step: &MigrationStep,
+) -> (Vec<String>, Vec<String>) {
+    let (old_name, new_name) = match &step.kind {
+        StepKind::CreateTable(table) => (None, Some(&table.name.name)),
+        StepKind::DropTable(name) => (Some(&name.name), None),
+        StepKind::RenameTable { from, to } => (Some(&from.name), Some(&to.name)),
+        StepKind::AddColumn { table, .. }
+        | StepKind::DropColumn { table, .. }
+        | StepKind::RenameColumn { table, .. }
+        | StepKind::ChangeColumn { table, .. } => (Some(&table.name), Some(&table.name)),
+        _ => (None, None),
+    };
+    let translation = |schema: &Schema, name: Option<&String>| {
+        let (_, table) = schema_table(schema, name?)?;
+        table.translation
+    };
+    let old = translation(before, old_name).map(|index| &before.tables[index]);
+    let new_index = translation(after, new_name);
+    let new = new_index.map(|index| &after.tables[index]);
+    let mut first = Vec::new();
+    let mut then = Vec::new();
+    match (old, new) {
+        (None, Some(_)) => then.push(after.create_table(new_index.expect("present"), true)),
+        (Some(old), None) => first.push(format!("DROP TABLE {}", quote(&old.sql))),
+        (Some(old), Some(new)) => {
+            if old.sql != new.sql {
+                then.push(format!(
+                    "ALTER TABLE {} RENAME TO {}",
+                    quote(&old.sql),
+                    quote(&new.sql)
+                ));
+            }
+            let alter = format!("ALTER TABLE {}", quote(&new.sql));
+            let renamed = match &step.kind {
+                StepKind::RenameColumn { from, to, .. }
+                    if old.column(&from.name).is_some() && new.column(&to.name).is_some() =>
+                {
+                    then.push(format!(
+                        "{alter} RENAME COLUMN {} TO {}",
+                        quote(&from.name),
+                        quote(&to.name)
+                    ));
+                    Some((from.name.clone(), to.name.clone()))
+                }
+                _ => None,
+            };
+            for column in &old.columns {
+                let kept = new.column(&column.name).is_some()
+                    || renamed
+                        .as_ref()
+                        .is_some_and(|(from, _)| *from == column.name);
+                if !kept {
+                    then.push(format!("{alter} DROP COLUMN {}", quote(&column.name)));
+                }
+            }
+            for column in &new.columns {
+                let had = old.column(&column.name).is_some()
+                    || renamed.as_ref().is_some_and(|(_, to)| *to == column.name);
+                if !had {
+                    then.push(format!(
+                        "{alter} ADD COLUMN {}",
+                        after.column_definition(column, true)
+                    ));
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    (first, then)
+}
+
+/// What one step does to the table it names, on Postgres.
+fn postgres_table_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<String> {
     let mut statements = Vec::new();
     match &step.kind {
         StepKind::CreateTable(table) => {
@@ -884,6 +993,50 @@ fn sqlite_file(
     links: &LinkTables,
 ) -> Vec<String> {
     let mut statements = start.drop_views_and_triggers(false);
+    // A translation table follows its table: it is kept when its table
+    // is and had one, and its columns follow the translated ones.
+    let mut followed = followed.to_vec();
+    for table in &end.tables {
+        let Some(main) = table.translation_of else {
+            continue;
+        };
+        let main_table = &end.tables[main];
+        let Some(follow) = followed
+            .iter()
+            .find(|follow| follow.name == main_table.short)
+            .cloned()
+        else {
+            continue;
+        };
+        let origin = follow
+            .origin
+            .as_deref()
+            .and_then(|origin| schema_table(start, origin))
+            .and_then(|(_, old)| old.translation)
+            .map(|index| start.tables[index].short.clone());
+        let mut columns = vec![
+            ("row".to_string(), Some("row".to_string())),
+            ("language".to_string(), Some("language".to_string())),
+        ];
+        columns.extend(
+            follow
+                .columns
+                .iter()
+                .filter(|(name, _)| {
+                    main_table
+                        .translated
+                        .iter()
+                        .any(|column| column.name == *name)
+                })
+                .cloned(),
+        );
+        followed.push(Followed {
+            name: table.short.clone(),
+            origin,
+            columns,
+        });
+    }
+    let followed = followed.as_slice();
     statements.extend(
         links
             .dropped
@@ -894,7 +1047,10 @@ fn sqlite_file(
         .iter()
         .filter_map(|table| table.origin.as_deref())
         .collect();
-    for table in &start.tables {
+    // Translation tables first, before the tables they refer to.
+    let mut dropped: Vec<&schema::Table> = start.tables.iter().collect();
+    dropped.sort_by_key(|table| table.translation_of.is_none());
+    for table in dropped {
         if table.made_for.is_none() && !kept.contains(&table.short.as_str()) {
             statements.push(format!("DROP TABLE {}", quote(&table.sql)));
         }

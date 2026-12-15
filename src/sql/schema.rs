@@ -22,6 +22,9 @@ pub struct Schema {
     pub tables: Vec<Table>,
     pub views: Vec<View>,
     pub triggers: Vec<Trigger>,
+    /// `languages ["en", "fr"]`: the languages of `Translated<T>` columns,
+    /// the default first. Empty when it lists none.
+    pub languages: Vec<String>,
     /// Many-to-many relations: `technologies: List<Technology>`.
     pub relations: Vec<ManyRelation>,
     pub span: Span,
@@ -72,8 +75,20 @@ pub struct Table {
     pub short: String,
     /// Its SQL name: `order_item`.
     pub sql: String,
-    /// `id` first, then the declared columns in order.
+    /// `id` first, then the declared columns in order, without the
+    /// translated ones.
     pub columns: Vec<TableColumn>,
+    /// The `Translated<T>` columns, in order: `kind` and `optional` are
+    /// those of `T`. Their values are rows of the table's translation table.
+    pub translated: Vec<TableColumn>,
+    /// The index of this table's translation table, when it has
+    /// translated columns.
+    pub translation: Option<usize>,
+    /// For a translation table (`post_translation`): the index of the table
+    /// whose values it holds. Its columns are `id`, `row_id` (referring to
+    /// that table, cascading), `language`, then one nullable column per
+    /// translated column, and `row_id` and `language` are unique together.
+    pub translation_of: Option<usize>,
     /// Columns whose values are unique together: a made link table's two.
     pub unique_together: Vec<Vec<String>>,
     /// For a link table made for a relation: the relation's index.
@@ -240,9 +255,43 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
         tables: Vec::new(),
         views: Vec::new(),
         triggers: Vec::new(),
+        languages: Vec::new(),
         relations: Vec::new(),
         span: database.span,
     };
+    if let Some((list, span)) = &database.languages {
+        let items = match &list.kind {
+            ExpressionKind::List(items) => items.as_slice(),
+            _ => &[],
+        };
+        for item in items {
+            match plain_text(item) {
+                Some(code) if code.is_empty() || code.contains(['\'', '"', ' ']) => errors.push(
+                    Diagnostic::error(
+                        "a language is a code such as \"en\" or \"fr-CA\"",
+                        item.span,
+                    )
+                    .with_label("not a language code"),
+                ),
+                Some(code) if schema.languages.contains(&code) => errors.push(
+                    Diagnostic::error(format!("\"{code}\" is listed twice"), item.span)
+                        .with_label("a second time"),
+                ),
+                Some(code) => schema.languages.push(code),
+                None => errors.push(
+                    Diagnostic::error("a language is plain text: \"en\"", item.span)
+                        .with_label("not a plain string"),
+                ),
+            }
+        }
+        if items.is_empty() {
+            errors.push(
+                Diagnostic::error("`languages` lists the database's languages", *span)
+                    .with_label("no languages")
+                    .with_help("write them with the default first: `languages [\"en\", \"fr\"]`"),
+            );
+        }
+    }
     // Relations, read once every table is known.
     let mut pending: Vec<(usize, &crate::syntax::Column, String)> = Vec::new();
     let mut sql_names: HashMap<String, Span> = HashMap::new();
@@ -273,6 +322,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             reference: None,
             enumeration: None,
         }];
+        let mut translated = Vec::new();
         for column in &table.columns {
             let field = &column.field;
             let name = &field.name.name;
@@ -282,6 +332,36 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         .with_label("declared again here")
                         .with_help("the database assigns each row its `id: Int`; leave it out"),
                 );
+                continue;
+            }
+            // `Translated<T>`: a value per language, in the translation
+            // table.
+            if let TypeKind::Named {
+                name: translated_name,
+                arguments,
+            } = &field.type_expression.kind
+                && matches!(
+                    translated_name.name.as_str(),
+                    "Translated" | "sql.Translated"
+                )
+                && !table_index.contains_key(translated_name.name.as_str())
+            {
+                match translated_column(column, arguments) {
+                    Ok(found) => {
+                        if database.languages.is_none() {
+                            errors.push(
+                                Diagnostic::error(
+                                    "a translated column needs the database's languages",
+                                    field.type_expression.span,
+                                )
+                                .with_label("translated")
+                                .with_help("list them in the database, the default first: `languages [\"en\", \"fr\"]`"),
+                            );
+                        }
+                        translated.push(found);
+                    }
+                    Err(problem) => errors.push(problem),
+                }
                 continue;
             }
             if let Some(target) = relation_target(&field.type_expression) {
@@ -408,7 +488,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             }
         }
         let mut seen: HashMap<&str, ()> = HashMap::new();
-        for column in &columns {
+        for column in columns.iter().chain(&translated) {
             if seen.insert(column.name.as_str(), ()).is_some() {
                 errors.push(
                     Diagnostic::error(
@@ -424,10 +504,51 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             short,
             sql,
             columns,
+            translated,
+            translation: None,
+            translation_of: None,
             unique_together: Vec::new(),
             made_for: None,
             span: table.span,
         });
+    }
+    // Each table with translated columns gets its translation table.
+    for index in 0..schema.tables.len() {
+        if schema.tables[index].translated.is_empty() {
+            continue;
+        }
+        let main = &schema.tables[index];
+        let sql = format!("{}_translation", main.sql);
+        claim(&sql, main.span, &mut errors);
+        let mut columns = vec![
+            TableColumn::plain("id", Kind::Int, false),
+            TableColumn {
+                reference: Some(Reference {
+                    name: "row".to_string(),
+                    table: index,
+                    on_delete: OnDelete::Cascade,
+                }),
+                ..TableColumn::plain("row_id", Kind::Int, false)
+            },
+            TableColumn::plain("language", Kind::String, false),
+        ];
+        for column in &main.translated {
+            columns.push(TableColumn::plain(&column.name, column.kind, true));
+        }
+        let derived = Table {
+            class: format!("{}#Translation", main.class),
+            short: format!("{}Translation", main.short),
+            sql,
+            columns,
+            translated: Vec::new(),
+            translation: None,
+            translation_of: Some(index),
+            unique_together: vec![vec!["row_id".to_string(), "language".to_string()]],
+            made_for: None,
+            span: main.span,
+        };
+        schema.tables[index].translation = Some(schema.tables.len());
+        schema.tables.push(derived);
     }
     for (owner, column, target_name) in pending {
         read_relation(
@@ -566,6 +687,60 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
     } else {
         Err(errors)
     }
+}
+
+/// A `Translated<T>` column: `T` is a plain column type, maybe optional.
+fn translated_column(
+    column: &crate::syntax::Column,
+    arguments: &[TypeExpression],
+) -> Result<TableColumn, Diagnostic> {
+    let field = &column.field;
+    let span = field.type_expression.span;
+    let not_here = |what: &str, at: Span| {
+        Err(
+            Diagnostic::error(format!("a translated column cannot {what}"), at)
+                .with_label("translated"),
+        )
+    };
+    if column.unique {
+        return not_here("be unique", field.name.span);
+    }
+    if let Some((_, at)) = column.on_delete {
+        return not_here("have a delete action", at);
+    }
+    if field.default.is_some() {
+        return not_here("have a default", field.name.span);
+    }
+    let [inner] = arguments else {
+        return Err(
+            Diagnostic::error("`Translated` takes one type: `Translated<String>`", span)
+                .with_label("here"),
+        );
+    };
+    let (base, optional) = match &inner.kind {
+        TypeKind::Optional(inner) => (inner.as_ref(), true),
+        _ => (inner, false),
+    };
+    let kind = match &base.kind {
+        TypeKind::Named { name, arguments } if arguments.is_empty() => match name.name.as_str() {
+            "Int" => Some(Kind::Int),
+            "Float" => Some(Kind::Float),
+            "String" => Some(Kind::String),
+            "Bool" => Some(Kind::Bool),
+            "Date" | "time.Date" => Some(Kind::Date),
+            "Instant" | "time.Instant" => Some(Kind::Instant),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(kind) = kind else {
+        return Err(Diagnostic::error(
+            "a translated column holds an Int, Float, String, Bool, Date or Instant",
+            base.span,
+        )
+        .with_label("not a translatable type"));
+    };
+    Ok(TableColumn::plain(&field.name.name, kind, optional))
 }
 
 /// The table a relation column relates to: `Technology` for
@@ -746,6 +921,9 @@ fn read_relation(
                     reference(&to_name, target),
                 ],
                 unique_together: vec![vec![from.clone(), to.clone()]],
+                translated: Vec::new(),
+                translation: None,
+                translation_of: None,
                 made_for: Some(relation_index),
                 span: field.name.span,
             });
@@ -1016,6 +1194,13 @@ impl Schema {
             }
             index += 1;
         }
+        // Conditions and orders read translated columns from their
+        // translation tables.
+        let translations: Vec<usize> = found
+            .iter()
+            .filter_map(|index| self.tables[*index].translation)
+            .collect();
+        found.extend(translations);
         found
             .into_iter()
             .map(|index| (self.tables[index].sql.clone(), Operation::Read))
@@ -1309,6 +1494,19 @@ impl Schema {
 }
 
 impl TableColumn {
+    /// A column of `kind` with nothing more to it.
+    pub fn plain(name: &str, kind: Kind, optional: bool) -> TableColumn {
+        TableColumn {
+            name: name.to_string(),
+            kind,
+            optional,
+            unique: false,
+            default: None,
+            reference: None,
+            enumeration: None,
+        }
+    }
+
     /// The column's default value as SQL, when it has a literal one.
     pub fn default_sql(&self, postgres: bool) -> Option<String> {
         self.default

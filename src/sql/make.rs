@@ -15,7 +15,8 @@
 //! a short transaction of its own. A value the generator cannot work out is
 //! left as `TODO_...`, which does not compile until it is written.
 
-use super::migrate::base_type_name;
+use super::migrate::{base_type_name, translated_inner};
+use super::schema::{quote, snake_case};
 use crate::syntax::*;
 use crate::tree::type_text;
 use std::fmt::Write;
@@ -233,6 +234,16 @@ pub fn plan(
 ) -> Vec<Planned> {
     let database = &declared.name.name;
     let mut plan = Plan::default();
+    // The default language, which a column that becomes translated keeps
+    // its values in.
+    let default_language = declared
+        .languages
+        .as_ref()
+        .and_then(|(list, _)| match &list.kind {
+            ExpressionKind::List(items) => items.first().and_then(plain_text),
+            _ => None,
+        })
+        .unwrap_or_else(|| "en".to_string());
     let old_tables = tables(state);
     let new_tables = tables(declared);
 
@@ -372,6 +383,8 @@ pub fn plan(
                     let same_type = |other: &&Column| {
                         base_type_name(&other.field.type_expression)
                             == base_type_name(&column.field.type_expression)
+                            && translated_inner(&other.field.type_expression).map(type_text)
+                                == translated_inner(&column.field.type_expression).map(type_text)
                             && relation_key(other) == relation_key(column)
                     };
                     let renamed = gone.iter().position(|other| {
@@ -407,7 +420,122 @@ pub fn plan(
                 }
                 other => other,
             };
+            let translated_now = translated_inner(&column.field.type_expression);
+            let translated_before =
+                existing.and_then(|existing| translated_inner(&existing.field.type_expression));
             match existing {
+                None if translated_now.is_some() => {
+                    // Its values are rows of the translation table: rows
+                    // that exist need a value in the default language when
+                    // it is required.
+                    plan.summary.push(format!("add_{lower}_{name}"));
+                    plan.expand.push(format!(
+                        "add {table}.{}{}",
+                        column_text(column, name, None),
+                        place(&present, &previous)
+                    ));
+                    let index = present
+                        .iter()
+                        .position(|entry| *entry == previous)
+                        .map_or(0, |index| index + 1);
+                    present.insert(index.min(present.len()), name.clone());
+                    let optional = translated_now
+                        .is_some_and(|inner| matches!(inner.kind, TypeKind::Optional(_)));
+                    if !optional {
+                        let sql = snake_case(table);
+                        let statement = format!(
+                            "INSERT INTO {} (\"row_id\", \"language\", {}) SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\", ",
+                            quote(&format!("{sql}_translation")),
+                            quote(name),
+                        );
+                        let rest = format!(
+                            " AS {} FROM {} WHERE true ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {} = excluded.{}",
+                            quote(name),
+                            quote(&sql),
+                            quote(name),
+                            quote(name)
+                        );
+                        let text = string_literal(&statement);
+                        let rest = string_literal(&rest);
+                        // The value is a bound parameter: SQL needs its type.
+                        let sql_type = match translated_now.and_then(base_type_name) {
+                            Some("Int") => "BIGINT",
+                            Some("Float") => "DOUBLE PRECISION",
+                            Some("Bool") => "BOOLEAN",
+                            _ => "TEXT",
+                        };
+                        plan.backfill.push(format!(
+                            "// Every {table} row that exists needs its {name} in {default_language}.\n\
+                             {database}.execute({}CAST({{TODO_{name}}} AS {sql_type}){})!",
+                            &text[..text.len() - 1],
+                            &rest[1..]
+                        ));
+                        plan.todo = true;
+                    }
+                }
+                Some(existing) if translated_now.is_some() != translated_before.is_some() => {
+                    // A column that becomes translated, or stops being: a
+                    // new column beside it, filled in SQL from the default
+                    // language, then swapped in.
+                    let temporary = format!("{name}_new");
+                    let index = present
+                        .iter()
+                        .position(|entry| entry == name)
+                        .map_or(present.len(), |index| index + 1);
+                    present.insert(index, temporary.clone());
+                    retyped.push((name.clone(), temporary.clone()));
+                    let sql = snake_case(table);
+                    let translation = quote(&format!("{sql}_translation"));
+                    let main = quote(&sql);
+                    let statement = if translated_now.is_some() {
+                        plan.expand.push(format!(
+                            "add {table}.{} after {name}",
+                            column_text(column, &temporary, None)
+                        ));
+                        format!(
+                            "INSERT INTO {translation} (\"row_id\", \"language\", {new}) SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\", {old} AS {new} FROM {main} WHERE {old} IS NOT NULL ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {new} = excluded.{new}",
+                            new = quote(&temporary),
+                            old = quote(name),
+                        )
+                    } else {
+                        let base = type_text(&column.field.type_expression);
+                        let base = base.trim_end_matches('?');
+                        let mut loose = column.clone();
+                        loose.unique = false;
+                        plan.expand.push(format!(
+                            "add {table}.{} after {name}",
+                            column_text(&loose, &temporary, Some(&format!("{base}?")))
+                        ));
+                        format!(
+                            "UPDATE {main} SET {new} = (SELECT \"t\".{old} FROM {translation} AS \"t\" WHERE \"t\".\"row_id\" = {main}.\"id\" AND \"t\".\"language\" = '{default_language}')",
+                            new = quote(&temporary),
+                            old = quote(name),
+                        )
+                    };
+                    let _ = existing;
+                    let what = if translated_now.is_some() {
+                        format!("Copies each {table} row's {name} to its {default_language} value.")
+                    } else {
+                        format!("Gives each {table} row its {name} in {default_language}.")
+                    };
+                    plan.backfill.push(format!(
+                        "// {what}\n{database}.execute({})!",
+                        string_literal(&statement)
+                    ));
+                    plan.contract
+                        .push(format!("destructive drop {table}.{name}"));
+                    plan.contract
+                        .push(format!("rename {table}.{temporary} to {name}"));
+                    if translated_now.is_none()
+                        && (!is_optional(column) || column.unique || column.on_delete.is_some())
+                    {
+                        plan.contract.push(format!(
+                            "change {table}.{}",
+                            column_text(column, name, None)
+                        ));
+                    }
+                    plan.summary.push(format!("change_{lower}_{name}"));
+                }
                 None => {
                     let required = !is_relation(column)
                         && !is_optional(column)

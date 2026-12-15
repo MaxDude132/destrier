@@ -1,0 +1,9 @@
+database Site on sqlite("site.db") {
+    languages ["en", "fr"]
+    table Post {
+        title: Translated<String>
+    }
+    migrate on open
+}
+
+title = post.title.in("fr")
