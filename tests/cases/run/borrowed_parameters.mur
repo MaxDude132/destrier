@@ -1,4 +1,4 @@
-// Borrowed parameters (spec-questions item 113): the same results and no
+// Borrowed parameters (spec-questions item 114): the same results and no
 // leaks whether a parameter is borrowed or owned.
 class Box {
     label: String
