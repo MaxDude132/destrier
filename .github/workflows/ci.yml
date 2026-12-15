@@ -25,3 +25,6 @@ jobs:
       - run: cargo test
         env:
           MURMUR_POSTGRES_URL: postgres://murmur:secret@localhost/murmur_test
+          # The runner's default `clang` is a newer one without the
+          # WebAssembly runtime library; clang-18 has it (installed above).
+          MURMUR_WEB_CC: clang-18
