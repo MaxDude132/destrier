@@ -933,6 +933,66 @@ fn get_html(port: u16, path: &str) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn a_server_renders_a_deep_link_with_its_content() {
+    if !tools() {
+        return;
+    }
+    let work = work("routes-content");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    copy(
+        &root().join("tests/browser/blog.mur"),
+        &work.join("web/blog.mur"),
+    );
+    std::fs::write(
+        work.join("site.mur"),
+        "from server import Server\n\napp = Server(frontend = \"web/blog.mur\")\n\n@app.get(\"/api/posts/{slug}\")\nfun post(slug: String) -> String {\n    \"the text of {slug}\"\n}\n\napp.serve(port = 0)?\n",
+    )
+    .unwrap();
+    let built = mur(&work, &["build", "site.mur"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    // What a search engine sees at /blog/hello: the route opened, its
+    // fetch made against this server, and the title and meta it set.
+    let (status, body) = get_html(port, "/blog/hello");
+    assert!(status.contains("200"), "{status}");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(
+        page.contains("<h1>Post hello</h1><p>the text of hello</p>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<title>Post: the text of hello</title>"),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"<meta name="description" content="the text of hello">"#),
+        "{page}"
+    );
+    assert!(page.contains(r#""url":"/api/posts/hello""#), "{page}");
+    let (_, body) = get_html(port, "/blog/second");
+    assert!(String::from_utf8_lossy(&body).contains("<p>the text of second</p>"));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn a_server_serves_a_page_with_routes_at_each_route() {
     if !tools() {
         return;
