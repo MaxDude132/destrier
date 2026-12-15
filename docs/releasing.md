@@ -35,6 +35,7 @@ A pull request that changes the workflow, the scripts below, `install.sh`, `buil
 
 - **LLVM** comes from [scripts/build-llvm.sh](../scripts/build-llvm.sh), which builds LLVM 18.1.8 from source with only the X86 and AArch64 targets and without zlib, zstd, terminfo, libxml2 or libffi, and links it statically. A distribution's LLVM would make `mur` need those libraries, and the C++ library, at run time. Building LLVM takes 30 to 90 minutes, so the result is cached per platform as soon as it is built; the cache is rebuilt when the script changes. The first run on a new branch's cache scope (the first push to `main`, say) pays for it once.
 - **SQLite and Mbed TLS** are compiled by `build.rs` into a static archive that `mur` carries and links into programs that use `sql`.
+- **mimalloc** (`runtime/mimalloc`), which allocates Murmur objects, is compiled by `build.rs` into an archive of its own that `mur` carries and links into every native program.
 - **glibc**: Linux builds run in an Ubuntu 22.04 container, so they use no glibc symbol newer than 2.35.
 - **macOS**: `MACOSX_DEPLOYMENT_TARGET=11.0` is set for LLVM, `mur` and the bundled C libraries.
 

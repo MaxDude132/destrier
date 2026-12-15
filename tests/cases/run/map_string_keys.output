@@ -1,0 +1,13 @@
+25
+|Abcdefgh|a|ab|abc|abcdefg|abcdefgg|abcdefgh|abcdefgh |abcdefgh0|abcdefgh1|abcdefgha|abcdefghi|abcdefghij-long-tail-1|abcdefghij-long-tail-10|abcdefghij-long-tail-2|abcdefgi|b|e|z|zzzzzzz|zzzzzzzz|zzzzzzzzz|é|éa
+true
+[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+[true, true, true, true, true, true, true]
+Abcdefgh|ab|abc|abcdefg|abcdefgg|abcdefgh |abcdefgh0|abcdefgh1|abcdefgha|abcdefghi|abcdefghij-long-tail-1|abcdefghij-long-tail-10|abcdefgi|b|e|z|zzzzzzz|zzzzzzzzz|é
+true
+[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+[true, true, true, true, true, true]
+25
+Set("abc", "abcdefgh", "abcdefgh1", "abcdefgh10", "abcdefgh2")
+true
+false

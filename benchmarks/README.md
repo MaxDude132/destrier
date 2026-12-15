@@ -66,7 +66,7 @@ docs/spec-questions.md), `library_json` went from 4.23 to 3.43 s on one
 thread and from 3.67 to 3.17 s on four; the other benchmarks did not change
 beyond noise.
 
-### Many small tasks (item 110)
+### Many small tasks (item 111)
 
 Every block read its profile to choose between the pool and running in
 order, and every thread wrote it back each time it timed a run, so a

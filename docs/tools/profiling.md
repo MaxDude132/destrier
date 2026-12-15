@@ -44,6 +44,7 @@ Murmur functions keep their names. The compiler also writes functions of its own
 | `murmur_...` | The runtime: `murmur_map_find`, `murmur_list_append_owned`, `murmur_sql_run` |
 | `run_node`, `help_until_done`, `worker_main`, `run_on_pool`, `batch_chunk` | The thread pool running a statement or a chunk of a parallel `for` |
 | `sqlite3...`, `mbedtls_...` | SQLite and Mbed TLS, linked into programs that use `sql` |
+| `mi_...`, `_mi_...` | mimalloc, which allocates Murmur objects (strings, lists, maps, class instances) |
 
 A call in tail position (the last thing a function does, often a recursive call) replaces the caller's frame, so the caller is not on the stack: that is how Murmur's recursion runs in constant space.
 
@@ -51,4 +52,4 @@ A call in tail position (the last thing a function does, often a recursive call)
 
 Keeping frame pointers takes one register and two instructions per call. Measured on the benchmarks in `benchmarks/` and `benchmarks/versus_python/` (median of 21 runs on one and four threads), the cost was within noise, under 2%, for JSON, text, maps, SQLite, effects and loops, and 5 to 7% for code that is almost only calls to tiny functions (naive recursive `fibonacci`). Like Go, and like Fedora, Ubuntu and macOS for their own programs, Murmur keeps them by default, so that the program running in production is the one you can profile.
 
-To build without them, set `MURMUR_FRAME_POINTERS=0` when building: `MURMUR_FRAME_POINTERS=0 mur build app.mur`. Perf's call graphs are then mostly wrong: callers are missing or made up. SQLite and Mbed TLS, compiled once with `mur` itself, keep theirs either way.
+To build without them, set `MURMUR_FRAME_POINTERS=0` when building: `MURMUR_FRAME_POINTERS=0 mur build app.mur`. Perf's call graphs are then mostly wrong: callers are missing or made up. SQLite, Mbed TLS and mimalloc, compiled once with `mur` itself, keep theirs either way.
