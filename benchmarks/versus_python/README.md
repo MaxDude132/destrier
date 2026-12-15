@@ -77,7 +77,7 @@ gives 78 on this machine).
 
 ### What is still slower than Python (perf, 1 thread)
 
-- `sqlite`: fixed since (spec item 109): statements are kept prepared and
+- `sqlite`: fixed since (spec item 110): statements are kept prepared and
   `:memory:` reads run on a pool of connections; 0.33 s on 1 thread, 0.21 s
   on 4 (Python 0.26 s) on the same machine. Before: each statement's SQL was
   parsed again, and the reads queued on one connection.
