@@ -16,6 +16,9 @@
 
 // Enum columns are stored as text through their JSON form.
 from json import parse, to_json
+// Date and Instant columns are stored as text in SQLite, as DATE and
+// TIMESTAMPTZ in Postgres.
+from time import Date, DateTime, Instant, TimeError, Zone
 
 // Why a statement failed: the database's name and the database's message.
 class SqlError {
@@ -161,6 +164,44 @@ class Rows {
             _ => fail self.failure(row, column, "a Bool")
         }
     }
+
+    fun date(row: Int, column: Int) -> Date ! SqlError {
+        self.optional_date(row, column)? ?? fail self.failure(row, column, "a Date")
+    }
+
+    fun optional_date(row: Int, column: Int) -> Date? ! SqlError {
+        text = self.optional_string(row, column)?
+        text? {
+            // Postgres may give a timestamp where a date is expected.
+            day = text.slice(0, 10)
+            return match Date.parse(day) {
+                Failure(error) => fail SqlError(
+                    self.database,
+                    "column {column + 1}: {error.message}",
+                )
+                date => date
+            }
+        }
+        none
+    }
+
+    fun instant(row: Int, column: Int) -> Instant ! SqlError {
+        self.optional_instant(row, column)? ?? fail self.failure(row, column, "an Instant")
+    }
+
+    fun optional_instant(row: Int, column: Int) -> Instant? ! SqlError {
+        text = self.optional_string(row, column)?
+        text? {
+            return match instant_of(text) {
+                Failure(error) => fail SqlError(
+                    self.database,
+                    "column {column + 1}: {error.message}",
+                )
+                instant => instant
+            }
+        }
+        none
+    }
 }
 
 // Turns what the runtime gives into rows, or the failure into a `SqlError`.
@@ -216,6 +257,57 @@ fun encode_optional_string(value: String?) -> String {
 
 fun encode_optional_bool(value: Bool?) -> String {
     value ? encode_bool(value) : "n"
+}
+
+// A date as `YYYY-MM-DD`, tagged `d`.
+fun encode_date(value: Date) -> String {
+    "d{value}"
+}
+
+// An instant as UTC `YYYY-MM-DD HH:MM:SS.ffffff`, tagged `s`: to the
+// microsecond, the precision of Postgres, so both databases keep the same
+// value. Fixed width, so that SQLite orders and compares the text as the
+// instants are ordered (for years 1 to 9999).
+fun encode_instant(value: Instant) -> String {
+    moment = value.in_zone(Zone.utc()).date_time
+    time = moment.time
+    micro = time.nanosecond / 1000
+    "s{moment.date} {padded(time.hour, 2)}:{padded(time.minute, 2)}:{padded(time.second, 2)}.{padded(micro, 6)}"
+}
+
+fun encode_optional_date(value: Date?) -> String {
+    value ? encode_date(value) : "n"
+}
+
+fun encode_optional_instant(value: Instant?) -> String {
+    value ? encode_instant(value) : "n"
+}
+
+private fun padded(number: Int, width: Int) -> String {
+    text = "{number}"
+    "0".repeat(width - text.length()) + text
+}
+
+// An instant as a database gives it: `2026-12-14 09:30:00.25` (UTC, as
+// SQLite stores it and `CURRENT_TIMESTAMP` writes it), or with an offset
+// as Postgres gives it (`+00`, `+05:30`) or `Z`; a `T` works too.
+private fun instant_of(text: String) -> Instant ! TimeError {
+    if text.ends_with("Z") || text.ends_with("z") {
+        return Instant.parse(text)
+    }
+    length = text.length()
+    if length > 19 {
+        short_sign = text.slice(length - 3, length - 2)
+        if short_sign == "+" || short_sign == "-" {
+            return Instant.parse(text + ":00")
+        }
+        long_sign = text.slice(length - 6, length - 5)
+        if (long_sign == "+" || long_sign == "-") && text.slice(length - 3, length - 2) == ":" {
+            return Instant.parse(text)
+        }
+    }
+    moment = DateTime.parse(text)?
+    moment.in_zone(Zone.utc())
 }
 
 // A pattern for `LIKE` that matches `text` literally, with `\` escaping.

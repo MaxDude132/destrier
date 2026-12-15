@@ -1090,8 +1090,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "now" => {
                 let nanoseconds = self.call_runtime_value("murmur_now", &[])?;
+                // By name, not by the call's type: generated code may wrap
+                // the call in another with the same span (a database
+                // value's encoding).
+                let class = self
+                    .checked
+                    .types
+                    .classes
+                    .iter()
+                    .position(|class| class.name == "time.Instant")
+                    .expect("`now` comes from the time module");
                 let ty = self
-                    .concretize(&self.checked.expression_types[&span].clone())
+                    .concretize(&Type::Class(class))
                     .expect("Instant is concrete");
                 let CType::Class(instant) = ty.clone() else {
                     unreachable!("now gives an Instant")
