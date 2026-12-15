@@ -285,9 +285,111 @@ The build writes the head into `index.html`, after the charset and viewport tags
 
 A `{` in a string starts an interpolation, so write `\{` for a literal brace in inline scripts and styles, as above. The text of an inline script or style cannot hold its own end tag (`</script`); load such code from a file with `script(src)` instead. `page.test().head_html()` gives the head as the build writes it, without the title when it is the program's name.
 
+## Pages and links (routes)
+
+A site with several pages gives each URL its own view, written like a server's routes: `app = Page(...)`, then a function annotated `@app.route(path)` for each URL. The view takes the state first; a `{name}` part of the path is the parameter of that name, and other parameters are read from the query (`?page=2`). Values may be `String`, `Int`, `Float` or `Bool`; query values may be optional (`String?`) or have a default.
+
+```murmur fails
+from browser import Page, Html, Step, Location, Fetched, div, h1, p, a, href, text, link_to, url_for, fetch
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+class Blog {
+    post: String = ""
+}
+
+app = Page(Blog(), not_found, update, opened = Msg.Opened)
+
+@app.route("/")
+fun home(blog: Blog) -> Html<Msg> {
+    div([], [
+        h1([], [text("My blog")]),
+        link_to(url_for(post, slug = "hello-world"), [text("Hello, world")]),
+        link_to(url_for(archive, year = 2026, page = 2), [text("2026, page 2")]),
+    ])
+}
+
+@app.route("/blog/{slug}")
+fun post(blog: Blog, slug: String) -> Html<Msg> {
+    div([], [h1([], [text(slug)]), p([], [text(blog.post)]), a([href("/")], [text("Home")])])
+}
+
+@app.route("/archive/{year}")
+fun archive(blog: Blog, year: Int, page: Int = 1) -> Html<Msg> {
+    h1([], [text("{year}, page {page}")])
+}
+
+// The view for URLs no route matches.
+fun not_found(blog: Blog) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
+    match message {
+        // On a post's page: fetch the post.
+        Msg.Opened { at } => match at.params.get("slug") {
+            none => Step(blog)
+            slug => Step(blog.with(post = ""), [fetch("/api/posts/{slug}", Msg.Loaded)])
+        }
+        Msg.Loaded { reply } => Step(blog.with(post = reply.body))
+    }
+}
+
+app.start()
+```
+
+- **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `Page` (here `not_found`). A page without routes shows its `view` at every URL, as before.
+- **Links** are plain `a` elements: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
+- **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`). `link_to(url, children)` is a shorthand for `a([href(url)], children)`.
+- **`opened = Msg.Opened`** (optional) is the message `update` gets when the page starts and each time its URL changes, with a `Location`: `path` and `query` (decoded), `fragment`, the matching `route` as written in its annotation (`"/blog/\{slug}"` in Murmur text, empty when none) and its `params`. This is where a page loads what a URL needs. A page with `opened` and no routes handles every URL of its site itself.
+- **Commands**: `go(url)` changes the page as a link does; `replace(url)` does too without a new entry in the history (for a URL that only records the state, like a search box's text); `back()` is the browser's Back.
+
+A server that builds the page in (`Server(frontend = "web/app.mur")`) serves it at each of its routes, so a link to `/blog/hello-world` shared elsewhere opens on that page. The server's own routes come first; then a browser's request (one that accepts `text/html`) for a path matching a page route gets the page, and any other path the page with a 404 status, which shows its view for unknown URLs. Requests that don't ask for HTML (`fetch`, API clients) get the server's usual answers.
+
+A page with routes loads its files from the site's root (`/murmur.js`, `/app.wasm`), since it is served at many paths. `mur build --target web` also writes `404.html`, the same page: static hosts such as GitHub Pages answer paths they have no file for with it, so deep links work there too (with a 404 status); `mur dev` does the same.
+
+`page.test().open(url)` goes to a URL in a test, `opened` message included:
+
+```murmur
+from browser import Page, Html, Step, Location, h1, text
+
+enum Msg {
+    Opened { at: Location }
+}
+
+app = Page(0, missing, update, opened = Msg.Opened)
+
+@app.route("/tags/{name}")
+fun tag(visits: Int, name: String, page: Int = 1) -> Html<Msg> {
+    h1([], [text("{name}, page {page} (visit {visits})")])
+}
+
+fun missing(visits: Int) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(visits: Int, message: Msg) -> Step<Int, Msg> {
+    Step(visits + 1)
+}
+
+page = app.test()
+print(page.html())
+print(page.open("/tags/murmur?page=2").html())
+print(page.open("/tags/murmur").location.params)
+```
+
+```text output
+<h1>Not found</h1>
+<h1>murmur, page 2 (visit 1)</h1>
+Map("name" -> "murmur")
+```
+
 ## Testing a page
 
-`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `state` is its state, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
+`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
 
 ## With a Murmur server
 
