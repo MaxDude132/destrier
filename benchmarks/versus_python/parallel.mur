@@ -1,0 +1,12 @@
+// Independent work: twelve slow calls that depend on nothing but their
+// argument. Murmur runs them at the same time on its own.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+results = [30, 31, 30, 31, 30, 31, 30, 31, 30, 31, 30, 31].map(fibonacci)
+print(results.fold(0, add))

@@ -1,0 +1,35 @@
+// JSON: write 2,000 orders of 20 items each as JSON text, read it back into
+// classes and as plain JSON values, and write it again.
+from json import parse, to_json, Json
+
+class Item {
+    id: Int
+    name: String
+    price: Float
+    tags: List<String>
+}
+
+class Order {
+    customer: String
+    items: List<Item>
+}
+
+fun item(n: Int) -> Item {
+    Item(n, "item number {n}", n.to_float() * 1.25 + 0.1, ["tag{n % 10}", "group{n % 3}"])
+}
+
+fun order(n: Int) -> Order {
+    Order("customer {n}", (for k in 0..20 { item(n * 20 + k) }).to_list())
+}
+
+fun count_items(sum: Int, order: Order) -> Int {
+    sum + order.items.length()
+}
+
+orders = (for n in 0..2000 { order(n) }).to_list()
+text = to_json(orders)
+back = parse<List<Order>>(text)!
+value = parse(text)!
+again = to_json(back)
+print(text.length() + back.fold(0, count_items) + again.length())
+print(value.at(1999).get("items").at(19).get("name").as_text() ?? "?")

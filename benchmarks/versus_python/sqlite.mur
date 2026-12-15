@@ -1,0 +1,45 @@
+// SQLite: add 20,000 rows in one transaction, read each back by key, then
+// run 200 filtered counts and one sorted read of every row.
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        name: String
+        price: Float
+        stock: Int
+    }
+}
+
+fun fill() -> Unit ! SqlError {
+    atomic {
+        for n in 1..=20000 {
+            Item.create("item {n}", n.to_float() / 4.0, n % 17)!
+        }
+        ()
+    }
+}
+
+fun stock_of(id: Int) -> Int ! SqlError {
+    Item.get(Item.id == id)!.stock
+}
+
+fun in_stock(level: Int) -> Int ! SqlError {
+    Item.filter(Item.stock == level % 17 && Item.price > 100.0).count()!
+}
+
+fun price_of(item: Item) -> Float {
+    item.price
+}
+
+fun run() -> Unit ! SqlError {
+    fill()!
+    stocks = (1..=20000).to_list().map(stock_of).all_or_failure()!
+    counts = (0..200).to_list().map(in_stock).all_or_failure()!
+    ordered = Item.filter(Item.stock > 3).order_by(Item.price.descending()).all()!
+    print(stocks.sum())
+    print(counts.sum())
+    print(ordered.length())
+    print(ordered.map(price_of).sum())
+}
+
+run()!

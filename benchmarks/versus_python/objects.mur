@@ -1,0 +1,29 @@
+// Objects: make 300,000 small objects, copy them with changes, and walk a
+// point 2 million steps, one new object per step.
+class Point {
+    x: Int
+    y: Int
+    label: String
+}
+
+fun make(n: Int) -> Point {
+    Point(n, n * 2, "point {n}")
+}
+
+fun moved(point: Point, step: Int) -> Point {
+    point.with(x = point.x + step, y = point.y - step)
+}
+
+fun shifted(point: Point) -> Point {
+    point.with(x = point.x + 1)
+}
+
+fun total(sum: Int, point: Point) -> Int {
+    sum + point.x + point.y + point.label.length()
+}
+
+points = (0..300000).map(make).to_list()
+copies = points.map(shifted)
+walked = (0..2000000).fold(Point(0, 0, "start"), moved)
+print(points.fold(0, total) + copies.fold(0, total))
+print(walked.x + walked.y)

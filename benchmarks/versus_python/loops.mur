@@ -1,0 +1,6 @@
+// Integer loops: 20 million steps of arithmetic folded into one total.
+fun step(total: Int, n: Int) -> Int {
+    total + (n * n + 3 * n) % 1000
+}
+
+print((0..20000000).fold(0, step))

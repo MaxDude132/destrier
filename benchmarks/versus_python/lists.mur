@@ -1,0 +1,20 @@
+// Lists: build a million numbers, map, filter, sort and sum them.
+fun scramble(n: Int) -> Int {
+    n * 7919 % 1000003
+}
+
+fun is_odd(n: Int) -> Bool {
+    n % 2 == 1
+}
+
+fun halve(n: Int) -> Int {
+    n / 2
+}
+
+numbers = (0..1000000).map(scramble).to_list()
+odd = numbers.filter(is_odd)
+sorted = odd.map(halve).sorted()
+print(sorted.length())
+print(sorted.sum())
+print(sorted[sorted.length() / 2]!)
+print(numbers.reversed().take(3).sum() + (numbers.maximum() ?? 0))

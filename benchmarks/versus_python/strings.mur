@@ -1,0 +1,24 @@
+// Text: build 200,000 lines, join them, split them, and change their words.
+fun line(n: Int) -> String {
+    "Line {n}: the quick brown fox jumps over the lazy dog"
+}
+
+fun shout(text: String) -> String {
+    text.replace("fox", "cat").uppercase()
+}
+
+fun size(total: Int, text: String) -> Int {
+    total + text.words().length()
+}
+
+fun has_seven(text: String) -> Bool {
+    text.contains("7")
+}
+
+text = (0..200000).map(line).to_list().join("\n")
+lines = text.lines()
+loud = lines.map(shout)
+print(text.length())
+print(loud.fold(0, size))
+print(loud.filter(has_seven).length())
+print(loud[123]!)
