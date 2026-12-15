@@ -54,7 +54,7 @@ pub fn embedded_files(
         BuildError::Tool(message) => format!("error: {message}\n"),
         BuildError::Program(_) => "error: cannot build the admin\n".to_string(),
     })?;
-    let page_head = build(&spec, program, sources, &work.path, reload)?;
+    let page_head = build(&spec, program, sources, &work.path, reload, false)?;
     let mut files = Vec::new();
     for (served, file) in [
         ("/admin/murmur.js".to_string(), "murmur.js".to_string()),
@@ -71,13 +71,29 @@ pub fn embedded_files(
     Ok(files)
 }
 
-/// Writes and builds the page program into `folder`; gives its head.
+/// Checks the admin's page without building it (`mur check`): its view
+/// methods must be ones a page can run.
+pub fn check(program: &Program, sources: &SourceMap) -> Result<(), String> {
+    let spec = match crate::web::admin::describe(program) {
+        Ok(Some(spec)) if spec.server.is_some() => spec,
+        _ => return Ok(()),
+    };
+    let work = driver::WorkDirectory::new().map_err(|error| match error {
+        BuildError::Tool(message) => format!("error: {message}\n"),
+        BuildError::Program(_) => "error: cannot check the admin\n".to_string(),
+    })?;
+    build(&spec, program, sources, &work.path, None, true).map(|_| ())
+}
+
+/// Writes and builds the page program into `folder` (or only checks it);
+/// gives its head.
 fn build(
     spec: &AdminSpec,
     server: &Program,
     server_sources: &SourceMap,
     folder: &Path,
     reload: Option<u16>,
+    only_check: bool,
 ) -> Result<head::PageHead, String> {
     let mut copier = Copier::new(server);
     copier.tables = spec
@@ -131,6 +147,9 @@ fn build(
         return Err(render_all(&diagnostics, &sources));
     }
     let page_head = page_head.map_err(|problems| render_all(&problems, &sources))?;
+    if only_check {
+        return Ok(page_head);
+    }
     lift::lift(&mut program, &mut checked);
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),

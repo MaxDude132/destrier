@@ -329,6 +329,10 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     };
     match command {
         "check" => {
+            if let Err(report) = murmur::admin_page::check(&loaded_program, &source) {
+                eprint!("{report}");
+                return ExitCode::FAILURE;
+            }
             print!("{}", checked.summary);
             ExitCode::SUCCESS
         }

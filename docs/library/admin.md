@@ -182,6 +182,13 @@ class AuthorAdmin {
 
 ```text output
 error: the database is not available in the admin's page
+  --> example.mur:18:17
+   |
+18 |         found = Author.all() ?? []
+   |                 ^^^^^^^^^^ used by a view
+   = help: `view_...` methods run in the browser: they get the row and may use its fields only
+
+1 error found in example.mur
 ```
 
 ## The API

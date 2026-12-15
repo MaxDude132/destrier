@@ -28,9 +28,35 @@
 // The compiler reads the settings and methods and writes the code; see
 // docs/library/admin.md for each of them.
 
-from browser import Html, Attribute, Step, Fetched, Location, Command, element, text, classes, attribute
-from browser import on_click, on_input, on_change, on_check, on_submit, on_key, prevent_keys, autofocus
-from browser import value, placeholder, kind, checked, disabled, href, fetch, upload, after, replace, title
+from browser import Html,
+    Attribute,
+    Step,
+    Fetched,
+    Location,
+    Command,
+    element,
+    text,
+    classes,
+    attribute
+from browser import on_click,
+    on_input,
+    on_change,
+    on_check,
+    on_submit,
+    on_key,
+    prevent_keys,
+    autofocus
+from browser import value,
+    placeholder,
+    kind,
+    checked,
+    disabled,
+    href,
+    fetch,
+    upload,
+    after,
+    replace,
+    title
 from json import Json, parse
 
 // The settings of an admin: `Admin(Blog, title = "Blog admin")`, with the
@@ -247,9 +273,20 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             }
             first = state.schema.tables.first()
             wanted = query("table")
-            table = if state.schema.tables.any(slug_is(wanted)) { wanted } else { first ? first.slug : "" }
-            fun filter_of(found: Map<String, String>, each: Pair<String, String>) -> Map<String, String> {
-                if each.first.starts_with("where_") { found.with(each.first.slice(6, each.first.length()), each.second) } else { found }
+            table = if state.schema.tables.any(slug_is(wanted)) {
+                wanted
+            } else {
+                first ? first.slug : ""
+            }
+            fun filter_of(
+                found: Map<String, String>,
+                each: Pair<String, String>,
+            ) -> Map<String, String> {
+                if each.first.starts_with("where_") {
+                    found.with(each.first.slice(6, each.first.length()), each.second)
+                } else {
+                    found
+                }
             }
             empty: Map<String, String> = Map()
             filters = at.query.entries().fold(empty, filter_of)
@@ -276,32 +313,63 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         Message.TypedName { text } => Step(state.with(name = text))
         Message.TypedPassword { text } => Step(state.with(password = text))
         Message.SignIn => {
-            body = Json.Object(["name" -> Json.Text(state.name), "password" -> Json.Text(state.password)]).to_string()
-            Step(state.with(problem = ""), [fetch("/admin/api/sign-in", Message.SignedIn, method = "POST", body = body)])
+            body = Json
+                .Object(["name" -> Json.Text(state.name), "password" -> Json.Text(state.password)])
+                .to_string()
+            Step(
+                state.with(problem = ""),
+                [fetch("/admin/api/sign-in", Message.SignedIn, method = "POST", body = body)],
+            )
         }
         Message.SignedIn { reply } => if reply.ok() {
             Step(state.with(password = "", problem = ""), [fetch("/admin/api/me", Message.Me)])
         } else {
             Step(state.with(problem = problem_of(reply).first))
         }
-        Message.SignOut => Step(state, [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")])
-        Message.SignedOut { reply } => Step(state.with(who = "", listing = none, panel = none, palette = none))
+        Message.SignOut => Step(
+            state,
+            [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")],
+        )
+        Message.SignedOut { reply } => Step(
+            state.with(who = "", listing = none, panel = none, palette = none),
+        )
         Message.Pick { table } => {
-            picked = state.with(table = table, search = "", sort = "", page = 1, filters = Map(), picked = [], panel = none, listing = none, palette = none)
+            picked = state.with(
+                table = table,
+                search = "",
+                sort = "",
+                page = 1,
+                filters = Map(),
+                picked = [],
+                panel = none,
+                listing = none,
+                palette = none,
+            )
             shown(picked, [])
         }
-        Message.Search { text } => Step(state.with(search = text), [after(200, Message.SearchNow(text))])
+        Message.Search { text } => Step(
+            state.with(search = text),
+            [after(200, Message.SearchNow(text))],
+        )
         Message.SearchNow { text } => if text == state.search {
             listed(state.with(page = 1))
         } else {
             Step(state)
         }
         Message.Sort { field } => {
-            sort = if state.sort == field { "-{field}" } else { if state.sort == "-{field}" { "" } else { field } }
+            sort = if state.sort == field {
+                "-{field}"
+            } else {
+                if state.sort == "-{field}" { "" } else { field }
+            }
             listed(state.with(sort = sort, page = 1))
         }
         Message.Filter { field, text } => {
-            filters = if text.is_empty() { state.filters.without(field) } else { state.filters.with(field, text) }
+            filters = if text.is_empty() {
+                state.filters.without(field)
+            } else {
+                state.filters.with(field, text)
+            }
             listed(state.with(filters = filters, page = 1))
         }
         Message.FilterChoices { field, reply } => {
@@ -325,7 +393,13 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             table = current(state)
             panel = Panel(id, Map())
             opened = state.with(panel = panel, palette = none)
-            Step(opened, [fetch("/admin/api/{table.slug}/{id}", Message.Loaded), replace(page_url(opened))].append_all(choice_fetches(table, panel)))
+            Step(
+                opened,
+                [
+                    fetch("/admin/api/{table.slug}/{id}", Message.Loaded),
+                    replace(page_url(opened)),
+                ].append_all(choice_fetches(table, panel)),
+            )
         }
         Message.New => {
             table = current(state)
@@ -341,7 +415,14 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         Message.Loaded { reply } => state.panel? {
             if reply.ok() {
                 row = row_of(reply.json())
-                Step(state.with(panel = state.panel.with(row = row, values = values_of(current(state), row))))
+                Step(
+                    state.with(
+                        panel = state.panel.with(
+                            row = row,
+                            values = values_of(current(state), row),
+                        ),
+                    ),
+                )
             } else {
                 Step(state.with(panel = state.panel.with(problem = problem_of(reply).first)))
             }
@@ -349,7 +430,9 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             Step(state)
         }
         Message.Edit { field, text } => state.panel? {
-            Step(state.with(panel = state.panel.with(values = state.panel.values.with(field, text))))
+            Step(
+                state.with(panel = state.panel.with(values = state.panel.values.with(field, text))),
+            )
         } else {
             Step(state)
         }
@@ -358,14 +441,21 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             fun done(reply: Fetched) -> Message {
                 Message.Uploaded(field, reply)
             }
-            Step(state.with(panel = state.panel.with(problem = "", field = "")), [upload("/admin/api/{table.slug}/files/{field}", "admin-file-{field}", done)])
+            Step(
+                state.with(panel = state.panel.with(problem = "", field = "")),
+                [upload("/admin/api/{table.slug}/files/{field}", "admin-file-{field}", done)],
+            )
         } else {
             Step(state)
         }
         Message.Uploaded { field, reply } => state.panel? {
             if reply.ok() {
                 stored = reply.json().get("path").as_text() ?? ""
-                Step(state.with(panel = state.panel.with(values = state.panel.values.with(field, stored))))
+                Step(
+                    state.with(
+                        panel = state.panel.with(values = state.panel.values.with(field, stored)),
+                    ),
+                )
             } else {
                 found = problem_of(reply)
                 Step(state.with(panel = state.panel.with(problem = found.first, field = field)))
@@ -374,7 +464,13 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             Step(state)
         }
         Message.Tick { field, on } => state.panel? {
-            Step(state.with(panel = state.panel.with(values = state.panel.values.with(field, if on { "true" } else { "false" }))))
+            Step(
+                state.with(
+                    panel = state.panel.with(
+                        values = state.panel.values.with(field, if on { "true" } else { "false" }),
+                    ),
+                ),
+            )
         } else {
             Step(state)
         }
@@ -386,12 +482,21 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
                 Message.Choices(field, reply)
             }
             panel = state.panel.with(searching = state.panel.searching.with(field, text))
-            Step(state.with(panel = panel), [fetch("/admin/api/{target}/choices?search={url_text(text)}", done)])
+            Step(
+                state.with(panel = panel),
+                [fetch("/admin/api/{target}/choices?search={url_text(text)}", done)],
+            )
         } else {
             Step(state)
         }
         Message.Choices { field, reply } => state.panel? {
-            Step(state.with(panel = state.panel.with(choices = state.panel.choices.with(field, choices_of(reply)))))
+            Step(
+                state.with(
+                    panel = state.panel.with(
+                        choices = state.panel.choices.with(field, choices_of(reply)),
+                    ),
+                ),
+            )
         } else {
             Step(state)
         }
@@ -402,7 +507,12 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             command = if panel.id == 0 {
                 fetch("/admin/api/{table.slug}", Message.Saved, method = "POST", body = body)
             } else {
-                fetch("/admin/api/{table.slug}/{panel.id}", Message.Saved, method = "PUT", body = body)
+                fetch(
+                    "/admin/api/{table.slug}/{panel.id}",
+                    Message.Saved,
+                    method = "PUT",
+                    body = body,
+                )
             }
             Step(state.with(panel = panel.with(saving = true, problem = "", field = "")), [command])
         } else {
@@ -411,12 +521,25 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         Message.Saved { reply } => state.panel? {
             if reply.ok() {
                 row = row_of(reply.json())
-                panel = state.panel.with(id = row.id, row = row, values = values_of(current(state), row), saving = false)
+                panel = state.panel.with(
+                    id = row.id,
+                    row = row,
+                    values = values_of(current(state), row),
+                    saving = false,
+                )
                 saved = state.with(panel = panel, notice = "Saved {row.label}")
                 more(listed(saved), [after(3000, Message.Dismiss)])
             } else {
                 found = problem_of(reply)
-                Step(state.with(panel = state.panel.with(saving = false, problem = found.first, field = found.second)))
+                Step(
+                    state.with(
+                        panel = state.panel.with(
+                            saving = false,
+                            problem = found.first,
+                            field = found.second,
+                        ),
+                    ),
+                )
             }
         } else {
             Step(state)
@@ -428,7 +551,16 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         }
         Message.ConfirmDelete => state.panel? {
             table = current(state)
-            Step(state, [fetch("/admin/api/{table.slug}/{state.panel.id}", Message.Deleted, method = "DELETE")])
+            Step(
+                state,
+                [
+                    fetch(
+                        "/admin/api/{table.slug}/{state.panel.id}",
+                        Message.Deleted,
+                        method = "DELETE",
+                    ),
+                ],
+            )
         } else {
             Step(state)
         }
@@ -437,7 +569,14 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             more(listed(gone), [after(3000, Message.Dismiss)])
         } else {
             state.panel? {
-                Step(state.with(panel = state.panel.with(confirming = false, problem = problem_of(reply).first)))
+                Step(
+                    state.with(
+                        panel = state.panel.with(
+                            confirming = false,
+                            problem = problem_of(reply).first,
+                        ),
+                    ),
+                )
             } else {
                 Step(state)
             }
@@ -460,7 +599,17 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             table = current(state)
             ids = Json.Array(state.picked.map(int_json))
             body = Json.Object(["ids" -> ids]).to_string()
-            Step(state, [fetch("/admin/api/{table.slug}/actions/{action}", Message.Acted, method = "POST", body = body)])
+            Step(
+                state,
+                [
+                    fetch(
+                        "/admin/api/{table.slug}/actions/{action}",
+                        Message.Acted,
+                        method = "POST",
+                        body = body,
+                    ),
+                ],
+            )
         }
         Message.Acted { reply } => if reply.ok() {
             done = state.with(picked = [], notice = reply.json().get("message").as_text() ?? "Done")
@@ -473,7 +622,11 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         Message.JumpType { text } => state.palette? {
             typed = state.with(palette = state.palette.with(text = text, at = 0))
             if text.trim().is_empty() {
-                Step(typed.with(palette = typed.palette? { typed.palette.with(hits = []) } else { none }))
+                Step(
+                    typed.with(
+                        palette = typed.palette? { typed.palette.with(hits = []) } else { none },
+                    ),
+                )
             } else {
                 fun done(reply: Fetched) -> Message {
                     Message.JumpFound(reply, text)
@@ -496,7 +649,15 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             moved = if table == state.table {
                 state
             } else {
-                state.with(table = table, search = "", sort = "", page = 1, filters = Map(), picked = [], listing = none)
+                state.with(
+                    table = table,
+                    search = "",
+                    sort = "",
+                    page = 1,
+                    filters = Map(),
+                    picked = [],
+                    listing = none,
+                )
             }
             closed = moved.with(palette = none)
             if id == 0 {
@@ -527,18 +688,38 @@ fun keyed(state: State, key: String) -> Step<State, Message> {
         return match key {
             "Escape" => Step(state.with(palette = none))
             "Mod+k" => Step(state.with(palette = none))
-            "ArrowDown" => Step(state.with(palette = state.palette.with(at = if state.palette.at < last { state.palette.at + 1 } else { last })))
-            "ArrowUp" => Step(state.with(palette = state.palette.with(at = if state.palette.at > 0 { state.palette.at - 1 } else { 0 })))
+            "ArrowDown" => Step(
+                state.with(
+                    palette = state.palette.with(
+                        at = if state.palette.at < last { state.palette.at + 1 } else { last },
+                    ),
+                ),
+            )
+            "ArrowUp" => Step(
+                state.with(
+                    palette = state.palette.with(
+                        at = if state.palette.at > 0 { state.palette.at - 1 } else { 0 },
+                    ),
+                ),
+            )
             "Enter" => {
                 target = targets.get(state.palette.at)
-                target? { admin_update(state, Message.JumpTo(target.table, target.id)) } else { Step(state) }
+                target? {
+                    admin_update(state, Message.JumpTo(target.table, target.id))
+                } else {
+                    Step(state)
+                }
             }
             _ => Step(state)
         }
     }
     match key {
         "Mod+k" => Step(state.with(palette = Palette()))
-        "Escape" => if state.panel is none { Step(state) } else { admin_update(state, Message.Close) }
+        "Escape" => if state.panel is none {
+            Step(state)
+        } else {
+            admin_update(state, Message.Close)
+        }
         _ => Step(state)
     }
 }
@@ -576,7 +757,10 @@ fun shown(state: State, more: List<Command<Message>>) -> Step<State, Message> {
         none
     }
     loading = listed(state)
-    Step(loading.state, loading.run.append_all(table.filters.map(filter_choice).present()).append_all(more))
+    Step(
+        loading.state,
+        loading.run.append_all(table.filters.map(filter_choice).present()).append_all(more),
+    )
 }
 
 // The commands opening the row named in the URL, once signed in.
@@ -622,7 +806,8 @@ fun page_url(state: State) -> String {
 }
 
 fun current(state: State) -> Table {
-    state.schema.tables.find(slug_is(state.table)) ?? state.schema.tables.first() ?? Table("", "", [], [], [], false, [])
+    state.schema.tables.find(slug_is(state.table)) ??
+        state.schema.tables.first() ?? Table("", "", [], [], [], false, [])
 }
 
 fun slug_is(slug: String) -> (Table) -> Bool {
@@ -658,7 +843,12 @@ fun choice_fetches(table: Table, panel: Panel) -> List<Command<Message>> {
 
 fun listing_of(json: Json) -> Listing {
     rows = (json.get("rows").as_array() ?? []).map(row_of)
-    Listing(rows, json.get("total").as_int() ?? 0, json.get("page").as_int() ?? 1, json.get("pages").as_int() ?? 1)
+    Listing(
+        rows,
+        json.get("total").as_int() ?? 0,
+        json.get("page").as_int() ?? 1,
+        json.get("pages").as_int() ?? 1,
+    )
 }
 
 fun row_of(json: Json) -> Row {
@@ -687,7 +877,11 @@ fun choices_of(reply: Fetched) -> List<Choice> {
 
 fun hits_of(json: Json) -> List<Hit> {
     fun hit(each: Json) -> Hit {
-        Hit(each.get("table").as_text() ?? "", each.get("id").as_int() ?? 0, each.get("label").as_text() ?? "")
+        Hit(
+            each.get("table").as_text() ?? "",
+            each.get("id").as_int() ?? 0,
+            each.get("label").as_text() ?? "",
+        )
     }
     (json.as_array() ?? []).map(hit)
 }
@@ -701,7 +895,7 @@ fun problem_of(reply: Fetched) -> Pair<String, String> {
     json = reply.json()
     message = json.get("message").as_text()
     message? {
-        return message -> (json.get("field").as_text() ?? "")
+        return message -> json.get("field").as_text() ?? ""
     }
     first = (json.as_array() ?? []).first()
     first? {
@@ -710,7 +904,7 @@ fun problem_of(reply: Fetched) -> Pair<String, String> {
         return (if field.is_empty() { why } else { "{field}: {why}" }) -> field
     }
     detail = json.get("detail").as_text()
-    (detail ?? "The server answered {reply.status}") -> ""
+    detail ?? "The server answered {reply.status}" -> ""
 }
 
 // A value of a row as the form's text.
@@ -824,33 +1018,105 @@ fun admin_view(state: State) -> Html<Message> {
     if state.who.is_empty() {
         return sign_in_view(state)
     }
-    element("div", [classes("flex h-screen overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased"), on_key(Message.Key), prevent_keys(["Mod+k"])], [
-        sidebar(state),
-        box("main", "flex min-w-0 flex-1 flex-col", [header(state), filters_bar(state), list_view(state), footer(state)]),
-        panel_view(state),
-        palette_view(state),
-        notice_view(state),
-    ])
+    element(
+        "div",
+        [
+            classes(
+                "flex h-screen overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased",
+            ),
+            on_key(Message.Key),
+            prevent_keys(["Mod+k"]),
+        ],
+        [
+            sidebar(state),
+            box(
+                "main",
+                "flex min-w-0 flex-1 flex-col",
+                [header(state), filters_bar(state), list_view(state), footer(state)],
+            ),
+            panel_view(state),
+            palette_view(state),
+            notice_view(state),
+        ],
+    )
 }
 
 fun sign_in_view(state: State) -> Html<Message> {
-    box("div", "flex min-h-screen items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4", [
-        element("form", [classes("w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-8 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"), on_submit(Message.SignIn)], [
-            box("h1", "mb-1 text-xl font-semibold text-zinc-900 dark:text-zinc-50", [text(state.schema.title)]),
-            box("p", "mb-6 text-sm text-zinc-500", [text("Sign in to continue")]),
-            box("label", "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300", [text("Name")]),
-            element("input", [classes(input_classes(false)), value(state.name), on_input(Message.TypedName), autofocus(), attribute("autocomplete", "username")], []),
-            box("label", "mb-1 mt-4 block text-sm font-medium text-zinc-700 dark:text-zinc-300", [text("Password")]),
-            element("input", [classes(input_classes(false)), kind("password"), value(state.password), on_input(Message.TypedPassword), attribute("autocomplete", "current-password")], []),
-            box("p", "mt-3 min-h-5 text-sm text-red-600", [text(state.problem)]),
-            element("button", [classes("mt-2 w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 dark:focus:ring-offset-zinc-900")], [text("Sign in")]),
-        ]),
-    ])
+    box(
+        "div",
+        "flex min-h-screen items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4",
+        [
+            element(
+                "form",
+                [
+                    classes(
+                        "w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-8 shadow-sm dark:border-zinc-800 dark:bg-zinc-900",
+                    ),
+                    on_submit(Message.SignIn),
+                ],
+                [
+                    box(
+                        "h1",
+                        "mb-1 text-xl font-semibold text-zinc-900 dark:text-zinc-50",
+                        [text(state.schema.title)],
+                    ),
+                    box("p", "mb-6 text-sm text-zinc-500", [text("Sign in to continue")]),
+                    box(
+                        "label",
+                        "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
+                        [text("Name")],
+                    ),
+                    element(
+                        "input",
+                        [
+                            classes(input_classes(false)),
+                            value(state.name),
+                            on_input(Message.TypedName),
+                            autofocus(),
+                            attribute("autocomplete", "username"),
+                        ],
+                        [],
+                    ),
+                    box(
+                        "label",
+                        "mb-1 mt-4 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
+                        [text("Password")],
+                    ),
+                    element(
+                        "input",
+                        [
+                            classes(input_classes(false)),
+                            kind("password"),
+                            value(state.password),
+                            on_input(Message.TypedPassword),
+                            attribute("autocomplete", "current-password"),
+                        ],
+                        [],
+                    ),
+                    box("p", "mt-3 min-h-5 text-sm text-red-600", [text(state.problem)]),
+                    element(
+                        "button",
+                        [
+                            classes(
+                                "mt-2 w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 dark:focus:ring-offset-zinc-900",
+                            ),
+                        ],
+                        [text("Sign in")],
+                    ),
+                ],
+            ),
+        ],
+    )
 }
 
 fun input_classes(wrong: Bool) -> String {
     base = "block w-full rounded-lg border bg-white px-3 py-2 text-sm shadow-sm placeholder:text-zinc-400 focus:outline-none focus:ring-2 dark:bg-zinc-900 "
-    base + if wrong { "border-red-500 focus:ring-red-500" } else { "border-zinc-300 focus:border-indigo-500 focus:ring-indigo-500/30 dark:border-zinc-700" }
+    base +
+        (if wrong {
+            "border-red-500 focus:ring-red-500"
+        } else {
+            "border-zinc-300 focus:border-indigo-500 focus:ring-indigo-500/30 dark:border-zinc-700"
+        })
 }
 
 fun sidebar(state: State) -> Html<Message> {
@@ -863,38 +1129,111 @@ fun sidebar(state: State) -> Html<Message> {
         }
         element("button", [classes(names), on_click(Message.Pick(table.slug))], [text(table.label)])
     }
-    box("aside", "hidden w-60 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex dark:border-zinc-800 dark:bg-zinc-900", [
-        box("div", "flex h-14 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800", [
-            box("div", "flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-xs font-bold text-white", [text(state.schema.title.slice(0, 1).uppercase())]),
-            box("span", "truncate text-sm font-semibold", [text(state.schema.title)]),
-        ]),
-        element("button", [classes("mx-3 mt-3 flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-1.5 text-sm text-zinc-500 hover:border-zinc-300 dark:border-zinc-800 dark:hover:border-zinc-700"), on_click(Message.Jump)], [
-            text("Jump to…"),
-            box("kbd", "rounded border border-zinc-200 px-1.5 text-xs dark:border-zinc-700", [text("Ctrl K")]),
-        ]),
-        box("nav", "flex-1 space-y-0.5 overflow-y-auto p-3", state.schema.tables.map(item)),
-        box("div", "flex items-center justify-between border-t border-zinc-200 px-4 py-3 text-sm dark:border-zinc-800", [
-            box("span", "truncate text-zinc-500", [text(state.who)]),
-            element("button", [classes("text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"), on_click(Message.SignOut)], [text("Sign out")]),
-        ]),
-    ])
+    box(
+        "aside",
+        "hidden w-60 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex dark:border-zinc-800 dark:bg-zinc-900",
+        [
+            box(
+                "div",
+                "flex h-14 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800",
+                [
+                    box(
+                        "div",
+                        "flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-xs font-bold text-white",
+                        [text(state.schema.title.slice(0, 1).uppercase())],
+                    ),
+                    box("span", "truncate text-sm font-semibold", [text(state.schema.title)]),
+                ],
+            ),
+            element(
+                "button",
+                [
+                    classes(
+                        "mx-3 mt-3 flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-1.5 text-sm text-zinc-500 hover:border-zinc-300 dark:border-zinc-800 dark:hover:border-zinc-700",
+                    ),
+                    on_click(Message.Jump),
+                ],
+                [
+                    text("Jump to…"),
+                    box(
+                        "kbd",
+                        "rounded border border-zinc-200 px-1.5 text-xs dark:border-zinc-700",
+                        [text("Ctrl K")],
+                    ),
+                ],
+            ),
+            box("nav", "flex-1 space-y-0.5 overflow-y-auto p-3", state.schema.tables.map(item)),
+            box(
+                "div",
+                "flex items-center justify-between border-t border-zinc-200 px-4 py-3 text-sm dark:border-zinc-800",
+                [
+                    box("span", "truncate text-zinc-500", [text(state.who)]),
+                    element(
+                        "button",
+                        [
+                            classes("text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"),
+                            on_click(Message.SignOut),
+                        ],
+                        [text("Sign out")],
+                    ),
+                ],
+            ),
+        ],
+    )
 }
 
 fun header(state: State) -> Html<Message> {
     table = current(state)
     total = state.listing ? " · {state.listing.total}" : ""
-    box("header", "flex h-14 shrink-0 items-center gap-3 border-b border-zinc-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900", [
-        box("h1", "shrink-0 text-base font-semibold", [text(table.label), box("span", "font-normal text-zinc-400", [text(total)])]),
-        box("div", "flex-1", [
-            if table.searchable {
-                element("input", [classes("w-full max-w-md rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-sm placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-zinc-800 dark:bg-zinc-950"), kind("search"), placeholder("Search {table.label.lowercase()}…"), value(state.search), on_input(Message.Search)], [])
-            } else {
-                text("")
-            },
-        ]),
-        box("span", "text-xs text-zinc-400", [text(if state.loading { "Loading…" } else { "" })]),
-        element("button", [classes("rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500"), on_click(Message.New)], [text("New")]),
-    ])
+    box(
+        "header",
+        "flex h-14 shrink-0 items-center gap-3 border-b border-zinc-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900",
+        [
+            box(
+                "h1",
+                "shrink-0 text-base font-semibold",
+                [text(table.label), box("span", "font-normal text-zinc-400", [text(total)])],
+            ),
+            box(
+                "div",
+                "flex-1",
+                [
+                    if table.searchable {
+                        element(
+                            "input",
+                            [
+                                classes(
+                                    "w-full max-w-md rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-sm placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-zinc-800 dark:bg-zinc-950",
+                                ),
+                                kind("search"),
+                                placeholder("Search {table.label.lowercase()}…"),
+                                value(state.search),
+                                on_input(Message.Search),
+                            ],
+                            [],
+                        )
+                    } else {
+                        text("")
+                    },
+                ],
+            ),
+            box(
+                "span",
+                "text-xs text-zinc-400",
+                [text(if state.loading { "Loading…" } else { "" })],
+            ),
+            element(
+                "button",
+                [
+                    classes(
+                        "rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500",
+                    ),
+                    on_click(Message.New),
+                ],
+                [text("New")],
+            ),
+        ],
+    )
 }
 
 fun filters_bar(state: State) -> Html<Message> {
@@ -903,7 +1242,8 @@ fun filters_bar(state: State) -> Html<Message> {
         return text("")
     }
     fun filter(field: String) -> Html<Message> {
-        column = table.columns.find(field_is(field)) ?? Column(field, field, "string", false, false, "text", false, false)
+        column = table.columns.find(field_is(field)) ??
+            Column(field, field, "string", false, false, "text", false, false)
         chosen = state.filters.get(field) ?? ""
         fun changed(text: String) -> Message {
             Message.Filter(field, text)
@@ -928,7 +1268,11 @@ fun filters_bar(state: State) -> Html<Message> {
             "instant" => ["1" -> "Last 24 hours", "7" -> "Last 7 days", "30" -> "Last 30 days"]
             _ => []
         }
-        with_none = if column.optional && column.kind != "instant" { choices.append("none" -> "None") } else { choices }
+        with_none = if column.optional && column.kind != "instant" {
+            choices.append("none" -> "None")
+        } else {
+            choices
+        }
         if column.kind == "date" {
             from = state.filters.get("{field}_from") ?? ""
             to = state.filters.get("{field}_to") ?? ""
@@ -938,25 +1282,66 @@ fun filters_bar(state: State) -> Html<Message> {
             fun to_changed(text: String) -> Message {
                 Message.Filter("{field}_to", text)
             }
-            return box("label", "flex items-center gap-1.5 text-xs text-zinc-500", [
-                text(column.label),
-                element("input", [classes(filter_classes(!from.is_empty())), kind("date"), value(from), on_change(from_changed)], []),
-                text("–"),
-                element("input", [classes(filter_classes(!to.is_empty())), kind("date"), value(to), on_change(to_changed)], []),
-            ])
+            return box(
+                "label",
+                "flex items-center gap-1.5 text-xs text-zinc-500",
+                [
+                    text(column.label),
+                    element(
+                        "input",
+                        [
+                            classes(filter_classes(!from.is_empty())),
+                            kind("date"),
+                            value(from),
+                            on_change(from_changed),
+                        ],
+                        [],
+                    ),
+                    text("–"),
+                    element(
+                        "input",
+                        [
+                            classes(filter_classes(!to.is_empty())),
+                            kind("date"),
+                            value(to),
+                            on_change(to_changed),
+                        ],
+                        [],
+                    ),
+                ],
+            )
         }
         everything: List<Html<Message>> = [option_of("", "{column.label}: all", chosen)]
-        element("select", [classes(filter_classes(!chosen.is_empty())), value(chosen), on_change(changed)], everything.append_all(with_none.map(option)))
+        element(
+            "select",
+            [classes(filter_classes(!chosen.is_empty())), value(chosen), on_change(changed)],
+            everything.append_all(with_none.map(option)),
+        )
     }
     fun action(name: String) -> Html<Message> {
-        element("button", [classes("rounded-lg border border-indigo-200 bg-white px-3 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/30 dark:bg-transparent dark:text-indigo-300"), on_click(Message.Act(name))], [text(words(name))])
+        element(
+            "button",
+            [
+                classes(
+                    "rounded-lg border border-indigo-200 bg-white px-3 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/30 dark:bg-transparent dark:text-indigo-300",
+                ),
+                on_click(Message.Act(name)),
+            ],
+            [text(words(name))],
+        )
     }
     actions = if state.picked.is_empty() {
         []
     } else {
-        [box("span", "ml-auto text-xs text-zinc-500", [text("{state.picked.length()} picked")])].append_all(table.actions.map(action))
+        [
+            box("span", "ml-auto text-xs text-zinc-500", [text("{state.picked.length()} picked")]),
+        ].append_all(table.actions.map(action))
     }
-    box("div", "flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-200 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900", table.filters.map(filter).append_all(actions))
+    box(
+        "div",
+        "flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-200 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900",
+        table.filters.map(filter).append_all(actions),
+    )
 }
 
 // An option of a select, picked when its value is the select's.
@@ -966,7 +1351,12 @@ fun option_of(name: String, label: String, chosen: String) -> Html<Message> {
 
 fun filter_classes(on: Bool) -> String {
     base = "rounded-lg border px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30 "
-    base + if on { "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-500/10 dark:text-indigo-300" } else { "border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300" }
+    base +
+        (if on {
+            "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-500/10 dark:text-indigo-300"
+        } else {
+            "border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+        })
 }
 
 fun list_view(state: State) -> Html<Message> {
@@ -974,19 +1364,47 @@ fun list_view(state: State) -> Html<Message> {
     listing = state.listing
     listing? {
         if listing.rows.is_empty() {
-            return box("div", "flex flex-1 items-center justify-center text-sm text-zinc-500", [
-                text(if state.search.is_empty() && state.filters.is_empty() { "No {table.label.lowercase()} yet." } else { "Nothing matches." }),
-            ])
+            return box(
+                "div",
+                "flex flex-1 items-center justify-center text-sm text-zinc-500",
+                [
+                    text(if state.search.is_empty() && state.filters.is_empty() {
+                        "No {table.label.lowercase()} yet."
+                    } else {
+                        "Nothing matches."
+                    }),
+                ],
+            )
         }
         fun column_of(field: String) -> Column {
-            table.columns.find(field_is(field)) ?? Column(field, field, "string", false, false, "text", false, false)
+            table.columns.find(field_is(field)) ??
+                Column(field, field, "string", false, false, "text", false, false)
         }
         columns = table.list.map(column_of)
         fun heading(column: Column) -> Html<Message> {
-            arrow = if state.sort == column.field { " ↑" } else { if state.sort == "-{column.field}" { " ↓" } else { "" } }
-            element("th", [classes("sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 text-left text-xs font-medium uppercase tracking-wide text-zinc-500 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/95")], [
-                element("button", [classes("hover:text-zinc-900 dark:hover:text-zinc-100"), on_click(Message.Sort(column.field))], [text(column.label + arrow)]),
-            ])
+            arrow = if state.sort == column.field {
+                " ↑"
+            } else {
+                if state.sort == "-{column.field}" { " ↓" } else { "" }
+            }
+            element(
+                "th",
+                [
+                    classes(
+                        "sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 text-left text-xs font-medium uppercase tracking-wide text-zinc-500 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/95",
+                    ),
+                ],
+                [
+                    element(
+                        "button",
+                        [
+                            classes("hover:text-zinc-900 dark:hover:text-zinc-100"),
+                            on_click(Message.Sort(column.field)),
+                        ],
+                        [text(column.label + arrow)],
+                    ),
+                ],
+            )
         }
         all_picked = listing.rows.length() > 0 && state.picked.length() == listing.rows.length()
         picking = !table.actions.is_empty()
@@ -994,30 +1412,92 @@ fun list_view(state: State) -> Html<Message> {
             chosen = state.panel ? state.panel.id == row.id : false
             picked = state.picked.contains(row.id)
             fun cell(column: Column) -> Html<Message> {
-                element("td", [classes("max-w-xs truncate px-4 py-2.5"), on_click(Message.Open(row.id))], [cell_view(state, table, column, row)])
+                element(
+                    "td",
+                    [classes("max-w-xs truncate px-4 py-2.5"), on_click(Message.Open(row.id))],
+                    [cell_view(state, table, column, row)],
+                )
             }
             fun ticked(on: Bool) -> Message {
                 Message.Toggle(row.id, on)
             }
             tick = if picking {
-                [element("td", [classes("w-10 px-4 py-2.5")], [element("input", [kind("checkbox"), classes("rounded border-zinc-300"), checked(picked), on_check(ticked)], [])])]
+                [
+                    element(
+                        "td",
+                        [classes("w-10 px-4 py-2.5")],
+                        [
+                            element(
+                                "input",
+                                [
+                                    kind("checkbox"),
+                                    classes("rounded border-zinc-300"),
+                                    checked(picked),
+                                    on_check(ticked),
+                                ],
+                                [],
+                            ),
+                        ],
+                    ),
+                ]
             } else {
                 []
             }
-            names = if chosen { "cursor-pointer bg-indigo-50/70 dark:bg-indigo-500/10" } else { "cursor-pointer hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50" }
+            names = if chosen {
+                "cursor-pointer bg-indigo-50/70 dark:bg-indigo-500/10"
+            } else {
+                "cursor-pointer hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50"
+            }
             element("tr", [classes(names)], tick.append_all(columns.map(cell)))
         }
         head_tick = if picking {
-            [element("th", [classes("sticky top-0 z-10 w-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-950/95")], [element("input", [kind("checkbox"), classes("rounded border-zinc-300"), checked(all_picked), on_check(Message.ToggleAll)], [])])]
+            [
+                element(
+                    "th",
+                    [
+                        classes(
+                            "sticky top-0 z-10 w-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-950/95",
+                        ),
+                    ],
+                    [
+                        element(
+                            "input",
+                            [
+                                kind("checkbox"),
+                                classes("rounded border-zinc-300"),
+                                checked(all_picked),
+                                on_check(Message.ToggleAll),
+                            ],
+                            [],
+                        ),
+                    ],
+                ),
+            ]
         } else {
             []
         }
-        return box("div", "flex-1 overflow-auto", [
-            element("table", [classes("w-full border-separate border-spacing-0 text-sm")], [
-                element("thead", [], [element("tr", [], head_tick.append_all(columns.map(heading)))]),
-                element("tbody", [classes("divide-y divide-zinc-100 dark:divide-zinc-800/60")], listing.rows.map(line)),
-            ]),
-        ])
+        return box(
+            "div",
+            "flex-1 overflow-auto",
+            [
+                element(
+                    "table",
+                    [classes("w-full border-separate border-spacing-0 text-sm")],
+                    [
+                        element(
+                            "thead",
+                            [],
+                            [element("tr", [], head_tick.append_all(columns.map(heading)))],
+                        ),
+                        element(
+                            "tbody",
+                            [classes("divide-y divide-zinc-100 dark:divide-zinc-800/60")],
+                            listing.rows.map(line),
+                        ),
+                    ],
+                ),
+            ],
+        )
     }
     box("div", "flex-1", [loading_rows()])
 }
@@ -1043,18 +1523,51 @@ fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Mess
     }
     match column.kind {
         "bool" => if json.as_bool() ?? false {
-            box("span", "inline-flex h-5 items-center rounded-full bg-emerald-50 px-2 text-xs font-medium text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300", [text("Yes")])
+            box(
+                "span",
+                "inline-flex h-5 items-center rounded-full bg-emerald-50 px-2 text-xs font-medium text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300",
+                [text("Yes")],
+            )
         } else {
-            box("span", "inline-flex h-5 items-center rounded-full bg-zinc-100 px-2 text-xs font-medium text-zinc-500 dark:bg-zinc-800", [text("No")])
+            box(
+                "span",
+                "inline-flex h-5 items-center rounded-full bg-zinc-100 px-2 text-xs font-medium text-zinc-500 dark:bg-zinc-800",
+                [text("No")],
+            )
         }
-        "enum" => box("span", "inline-flex h-5 items-center rounded-full bg-indigo-50 px-2 text-xs font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300", [text(text_of(json))])
-        "reference" => box("span", "text-indigo-600 dark:text-indigo-400", [text(row.labels.get(column.field) ?? text_of(json))])
-        "instant" => box("span", "tabular-nums text-zinc-600 dark:text-zinc-400", [text(form_text(column, text_of(json)).replace("T", " "))])
-        "date" => box("span", "tabular-nums text-zinc-600 dark:text-zinc-400", [text(text_of(json))])
+        "enum" => box(
+            "span",
+            "inline-flex h-5 items-center rounded-full bg-indigo-50 px-2 text-xs font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300",
+            [text(text_of(json))],
+        )
+        "reference" => box(
+            "span",
+            "text-indigo-600 dark:text-indigo-400",
+            [text(row.labels.get(column.field) ?? text_of(json))],
+        )
+        "instant" => box(
+            "span",
+            "tabular-nums text-zinc-600 dark:text-zinc-400",
+            [text(form_text(column, text_of(json)).replace("T", " "))],
+        )
+        "date" => box(
+            "span",
+            "tabular-nums text-zinc-600 dark:text-zinc-400",
+            [text(text_of(json))],
+        )
         "int" => box("span", "tabular-nums", [text(text_of(json))])
         "float" => box("span", "tabular-nums", [text(text_of(json))])
         _ => if column.widget == "image" && !text_of(json).is_empty() {
-            element("img", [attribute("src", "/media/{text_of(json)}"), attribute("alt", ""), attribute("loading", "lazy"), classes("h-8 w-8 rounded object-cover")], [])
+            element(
+                "img",
+                [
+                    attribute("src", "/media/{text_of(json)}"),
+                    attribute("alt", ""),
+                    attribute("loading", "lazy"),
+                    classes("h-8 w-8 rounded object-cover"),
+                ],
+                [],
+            )
         } else if column.field == table.list.first() ?? "" {
             box("span", "font-medium", [text(text_of(json))])
         } else {
@@ -1070,13 +1583,37 @@ fun footer(state: State) -> Html<Message> {
             return text("")
         }
         button_classes = "rounded-lg border border-zinc-200 px-3 py-1 text-sm disabled:opacity-40 dark:border-zinc-800"
-        return box("footer", "flex shrink-0 items-center justify-between border-t border-zinc-200 bg-white px-4 py-2 text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900", [
-            text("Page {listing.page} of {listing.pages}"),
-            box("div", "flex gap-2", [
-                element("button", [classes(button_classes), disabled(listing.page <= 1), on_click(Message.Page(listing.page - 1))], [text("Previous")]),
-                element("button", [classes(button_classes), disabled(listing.page >= listing.pages), on_click(Message.Page(listing.page + 1))], [text("Next")]),
-            ]),
-        ])
+        return box(
+            "footer",
+            "flex shrink-0 items-center justify-between border-t border-zinc-200 bg-white px-4 py-2 text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900",
+            [
+                text("Page {listing.page} of {listing.pages}"),
+                box(
+                    "div",
+                    "flex gap-2",
+                    [
+                        element(
+                            "button",
+                            [
+                                classes(button_classes),
+                                disabled(listing.page <= 1),
+                                on_click(Message.Page(listing.page - 1)),
+                            ],
+                            [text("Previous")],
+                        ),
+                        element(
+                            "button",
+                            [
+                                classes(button_classes),
+                                disabled(listing.page >= listing.pages),
+                                on_click(Message.Page(listing.page + 1)),
+                            ],
+                            [text("Next")],
+                        ),
+                    ],
+                ),
+            ],
+        )
     }
     text("")
 }
@@ -1091,47 +1628,146 @@ fun panel_view(state: State) -> Html<Message> {
             field_input(state, table, panel, column, editable)
         }
         loaded = panel.id == 0 || !(row is none)
-        heading = if panel.id == 0 { "New {singular(table.label).lowercase()}" } else { row ? row.label : "…" }
-        custom = row? { if table.panel { state.views.panel(table.slug, row.values) } else { none } } else { none }
+        heading = if panel.id == 0 {
+            "New {singular(table.label).lowercase()}"
+        } else {
+            row ? row.label : "…"
+        }
+        custom = row? {
+            if table.panel { state.views.panel(table.slug, row.values) } else { none }
+        } else {
+            none
+        }
         deletable = row ? row.can_delete : false
         buttons = if panel.confirming {
             [
                 box("span", "mr-auto text-sm text-red-600", [text("Delete this for good?")]),
-                element("button", [classes("rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"), on_click(Message.Close)], [text("Keep")]),
-                element("button", [classes("rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500"), on_click(Message.ConfirmDelete)], [text("Delete")]),
+                element(
+                    "button",
+                    [
+                        classes(
+                            "rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800",
+                        ),
+                        on_click(Message.Close),
+                    ],
+                    [text("Keep")],
+                ),
+                element(
+                    "button",
+                    [
+                        classes(
+                            "rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500",
+                        ),
+                        on_click(Message.ConfirmDelete),
+                    ],
+                    [text("Delete")],
+                ),
             ]
         } else {
             [
                 if deletable && panel.id != 0 {
-                    element("button", [classes("mr-auto rounded-lg px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10"), on_click(Message.Delete)], [text("Delete")])
+                    element(
+                        "button",
+                        [
+                            classes(
+                                "mr-auto rounded-lg px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10",
+                            ),
+                            on_click(Message.Delete),
+                        ],
+                        [text("Delete")],
+                    )
                 } else {
                     box("span", "mr-auto", [])
                 },
-                element("button", [classes("rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"), on_click(Message.Close)], [text("Close")]),
-                element("button", [classes("rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50"), disabled(!editable || panel.saving), on_click(Message.Save)], [text(if panel.saving { "Saving…" } else { "Save" })]),
+                element(
+                    "button",
+                    [
+                        classes(
+                            "rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800",
+                        ),
+                        on_click(Message.Close),
+                    ],
+                    [text("Close")],
+                ),
+                element(
+                    "button",
+                    [
+                        classes(
+                            "rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50",
+                        ),
+                        disabled(!editable || panel.saving),
+                        on_click(Message.Save),
+                    ],
+                    [text(if panel.saving { "Saving…" } else { "Save" })],
+                ),
             ]
         }
-        return box("aside", "fixed inset-y-0 right-0 z-30 flex w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900", [
-            box("div", "flex h-14 shrink-0 items-center justify-between border-b border-zinc-200 px-5 dark:border-zinc-800", [
-                box("h2", "truncate text-base font-semibold", [text(heading)]),
-                element("button", [classes("rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800"), on_click(Message.Close), attribute("aria-label", "Close")], [text("✕")]),
-            ]),
-            element("form", [classes("flex-1 space-y-4 overflow-y-auto px-5 py-4"), on_submit(Message.Save)], if loaded {
-                (custom? { [box("div", "rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950", [custom])] } else { [] })
-                    .append_all(table.columns.map(field_view))
-                    .append(box("p", "text-sm text-red-600", [text(if panel.field.is_empty() { panel.problem } else { "" })]))
-                    .append(element("button", [classes("hidden")], []))
-            } else {
-                [loading_rows()]
-            }),
-            box("div", "flex shrink-0 items-center gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800", buttons),
-        ])
+        return box(
+            "aside",
+            "fixed inset-y-0 right-0 z-30 flex w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900",
+            [
+                box(
+                    "div",
+                    "flex h-14 shrink-0 items-center justify-between border-b border-zinc-200 px-5 dark:border-zinc-800",
+                    [
+                        box("h2", "truncate text-base font-semibold", [text(heading)]),
+                        element(
+                            "button",
+                            [
+                                classes(
+                                    "rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800",
+                                ),
+                                on_click(Message.Close),
+                                attribute("aria-label", "Close"),
+                            ],
+                            [text("✕")],
+                        ),
+                    ],
+                ),
+                element(
+                    "form",
+                    [
+                        classes("flex-1 space-y-4 overflow-y-auto px-5 py-4"),
+                        on_submit(Message.Save),
+                    ],
+                    if loaded {
+                        (custom? {
+                            [box("div", "rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950", [custom])]
+                        } else {
+                            []
+                        })
+                            .append_all(table.columns.map(field_view))
+                            .append(
+                                box(
+                                    "p",
+                                    "text-sm text-red-600",
+                                    [text(if panel.field.is_empty() { panel.problem } else { "" })],
+                                ),
+                            )
+                            .append(element("button", [classes("hidden")], []))
+                    } else {
+                        [loading_rows()]
+                    },
+                ),
+                box(
+                    "div",
+                    "flex shrink-0 items-center gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800",
+                    buttons,
+                ),
+            ],
+        )
     }
     text("")
 }
 
-fun field_input(state: State, table: Table, panel: Panel, column: Column, editable: Bool) -> Html<Message> {
-    if column.hidden || (column.field == "id" && panel.id == 0) {
+fun field_input(
+    state: State,
+    table: Table,
+    panel: Panel,
+    column: Column,
+    editable: Bool,
+) -> Html<Message> {
+    if column.hidden || column.field == "id" && panel.id == 0 {
         return text("")
     }
     field = column.field
@@ -1144,7 +1780,7 @@ fun field_input(state: State, table: Table, panel: Panel, column: Column, editab
     fun ticked(on: Bool) -> Message {
         Message.Tick(field, on)
     }
-    names = input_classes(wrong) + if locked { " opacity-60" } else { "" }
+    names = input_classes(wrong) + (if locked { " opacity-60" } else { "" })
     control = if locked && column.kind != "bool" {
         shown_text = if column.kind == "reference" {
             row = panel.row
@@ -1152,36 +1788,127 @@ fun field_input(state: State, table: Table, panel: Panel, column: Column, editab
         } else {
             current_text
         }
-        box("div", "rounded-lg bg-zinc-50 px-3 py-2 text-sm text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400", [text(if shown_text.is_empty() { "—" } else { shown_text })])
+        box(
+            "div",
+            "rounded-lg bg-zinc-50 px-3 py-2 text-sm text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400",
+            [text(if shown_text.is_empty() { "—" } else { shown_text })],
+        )
     } else {
         match column.kind {
-            "bool" => box("label", "flex items-center gap-2 text-sm", [
-                element("input", [kind("checkbox"), classes("h-4 w-4 rounded border-zinc-300 text-indigo-600"), checked(current_text == "true"), disabled(locked), on_check(ticked)], []),
-                text(column.label),
-            ])
+            "bool" => box(
+                "label",
+                "flex items-center gap-2 text-sm",
+                [
+                    element(
+                        "input",
+                        [
+                            kind("checkbox"),
+                            classes("h-4 w-4 rounded border-zinc-300 text-indigo-600"),
+                            checked(current_text == "true"),
+                            disabled(locked),
+                            on_check(ticked),
+                        ],
+                        [],
+                    ),
+                    text(column.label),
+                ],
+            )
             "enum" => {
                 fun option(name: String) -> Html<Message> {
                     option_of(name, name, current_text)
                 }
-                first: List<Html<Message>> = if column.optional || current_text.is_empty() { [option_of("", "—", current_text)] } else { [] }
-                element("select", [classes(names), value(current_text), on_change(edited)], first.append_all(column.variants.map(option)))
+                first: List<Html<Message>> = if column.optional || current_text.is_empty() {
+                    [option_of("", "—", current_text)]
+                } else {
+                    []
+                }
+                element(
+                    "select",
+                    [classes(names), value(current_text), on_change(edited)],
+                    first.append_all(column.variants.map(option)),
+                )
             }
             "reference" => reference_input(panel, column, names, current_text)
-            "date" => element("input", [classes(names), kind("date"), value(current_text), on_input(edited)], [])
-            "instant" => element("input", [classes(names), kind("datetime-local"), value(current_text), on_input(edited)], [])
-            "int" => element("input", [classes(names), kind("number"), attribute("step", "1"), value(current_text), on_input(edited)], [])
-            "float" => element("input", [classes(names), kind("number"), attribute("step", "any"), value(current_text), on_input(edited)], [])
+            "date" => element(
+                "input",
+                [classes(names), kind("date"), value(current_text), on_input(edited)],
+                [],
+            )
+            "instant" => element(
+                "input",
+                [classes(names), kind("datetime-local"), value(current_text), on_input(edited)],
+                [],
+            )
+            "int" => element(
+                "input",
+                [
+                    classes(names),
+                    kind("number"),
+                    attribute("step", "1"),
+                    value(current_text),
+                    on_input(edited),
+                ],
+                [],
+            )
+            "float" => element(
+                "input",
+                [
+                    classes(names),
+                    kind("number"),
+                    attribute("step", "any"),
+                    value(current_text),
+                    on_input(edited),
+                ],
+                [],
+            )
             _ => match column.widget {
-                "textarea" => element("textarea", [classes(names + " min-h-32 font-sans"), value(current_text), on_input(edited)], [])
-                "markdown" => element("textarea", [classes(names + " min-h-48 font-mono text-xs"), value(current_text), on_input(edited)], [])
-                "password" => element("input", [classes(names), kind("password"), value(current_text), on_input(edited)], [])
-                "email" => element("input", [classes(names), kind("email"), value(current_text), on_input(edited)], [])
-                "url" => element("input", [classes(names), kind("url"), value(current_text), on_input(edited)], [])
-                "color" => element("input", [classes("h-9 w-16 rounded border border-zinc-300"), kind("color"), value(current_text), on_input(edited)], [])
+                "textarea" => element(
+                    "textarea",
+                    [classes(names + " min-h-32 font-sans"), value(current_text), on_input(edited)],
+                    [],
+                )
+                "markdown" => element(
+                    "textarea",
+                    [
+                        classes(names + " min-h-48 font-mono text-xs"),
+                        value(current_text),
+                        on_input(edited),
+                    ],
+                    [],
+                )
+                "password" => element(
+                    "input",
+                    [classes(names), kind("password"), value(current_text), on_input(edited)],
+                    [],
+                )
+                "email" => element(
+                    "input",
+                    [classes(names), kind("email"), value(current_text), on_input(edited)],
+                    [],
+                )
+                "url" => element(
+                    "input",
+                    [classes(names), kind("url"), value(current_text), on_input(edited)],
+                    [],
+                )
+                "color" => element(
+                    "input",
+                    [
+                        classes("h-9 w-16 rounded border border-zinc-300"),
+                        kind("color"),
+                        value(current_text),
+                        on_input(edited),
+                    ],
+                    [],
+                )
                 "image" => file_input(field, current_text, true)
                 "file" => file_input(field, current_text, false)
                 _ => if current_text.length() > 80 {
-                    element("textarea", [classes(names + " min-h-24"), value(current_text), on_input(edited)], [])
+                    element(
+                        "textarea",
+                        [classes(names + " min-h-24"), value(current_text), on_input(edited)],
+                        [],
+                    )
                 } else {
                     element("input", [classes(names), value(current_text), on_input(edited)], [])
                 }
@@ -1194,18 +1921,36 @@ fun field_input(state: State, table: Table, panel: Panel, column: Column, editab
     } else {
         none
     }
-    label_text = column.label + if column.optional || column.has_default || column.kind == "bool" { "" } else { " *" }
-    box("div", "", [
-        if column.kind == "bool" { text("") } else { box("label", "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300", [text(label_text)]) },
-        custom? { box("div", "mb-2", [custom]) } else { text("") },
-        control,
-        box("p", "mt-1 text-xs text-red-600", [text(if wrong { panel.problem } else { "" })]),
-    ])
+    label_text = column.label +
+        (if column.optional || column.has_default || column.kind == "bool" { "" } else { " *" })
+    box(
+        "div",
+        "",
+        [
+            if column.kind == "bool" {
+                text("")
+            } else {
+                box(
+                    "label",
+                    "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
+                    [text(label_text)],
+                )
+            },
+            custom? { box("div", "mb-2", [custom]) } else { text("") },
+            control,
+            box("p", "mt-1 text-xs text-red-600", [text(if wrong { panel.problem } else { "" })]),
+        ],
+    )
 }
 
 // A reference: a search box over the referred table, and the choices it
 // finds.
-fun reference_input(panel: Panel, column: Column, names: String, current_text: String) -> Html<Message> {
+fun reference_input(
+    panel: Panel,
+    column: Column,
+    names: String,
+    current_text: String,
+) -> Html<Message> {
     field = column.field
     fun edited(text: String) -> Message {
         Message.Edit(field, text)
@@ -1219,15 +1964,48 @@ fun reference_input(panel: Panel, column: Column, names: String, current_text: S
     fun has_current(each: Choice) -> Bool {
         "{each.id}" == current_text
     }
-    known = if current_text.is_empty() || found.any(has_current) { found } else { [Choice(current_text.to_int() ?? 0, if current_label.is_empty() { "#{current_text}" } else { current_label })].append_all(found) }
+    known = if current_text.is_empty() || found.any(has_current) {
+        found
+    } else {
+        [
+            Choice(
+                current_text.to_int() ?? 0,
+                if current_label.is_empty() { "#{current_text}" } else { current_label },
+            ),
+        ].append_all(found)
+    }
     fun option(each: Choice) -> Html<Message> {
         option_of("{each.id}", each.label, current_text)
     }
-    first: List<Html<Message>> = if column.optional || current_text.is_empty() { [option_of("", "—", current_text)] } else { [] }
-    box("div", "flex gap-2", [
-        element("select", [classes(names), value(current_text), on_change(edited)], first.append_all(known.map(option))),
-        element("input", [classes("w-28 shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-800 dark:bg-zinc-950"), kind("search"), placeholder("Find…"), value(panel.searching.get(field) ?? ""), on_input(searched)], []),
-    ])
+    first: List<Html<Message>> = if column.optional || current_text.is_empty() {
+        [option_of("", "—", current_text)]
+    } else {
+        []
+    }
+    box(
+        "div",
+        "flex gap-2",
+        [
+            element(
+                "select",
+                [classes(names), value(current_text), on_change(edited)],
+                first.append_all(known.map(option)),
+            ),
+            element(
+                "input",
+                [
+                    classes(
+                        "w-28 shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-800 dark:bg-zinc-950",
+                    ),
+                    kind("search"),
+                    placeholder("Find…"),
+                    value(panel.searching.get(field) ?? ""),
+                    on_input(searched),
+                ],
+                [],
+            ),
+        ],
+    )
 }
 
 fun palette_view(state: State) -> Html<Message> {
@@ -1239,22 +2017,64 @@ fun palette_view(state: State) -> Html<Message> {
             chosen = each.first == palette.at
             table = state.schema.tables.find(slug_is(hit.table))
             where = if hit.id == 0 { "Table" } else { table ? singular(table.label) : hit.table }
-            names = if chosen { "flex w-full items-center justify-between rounded-lg bg-indigo-600 px-3 py-2 text-left text-sm text-white" } else { "flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" }
-            element("button", [classes(names), on_click(Message.JumpTo(hit.table, hit.id))], [
-                box("span", "truncate", [text(hit.label)]),
-                box("span", if chosen { "text-xs text-indigo-200" } else { "text-xs text-zinc-400" }, [text(where)]),
-            ])
+            names = if chosen {
+                "flex w-full items-center justify-between rounded-lg bg-indigo-600 px-3 py-2 text-left text-sm text-white"
+            } else {
+                "flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            }
+            element(
+                "button",
+                [classes(names), on_click(Message.JumpTo(hit.table, hit.id))],
+                [
+                    box("span", "truncate", [text(hit.label)]),
+                    box(
+                        "span",
+                        if chosen { "text-xs text-indigo-200" } else { "text-xs text-zinc-400" },
+                        [text(where)],
+                    ),
+                ],
+            )
         }
-        return box("div", "fixed inset-0 z-40 flex items-start justify-center bg-zinc-900/40 p-4 pt-[15vh] backdrop-blur-sm", [
-            box("div", "w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900", [
-                element("input", [classes("w-full border-b border-zinc-200 bg-transparent px-4 py-3 text-base focus:outline-none dark:border-zinc-800"), placeholder("Jump to a table or a row…"), value(palette.text), on_input(Message.JumpType), autofocus()], []),
-                box("div", "max-h-80 overflow-y-auto p-2", if targets.is_empty() {
-                    [box("p", "px-3 py-6 text-center text-sm text-zinc-500", [text("Nothing found")])]
-                } else {
-                    targets.with_index().map(target_view)
-                }),
-            ]),
-        ])
+        return box(
+            "div",
+            "fixed inset-0 z-40 flex items-start justify-center bg-zinc-900/40 p-4 pt-[15vh] backdrop-blur-sm",
+            [
+                box(
+                    "div",
+                    "w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900",
+                    [
+                        element(
+                            "input",
+                            [
+                                classes(
+                                    "w-full border-b border-zinc-200 bg-transparent px-4 py-3 text-base focus:outline-none dark:border-zinc-800",
+                                ),
+                                placeholder("Jump to a table or a row…"),
+                                value(palette.text),
+                                on_input(Message.JumpType),
+                                autofocus(),
+                            ],
+                            [],
+                        ),
+                        box(
+                            "div",
+                            "max-h-80 overflow-y-auto p-2",
+                            if targets.is_empty() {
+                                [
+                                    box(
+                                        "p",
+                                        "px-3 py-6 text-center text-sm text-zinc-500",
+                                        [text("Nothing found")],
+                                    ),
+                                ]
+                            } else {
+                                targets.with_index().map(target_view)
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        )
     }
     text("")
 }
@@ -1263,7 +2083,16 @@ fun notice_view(state: State) -> Html<Message> {
     if state.notice.is_empty() {
         return text("")
     }
-    element("div", [classes("fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900"), on_click(Message.Dismiss)], [text(state.notice)])
+    element(
+        "div",
+        [
+            classes(
+                "fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900",
+            ),
+            on_click(Message.Dismiss),
+        ],
+        [text(state.notice)],
+    )
 }
 
 // `publish_all` as `Publish all`.
@@ -1295,21 +2124,65 @@ fun file_input(field: String, path: String, picture: Bool) -> Html<Message> {
     shown = if path.is_empty() {
         text("")
     } else if picture {
-        element("img", [attribute("src", "/media/{path}"), attribute("alt", path), classes("mb-2 max-h-40 rounded-lg border border-zinc-200 dark:border-zinc-800")], [])
+        element(
+            "img",
+            [
+                attribute("src", "/media/{path}"),
+                attribute("alt", path),
+                classes("mb-2 max-h-40 rounded-lg border border-zinc-200 dark:border-zinc-800"),
+            ],
+            [],
+        )
     } else {
-        element("a", [href("/media/{path}"), attribute("target", "_blank"), classes("mb-2 block text-sm text-indigo-600 underline")], [text(path)])
+        element(
+            "a",
+            [
+                href("/media/{path}"),
+                attribute("target", "_blank"),
+                classes("mb-2 block text-sm text-indigo-600 underline"),
+            ],
+            [text(path)],
+        )
     }
     accept = if picture { "image/png,image/jpeg,image/gif,image/webp,image/avif" } else { "" }
     clear = if path.is_empty() {
         text("")
     } else {
-        element("button", [kind("button"), classes("text-xs text-zinc-500 hover:text-red-600"), on_click(Message.Edit(field, ""))], [text("Remove")])
+        element(
+            "button",
+            [
+                kind("button"),
+                classes("text-xs text-zinc-500 hover:text-red-600"),
+                on_click(Message.Edit(field, "")),
+            ],
+            [text("Remove")],
+        )
     }
-    element("div", [], [
-        shown,
-        element("div", [classes("flex items-center gap-3")], [
-            element("input", [kind("file"), attribute("id", "admin-file-{field}"), attribute("accept", accept), classes("block text-sm text-zinc-600 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-100 file:px-3 file:py-1.5 file:text-sm file:font-medium hover:file:bg-zinc-200 dark:text-zinc-400 dark:file:bg-zinc-800"), on_change(chosen)], []),
-            clear,
-        ]),
-    ])
+    element(
+        "div",
+        [],
+        [
+            shown,
+            element(
+                "div",
+                [classes("flex items-center gap-3")],
+                [
+                    element(
+                        "input",
+                        [
+                            kind("file"),
+                            attribute("id", "admin-file-{field}"),
+                            attribute("accept", accept),
+                            classes(
+                                "block text-sm text-zinc-600 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-100 file:px-3 file:py-1.5 file:text-sm file:font-medium hover:file:bg-zinc-200 dark:text-zinc-400 dark:file:bg-zinc-800",
+                            ),
+                            on_change(chosen),
+                        ],
+                        [],
+                    ),
+                    clear,
+                ],
+            ),
+        ],
+    )
 }
