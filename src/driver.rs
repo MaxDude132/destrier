@@ -138,8 +138,14 @@ fn optimized_module<'ctx>(
     machine: &TargetMachine,
 ) -> Result<Module<'ctx>, BuildError> {
     configure_llvm();
+    // The browser runs programs on one thread: no statement is split there.
+    let threads = !machine
+        .get_triple()
+        .as_str()
+        .to_string_lossy()
+        .starts_with("wasm");
     let module =
-        codegen::generate_with_lines(context, program, checked, source).map_err(program_error)?;
+        codegen::generate_for(context, program, checked, source, threads).map_err(program_error)?;
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     module

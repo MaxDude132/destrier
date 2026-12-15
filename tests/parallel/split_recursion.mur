@@ -1,0 +1,8 @@
+// One statement with two independent calls: the compiler splits it, and
+// while threads are idle the calls near the top of the recursion run on
+// the pool. The rest run as plain calls.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+print(fibonacci(32))

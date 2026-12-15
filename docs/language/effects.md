@@ -92,6 +92,15 @@ When a statement leaves the function (`!` on a failure, `?` on `none`, `return`,
 
 One exception keeps recursion safe: a statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` always stops the recursion.
 
+## Calls inside one statement
+
+A statement with two calls or more that act on nothing, such as `fibonacci(n - 1) + fibonacci(n - 2)` or `Node(build(depth - 1), build(depth - 1))`, can run those calls at the same time, as if each had a statement of its own. That happens only while a thread of the pool has nothing to do and the calls are big enough to be worth it, which in a recursion means the calls near the top; everywhere else the statement runs as written. Results and effects are those of the statement as written:
+
+- Only calls with no effects run apart. Calls that print, write or read keep their written order.
+- A call after something that may leave the function (`!`, `?`, `return`, `fail`) in the same statement is never started early: in `check(a)! + check(b)!`, `check(b)` runs only once `check(a)` succeeded.
+- Calls that run only sometimes stay where they are: the right side of `&&`, `||` and `??`, and the branches of `if` and `match` (whose own statements are split in turn).
+- Inside `atomic`, everything runs in order.
+
 ## Loops
 
 Iterations share no bindings, so only effects tie them together:

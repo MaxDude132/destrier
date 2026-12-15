@@ -40,6 +40,7 @@ mod patterns;
 mod pipeline;
 mod recursion;
 mod reuse;
+pub(crate) mod split;
 pub mod types;
 
 use crate::checker::Checked;
@@ -125,8 +126,37 @@ pub fn generate_with_lines<'ctx, 'program>(
     checked: &'program Checked,
     source: Option<&'program crate::source::SourceMap>,
 ) -> Result<Module<'ctx>> {
-    let mut generator = Generator::new(context, program, checked);
+    generate_for(context, program, checked, source, true)
+}
+
+/// Like [`generate_with_lines`]; `threads` is false for targets without a
+/// thread pool (the browser), where statements are not split.
+pub fn generate_for<'ctx, 'program>(
+    context: &'ctx Context,
+    program: &'program Program,
+    checked: &'program Checked,
+    source: Option<&'program crate::source::SourceMap>,
+    threads: bool,
+) -> Result<Module<'ctx>> {
+    let graph = crate::graph::build(program, checked);
+    let split = if threads {
+        split::split(program, checked, &graph)
+    } else {
+        None
+    };
+    let (program, checked, graph) = match &split {
+        Some(split) => (
+            &split.program,
+            &split.checked,
+            crate::graph::build(&split.program, &split.checked),
+        ),
+        None => (program, checked, graph),
+    };
+    let mut generator = Generator::new(context, program, checked, graph);
     generator.source = source;
+    if let Some(split) = &split {
+        generator.split_gates = split.gates.clone();
+    }
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
@@ -262,6 +292,14 @@ pub struct Generator<'ctx, 'program> {
     checked: &'program Checked,
     /// The program's files, to name functions after source lines.
     source: Option<&'program crate::source::SourceMap>,
+    /// Split statements (see [`split`]): the span of each gate's condition
+    /// and that of the block of parts it guards, and the profile the gate
+    /// made for that block.
+    split_gates: HashMap<Span, Span>,
+    split_profiles: HashMap<Span, PointerValue<'ctx>>,
+    /// Set while compiling the copy of a function where split statements
+    /// run as written: their condition is `false`.
+    plain_statements: bool,
 
     function_items: Vec<&'program Function>,
     function_names: HashMap<String, usize>,
@@ -355,7 +393,12 @@ pub struct Generator<'ctx, 'program> {
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
-    fn new(context: &'ctx Context, program: &'program Program, checked: &'program Checked) -> Self {
+    fn new(
+        context: &'ctx Context,
+        program: &'program Program,
+        checked: &'program Checked,
+        graph: crate::graph::ProgramGraph,
+    ) -> Self {
         let mut function_items = Vec::new();
         let mut function_names = HashMap::new();
         let mut class_items = Vec::new();
@@ -414,7 +457,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let borrowing = borrow::infer(&callables, &function_names, &class_names);
 
         let module = context.create_module("program");
-        let graph = crate::graph::build(program, checked);
         let plans = parallel::plans(&graph);
         let pure_functions = graph
             .functions
@@ -452,6 +494,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             function_instances: HashMap::new(),
             pending: Vec::new(),
             source: None,
+            split_gates: HashMap::new(),
+            split_profiles: HashMap::new(),
+            plain_statements: false,
             type_arguments: Vec::new(),
             fixed_bindings: Vec::new(),
             result_hint: None,
@@ -1318,6 +1363,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .i64_type()
                 .fn_type(&[i64_type, i64_type], false),
             "murmur_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
+            "murmur_split_wanted" => self.context.i32_type().fn_type(&[pointer], false),
             "murmur_release_edges" => void.fn_type(
                 &[
                     pointer,
@@ -1511,6 +1557,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             function.add_attribute(
                 inkwell::attributes::AttributeLoc::Function,
                 self.context.create_enum_attribute(noreturn, 0),
+            );
+        }
+        if name == "murmur_split_wanted" {
+            // Called only while some thread is idle: keep the code around
+            // the call out of the way of the plain path.
+            let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
+            function.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                self.context.create_enum_attribute(cold, 0),
             );
         }
         function
@@ -2536,11 +2591,58 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         result
     }
 
+    /// A function with split statements (see [`split`]) is compiled twice:
+    /// as written, where the function is called, and with the split parts,
+    /// as `name.split`. The first goes to the second when it starts while a
+    /// thread of the pool is idle. Asking at each statement instead left a
+    /// branch where the paths before the statement meet, and LLVM no longer
+    /// kept them apart: naive fibonacci ran up to half again as long on one
+    /// thread.
     fn lower_function_body_with(&mut self, key: &FunctionKey) -> Result<()> {
         let instance = self.function_instances[key].clone();
         let item = self.callable_item(key.callable);
+        if self.split_gates.is_empty() || !split::has_gate(&item.body) {
+            return self.lower_function_body_into(key, instance.function, false, None);
+        }
+        let function = instance.function;
+        let name = format!("{}.split", function.get_name().to_string_lossy());
+        let split = self
+            .module
+            .add_function(&name, function.get_type(), Some(Linkage::Private));
+        split.set_call_conventions(function.get_call_conventions());
+        self.lower_function_body_into(key, split, false, None)?;
+        self.lower_function_body_into(key, function, true, Some(split))
+    }
+
+    /// Compiles the body of a function instance into `function`. With
+    /// `plain`, split statements run as written; `split` is the function to
+    /// go to instead while a thread is idle.
+    fn lower_function_body_into(
+        &mut self,
+        key: &FunctionKey,
+        function: FunctionValue<'ctx>,
+        plain: bool,
+        split: Option<FunctionValue<'ctx>>,
+    ) -> Result<()> {
+        let outer_plain = std::mem::replace(&mut self.plain_statements, plain);
+        let result = self.lower_function_body_in(key, function, split);
+        self.plain_statements = outer_plain;
+        result
+    }
+
+    fn lower_function_body_in(
+        &mut self,
+        key: &FunctionKey,
+        function: FunctionValue<'ctx>,
+        split: Option<FunctionValue<'ctx>>,
+    ) -> Result<()> {
+        let instance = self.function_instances[key].clone();
+        let item = self.callable_item(key.callable);
         let return_type = instance.return_type.clone();
-        self.begin_function(instance.function, Returns::Known(return_type.clone()));
+        self.begin_function(function, Returns::Known(return_type.clone()));
+        if let Some(split) = split {
+            self.go_to_split(function, split)?;
+        }
         self.state().declared = self.callable_signature(key.callable).parameters;
         reuse::last_uses(&item.body, &mut self.last_uses);
         let borrowed = self.borrowed_parameters(key.callable);
@@ -2550,10 +2652,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .zip(&key.parameters)
             .enumerate()
         {
-            let value = instance
-                .function
-                .get_nth_param(index as u32)
-                .expect("parameter");
+            let value = function.get_nth_param(index as u32).expect("parameter");
             let lent = borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable();
             if lent {
                 self.state().lent.push(value);
@@ -2592,6 +2691,120 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.build_return(Some(&result))?;
         self.end_function();
         Ok(())
+    }
+
+    /// At the start of a function with split statements: when a thread of
+    /// the pool is idle, calls the copy with the split parts and returns
+    /// what it returns.
+    fn go_to_split(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        split: FunctionValue<'ctx>,
+    ) -> Result<()> {
+        let i32_type = self.context.i32_type();
+        let idle = self.idle_threads_global();
+        let load = self
+            .builder
+            .build_load(i32_type, idle.as_pointer_value(), "idle")?
+            .into_int_value();
+        let instruction = load.as_instruction().expect("a load is an instruction");
+        instruction
+            .set_alignment(4)
+            .and_then(|_| instruction.set_atomic_ordering(inkwell::AtomicOrdering::Unordered))
+            .map_err(|error| CodegenError::new(error.to_string(), Span::default()))?;
+        let some_idle = self.builder.build_int_compare(
+            inkwell::IntPredicate::SGT,
+            load,
+            i32_type.const_zero(),
+            "some_idle",
+        )?;
+        let check = self.context.append_basic_block(function, "split.check");
+        let go = self.context.append_basic_block(function, "split.go");
+        let body = self.context.append_basic_block(function, "body");
+        let branch = self
+            .builder
+            .build_conditional_branch(some_idle, check, body)?;
+        self.rarely(branch)?;
+        // Not when this call is deeper than one the runtime just said was too
+        // small to split: in a recursion, every call below it would ask.
+        self.builder.position_at_end(check);
+        let pointer = self.pointer_type();
+        let floor_global = match self.module.get_global("murmur_split_floor") {
+            Some(global) => global,
+            None => {
+                let global = self.module.add_global(pointer, None, "murmur_split_floor");
+                global.set_linkage(Linkage::External);
+                global.set_thread_local(true);
+                global
+            }
+        };
+        let floor = self
+            .builder
+            .build_load(pointer, floor_global.as_pointer_value(), "floor")?
+            .into_pointer_value();
+        // The stack pointer (`llvm.frameaddress` would force a frame pointer
+        // even when built without them).
+        let stack_save = inkwell::intrinsics::Intrinsic::find("llvm.stacksave")
+            .and_then(|intrinsic| intrinsic.get_declaration(&self.module, &[pointer.into()]))
+            .expect("llvm.stacksave exists");
+        let here = self
+            .builder
+            .build_call(stack_save, &[], "here")?
+            .try_as_basic_value()
+            .basic()
+            .expect("an address")
+            .into_pointer_value();
+        let i64_type = self.context.i64_type();
+        let here = self.builder.build_ptr_to_int(here, i64_type, "")?;
+        let floor = self.builder.build_ptr_to_int(floor, i64_type, "")?;
+        let above =
+            self.builder
+                .build_int_compare(inkwell::IntPredicate::UGT, here, floor, "above")?;
+        self.builder.build_conditional_branch(above, go, body)?;
+        self.builder.position_at_end(go);
+        let arguments: Vec<inkwell::values::BasicMetadataValueEnum> = function
+            .get_param_iter()
+            .map(|value| value.into())
+            .collect();
+        let call = self.builder.build_call(split, &arguments, "")?;
+        call.set_call_convention(function.get_call_conventions());
+        call.set_tail_call(true);
+        match call.try_as_basic_value().basic() {
+            Some(value) => self.builder.build_return(Some(&value))?,
+            None => self.builder.build_return(None)?,
+        };
+        self.builder.position_at_end(body);
+        Ok(())
+    }
+
+    /// `murmur_idle_threads`, the runtime's count of idle pool threads.
+    pub(super) fn idle_threads_global(&mut self) -> inkwell::values::GlobalValue<'ctx> {
+        match self.module.get_global("murmur_idle_threads") {
+            Some(global) => global,
+            None => {
+                let i32_type = self.context.i32_type();
+                let global = self
+                    .module
+                    .add_global(i32_type, None, "murmur_idle_threads");
+                global.set_linkage(Linkage::External);
+                global
+            }
+        }
+    }
+
+    /// Tells LLVM a conditional branch is rarely taken: threads are rarely
+    /// idle.
+    pub(super) fn rarely(&self, branch: inkwell::values::InstructionValue<'ctx>) -> Result<()> {
+        let i32_type = self.context.i32_type();
+        let weights = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            i32_type.const_int(1, false).into(),
+            i32_type.const_int(1000, false).into(),
+        ]);
+        let prof = self.context.get_kind_id("prof");
+        branch
+            .set_metadata(weights, prof)
+            .map_err(|error| CodegenError::new(error.to_string(), Span::default()))
     }
 
     /// Ends an adapter that got `arguments` owned (each with its type in

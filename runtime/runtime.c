@@ -5542,6 +5542,10 @@ typedef struct NodeInfo {
 struct BlockProfile {
     _Atomic int64_t runs;     // measured runs
     _Atomic int64_t average;  // nanoseconds `parallel_gain` gives, a moving average
+    // For split statements (`murmur_split_wanted`): one more than the
+    // shallowest stack depth (see `stack_depth`) at which a run gained too
+    // little, or 0 while no run did.
+    _Atomic int64_t depth_limit;
 };
 
 typedef struct BlockInfo {
@@ -5561,6 +5565,7 @@ struct Block {
     const BlockInfo *info;
     void *frame;
     bool parallel;
+    int64_t depth;               // `stack_depth` where the block was run
     int32_t owner;               // the thread waiting for the block
     _Atomic int32_t remaining;   // nodes not finished yet
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
@@ -5753,7 +5758,9 @@ static void push_task(Block *block, int32_t node, bool eager) {
 }
 
 // The newest task of this thread's queue, or else the oldest of another's.
-static bool find_task(Task *out) {
+// Tasks of blocks shallower than `least` (see `stack_depth`) are left
+// alone; INT64_MIN takes any.
+static bool find_task(Task *out, int64_t least) {
     for (int offset = 0; offset < thread_count; offset++) {
         int index = (thread_index + offset) % thread_count;
         Queue *queue = &queues[index];
@@ -5764,13 +5771,16 @@ static bool find_task(Task *out) {
         size_t count = atomic_load_explicit(&queue->count, memory_order_relaxed);
         bool found = count > 0;
         if (found) {
-            if (offset == 0) {
-                *out = queue->tasks[(queue->head + count - 1) % queue->capacity];
+            size_t position = offset == 0 ? (queue->head + count - 1) % queue->capacity : queue->head;
+            if (queue->tasks[position].block->depth < least) {
+                found = false;
             } else {
-                *out = queue->tasks[queue->head];
-                queue->head = (queue->head + 1) % queue->capacity;
+                *out = queue->tasks[position];
+                if (offset != 0) {
+                    queue->head = (queue->head + 1) % queue->capacity;
+                }
+                atomic_store_explicit(&queue->count, count - 1, memory_order_relaxed);
             }
-            atomic_store_explicit(&queue->count, count - 1, memory_order_relaxed);
         }
         pthread_mutex_unlock(&queue->lock);
         if (found) {
@@ -5800,6 +5810,27 @@ static int64_t now(void) {
 }
 
 // Runs a node of a block on the pool.
+// How deep a thread is in the work it does, in bytes of stack, counting
+// the depth of the block that handed it its current node: a node of a
+// recursion stolen by another thread is as deep there as where it was
+// split. In a recursion, the deeper a call, the less work it does, which
+// is what split statements need to know (see `murmur_split_wanted`).
+static _Thread_local char *stack_base;
+
+static inline int64_t stack_depth(void) {
+    char *here = __builtin_frame_address(0);
+    if (stack_base == NULL) {
+        stack_base = here;
+    }
+    return stack_base - here;
+}
+
+// The stack address at which this thread last found a split statement too
+// deep to split: functions with split statements called below it (with a
+// lower frame address) skip asking, and run as written. A node run by the
+// pool starts with none.
+_Thread_local char *murmur_split_floor;
+
 static void run_node(Block *block, int32_t node) {
     int8_t status;
     if (atomic_load(&block->exit_index) < node) {
@@ -5819,6 +5850,10 @@ static void run_node(Block *block, int32_t node) {
         awaited_work = 0;
         Boundary here;
         here.outer = boundary;
+        char *outer_base = stack_base;
+        char *outer_floor = murmur_split_floor;
+        murmur_split_floor = NULL;
+        stack_base = (char *)__builtin_frame_address(0) + block->depth;
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
             int32_t result = block->info->nodes[node].run(block->frame, block, node);
@@ -5829,6 +5864,8 @@ static void run_node(Block *block, int32_t node) {
             panic_message = NULL;
         }
         boundary = here.outer;
+        stack_base = outer_base;
+        murmur_split_floor = outer_floor;
         int64_t work = now() - started - waited + awaited_work;
         waited = outer_waited;
         awaited_work = outer_awaited;
@@ -5862,32 +5899,59 @@ static void run_node(Block *block, int32_t node) {
 // more than most nodes.
 #define SPINS 4000
 
-// Runs queued nodes until `remaining` reaches zero.
-static void help_until_done(_Atomic int32_t *remaining) {
+// How many threads have nothing to do (they spin or sleep in
+// `help_until_done`). Read by the code of split statements before anything
+// else, so that when every thread is busy a split statement costs one load:
+// see `murmur_split_wanted`. Starts at 1 so that the first split statement
+// starts the pool, which sets the real count.
+_Alignas(CACHE_LINE) _Atomic int32_t murmur_idle_threads = 1;
+
+// Runs queued nodes until `remaining` reaches zero. `idle`: the thread is
+// counted in `murmur_idle_threads` already (a new worker). `least`: only
+// nodes of blocks at least this deep run meanwhile (see `run_on_pool`).
+static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least) {
     for (;;) {
         if (atomic_load(remaining) == 0) {
-            return;
+            break;
         }
         Task task;
-        if (find_task(&task)) {
+        if (find_task(&task, least)) {
+            if (idle) {
+                atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+                idle = false;
+            }
             run_node(task.block, task.node);
             continue;
         }
+        if (!idle) {
+            atomic_fetch_add_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+            idle = true;
+        }
         for (int spin = 0; spin < SPINS; spin++) {
             cpu_relax();
-            if (atomic_load_explicit(&queued, memory_order_relaxed) > 0 ||
+            if ((least == INT64_MIN && atomic_load_explicit(&queued, memory_order_relaxed) > 0) ||
                 atomic_load_explicit(remaining, memory_order_relaxed) == 0) {
                 break;
             }
         }
         if (atomic_load(remaining) == 0) {
-            return;
+            break;
         }
-        if (find_task(&task)) {
+        if (find_task(&task, least)) {
+            atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
+            idle = false;
             run_node(task.block, task.node);
             continue;
         }
+        if (least != INT64_MIN && atomic_load(&queued) > 0) {
+            // Queued nodes this thread leaves alone: no sleeping, since
+            // nothing would wake it.
+            continue;
+        }
         park(remaining);
+    }
+    if (idle) {
+        atomic_fetch_sub_explicit(&murmur_idle_threads, 1, memory_order_relaxed);
     }
 }
 
@@ -5897,7 +5961,7 @@ static void *worker_main(void *argument) {
     thread_index = (int)(intptr_t)argument;
     prepare_thread_stack();
     _Atomic int32_t never = 1;
-    help_until_done(&never);
+    help_until_done(&never, true, INT64_MIN);
     return NULL;
 }
 
@@ -5930,6 +5994,8 @@ static void start_pool(void) {
         pthread_cond_init(&parkers[index].condition, NULL);
     }
     thread_count = (int)count;
+    // Every worker starts idle (and counted).
+    atomic_store(&murmur_idle_threads, (int32_t)count - 1);
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
@@ -5940,6 +6006,7 @@ static void start_pool(void) {
         if (pthread_create(&thread, &attributes, worker_main, (void *)(intptr_t)index) != 0) {
             // Fewer threads than asked for: the pool works with what it has.
             thread_count = (int)index;
+            atomic_fetch_sub(&murmur_idle_threads, (int32_t)(count - index));
             break;
         }
     }
@@ -5957,6 +6024,12 @@ static inline void ensure_pool(void) {
 // other threads costs more than it gains.
 #define WORTH_SPLITTING 20000
 
+// The profile of the block `murmur_split_wanted` said yes to, which runs
+// right after: its own average does not count then.
+static _Thread_local BlockProfile *split_approved;
+// Set with it, for `run_on_pool`.
+static _Thread_local bool running_split;
+
 // A block runs on the pool when the pool has room and the block's past runs
 // held enough work that could overlap. Its first runs always use the pool, and now and then
 // (one block in 1024 per thread) one is tried again while threads are idle,
@@ -5968,6 +6041,12 @@ static bool should_run_in_parallel(const BlockInfo *info) {
         in_atomic_group()) {
         return false;
     }
+    if (split_approved != NULL && split_approved == info->profile) {
+        // `murmur_split_wanted` just said yes for this block.
+        split_approved = NULL;
+        running_split = true;
+        return true;
+    }
     if (atomic_load_explicit(&info->profile->runs, memory_order_relaxed) < 4) {
         return true;
     }
@@ -5975,6 +6054,51 @@ static bool should_run_in_parallel(const BlockInfo *info) {
         return true;
     }
     return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
+}
+
+static int64_t stack_depth(void);
+
+// Whether the parts of a split statement should run as a block now, rather
+// than the statement as written (the compiler turns `f(a) + f(b)` into both
+// and asks this first; see src/codegen/split.rs). Only when some thread is
+// idle with no queued node waiting for it, and the block's past runs say
+// that, this deep, its parts are worth the pool: in a recursion, the calls
+// near the top split while threads are free, and the rest run as plain
+// calls, which LLVM optimizes as usual. One block in 1024 tries anyway, in
+// case calls this deep got bigger.
+int32_t murmur_split_wanted(BlockProfile *profile) {
+    ensure_pool();
+    if (thread_count <= 1 || serial_thread || in_atomic_group()) {
+        return 0;
+    }
+    if (atomic_load_explicit(&murmur_idle_threads, memory_order_relaxed) <=
+        atomic_load_explicit(&queued, memory_order_relaxed)) {
+        return 0;
+    }
+    int64_t limit = atomic_load_explicit(&profile->depth_limit, memory_order_relaxed);
+    if (limit == 0 || stack_depth() < limit - 1 || (++tick & 1023) == 0) {
+        split_approved = profile;
+        murmur_split_floor = NULL;
+        return 1;
+    }
+    // The calls this one makes are deeper still: they go straight to their
+    // plain copy (see `murmur_split_floor`).
+    murmur_split_floor = __builtin_frame_address(0);
+    return 0;
+}
+
+// Learns how deep a split statement's block stops being worth the pool: a
+// run that gained too little makes that depth the limit, a run that gained
+// enough at or below the limit moves it past.
+static void record_depth(BlockProfile *profile, int64_t depth, int64_t gain) {
+    int64_t limit = atomic_load_explicit(&profile->depth_limit, memory_order_relaxed);
+    if (gain < WORTH_SPLITTING) {
+        if (limit == 0 || depth < limit - 1) {
+            atomic_store_explicit(&profile->depth_limit, depth + 1, memory_order_relaxed);
+        }
+    } else if (limit != 0 && depth >= limit - 1) {
+        atomic_store_explicit(&profile->depth_limit, depth + 2, memory_order_relaxed);
+    }
 }
 
 // Every thread running a block (or a `map` over a pure function) reads its
@@ -6143,7 +6267,9 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
         }
     }
     if (timed) {
-        record_run(info->profile, parallel_gain(info, run.work, run.work + count));
+        int64_t gain = parallel_gain(info, run.work, run.work + count);
+        record_run(info->profile, gain);
+        record_depth(info->profile, stack_depth(), gain);
     }
     if (memory != few) {
         free(memory);
@@ -6161,11 +6287,14 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     if (statistics) {
         atomic_fetch_add(&parallel_blocks, 1);
     }
+    bool split = running_split;
+    running_split = false;
     int32_t count = info->node_count;
     Block block;
     block.info = info;
     block.frame = frame;
     block.parallel = true;
+    block.depth = stack_depth();
     block.owner = thread_index;
     atomic_init(&block.exit_index, INT32_MAX);
     atomic_init(&block.remaining, count);
@@ -6203,11 +6332,17 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
         }
     }
     int64_t started = now();
-    help_until_done(&block.remaining);
+    // Waiting for the parts of a split statement, this thread runs only
+    // nodes as deep as them: a shallower node (another item of a `map`
+    // around the recursion, say) could keep it long after its own block is
+    // done, holding up whatever waits for the statement.
+    help_until_done(&block.remaining, false, split ? block.depth : INT64_MIN);
     waited += now() - started;
     awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
-        record_run(info->profile, parallel_gain(info, block.node_work, block.node_work + count));
+        int64_t gain = parallel_gain(info, block.node_work, block.node_work + count);
+        record_run(info->profile, gain);
+        record_depth(info->profile, block.depth, gain);
     }
 
     int32_t winner = atomic_load(&block.exit_index);

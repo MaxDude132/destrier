@@ -236,7 +236,7 @@ impl Type {
 }
 
 /// The class table and the operations that need it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Types {
     pub classes: Vec<ClassInfo>,
     pub enums: Vec<EnumInfo>,

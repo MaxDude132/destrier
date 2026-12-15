@@ -21,6 +21,7 @@ To see where a benchmark spends its time, build it and run it under perf
 | `reference_counts` | short-lived strings, objects and lists, `with` copies, a map rebuilt key by key |
 | `library_json` | `to_json` and `parse` / `parse<T>` on 40,000 objects |
 | `short_lived` | small objects and local functions that never leave the function making them (stack objects, spec item 116) |
+| `split_calls` | recursions written as one statement (`f(n - 1) + f(n - 2)`), whose calls the compiler splits |
 | `map_big_unshared` | a 20,000-key map nothing else holds, updated 500,000 times in place, then read |
 | `map_big_shared` | the same map keeping the version before each update alive, so each `with` copies its path |
 | `map_small_unshared` | 200,000 maps of 12 string keys built one key at a time |

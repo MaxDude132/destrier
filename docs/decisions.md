@@ -119,5 +119,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Translated columns: `Translated<T>` with `languages [...]` on the database, a translation table, `in(lang)` falling back to the default language, `.language(lang)` queries, JSON by fetch, migrations keeping text as the default language's | 2026-12-15 | [item 103](spec-questions.md#item-103) |
 | The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 104](spec-questions.md#item-104) |
 | Profiling: frame pointers kept by default (`MURMUR_FRAME_POINTERS=0` to leave them out), every compiler-written function named after its function and line | 2026-12-15 | [item 109](spec-questions.md#item-109) |
+| Calls inside one statement (`f(a) + f(b)`) run apart on the pool while a thread is idle, when they act on nothing; `MURMUR_SPLIT=0` turns it off | 2026-12-15 | [item 117](spec-questions.md#item-117) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

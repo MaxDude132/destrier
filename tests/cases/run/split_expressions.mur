@@ -1,0 +1,77 @@
+// Statements whose calls can run apart (spec item 110): the results and
+// the order of effects are those of the statement as written.
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+class Box {
+    value: Int
+
+    fun weight(extra: Int) -> Int {
+        fibonacci(self.value) + extra
+    }
+}
+
+enum Tree {
+    Leaf { value: Int }
+    Node { left: Tree, right: Tree }
+
+    fun total() -> Int {
+        match self {
+            Tree.Leaf { value } => value
+            Tree.Node { left, right } => left.total() + right.total()
+        }
+    }
+}
+
+fun build(depth: Int) -> Tree {
+    if depth == 0 { Tree.Leaf(depth + 1) } else { Tree.Node(build(depth - 1), build(depth - 1)) }
+}
+
+fun checked(n: Int) -> Int ! String {
+    if n < 0 { fail "negative: {n}" }
+    fibonacci(n)
+}
+
+// The second call is only made when the first succeeds.
+fun both(a: Int, b: Int) -> Int ! String {
+    checked(a)! + checked(b)!
+}
+
+fun noisy(n: Int) -> Int {
+    print("noisy {n}")
+    n * 2
+}
+
+fun pick(n: Int) -> Int? {
+    if n > 10 { none } else { fibonacci(n) }
+}
+
+print(fibonacci(20))
+print(build(10).total())
+box = Box(18)
+print(box.weight(1) + box.weight(fibonacci(5)))
+print("{fibonacci(15)} and {fibonacci(16)}")
+print([fibonacci(10), fibonacci(11), fibonacci(12)])
+fun show(result: Int ! String) -> String {
+    match result {
+        Failure(message) => "failed: {message}"
+        value => "{value}"
+    }
+}
+
+print(show(both(10, 12)))
+print(show(both(-1, 12)))
+print(show(both(10, -2)))
+// Calls with effects keep their order.
+print(noisy(1) + noisy(2) + fibonacci(3))
+// The right side of `&&`, `||` and `??` runs only sometimes.
+print(fibonacci(5) > 3 && fibonacci(6) > 7)
+print(pick(11) ?? fibonacci(7) + fibonacci(8))
+total = atomic {
+    fibonacci(12) + fibonacci(13)
+}
+print(total)
+items = [3, 4, 5]
+print(items.map(fibonacci).length() + fibonacci(items.length()) * fibonacci(items.first() ?? 0))

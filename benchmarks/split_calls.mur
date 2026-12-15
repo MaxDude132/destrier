@@ -1,0 +1,27 @@
+// Recursions written as one statement: `Node(build(...), build(...))`,
+// `left.total() + right.total()` and `fibonacci(n - 1) + fibonacci(n - 2)`.
+// The compiler splits the calls of such a statement (spec item 117); they
+// run on the pool only while a thread is idle, near the top of each call tree.
+enum Tree {
+    Leaf { value: Int }
+    Node { left: Tree, right: Tree }
+
+    fun total() -> Int {
+        match self {
+            Tree.Leaf { value } => value
+            Tree.Node { left, right } => left.total() + right.total()
+        }
+    }
+}
+
+fun build(depth: Int) -> Tree {
+    if depth == 0 { Tree.Leaf(1) } else { Tree.Node(build(depth - 1), build(depth - 1)) }
+}
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+tree = build(21)
+print(tree.total() + tree.total())
+print(fibonacci(32))
