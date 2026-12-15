@@ -768,8 +768,8 @@ fn read_relation(
 /// of the same table.
 fn check_relation_names(schema: &Schema, errors: &mut Vec<Diagnostic>) {
     let mut names: HashMap<(usize, String), ()> = HashMap::new();
-    for table in 0..schema.tables.len() {
-        for column in &schema.tables[table].columns {
+    for (table, found) in schema.tables.iter().enumerate() {
+        for column in &found.columns {
             names.insert((table, column.name.clone()), ());
             if let Some(reference) = &column.reference {
                 names.insert((table, reference.name.clone()), ());
