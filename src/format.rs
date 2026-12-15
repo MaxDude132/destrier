@@ -663,27 +663,48 @@ impl Formatter<'_> {
 
     /// `database Name on location { tables, views and triggers }`.
     fn database(&self, database: &Database) -> Doc {
-        // `migrate on open` keeps its place among the members.
-        let mut entries: Vec<Option<&DatabaseMember>> = database.members.iter().map(Some).collect();
-        if let Some(span) = database.migrate_on_open {
-            let at = database
-                .members
-                .iter()
-                .position(|member| member_span(member).start > span.start)
-                .unwrap_or(database.members.len());
-            entries.insert(at, None);
+        // `migrate on open` and `languages [...]` keep their place among
+        // the members.
+        enum Entry<'a> {
+            Member(&'a DatabaseMember),
+            MigrateOnOpen(Span),
+            Languages(&'a Expression, Span),
         }
-        let span_of = |entry: &Option<&DatabaseMember>| match entry {
-            Some(member) => member_span(member),
-            None => database.migrate_on_open.expect("present"),
+        let mut entries: Vec<Entry> = database.members.iter().map(Entry::Member).collect();
+        let place = |entries: &Vec<Entry<'_>>, span: Span| {
+            entries
+                .iter()
+                .position(|entry| {
+                    let start = match entry {
+                        Entry::Member(member) => member_span(member).start,
+                        Entry::MigrateOnOpen(span) | Entry::Languages(_, span) => span.start,
+                    };
+                    start > span.start
+                })
+                .unwrap_or(entries.len())
+        };
+        if let Some(span) = database.migrate_on_open {
+            let at = place(&entries, span);
+            entries.insert(at, Entry::MigrateOnOpen(span));
+        }
+        if let Some((list, span)) = &database.languages {
+            let at = place(&entries, *span);
+            entries.insert(at, Entry::Languages(list, *span));
+        }
+        let span_of = |entry: &Entry| match entry {
+            Entry::Member(member) => member_span(member),
+            Entry::MigrateOnOpen(span) | Entry::Languages(_, span) => *span,
         };
         let opening = self.opening_comment(database.location.span.end);
         let lines = self.lines(
             &entries,
             span_of,
             |entry| match entry {
-                Some(member) => self.database_member(member),
-                None => text("migrate on open"),
+                Entry::Member(member) => self.database_member(member),
+                Entry::MigrateOnOpen(_) => text("migrate on open"),
+                Entry::Languages(list, _) => {
+                    concat(vec![text("languages "), self.expression(list)])
+                }
             },
             database.span.end,
         );

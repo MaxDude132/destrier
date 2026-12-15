@@ -1,6 +1,6 @@
 # SQL databases
 
-`from sql import sqlite, postgres, connect, SqlError`
+`from sql import sqlite, postgres, connect, SqlError, Translated`
 
 A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `mur`: a program needs no database library or client installed to run.
 
@@ -44,6 +44,7 @@ Ana is 31
 
 ```text
 database Name on location {
+    languages ["en", "fr"]
     table Name { fields }
     view name { "SELECT ..." }
     trigger name before|after insert|update|delete on Table { "SQL; SQL" }
@@ -60,6 +61,7 @@ database Name on location {
 | `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
 | `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` |
 | `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` |
+| `Translated<T>`, `T` one of the above but an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
 
@@ -69,7 +71,7 @@ database Name on location {
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `mur migrations make`.
 - A `Date` or `Instant` column compares, orders and updates as dates and instants do: `Post.filter(Post.published >= start).order_by(Post.edited.descending())`, `.update(archived = today)`. An instant is kept to the microsecond (Postgres's precision; the nanoseconds below are dropped), on both databases. SQLite holds both as fixed-width text, so they sort right for years 1 to 9999; its own `CURRENT_DATE` and `CURRENT_TIMESTAMP` write the same forms. A default that is not a literal (`created: Instant = now()`) is given by `create`, like any other. In JSON, a row's dates are written as text (`"2026-12-14"`, `"2026-12-14T09:30:00.25Z"`), see [json](json.md).
-- A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...).
+- A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...), nor, in a table with translated columns, `language` or `translate`.
 
 **References.** A field whose type is another table of the same database refers to one of its rows: `user: User` makes the column `user_id`, and the row's field `user_id: Int`. What happens to the referring rows when the row referred to is deleted is written after the type:
 
@@ -159,6 +161,8 @@ A table's class has these functions. Those that run a statement give `... ! SqlE
 | `row.save()` | `User ! SqlError` | Writes every field of `row` (a copy made with `with`) to its row, found by id |
 | `row.delete()` | `Int ! SqlError` | Deletes its row; gives the number deleted |
 | `order.user` | `User ! SqlError` | The row a reference refers to, fetched (see below) |
+| `Post.language(code)` | a query | Reads translated columns in that language only (see [Translated columns](#translated-columns)) |
+| `post.translate(code, title = ...)` | `Post ! SqlError` | Writes one language of the row's translated columns |
 
 A query (`User.filter(...)`) can be narrowed further with the same `filter`, `exclude`, `order_by`, `limit` and `skip`, and is run by one of:
 
@@ -285,6 +289,68 @@ run()?
 ```
 
 This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `MURMUR_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+
+## Translated columns
+
+A column whose type is `Translated<T>` holds one value per language, like Django's modeltranslation. The database lists its languages, the default first, and a row reads its value in any of them with `in`, which falls back to the default language when the row has none in that one:
+
+```murmur
+from sql import sqlite, SqlError, Translated
+
+database Site on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Post {
+        slug: String unique
+        title: Translated<String>
+        summary: Translated<String?>
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    // A plain value is the default language's.
+    hello = Post.create("hello", "Hello")?
+    print(hello.title.in("fr"))
+    hello.translate("fr", title = "Bonjour")?
+    Post.create("news", Translated(Map("en" -> "News", "fr" -> "Nouvelles")))?
+    for post in Post.order_by(Post.title.in("fr")).all()? {
+        print("{post.slug}: {post.title.in("fr")} / {post.title.in("en")}")
+    }
+    found = Post.filter(Post.title.in("fr").starts_with("Bon")).language("fr").all()?
+    print(found.length())
+}
+
+run()?
+```
+
+```text output
+Hello
+hello: Bonjour / Hello
+news: Nouvelles / News
+1
+```
+
+**Storage.** A table with translated columns gets a translation table, its name followed by `_translation` (`post_translation`): `id`, `row_id` (the row, deleted with it), `language`, then one column per translated column, which may be `NULL`. `row_id` and `language` are unique together. Raw SQL can read it like any table. A row's translations need a value in the default language for each translated column whose `T` is not optional: `create` and `save` fail without it, and reading a row that has none fails with a `SqlError`.
+
+**Reading.**
+
+- A row holds every language: `post.title` is a `Translated<String>`, read in one more query for all the rows a query gives, never one per row. `in(language)` gives a `T`, falling back to the default language; `exactly(language)` gives a `T?` with no fallback; `languages()` lists those it has.
+- `.language(lang)` on a table or a query (`Post.language(lang).filter(...)`) reads only that language and the default one. Its rows' translated values are written by `to_json` as the language's value alone, `"title": "Bonjour"`; a row read with every language writes them all, `"title": {"en": "Hello", "fr": "Bonjour"}`. `parse` reads both shapes (a single value is the default language's).
+- A server handler takes the language with `lang: Language` from the [`languages()` middleware](server.md) and passes it on: `post.title.in(lang)`.
+
+**Conditions and order** name the language, with the same fallback, computed by the database: `Post.filter(Post.title.in(lang) == "Bonjour")`, `Post.title.in(lang).contains(text)`, `order_by(Post.title.in(lang).descending())`, and through references, `Post.category.name.in(lang)`. A translated column without `in` is an error there.
+
+**Writing.**
+
+| | |
+| --- | --- |
+| `Post.create("hello", "Hello")` | A plain value is the default language's value (anywhere a `Translated<T>` is expected) |
+| `Post.create("hello", Translated(Map("en" -> "Hello", "fr" -> "Bonjour")))` | Several languages at once |
+| `post.translate("fr", title = "Bonjour")` | Writes one language of the row, leaving its other columns and languages as they are; gives the row read again |
+| `post.with(title = post.title.with_language("fr", "Salut")).save()` | Writes the row and every language its values hold; languages it does not hold are kept |
+
+A language the database does not list fails with a `SqlError`. `update` on a query cannot set a translated column. In `create`, translated columns come after the others, required ones before those with defaults; naming them is clearest.
+
+**Migrations.** `mur migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
 
 ## Raw SQL
 
@@ -522,4 +588,5 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 - Undoing a migration: a mistake is fixed by a new migration.
 - Types beyond `Int`, `Float`, `String` and `Bool` (dates, bytes, JSON), and keys other than `id`.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
+- Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.

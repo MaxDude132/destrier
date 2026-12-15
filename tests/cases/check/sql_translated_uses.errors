@@ -1,0 +1,28 @@
+error: column `title` is translated: say in which language
+  --> check/sql_translated_uses.mur:12:22
+   |
+12 |     Post.filter(Post.title == "Hello").all()?
+   |                      ^^^^^ a value per language
+   = help: read it in one language, falling back to the default: `Post.title.in(language)`
+
+error: column `slug` is not translated
+  --> check/sql_translated_uses.mur:13:30
+   |
+13 |     Post.filter(Post.slug.in(lang) == "x").all()?
+   |                              ^^^^ `in` picks a language of a `Translated` column
+
+error: column `title` is translated: say in which language
+  --> check/sql_translated_uses.mur:14:24
+   |
+14 |     Post.order_by(Post.title).all()?
+   |                        ^^^^^ a value per language
+   = help: read it in one language, falling back to the default: `Post.title.in(language)`
+
+error: column `title` is translated: `update` cannot set it
+  --> check/sql_translated_uses.mur:15:42
+   |
+15 |     Post.filter(Post.slug == "x").update(title = "Bye")?
+   |                                          ^^^^^ a value per language
+   = help: set one language of a row with `row.translate("fr", title = ...)`, or every language with `row.with(...).save()`
+
+4 errors found in check/sql_translated_uses.mur

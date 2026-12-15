@@ -1,0 +1,78 @@
+// Translated columns: a value per language, kept in a translation table.
+from sql import sqlite, SqlError, Translated
+from json import to_json
+
+database Site on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Category {
+        name: Translated<String>
+    }
+    table Post {
+        category: Category on delete cascade
+        slug: String unique
+        title: Translated<String>
+        summary: Translated<String?>
+        views: Int = 0
+    }
+}
+
+fun failure_of(result: Post ! SqlError) -> String {
+    match result {
+        Failure(error) => error.message
+        post => "created {post.slug}"
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    news = Category.create(Translated(Map("en" -> "News", "fr" -> "Nouvelles")))?
+    tips = Category.create("Tips")?
+    // A plain value is the default language's.
+    hello = Post.create(news.id, "hello", "Hello")?
+    print(hello.title.in("fr"))
+    print(hello.title.exactly("fr") ?? "no French title")
+    bonjour = hello.translate("fr", title = "Bonjour")?
+    print(bonjour.title.in("fr"))
+    print(bonjour.title.languages().join(" "))
+    Post.create(tips.id, "two", Translated(Map("en" -> "Two", "fr" -> "Deux")), summary = "Second")?
+    Post.create(tips.id, "three", "Three", views = 3)?
+
+    // Conditions and order name the language; a missing one falls back.
+    for post in Post.order_by(Post.title.in("fr").descending()).all()? {
+        print("{post.slug}: {post.title.in("fr")} / {post.summary.in("fr") ?? "-"} in {post.category?.name.in("fr")}")
+    }
+    print(Post.filter(Post.title.in("fr").starts_with("B")).count()?)
+    print(Post.filter(Post.title.in("nb") == "Two").count()?)
+    print(Post.filter(Post.category.name.in("fr") == "Nouvelles").count()?)
+    sorted = Post.order_by(Post.category.name.in("fr"), Post.slug).all()?
+    print(sorted.map(slug_of).join(" "))
+
+    // Rows hold every language, or the one a query asks for.
+    print(to_json(Post.get(Post.slug == "two")?))
+    print(to_json(Post.language("fr").filter(Post.slug == "hello").all()?))
+
+    // Saving writes the languages the row holds.
+    two = Post.get(Post.slug == "two")?
+    saved = two.with(title = two.title.with_language("en", "Second post")).save()?
+    print("{saved.title.in("en")} / {saved.title.in("fr")}")
+
+    // The default language is required, and only declared ones are kept.
+    print(failure_of(Post.create(news.id, "bad", Translated(Map("fr" -> "Seulement")))))
+    print(failure_of(hello.translate("nb", title = "Hei")))
+
+    // Raw SQL sees the translation table; rows of a table are translated.
+    print(Site.query("SELECT language FROM post_translation WHERE language = 'fr'")?.length())
+    categories = Site.query("SELECT * FROM category ORDER BY id")?
+    print(categories.map(name_of).join(", "))
+    news.delete()?
+    print(Site.query("SELECT language FROM post_translation")?.length())
+}
+
+fun slug_of(post: Post) -> String {
+    post.slug
+}
+
+fun name_of(category: Category) -> String {
+    category.name.in("fr")
+}
+
+run()?

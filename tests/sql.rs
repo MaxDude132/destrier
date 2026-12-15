@@ -197,6 +197,7 @@ fn postgres() {
         "sql_raw",
         "sql_query_functions",
         "sql_update_order",
+        "sql_translated",
     ] {
         let (source, expected) = case(name);
         let source = source

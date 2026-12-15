@@ -41,6 +41,9 @@ pub enum Replacement {
         class: String,
         spans: [Span; 4],
     },
+    /// `value`: `function(value)`, with spans for the function's name and
+    /// for the value inside.
+    Wrapped(String, [Span; 2]),
 }
 
 /// Checks the program, generating wrappers for the built-ins it uses as
@@ -261,6 +264,19 @@ impl Writer<'_> {
 pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<ExpressionKind> {
     match (replacement, kind) {
         (Replacement::Name(name), _) => Some(ExpressionKind::Name(name.clone())),
+        (Replacement::Wrapped(function, [name, value]), _) => Some(ExpressionKind::Call {
+            callee: Box::new(Expression {
+                kind: ExpressionKind::Name(function.clone()),
+                span: *name,
+            }),
+            arguments: vec![Argument {
+                name: None,
+                value: Expression {
+                    kind: kind.clone(),
+                    span: *value,
+                },
+            }],
+        }),
         (Replacement::Bound(function), ExpressionKind::Field { object, .. }) => {
             Some(ExpressionKind::Partial {
                 function: function.clone(),

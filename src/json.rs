@@ -287,6 +287,21 @@ impl Generator<'_> {
                 let _ = write!(body, "    fail {unknown}(path, variant, \"{listed}\")");
                 body
             }
+            // A translated value: an object of languages, or one value,
+            // the default language's.
+            Type::Class(id) if let Some(inner) = self.translated(*id) => {
+                let class = self.name(&self.types.classes[*id].name.clone());
+                let read = self.reader(&inner);
+                let values =
+                    self.reader(&Type::Map(Box::new(Type::String), Box::new(inner.clone())));
+                let inner_text = self.type_text(&inner);
+                let empty = format!("        empty: Map<String, {inner_text}> = Map()\n");
+                let template = self.name(crate::checker::TRANSLATED_CLASS);
+                let _ = class;
+                format!(
+                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)?), \"\", none)\n        }}\n        _ => {template}({values}(value, path)?, \"\", none)\n    }}"
+                )
+            }
             // The `time` module's values are text, as their `parse` reads.
             Type::Class(id) if is_time_text(&self.types.classes[*id].name) => {
                 let class = self.name(&self.types.classes[*id].name.clone());
@@ -459,6 +474,15 @@ impl Generator<'_> {
                 let text = self.helper("write_text");
                 format!("    {text}(value.to_string())")
             }
+            // A translated value: the language a query read, or every
+            // language by its code.
+            Type::Class(id) if let Some(inner) = self.translated(*id) => {
+                let write = self.writer(&inner);
+                let values = self.writer(&Type::Map(Box::new(Type::String), Box::new(inner)));
+                format!(
+                    "    match value.language {{\n        none => {values}(value.values)\n        language => {write}(value.in(language))\n    }}"
+                )
+            }
             // A single variant is written as its enum is.
             Type::Class(id) if self.types.classes[*id].enumeration.is_some() => {
                 let enumeration = self.types.classes[*id].enumeration.expect("checked");
@@ -494,6 +518,19 @@ impl Generator<'_> {
         };
         let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
         name
+    }
+}
+
+impl Generator<'_> {
+    /// The `T` of a `sql.Translated<T>`.
+    fn translated(&self, id: crate::types::ClassId) -> Option<Type> {
+        let (template, arguments) = self.types.classes[id].instance_of.as_ref()?;
+        match arguments.as_slice() {
+            [inner] if self.types.classes[*template].name == crate::checker::TRANSLATED_CLASS => {
+                Some(inner.clone())
+            }
+            _ => None,
+        }
     }
 }
 

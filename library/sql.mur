@@ -70,6 +70,67 @@ fun connect(url: String) -> Location {
     Location("unknown", url)
 }
 
+// The value of a `Translated<T>` column: one value per language of the
+// database. `in(language)` gives the language's value, or the default
+// language's when it has none:
+//
+//     post.title.in("fr")
+//
+// A value made by the program, `Translated(Map("en" -> "Hello", "fr" -> "Bonjour"))`,
+// is written with `create` or `save`. A plain value where a `Translated<T>`
+// is expected (`Post.create(title = "Hello")`) is the default language's.
+class Translated<T> {
+    // By language code. The key "" stands for the database's default
+    // language, whichever it is.
+    values: Map<String, T>
+    // The default language, which `in` falls back to: set on the values read
+    // from a database.
+    fallback: String = ""
+    // The language a query's `.language(lang)` read: `to_json` writes this
+    // language's value alone.
+    language: String? = none
+
+    // The value in `language`, else in the default language.
+    fun in(language: String) -> T {
+        entries = self.values.entries()
+        found = entry_of(entries, language, 0) ?? entry_of(entries, self.fallback, 0) ?? entry_of(entries, "", 0) ?? entries.first() ?? panic("a Translated value holds no language")
+        found.second
+    }
+
+    // The value in `language` alone, with no fallback: `none` when it has
+    // none.
+    fun exactly(language: String) -> T? {
+        self.values.get(language)
+    }
+
+    // The languages that have a value.
+    fun languages() -> List<String> {
+        self.values.keys()
+    }
+
+    // The same values, with `value` in `language`.
+    fun with_language(language: String, value: T) -> Translated<T> {
+        Translated(self.values.with(language, value), self.fallback, self.language)
+    }
+}
+
+// The entry of `key`, looked for from `index`. (A `Map` of optional values
+// gives `none` both for a missing key and for a key holding `none`.)
+private fun entry_of<T>(entries: List<Pair<String, T>>, key: String, index: Int) -> Pair<String, T>? {
+    entry = entries.get(index) ?? return none
+    if entry.first == key {
+        return entry
+    }
+    entry_of(entries, key, index + 1)
+}
+
+// A plain value where a `Translated<T>` is expected: the default
+// language's. The compiler writes the call.
+fun translated_default<T>(value: T) -> Translated<T> {
+    empty: Map<String, T> = Map()
+    Translated(empty.with("", value), "", none)
+}
+
 // ----- Used by the code the compiler writes for databases ---------------------
 
 // What a statement gave back: a flat list of cells, row after row, after the
@@ -333,6 +394,38 @@ fun number_parameters(text: String, start: Int) -> String {
 fun number_from(pieces: List<String>, index: Int, done: String, next: Int) -> String {
     piece = pieces.get(index) ?? return done
     number_from(pieces, index + 1, done + "$" + "{next}" + piece, next + 1)
+}
+
+// The same where a `Translated<T?>` is expected.
+fun translated_optional<T>(value: T?) -> Translated<T?> {
+    empty: Map<String, T?> = Map()
+    Translated(empty.with("", value), "", none)
+}
+
+// The values of a `Translated<T>` by language, with the value for the
+// database's default language (key "") under `default`. A value given for
+// `default` by name wins.
+fun translated_values<T>(value: Translated<T>, default: String) -> Map<String, T> {
+    empty: Map<String, T> = Map()
+    named_values(value.values.entries(), 0, default, empty)
+}
+
+private fun named_values<T>(entries: List<Pair<String, T>>, index: Int, default: String, done: Map<String, T>) -> Map<String, T> {
+    entry = entries.get(index) ?? return done
+    next = if entry.first == "" {
+        done.with(default, entry.second)
+    } else {
+        done.with(entry.first, entry.second)
+    }
+    named_values(entries, index + 1, default, next)
+}
+
+// A language as a quoted SQL literal, for ordering by a translated column:
+// one of the database's languages, else the default one (which the value
+// falls back to anyway).
+fun language_literal(language: String, known: List<String>) -> String {
+    code = if known.contains(language) { language } else { known.first() ?? "" }
+    "'" + code + "'"
 }
 
 // Two conditions that must both hold.

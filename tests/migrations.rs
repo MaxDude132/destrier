@@ -474,6 +474,114 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
 }
 
 /// Steps that throw data away must say so.
+/// Columns becoming translated, a new translated column, a renamed table
+/// with a translation table, and a column no longer translated.
+fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    clear();
+    let declare = |languages: &str, table: &str, columns: &str| {
+        write(
+            work,
+            "site.mur",
+            &program(
+                &format!(
+                    "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                     database Site on LOCATION {{\n{languages}    table {table} {{\n        slug: String\n{columns}    }}\n}}\n"
+                ),
+                function,
+                location,
+            ),
+        );
+    };
+    let script = |file: &str, table: &str, source: &str| {
+        write(work, file, &format!("from site import {table}\n\n{source}"));
+    };
+    declare("", "Post", "        title: String\n");
+    succeeds(work, &["migrations", "make", "site.mur"], "");
+    script(
+        "seed.mur",
+        "Post",
+        "Post.create(\"a\", \"Hello\")?\nPost.create(\"b\", \"World\")?\n",
+    );
+    succeeds(work, &["migrate", "seed.mur"], "");
+    succeeds(work, &["run", "seed.mur"], "");
+
+    // The title becomes translated: its text is the default language's.
+    let languages = "    languages [\"en\", \"fr\"]\n";
+    declare(
+        languages,
+        "Post",
+        "        title: Translated<String>\n        summary: Translated<String?>\n",
+    );
+    succeeds(work, &["migrations", "make", "site.mur"], "");
+    let expand = read(work, "migrations/Site/0002_change_post_title_and_more.mur");
+    assert!(
+        expand.contains("add Post.title_new: Translated<String> after title")
+            && expand.contains("add Post.summary: Translated<String?>"),
+        "{expand}"
+    );
+    let backfill = read(
+        work,
+        "migrations/Site/0003_change_post_title_and_more_backfill.mur",
+    );
+    assert!(
+        backfill.contains("INSERT INTO \\\"post_translation\\\""),
+        "{backfill}"
+    );
+    script(
+        "app.mur",
+        "Post",
+        "first = Post.order_by(Post.slug).first()? ?? panic(\"no post\")\n\
+         first.translate(\"fr\", title = \"Bonjour\")?\n\
+         for post in Post.order_by(Post.title.in(\"fr\")).all()? {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.summary.in(\"fr\") ?? \"-\"}\")\n}\n",
+    );
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "a Bonjour -\nb World -\n"
+    );
+
+    // A renamed table keeps its translations; a new required translated
+    // column gets a value for the rows that exist.
+    declare(
+        languages,
+        "Article",
+        "        title: Translated<String>\n        body: Translated<String>\n",
+    );
+    succeeds(work, &["migrations", "make", "site.mur"], "y\nn\n");
+    let backfill = "migrations/Site/0006_rename_article_and_more_backfill.mur";
+    let text = read(work, backfill);
+    assert!(text.contains("CAST({TODO_body} AS TEXT)"), "{text}");
+    write(work, backfill, &text.replace("TODO_body", "\"(empty)\""));
+    script(
+        "app.mur",
+        "Article",
+        "for post in Article.order_by(Article.slug).all()? {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.body.in(\"fr\")}\")\n}\n",
+    );
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "a Bonjour (empty)\nb World (empty)\n"
+    );
+
+    // No longer translated: the default language's text stays.
+    declare(
+        languages,
+        "Article",
+        "        title: String\n        body: Translated<String>\n",
+    );
+    succeeds(work, &["migrations", "make", "site.mur"], "");
+    script(
+        "app.mur",
+        "Article",
+        "for post in Article.order_by(Article.slug).all()? {\n    print(\"{post.slug} {post.title}\")\n}\n",
+    );
+    succeeds(work, &["migrate", "app.mur"], "");
+    assert_eq!(
+        succeeds(work, &["run", "app.mur"], ""),
+        "a Hello\nb World\n"
+    );
+}
+
 #[test]
 fn destructive_steps_are_marked() {
     let work = work("destructive");
@@ -541,10 +649,14 @@ fn sqlite() {
     dates(&dated, "sqlite", "sqlite(\"shop.db\")", &|| {
         let _ = std::fs::remove_file(dated.join("shop.db"));
     });
+    let translations = self::work("sqlite-translated");
+    translated(&translations, "sqlite", "sqlite(\"site.db\")", &|| {
+        let _ = std::fs::remove_file(translations.join("site.db"));
+    });
     // A database in memory is new each run.
     let memory = self::work("sqlite-memory");
     on_open(&memory, "sqlite", "sqlite(\":memory:\")", &|| {}, false);
-    for work in [work, failing, open, memory, dated] {
+    for work in [work, failing, open, memory, dated, translations] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
@@ -576,8 +688,10 @@ fn postgres() {
     on_open(&open, "postgres", &location, &clear, true);
     let dated = self::work("postgres-dates");
     dates(&dated, "postgres", &location, &clear);
+    let translations = self::work("postgres-translated");
+    translated(&translations, "postgres", &location, &clear);
     clear();
-    for work in [reset_work, work, failing, open, dated] {
+    for work in [reset_work, work, failing, open, dated, translations] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }

@@ -96,6 +96,9 @@ pub struct ValueRequest {
     pub return_type: Type,
 }
 
+/// The full name of the `sql` module's class of translated values.
+pub const TRANSLATED_CLASS: &str = "sql.Translated";
+
 /// A failure changed into another, rewritten before code generation.
 #[derive(Clone, Debug)]
 pub enum FailureRequest {
@@ -105,6 +108,11 @@ pub enum FailureRequest {
     /// `from(error)` takes the value's failure: by the span of the `?`
     /// expression, with the class's full name.
     Convert(Span, String),
+    /// A plain value given where a `sql.Translated<T>` of its type is
+    /// expected (`Post.create(title = "Hello")`): by the value's span. It
+    /// becomes the default language's value.
+    /// Whether its `T` is optional.
+    Translated(Span, bool),
 }
 
 /// One call needing JSON code generated for a type.
@@ -3547,6 +3555,22 @@ impl Checker {
         }
     }
 
+    /// Whether `expected` is the `sql` module's `Translated<T>` and
+    /// `actual` fits its `T`: a plain value standing for the default
+    /// language's.
+    /// Gives whether that `T` is optional.
+    fn translated_value(&self, actual: &Type, expected: &Type) -> Option<bool> {
+        let Type::Class(class) = expected else {
+            return None;
+        };
+        let (template, arguments) = self.types.classes[*class].instance_of.as_ref()?;
+        let [inner] = arguments.as_slice() else {
+            return None;
+        };
+        (self.types.classes[*template].name == TRANSLATED_CLASS && self.types.fits(actual, inner))
+            .then_some(matches!(inner, Type::Optional(_)))
+    }
+
     /// The class `?` converts a failure to: `expected` when it is a class
     /// with a static `fun from(error: E) -> C` that takes `error`.
     fn converts_through_from(&self, error: &Type, expected: &Type) -> Option<String> {
@@ -4126,6 +4150,11 @@ impl Checker {
             if let Some((ty, value_span)) = argument
                 && !self.types.fits(&ty, expected)
             {
+                if let Some(optional) = self.translated_value(&ty, expected) {
+                    self.failure_requests
+                        .push(FailureRequest::Translated(value_span, optional));
+                    continue;
+                }
                 self.mismatch(&ty, expected, value_span, &format!("argument `{name}`"));
             }
         }

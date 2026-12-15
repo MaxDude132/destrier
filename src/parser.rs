@@ -242,6 +242,19 @@ impl Parser {
         }
     }
 
+    /// A method's or field's name, after `.` or `fun`: a name, or the
+    /// keyword `in`, which a method may be called (`title.in(language)`).
+    fn member_name(&mut self, what: &str) -> Result<Identifier> {
+        if self.at(&TokenKind::In) {
+            let token = self.advance();
+            return Ok(Identifier {
+                name: "in".to_string(),
+                span: token.span,
+            });
+        }
+        self.identifier(what)
+    }
+
     fn with_no_block<T>(&mut self, no_block: bool, parse: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.no_block;
         self.no_block = no_block;
@@ -488,7 +501,7 @@ impl Parser {
 
     fn function(&mut self) -> Result<Function> {
         let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
-        let name = self.identifier("a function name")?;
+        let name = self.member_name("a function name")?;
         let type_parameters = self.type_parameters()?;
         let parameters = self.parameters()?;
         let return_type = self.return_type()?;
@@ -895,6 +908,7 @@ impl Parser {
         self.skip_newlines();
         let mut members = Vec::new();
         let mut migrate_on_open = None;
+        let mut languages = None;
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let word = match self.peek_kind() {
                 TokenKind::Identifier(word) => word.clone(),
@@ -913,12 +927,38 @@ impl Parser {
                 }
                 continue;
             }
-            let member = match word.as_str() {
-                "table" => self.table().map(DatabaseMember::Table),
-                "view" => self.view().map(DatabaseMember::View),
-                "trigger" => self.trigger().map(DatabaseMember::Trigger),
-                _ => Err(self.expected("`table`, `view`, `trigger` or `migrate on open`")),
-            };
+            if word == "languages" && matches!(self.nth_kind(1), TokenKind::LeftBracket) {
+                let start = self.advance().span.start;
+                match self.expression() {
+                    Ok(list) => {
+                        let span = self.span_from(start);
+                        if languages.is_some() {
+                            self.diagnostics.push(
+                                Diagnostic::error("a database lists its languages once", span)
+                                    .with_label("a second list"),
+                            );
+                        } else {
+                            languages = Some((list, span));
+                        }
+                    }
+                    Err(diagnostic) => {
+                        self.recover(diagnostic);
+                        continue;
+                    }
+                }
+                if let Err(diagnostic) = self.end_of_statement("table, view and trigger") {
+                    self.recover(diagnostic);
+                }
+                continue;
+            }
+            let member =
+                match word.as_str() {
+                    "table" => self.table().map(DatabaseMember::Table),
+                    "view" => self.view().map(DatabaseMember::View),
+                    "trigger" => self.trigger().map(DatabaseMember::Trigger),
+                    _ => Err(self
+                        .expected("`table`, `view`, `trigger`, `languages` or `migrate on open`")),
+                };
             match member.and_then(|member| {
                 self.end_of_statement("table, view and trigger")
                     .map(|()| member)
@@ -933,6 +973,7 @@ impl Parser {
             location,
             members,
             migrate_on_open,
+            languages,
             span: self.span_from(start),
         })
     }
@@ -1820,7 +1861,7 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let field = self.identifier("a field or method name after `.`")?;
+                    let field = self.member_name("a field or method name after `.`")?;
                     let span = expression.span.to(field.span);
                     expression = Expression {
                         kind: ExpressionKind::Field {

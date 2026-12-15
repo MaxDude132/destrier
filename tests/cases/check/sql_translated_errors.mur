@@ -1,0 +1,15 @@
+from sql import sqlite, SqlError
+
+database Plain on sqlite(":memory:") {
+    table Note {
+        text: Translated<String>
+    }
+}
+
+database Site on sqlite(":memory:") {
+    languages ["en", "en", ""]
+    table Post {
+        title: Translated<String> unique
+        body: Translated<Post>
+    }
+}
