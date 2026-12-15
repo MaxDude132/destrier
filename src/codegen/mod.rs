@@ -31,7 +31,7 @@
 mod borrow;
 mod calls;
 mod dynamic;
-mod inline;
+pub(crate) mod inline;
 mod integers;
 mod library;
 mod lower;
@@ -1254,12 +1254,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// Declares (once) and returns a function of `runtime/runtime.c`.
     fn runtime(&self, name: &str) -> FunctionValue<'ctx> {
-        // Counting references: the program's own copies, which inline.
-        match name {
-            "murmur_retain" => return self.counting_function(false),
-            "murmur_release" => return self.counting_function(true),
-            _ => {}
-        }
         if let Some(function) = self.module.get_function(name) {
             return function;
         }
@@ -1271,7 +1265,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let pointer_return = self.pointer_type();
         let function_type = match name {
             "murmur_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
-            "murmur_release_last"
+            "murmur_retain"
+            | "murmur_release"
             | "murmur_print"
             | "murmur_panic"
             | "murmur_panic_text"

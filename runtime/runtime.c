@@ -194,6 +194,11 @@ static void drop_stack_object(Object *object) {
     }
 }
 
+// For the release the compiler inlines into generated code (inline.rs).
+void murmur_drop_stack_object(void *value) {
+    drop_stack_object(value);
+}
+
 // Objects whose count reached zero, waiting for their drop to run. Dropping
 // one releases its children, which land here instead of recursing.
 static _Thread_local Object **pending;

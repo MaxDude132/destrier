@@ -327,9 +327,19 @@ impl<'ctx> Generator<'ctx, '_> {
         let pointer = self
             .builder
             .build_int_to_ptr(word, self.pointer_type(), "")?;
-        // Big numbers are rare: the call stays out of line.
-        let function = self.runtime_counting(release);
-        self.builder.build_call(function, &[pointer.into()], "")?;
+        let function = self.runtime(if release {
+            "murmur_release"
+        } else {
+            "murmur_retain"
+        });
+        let call = self.builder.build_call(function, &[pointer.into()], "")?;
+        // Big numbers are rare: this count stays a call when the others
+        // are inlined (inline.rs), so the common path stays short.
+        let noinline = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        call.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context.create_enum_attribute(noinline, 0),
+        );
         self.builder.build_unconditional_branch(done)?;
         self.builder.position_at_end(done);
         Ok(())
