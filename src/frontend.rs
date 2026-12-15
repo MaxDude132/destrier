@@ -71,7 +71,7 @@ fn stem(path: &Path) -> String {
 /// Builds the page program at `path` into `folder`. A failure comes as the
 /// text to show (diagnostics rendered with their source).
 pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, String> {
-    build_from(path, folder, reload, None)
+    build_from(path, folder, reload, None, false)
 }
 
 /// `mur build --target web`: builds the page into `folder`, its paths
@@ -104,16 +104,25 @@ pub fn build_static(path: &str, folder: &Path, source: Option<Source>) -> Result
         Some(Source::Data(data)) => Some(data.as_path()),
         _ => None,
     };
-    build_from(path, folder, None, base.as_deref().map(|base| (base, data)))
+    build_from(
+        path,
+        folder,
+        None,
+        base.as_deref().map(|base| (base, data)),
+        true,
+    )
 }
 
 /// The page build: `given` is the address the renderer's fetches go to
-/// (with the data folder behind it, for messages), when there is one.
+/// (with the data folder behind it, for messages), when there is one;
+/// `alone` when the build is the site (`mur build --target web`), not a
+/// server's frontend, which renders `paths_from`'s paths per request.
 fn build_from(
     path: &str,
     folder: &Path,
     reload: Option<u16>,
     given: Option<(&str, Option<&Path>)>,
+    alone: bool,
 ) -> Result<Built, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
@@ -168,7 +177,7 @@ fn build_from(
     let work = driver::WorkDirectory::new().map_err(shown)?;
     let renderer = work.path.join("renderer");
     driver::build(&program, &checked, &renderer).map_err(shown)?;
-    let ready = render_paths(&renderer, given)?;
+    let ready = render_paths(&renderer, given, alone)?;
     for page in &ready {
         if page.status >= 400 {
             return Err(format!(
@@ -230,6 +239,7 @@ fn build_from(
 fn render_paths(
     renderer: &Path,
     given: Option<(&str, Option<&Path>)>,
+    alone: bool,
 ) -> Result<Vec<ReadyPage>, String> {
     let run = |wanted: &str| -> Result<Option<String>, String> {
         let mut command = std::process::Command::new(renderer);
@@ -257,6 +267,23 @@ fn render_paths(
         return Ok(ready);
     };
     for line in paths.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // A `paths_from` URL that could not be read, or that was not
+        // fetched for want of a source.
+        if let Some(problem) = line.strip_prefix('!') {
+            return Err(format!("error: {problem}\n"));
+        }
+        if let Some(url) = line.strip_prefix('?') {
+            if alone {
+                return Err(format!(
+                    "error: the page's `paths_from` lists `{url}`, which the build fetches \
+                     from a source: build with `--api <url>` or `--data <folder>`\n"
+                ));
+            }
+            continue;
+        }
         let path = page_path(line).ok_or_else(|| {
             format!(
                 "error: `{line}` in the page's `paths` is not a path to render: \
@@ -395,9 +422,15 @@ fn answer_data(mut stream: std::net::TcpStream, folder: &Path) {
     let method = words.next().unwrap_or("");
     let target = words.next().unwrap_or("/");
     let (status, kind, body) = if method != "GET" && method != "HEAD" {
-        (405, "text/plain", b"a data folder answers GET only\n".to_vec())
+        (
+            405,
+            "text/plain",
+            b"a data folder answers GET only\n".to_vec(),
+        )
     } else {
-        match data_file(folder, target).and_then(|file| std::fs::read(&file).ok().map(|bytes| (file, bytes))) {
+        match data_file(folder, target)
+            .and_then(|file| std::fs::read(&file).ok().map(|bytes| (file, bytes)))
+        {
             Some((file, bytes)) => {
                 let kind = match file.extension().and_then(|extension| extension.to_str()) {
                     Some("json") => "application/json",
@@ -641,4 +674,32 @@ pub fn embedded_files(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::data_file;
+
+    #[test]
+    fn a_data_folder_answers_by_path_and_stays_inside() {
+        let folder = std::env::temp_dir().join(format!("murmur-data-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("api/posts/list")).unwrap();
+        std::fs::write(folder.join("api/posts/hello.json"), "1").unwrap();
+        std::fs::write(folder.join("api/posts/plain"), "2").unwrap();
+        std::fs::write(folder.join("api/posts/list/index.json"), "3").unwrap();
+        std::fs::write(folder.join("api/posts/a b.json"), "4").unwrap();
+        let found = |target: &str| {
+            data_file(&folder, target).map(|file| std::fs::read_to_string(file).unwrap())
+        };
+        assert_eq!(found("/api/posts/hello").as_deref(), Some("1"));
+        assert_eq!(found("/api/posts/hello?x=1").as_deref(), Some("1"));
+        assert_eq!(found("/api/posts/plain").as_deref(), Some("2"));
+        assert_eq!(found("/api/posts/list").as_deref(), Some("3"));
+        assert_eq!(found("/api/posts/a%20b").as_deref(), Some("4"));
+        assert_eq!(found("/api/posts/missing"), None);
+        assert_eq!(found("/api/../api/posts/hello"), None);
+        assert_eq!(found("/api/posts/%2e%2e/posts/hello"), None);
+        assert_eq!(found("/api/posts/..%2fposts%2fhello"), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

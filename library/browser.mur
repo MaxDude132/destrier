@@ -1029,6 +1029,11 @@ class Page<S, M> {
     // that search engines and link previews see the page's content. The
     // paths of its routes without `{name}` parts are added.
     paths: List<String> = ["/"]
+    // URLs whose answers list more paths to build: each one, fetched while
+    // building from `--api <url>` or `--data <folder>`, answers a JSON
+    // array of paths (`["/blog/hello", "/blog/second"]`). For routes with
+    // values whose paths come from data.
+    paths_from: List<String> = []
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -1593,10 +1598,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         fun route_path(route: PageRoute<S, M>) -> String {
             route.path
         }
-        return Reacted(
-            running,
-            (running.page.paths + running.page.routes.filter(fixed).map(route_path)).join("\n"),
-        )
+        listed = running.page.paths + running.page.routes.filter(fixed).map(route_path)
+        base = rest.get(0) ?? ""
+        fun from_data(url: String) -> String {
+            paths_at(url, base)
+        }
+        fetched = running.page.paths_from.map(from_data)
+        return Reacted(running, (listed + fetched).join("\n"))
     }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
@@ -1999,6 +2007,34 @@ private fun settle<S, M>(
         }
     }
     run.fold(settled, each)
+}
+
+// The paths a `paths_from` URL lists, one per line, fetched from `base`.
+// A line starting with `!` says why there are none (see src/frontend.rs);
+// `?` and the URL when the build has no source to fetch from.
+private fun paths_at(url: String, base: String) -> String {
+    if base.is_empty() {
+        return "?{url}"
+    }
+    no_headers: Map<String, String> = Map()
+    fetched = fetch_ahead("GET", url, "", no_headers, base)
+    if fetched.status == 0 {
+        return "!`GET {url}` (in `paths_from`) got no answer: {fetched.problem}"
+    }
+    if !fetched.ok() {
+        return "!`GET {url}` (in `paths_from`) answered {fetched.status}"
+    }
+    fun path(item: Json) -> String {
+        match item {
+            Json.Text { value } => value.replace("\n", " ")
+            _ => "!`GET {url}` (in `paths_from`) holds {item.to_string()}, not a path in quotes"
+        }
+    }
+    match parse(fetched.body) {
+        Failure(error) => "!`GET {url}` (in `paths_from`) is not JSON: {error.message}"
+        Json.Array { items } => items.map(path).join("\n")
+        _ => "!`GET {url}` (in `paths_from`) is not a JSON array of paths"
+    }
 }
 
 // A fetch made by the renderer: a path (`/api/posts`) goes to `base`.

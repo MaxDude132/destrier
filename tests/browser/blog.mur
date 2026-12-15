@@ -13,7 +13,8 @@ class Blog {
     found: Bool = true
 }
 
-app = Page(Blog(), missing, update, opened = Msg.Opened)
+// A static build (`--api`, `--data`) renders the posts `/api/paths` lists.
+app = Page(Blog(), missing, update, opened = Msg.Opened, paths_from = ["/api/paths"])
 
 @app.route("/")
 fun home(blog: Blog) -> Html<Msg> {

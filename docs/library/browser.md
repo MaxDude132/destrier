@@ -281,6 +281,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path([
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `title(text)` | Sets the page's title |
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
+| `status(code)` | The HTTP status of the page's HTML when a server or the build renders it ahead (`status(404)` for a post that does not exist); nothing in the browser. See [Status and redirects](#status-and-redirects) |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
@@ -455,7 +456,59 @@ app.start()
 
 A server that builds the page in (`Server(frontend = "web/app.mur")`) serves it at each of its routes, so a link to `/blog/hello-world` shared elsewhere opens on that page. The server's own routes come first; then a browser's request (one that accepts `text/html`) for a path matching a page route gets the page, and any other path the page with a 404 status, which shows its view for unknown URLs. Requests that don't ask for HTML (`fetch`, API clients) get the server's usual answers. The page is rendered for each request as described under [Ready-made HTML for search engines](#ready-made-html-for-search-engines), starting from the route and its `opened` message: `/blog/hello-world` comes with the post's text, title and `<meta>` tags its fetches and commands set, so search engines and link previews see the post.
 
-A page with routes loads its files from the site's root (`/murmur.js`, `/app.wasm`), since it is served at many paths. `mur build --target web` also writes `404.html`, the same page: static hosts such as GitHub Pages answer paths they have no file for with it, so deep links work there too (with a 404 status); `mur dev` does the same. Routes without values (`/about`) are rendered ahead into their own `index.html`; a route with values is rendered only for the paths listed in `paths` (`paths = ["/blog/hello-world"]`), and, as nothing is fetched while building, without what its `opened` message loads.
+A page with routes loads its files from the site's root (`/murmur.js`, `/app.wasm`), since it is served at many paths. `mur build --target web` also writes `404.html`, the same page: static hosts such as GitHub Pages answer paths they have no file for with it, so deep links work there too (with a 404 status); `mur dev` does the same. Routes without values (`/about`) are rendered ahead into their own `index.html`; a route with values is rendered for the paths listed in `paths` (`paths = ["/blog/hello-world"]`). With `--api` or `--data` (see [Content while building](#content-while-building)) each one holds what its `opened` message loads; without, its first state.
+
+### Status and redirects
+
+A route with values matches URLs whose content may not exist: `/blog/no-such-post` matches `/blog/{slug}`. Rendered by a server, it would answer 200 with a "Not found" view, which search engines take for a page to index (a "soft 404"). The page says what the status is with the `status(code)` command, typically once the fetch for the content says it is missing:
+
+```murmur check
+from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, status, replace
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+class Blog {
+    post: String = ""
+    found: Bool = true
+}
+
+// `paths_from`: see "Content while building".
+app = Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])
+
+@app.route("/blog/{slug}")
+fun post(blog: Blog, slug: String) -> Html<Msg> {
+    if blog.found { h1([], [text(blog.post)]) } else { not_found(blog) }
+}
+
+fun not_found(blog: Blog) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
+    match message {
+        Msg.Opened { at } => match at.params.get("slug") {
+            none => Step(blog)
+            slug => Step(blog.with(found = true), [fetch("/api/posts/{slug}", Msg.Loaded)])
+        }
+        Msg.Loaded { reply } => if reply.status == 404 {
+            Step(blog.with(found = false), [status(404), title("Not found")])
+        } else if reply.body.starts_with("moved:") {
+            // A renamed post: a permanent redirect to its new address.
+            Step(blog, [status(301), replace(reply.body.slice(6, reply.body.length()))])
+        } else {
+            Step(blog.with(post = reply.body), [title(reply.body)])
+        }
+    }
+}
+```
+
+- **On a server**, the request is answered with the last status the render set: `/blog/no-such-post` gets 404 and the page's not-found view. A path no route matches is a 404 already, without the command.
+- **A render that ends with `go(url)` or `replace(url)`** to another URL becomes a redirect there, with a `location` header: 302 (found) by default, or the status given with `status(...)` when it is 301, 302, 303, 307 or 308. Use `status(301)` for a post whose address changed for good.
+- **In the browser**, `status` does nothing: the page is already open, and `go`/`replace` change the URL as usual.
+- **When building** (`mur build --target web`), a path whose render sets a status of 400 or more is a build error naming the path: every path written to the folder must exist. A redirect is written as a small page that sends the browser on at once (`<meta http-equiv="refresh">`) and names the new address as canonical, since static files cannot answer with a redirect status.
 
 `page.test().open(url)` goes to a URL in a test, `opened` message included:
 
@@ -517,7 +570,7 @@ A page built on its own (`mur build --target web`) can also be served as static 
 
 A page's HTML is made by its program, in the browser. Search engines and link previews (chat apps, social sites) often read only the HTML a server sends, so Murmur renders each page ahead of the browser too, with no work in the program:
 
-- **When the page is built.** `mur build --target web` also builds the program for the computer it runs on and runs its first view for each of the page's `paths` (`["/"]` unless given). `index.html` holds that HTML in `#app`, and its head is the page's `head` with the title and `<meta>` tags its first commands set (`title(...)`, `set_meta(...)`), so each path can have its own link preview. Another path gets a folder of its own: `paths = ["/", "/about"]` writes `about/index.html` too, which loads the same program. Nothing is fetched while building, since there is no server to ask, so a page that loads its content shows its first state ("Loading...").
+- **When the page is built.** `mur build --target web` also builds the program for the computer it runs on and runs its first view for each of the page's `paths` (`["/"]` unless given). `index.html` holds that HTML in `#app`, and its head is the page's `head` with the title and `<meta>` tags its first commands set (`title(...)`, `set_meta(...)`), so each path can have its own link preview. Another path gets a folder of its own: `paths = ["/", "/about"]` writes `about/index.html` too, which loads the same program. Unless the build is told where to fetch from (below), nothing is fetched while building, so a page that loads its content shows its first state ("Loading...").
 - **For each request, on a Murmur server.** A server built with `frontend = "web/app.mur"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
 
 ```murmur check
@@ -543,6 +596,21 @@ fun update(post: Post, message: Msg) -> Step<Post, Msg> {
 
 page = Page(Post(), view, update, run = [title("Blog"), fetch("/api/latest", Msg.Loaded)], paths = ["/", "/about"])
 ```
+
+### Content while building
+
+A site hosted as static files (GitHub Pages) has no server to render for each request, so the build fetches the content instead. Give it one source:
+
+- **`mur build --target web --api http://localhost:8000 blog.mur`**: the pages' fetches of a path (`/api/posts/hello`) go to that address (here your own server, running while you build); full URLs go where they say.
+- **`mur build --target web --data content blog.mur`**: the fetches are answered from the files of a folder, by path: `GET /api/posts/hello` reads `content/api/posts/hello` if that file exists, else `content/api/posts/hello.json`, else `content/api/posts/hello/index.json`. The query is not part of the file's name. Only `GET` is answered; `.json` files are sent as `application/json`.
+
+The paths of a route with values can come from the same source: `paths_from` lists URLs the build fetches, each answering a JSON array of paths. A blog keeps the list of its posts in `content/api/paths.json` (`["/blog/hello-world", "/blog/second-post"]`) and the posts beside it, and the page says `Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])` (as in the example under [Status and redirects](#status-and-redirects)).
+
+Those paths are built along with `paths` and the routes without values. A server that builds the page in (`Server(frontend = ...)`) does not need them, since it renders every route per request; a static build with `paths_from` and no `--api` or `--data` is an error.
+
+Each path is then rendered as a server would render it: its `opened` message, its fetches and the messages they lead to (up to 20), the title and `<meta>` tags they set. The page holds those answers, so in the browser it starts in the same state without asking again; later fetches go to the network as usual (on a static host, a fetch of `/api/...` needs those files to be served too, or a full URL).
+
+With a source, the build is strict: a `paths_from` URL that fails or does not answer a JSON array of strings, a fetch that gets no answer, or answers with a status of 400 or more, is a build error that names the page's path and the fetch (`while rendering /blog/hello, the page's fetch GET /api/posts/hello answered 404 (no file content/api/posts/hello or content/api/posts/hello.json in the data folder)`), and so is a path whose page sets `status(404)`.
 
 Rendering ahead has limits worth knowing:
 
