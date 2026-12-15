@@ -1106,6 +1106,17 @@ static void server_group_done(Group *group, Group *parent, bool committed) {
     (void)committed;
 }
 #endif
+// Programs that use the `mail` module are built with mail.c, where mail
+// sent inside a group waits for the group to commit.
+#ifdef MURMUR_MAIL
+static void mail_group_done(Group *group, Group *parent, bool committed);
+#else
+static void mail_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
 // What a file write gives when another request's claim on the file stands in
 // the way: the group runs again.
 #define CLAIM_CONFLICT "another request is writing this file; the handler runs again"
@@ -1371,6 +1382,7 @@ static void atomic_put_in_place(Group *group) {
         fwrite(group->printed, 1, group->printed_length, stdout);
     }
     server_group_done(group, parent, true);
+    mail_group_done(group, parent, true);
     if (parent == NULL) {
         server_turn_done();
     }
@@ -1386,6 +1398,7 @@ void murmur_atomic_abort(void) {
     sql_group_abort(group);
     current_group = group->parent;
     server_group_done(group, group->parent, false);
+    mail_group_done(group, group->parent, false);
     if (group->parent == NULL) {
         server_turn_done();
     }
