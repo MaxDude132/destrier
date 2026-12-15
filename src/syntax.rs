@@ -129,6 +129,13 @@ pub struct Column {
     pub unique: bool,
     /// `on delete cascade`, for a column referring to another table.
     pub on_delete: Option<(OnDelete, Span)>,
+    /// `through ProjectTechnology`, for a many-to-many relation
+    /// (`technologies: List<Technology>`): the declared table linking the
+    /// rows, instead of one made for the relation.
+    pub through: Option<Identifier>,
+    /// `back projects`, for a many-to-many relation: the name the other
+    /// table reads the relation by (`technology.projects`).
+    pub back: Option<Identifier>,
 }
 
 /// What deleting a referenced row does to the rows referring to it.

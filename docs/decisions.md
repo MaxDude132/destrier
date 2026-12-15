@@ -110,5 +110,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Translations: `.po` read at run time, the language from request headers through `languages()` middleware, date styles plus ICU patterns | 2026-12-14 | [item 95](spec-questions.md#item-95) |
 | Pages rendered ahead for search engines: at build time and per request on the server, one native renderer, fetch answers replayed | 2026-12-14 | [item 96](spec-questions.md#item-96) |
 | Pages and links: `@app.route` views on a page, `url_for`, links and Back without reloads, `opened` message, servers serving deep links | 2026-12-14 | [item 97](spec-questions.md#item-97) |
+| Many-to-many relations: `List<Table>` fields with optional `through` and `back`, read as a query that adds and removes links, conditions through them about one related row per `filter` | 2026-12-15 | [item 99](spec-questions.md#item-99) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

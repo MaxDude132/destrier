@@ -151,6 +151,12 @@ impl Printer {
                                         if let Some((action, _)) = column.on_delete {
                                             line.push_str(&format!(" on delete {}", action.word()));
                                         }
+                                        if let Some(through) = &column.through {
+                                            line.push_str(&format!(" through {}", through.name));
+                                        }
+                                        if let Some(back) = &column.back {
+                                            line.push_str(&format!(" back {}", back.name));
+                                        }
                                         printer.line(line);
                                         if let Some(default) = &column.field.default {
                                             printer.nested(|printer| {
