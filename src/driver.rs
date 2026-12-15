@@ -38,6 +38,10 @@ const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 /// SQLite (and the other bundled C libraries), compiled when `mur` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_bundled.a"));
 
+/// mimalloc, compiled when `mur` was built: every native program allocates
+/// its objects with it (runtime/mimalloc/README.md).
+const ALLOCATOR_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmurmur_alloc.a"));
+
 /// Why a build failed.
 pub enum BuildError {
     /// A problem in the program, pointing at its source.
@@ -252,6 +256,10 @@ pub fn build_with(
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
+    let allocator = work.path.join("libmurmur_alloc.a");
+    std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
+    extra.push("-DMURMUR_MIMALLOC".into());
+    extra.push(allocator.into_os_string());
 
     // The C compiler compiles the runtime and links everything.
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
