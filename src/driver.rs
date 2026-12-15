@@ -5,6 +5,7 @@
 use crate::checker::Checked;
 use crate::codegen;
 use crate::diagnostic::Diagnostic;
+use crate::source::SourceMap;
 use crate::syntax::Program;
 use inkwell::OptimizationLevel;
 use inkwell::context::Context;
@@ -121,10 +122,12 @@ fn optimized_module<'ctx>(
     context: &'ctx Context,
     program: &Program,
     checked: &Checked,
+    source: Option<&SourceMap>,
     machine: &TargetMachine,
 ) -> Result<Module<'ctx>, BuildError> {
     configure_llvm();
-    let module = codegen::generate(context, program, checked).map_err(program_error)?;
+    let module =
+        codegen::generate_with_lines(context, program, checked, source).map_err(program_error)?;
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     module
@@ -141,9 +144,60 @@ pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildErro
     Ok(module.print_to_string().to_string())
 }
 
+/// Whether programs keep frame pointers: yes, unless `MURMUR_FRAME_POINTERS`
+/// is `0`.
+fn keep_frame_pointers() -> bool {
+    std::env::var("MURMUR_FRAME_POINTERS").map_or(true, |value| value != "0")
+}
+
+/// The C compiler's flags that keep the runtime's frame pointers, leaf
+/// functions included where GCC and Clang both know how (x86-64, ARM64).
+const C_FRAME_POINTER_FLAGS: &[&str] = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+{
+    &["-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer"]
+} else {
+    &["-fno-omit-frame-pointer"]
+};
+
+/// Makes every function of the program keep a frame pointer, so profilers
+/// such as perf can walk the stack (`perf record -g`) without debug
+/// information.
+fn keep_frames(context: &Context, module: &Module) {
+    use inkwell::attributes::AttributeLoc;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 {
+            function.add_attribute(
+                AttributeLoc::Function,
+                context.create_string_attribute("frame-pointer", "all"),
+            );
+        }
+    }
+}
+
+/// Gives every function of the program a symbol, so a profiler or debugger
+/// shows its name: the compiler's own helpers (loop bodies, the nodes of a
+/// block, retain and release) are private, and LLVM writes no symbol for a
+/// private function, so its time would show under the function before it.
+/// Internal functions are as private to the program, but named.
+fn name_every_function(module: &Module) {
+    use inkwell::module::Linkage;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() > 0 && function.get_linkage() == Linkage::Private {
+            function.set_linkage(Linkage::Internal);
+        }
+    }
+}
+
 /// Compiles a program to a native executable at `output`.
-pub fn build(program: &Program, checked: &Checked, output: &Path) -> Result<(), BuildError> {
-    build_with(program, checked, output, &[])
+/// `source`, the program's files, names the functions that run a block's
+/// statements after their lines, for profilers.
+pub fn build(
+    program: &Program,
+    checked: &Checked,
+    source: Option<&SourceMap>,
+    output: &Path,
+) -> Result<(), BuildError> {
+    build_with(program, checked, source, output, &[])
 }
 
 /// The C source of files a server keeps in the program and serves itself
@@ -187,12 +241,18 @@ fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
 pub fn build_with(
     program: &Program,
     checked: &Checked,
+    source: Option<&SourceMap>,
     output: &Path,
     embedded: &[(String, Vec<u8>)],
 ) -> Result<(), BuildError> {
     let machine = target_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, &machine)?;
+    let module = optimized_module(&context, program, checked, source, &machine)?;
+    let frames = keep_frame_pointers();
+    if frames {
+        keep_frames(&context, &module);
+    }
+    name_every_function(&module);
 
     let work = WorkDirectory::new()?;
     let object = work.path.join("program.o");
@@ -260,6 +320,10 @@ pub fn build_with(
     let mut flags: Vec<std::ffi::OsString> =
         vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
     flags.extend(defines);
+    // Part of the cache's key, so a build without frame pointers has its own.
+    if frames {
+        flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
+    }
     // The page kept in a server's program makes its runtime its own: that
     // one is not cached.
     let cached = embedded.is_empty() || !uses_server;
@@ -597,7 +661,7 @@ pub fn build_web(
 ) -> Result<(), BuildError> {
     let machine = web_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, &machine)?;
+    let module = optimized_module(&context, program, checked, None, &machine)?;
     // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
     if let Some(main) = module.get_function("main") {
         main.as_global_value().set_name("__main_argc_argv");

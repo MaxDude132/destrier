@@ -71,6 +71,7 @@ For programs built by `mur`:
 | `MURMUR_STATS=1` | Prints, when the program ends, how much ran on the pool and the most objects alive at once |
 | `MURMUR_SQL_LOG=1` | Prints every SQL statement on standard error |
 | `MURMUR_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
+| `MURMUR_FRAME_POINTERS=0` | Set when running `mur build` or `mur run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
 | `MURMUR_WEB_CC=path` | The clang `mur build --target web` uses (default: the first `clang`, `clang-20` ... `clang-17` that targets WebAssembly) |
 | `MURMUR_WASI_SYSROOT=path` | The wasi-libc sysroot for the browser build, when clang does not find it itself (the wasi-sdk's `share/wasi-sysroot`) |
 

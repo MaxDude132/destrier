@@ -9,6 +9,10 @@ python3 benchmarks/run.py                 # every benchmark, 1 thread and all co
 python3 benchmarks/run.py --runs 10 --threads 1,2,4 small_tasks
 ```
 
+To see where a benchmark spends its time, build it and run it under perf
+(see [docs/tools/profiling.md](../docs/tools/profiling.md)):
+`mur build benchmarks/effects.mur && perf record -g ./effects && perf report`.
+
 | Benchmark | What it stresses |
 | --- | --- |
 | `fan_out` | independent slow calls, a parallel `map`, a loop whose pure line runs ahead |

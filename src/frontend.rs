@@ -314,7 +314,7 @@ fn build_from(
     }
     let work = driver::WorkDirectory::new().map_err(shown)?;
     let renderer = work.path.join("renderer");
-    driver::build(&program, &checked, &renderer).map_err(shown)?;
+    driver::build(&program, &checked, Some(&sources), &renderer).map_err(shown)?;
     let ready = render_paths(&renderer, given, alone)?;
     let notes = Vec::new();
     for page in &ready {
