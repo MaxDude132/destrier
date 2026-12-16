@@ -1183,7 +1183,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(None);
         };
         let names: Vec<String> = match name {
-            "print" => vec!["value".into()],
+            "print" | "eprint" => vec!["value".into()],
             "read_line"
             | "system_seed"
             | "now"
@@ -1197,6 +1197,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
+            "exit" => vec!["code".into()],
             "pause" => vec!["nanoseconds".into()],
             "server_run" => vec![
                 "host".into(),
@@ -1211,6 +1212,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
+            "process_run" => vec!["request".into()],
             "server_state" | "security_run" | "mail_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1272,10 +1274,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty: CType::Unit,
         };
         Ok(Some(match name {
-            "print" => {
+            "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
-                self.call_runtime("destrier_print", &[text.value])?;
+                let function = if name == "print" {
+                    "destrier_print"
+                } else {
+                    "destrier_eprint"
+                };
+                self.call_runtime(function, &[text.value])?;
                 self.release(text.value, &CType::String)?;
                 unit
             }
@@ -1464,6 +1471,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.call_runtime_value(runtime, &[operation.value, arguments.value])?;
                 self.release(operation.value, &CType::String)?;
                 self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "process_run" => {
+                let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let result = self.call_runtime_value("destrier_process_run", &[request.value])?;
+                self.release(request.value, &CType::String)?;
                 Value {
                     value: result,
                     ty: CType::String,
@@ -1811,6 +1827,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let slot = self.entry_alloca(&CType::String)?;
                 self.builder.build_store(slot, message)?;
                 self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            "exit" => {
+                let code = values.into_iter().next().expect("one argument");
+                self.call_runtime("destrier_exit", &[code.value])?;
+                self.builder.build_unreachable()?;
+                self.start_dead_block();
+                self.never()
             }
             _ => {
                 let message = values.into_iter().next().expect("one argument");

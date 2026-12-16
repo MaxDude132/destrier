@@ -301,16 +301,45 @@ static char *copy_text(const char *text) {
     return copy;
 }
 
+// `exit(code)` travels like a panic, so that the statements written before
+// it still run and the first of several statements leaving at once wins
+// (spec item 43). Its message is this mark followed by the code.
+#define EXIT_MARK "\x1b" "exit "
+
+static bool is_exit(const char *message) {
+    return message != NULL && strncmp(message, EXIT_MARK, strlen(EXIT_MARK)) == 0;
+}
+
+// Stops the program with the code an `exit` message carries. Open atomic
+// groups are dropped: their held output is never written, staged files are
+// removed at exit, and their transactions end with the connections.
+static _Noreturn void finish_exit(const char *message) {
+    int code = atoi(message + strlen(EXIT_MARK));
+    fflush(stdout);
+    fflush(stderr);
+    print_statistics();
+    exit(code);
+}
+
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
 #ifdef DESTRIER_WEB
     // The page's script throws, unwinding to the event that ran this.
     fflush(stdout);
+    if (is_exit(message)) {
+        char stopped[64];
+        snprintf(stopped, sizeof stopped, "the page called exit(%s)",
+                 message + strlen(EXIT_MARK));
+        destrier_web_panic(stopped, (int32_t)strlen(stopped));
+    }
     destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
         panic_message = message;
         siglongjmp(boundary->jump, 1);
+    }
+    if (is_exit(message)) {
+        finish_exit(message);
     }
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
@@ -324,6 +353,23 @@ _Noreturn void destrier_panic_text(const char *message) {
 
 _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
+}
+
+String *destrier_int_to_string(int64_t word);
+
+// `exit(code)`: stops the program with `code`, from 0 to 255.
+_Noreturn void destrier_exit(int64_t word) {
+    // A small Int is tagged: its value shifted left, with the low bit set.
+    if ((word & 1) == 0 || (word >> 1) < 0 || (word >> 1) > 255) {
+        String *text = destrier_int_to_string(word);
+        size_t length = (size_t)text->length + 64;
+        char *message = allocate_bytes(length);
+        snprintf(message, length, "exit code %s is not between 0 and 255", text->bytes);
+        raise_panic(message);
+    }
+    char message[32];
+    snprintf(message, sizeof message, EXIT_MARK "%d", (int)(word >> 1));
+    raise_panic(copy_text(message));
 }
 
 String *destrier_string_new(const char *bytes, int64_t length);
@@ -1989,6 +2035,35 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
+// Holds a printed line: a byte for the stream ('o' for `print`, 'e' for
+// `eprint`), its length, then the text and its line break, so that the
+// group writes both streams in the order they were printed.
+static void hold_line(Group *group, char stream, const String *string) {
+    size_t length = (size_t)string->length + 1;
+    hold_text(group, &stream, 1);
+    hold_text(group, (const char *)&length, sizeof length);
+    hold_text(group, string->bytes, (size_t)string->length);
+    hold_text(group, "\n", 1);
+}
+
+// Writes out the lines `hold_line` held.
+static void write_held(const char *held, size_t held_length) {
+    size_t at = 0;
+    while (at < held_length) {
+        char stream = held[at];
+        size_t length;
+        memcpy(&length, held + at + 1, sizeof length);
+        at += 1 + sizeof length;
+        if (stream == 'e') {
+            fflush(stdout);
+            fwrite(held + at, 1, length, stderr);
+        } else {
+            fwrite(held + at, 1, length, stdout);
+        }
+        at += length;
+    }
+}
+
 void destrier_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
@@ -2235,7 +2310,7 @@ static void atomic_put_in_place(Group *group) {
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
-        fwrite(group->printed, 1, group->printed_length, stdout);
+        write_held(group->printed, group->printed_length);
     }
     store_group_done(group, parent);
     server_group_done(group, parent, true);
@@ -2291,12 +2366,23 @@ static bool in_atomic_group(void) {
 
 void destrier_print(String *string) {
     if (current_group != NULL) {
-        hold_text(current_group, string->bytes, (size_t)string->length);
-        hold_text(current_group, "\n", 1);
+        hold_line(current_group, 'o', string);
         return;
     }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
+}
+
+// `eprint`: a line on the error output. What `print` wrote before it is
+// written out first, so that a terminal shows both in the written order.
+void destrier_eprint(String *string) {
+    if (current_group != NULL) {
+        hold_line(current_group, 'e', string);
+        return;
+    }
+    fflush(stdout);
+    fwrite(string->bytes, 1, (size_t)string->length, stderr);
+    fputc('\n', stderr);
 }
 
 // A line without its line break, or NULL at the end of input.
@@ -8285,6 +8371,572 @@ String *destrier_environment(String *name) {
     const char *value = getenv(name->bytes);
     return value == NULL ? NULL : string_from_c(value);
 }
+
+// ----- Running other programs (`system.run`) ---------------------------------------
+
+// A growing buffer of bytes, NUL-terminated.
+typedef struct ProcessText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} ProcessText;
+
+static void process_add(ProcessText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            out_of_memory();
+        }
+        text->capacity = capacity;
+    }
+    if (length > 0) {
+        memcpy(text->bytes + text->length, bytes, length);
+    }
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+// The length of the well-formed UTF-8 sequence at `at`, or 0.
+static size_t process_utf8_sequence(const unsigned char *at, size_t room) {
+    size_t length;
+    uint32_t code;
+    if (at[0] >= 0xC2 && at[0] <= 0xDF) {
+        length = 2;
+        code = at[0] & 0x1F;
+    } else if (at[0] >= 0xE0 && at[0] <= 0xEF) {
+        length = 3;
+        code = at[0] & 0x0F;
+    } else if (at[0] >= 0xF0 && at[0] <= 0xF4) {
+        length = 4;
+        code = at[0] & 0x07;
+    } else {
+        return 0;
+    }
+    if (room < length) {
+        return 0;
+    }
+    for (size_t index = 1; index < length; index++) {
+        if ((at[index] & 0xC0) != 0x80) {
+            return 0;
+        }
+        code = (code << 6) | (at[index] & 0x3F);
+    }
+    if ((length == 3 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) ||
+        (length == 4 && (code < 0x10000 || code > 0x10FFFF))) {
+        return 0;
+    }
+    return length;
+}
+
+// Adds a field: its length in characters, `:`, then the text, each byte
+// that is not part of well-formed UTF-8 replaced by U+FFFD.
+static void process_field(ProcessText *text, const char *bytes, size_t length) {
+    const unsigned char *at = (const unsigned char *)bytes;
+    ProcessText clean = {0};
+    process_add(&clean, "", 0);
+    size_t characters = 0;
+    size_t index = 0;
+    while (index < length) {
+        size_t sequence = at[index] < 0x80 ? 1 : process_utf8_sequence(at + index, length - index);
+        if (sequence == 0) {
+            process_add(&clean, "\xEF\xBF\xBD", 3);
+            index++;
+        } else {
+            process_add(&clean, bytes + index, sequence);
+            index += sequence;
+        }
+        characters++;
+    }
+    char size[32];
+    int written = snprintf(size, sizeof size, "%zu:", characters);
+    process_add(text, size, (size_t)written);
+    process_add(text, clean.bytes, clean.length);
+    free(clean.bytes);
+}
+
+static void process_field_c(ProcessText *text, const char *bytes) {
+    process_field(text, bytes, strlen(bytes));
+}
+
+// The fields of `bytes` (as `process_field` writes them), each copied.
+static size_t process_fields(const char *bytes, size_t length, char ***fields) {
+    size_t count = 0;
+    size_t room = 8;
+    *fields = allocate_bytes(room * sizeof(char *));
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        if (count == room) {
+            room *= 2;
+            *fields = realloc(*fields, room * sizeof(char *));
+            if (*fields == NULL) {
+                out_of_memory();
+            }
+        }
+        size_t size = (size_t)(stop - start);
+        char *field = allocate_bytes(size + 1);
+        memcpy(field, start, size);
+        field[size] = '\0';
+        (*fields)[count++] = field;
+        at = stop;
+    }
+    return count;
+}
+
+#ifdef DESTRIER_WEB
+// A page cannot run programs: no answers, which `system.dst` reads as
+// failures to start.
+String *destrier_process_run(String *request) {
+    (void)request;
+    return destrier_string_new("", 0);
+}
+#else
+#include <poll.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+extern char **environ;
+
+// Where `program` is, searched in `path` (a PATH value) when its name has
+// no slash; NULL when no executable file has that name.
+static char *process_find(const char *program, const char *path) {
+    if (program[0] == '\0') {
+        return NULL;
+    }
+    if (strchr(program, '/') != NULL) {
+        return copy_text(program);
+    }
+    if (path == NULL) {
+        path = "/usr/local/bin:/usr/bin:/bin";
+    }
+    size_t program_length = strlen(program);
+    const char *at = path;
+    for (;;) {
+        const char *stop = strchr(at, ':');
+        size_t length = stop == NULL ? strlen(at) : (size_t)(stop - at);
+        char *candidate = allocate_bytes(length + program_length + 3);
+        if (length == 0) {
+            memcpy(candidate, ".", 1);
+            length = 1;
+        } else {
+            memcpy(candidate, at, length);
+        }
+        candidate[length] = '/';
+        memcpy(candidate + length + 1, program, program_length + 1);
+        struct stat info;
+        if (stat(candidate, &info) == 0 && S_ISREG(info.st_mode) && access(candidate, X_OK) == 0) {
+            return candidate;
+        }
+        free(candidate);
+        if (stop == NULL) {
+            return NULL;
+        }
+        at = stop + 1;
+    }
+}
+
+static void process_close(int *descriptor) {
+    if (*descriptor >= 0) {
+        close(*descriptor);
+        *descriptor = -1;
+    }
+}
+
+static int64_t process_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// One program of a `process_run` request, from its start to its answer.
+typedef struct ProcessJob {
+    char **fields;
+    size_t count;
+    const char *program;
+    pid_t child;
+    bool running;
+    bool timed_out;
+    int input;
+    int output_pipe;
+    int errors_pipe;
+    const char *input_text;
+    size_t input_length;
+    size_t fed;
+    int64_t limit;
+    int64_t deadline;
+    ProcessText output;
+    ProcessText errors;
+    // The job's answer as fields, once it has one.
+    ProcessText answer;
+} ProcessJob;
+
+static void process_job_answer(ProcessJob *job, const char *status, int code,
+                               const char *message) {
+    ProcessText *answer = &job->answer;
+    answer->length = 0;
+    process_add(answer, "", 0);
+    char number[32];
+    snprintf(number, sizeof number, "%d", code);
+    process_field_c(answer, status);
+    process_field_c(answer, number);
+    process_field(answer, job->output.bytes == NULL ? "" : job->output.bytes, job->output.length);
+    process_field(answer, job->errors.bytes == NULL ? "" : job->errors.bytes, job->errors.length);
+    process_field_c(answer, message);
+}
+
+// Starts a job: on success it is running, with its pipes open; otherwise it
+// has its answer. The request's fields: the program, the folder to run it
+// in ("" for this one), its input, the most milliseconds it may take (""
+// for no limit), how many arguments follow, the arguments, then the names
+// of environment variables to set, then their values.
+static void process_start(ProcessJob *job, const char *request, size_t request_length) {
+    job->input = job->output_pipe = job->errors_pipe = -1;
+    job->count = process_fields(request, request_length, &job->fields);
+    char **fields = job->fields;
+    size_t count = job->count;
+    size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
+    if (count < 5 || 5 + argument_count > count || (count - 5 - argument_count) % 2 != 0) {
+        job->program = "";
+        process_job_answer(job, "start", 0, "malformed request");
+        return;
+    }
+    const char *program = fields[0];
+    const char *folder = fields[1];
+    job->program = program;
+    job->input_text = fields[2];
+    job->input_length = strlen(fields[2]);
+    job->limit = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
+
+    // The environment: this program's, with the variables given replaced
+    // or added.
+    size_t inherited = 0;
+    while (environ[inherited] != NULL) {
+        inherited++;
+    }
+    size_t given = (count - 5 - argument_count) / 2;
+    char **environment = allocate_bytes((inherited + given + 1) * sizeof(char *));
+    size_t environment_count = 0;
+    const char *path = NULL;
+    for (size_t index = 0; index < inherited; index++) {
+        const char *entry = environ[index];
+        const char *equals = strchr(entry, '=');
+        size_t name_length = equals == NULL ? strlen(entry) : (size_t)(equals - entry);
+        bool replaced = false;
+        for (size_t pair = 0; pair < given; pair++) {
+            const char *name = fields[5 + argument_count + pair];
+            if (strlen(name) == name_length && strncmp(name, entry, name_length) == 0) {
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            environment[environment_count++] = copy_text(entry);
+            if (name_length == 4 && strncmp(entry, "PATH", 4) == 0 && equals != NULL) {
+                path = equals + 1;
+            }
+        }
+    }
+    for (size_t pair = 0; pair < given; pair++) {
+        const char *name = fields[5 + argument_count + pair];
+        const char *value = fields[5 + argument_count + given + pair];
+        size_t length = strlen(name) + strlen(value) + 2;
+        char *entry = allocate_bytes(length);
+        snprintf(entry, length, "%s=%s", name, value);
+        environment[environment_count++] = entry;
+        if (strcmp(name, "PATH") == 0) {
+            path = entry + 5;
+        }
+    }
+    environment[environment_count] = NULL;
+
+    char **argv = allocate_bytes((argument_count + 2) * sizeof(char *));
+    argv[0] = (char *)program;
+    for (size_t index = 0; index < argument_count; index++) {
+        argv[index + 1] = fields[5 + index];
+    }
+    argv[argument_count + 1] = NULL;
+
+    char *found = process_find(program, path);
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    int errors_from_child[2] = {-1, -1};
+    int report[2] = {-1, -1};
+    if (found == NULL) {
+        char message[64 + 256];
+        snprintf(message, sizeof message, "%.256s: program not found", program);
+        process_job_answer(job, "start", 0, message);
+        goto free_environment;
+    }
+    if (pipe(to_child) != 0 || pipe(from_child) != 0 || pipe(errors_from_child) != 0 ||
+        pipe(report) != 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot make pipes: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    // Every end closes on `exec`: the child's are copied to 0, 1 and 2
+    // first, and the report pipe closing is how the parent tells that
+    // `exec` worked.
+    int ends[] = {to_child[0], to_child[1], from_child[0], from_child[1],
+                  errors_from_child[0], errors_from_child[1], report[0], report[1]};
+    for (size_t index = 0; index < sizeof ends / sizeof ends[0]; index++) {
+        fcntl(ends[index], F_SETFD, FD_CLOEXEC);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child < 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot start a process: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    if (child == 0) {
+        // Only async-signal-safe calls until `execve`.
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        dup2(to_child[0], 0);
+        dup2(from_child[1], 1);
+        dup2(errors_from_child[1], 2);
+        int failure = 0;
+        if (folder[0] != '\0' && chdir(folder) != 0) {
+            failure = errno;
+            (void)!write(report[1], "d", 1);
+        } else {
+            execve(found, argv, environment);
+            failure = errno;
+            (void)!write(report[1], "e", 1);
+        }
+        (void)!write(report[1], &failure, sizeof failure);
+        _exit(127);
+    }
+    process_close(&report[1]);
+    char what = 0;
+    int failure = 0;
+    ssize_t reported;
+    while ((reported = read(report[0], &what, 1)) < 0 && errno == EINTR) {
+    }
+    if (reported == 1) {
+        while (read(report[0], &failure, sizeof failure) < 0 && errno == EINTR) {
+        }
+        int ignored;
+        while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {
+        }
+        char message[600];
+        if (what == 'd') {
+            snprintf(message, sizeof message, "cannot run %.256s in %.256s: %s", program, folder,
+                     strerror(failure));
+        } else {
+            snprintf(message, sizeof message, "cannot run %.256s: %s", program,
+                     strerror(failure));
+        }
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    job->child = child;
+    job->running = true;
+    job->input = to_child[1];
+    job->output_pipe = from_child[0];
+    job->errors_pipe = errors_from_child[0];
+    to_child[1] = from_child[0] = errors_from_child[0] = -1;
+#ifdef F_SETNOSIGPIPE
+    fcntl(job->input, F_SETNOSIGPIPE, 1);
+#endif
+    fcntl(job->input, F_SETFL, fcntl(job->input, F_GETFL) | O_NONBLOCK);
+    if (job->input_length == 0) {
+        process_close(&job->input);
+    }
+    job->deadline = job->limit < 0 ? -1 : process_now_ms() + job->limit;
+close_pipes:
+    for (int index = 0; index < 2; index++) {
+        process_close(&to_child[index]);
+        process_close(&from_child[index]);
+        process_close(&errors_from_child[index]);
+        process_close(&report[index]);
+    }
+    free(found);
+free_environment:
+    free(argv);
+    for (size_t index = 0; index < environment_count; index++) {
+        free(environment[index]);
+    }
+    free(environment);
+}
+
+// Reads what is ready on one of a job's pipes, closing it at its end.
+static void process_read(int *pipe_end, ProcessText *into) {
+    char buffer[16384];
+    ssize_t got = read(*pipe_end, buffer, sizeof buffer);
+    if (got > 0) {
+        process_add(into, buffer, (size_t)got);
+    } else if (got == 0 || errno != EINTR) {
+        process_close(pipe_end);
+    }
+}
+
+// Runs programs together and waits for all of them. The request has one
+// field per program, each a request as `process_start` takes it; the
+// answer has one field per program, in the same order, each the fields
+// `process_job_answer` writes.
+String *destrier_process_run(String *request) {
+    char **requests;
+    size_t job_count = process_fields(request->bytes, (size_t)request->length, &requests);
+    ProcessJob *jobs = allocate_bytes((job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    memset(jobs, 0, (job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    for (size_t index = 0; index < job_count; index++) {
+        process_start(&jobs[index], requests[index], strlen(requests[index]));
+    }
+
+    // Feed the inputs and read every output at once, so that no pipe fills
+    // up while another is waited on.
+    sigset_t pipe_signal, previous;
+    sigemptyset(&pipe_signal);
+    sigaddset(&pipe_signal, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
+    struct pollfd *watched = allocate_bytes((job_count * 3 + 1) * sizeof(struct pollfd));
+    int **owners = allocate_bytes((job_count * 3 + 1) * sizeof(int *));
+    for (;;) {
+        nfds_t watched_count = 0;
+        int64_t now = process_now_ms();
+        int64_t wait = -1;
+        for (size_t index = 0; index < job_count; index++) {
+            ProcessJob *job = &jobs[index];
+            if (!job->running || (job->output_pipe < 0 && job->errors_pipe < 0)) {
+                continue;
+            }
+            if (job->deadline >= 0) {
+                if (now >= job->deadline) {
+                    // Its pipes are closed at once: a program it started
+                    // may still hold them open.
+                    job->timed_out = true;
+                    kill(job->child, SIGKILL);
+                    process_close(&job->input);
+                    process_close(&job->output_pipe);
+                    process_close(&job->errors_pipe);
+                    continue;
+                }
+                int64_t left = job->deadline - now;
+                if (wait < 0 || left < wait) {
+                    wait = left;
+                }
+            }
+            int *ends[] = {&job->output_pipe, &job->errors_pipe, &job->input};
+            short events[] = {POLLIN, POLLIN, POLLOUT};
+            for (int end = 0; end < 3; end++) {
+                if (*ends[end] >= 0) {
+                    owners[watched_count] = ends[end];
+                    watched[watched_count++] = (struct pollfd){*ends[end], events[end], 0};
+                }
+            }
+        }
+        if (watched_count == 0) {
+            break;
+        }
+        int ready = poll(watched, watched_count, wait > 1000000 ? 1000000 : (int)wait);
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+        for (nfds_t slot = 0; ready > 0 && slot < watched_count; slot++) {
+            if (watched[slot].revents == 0) {
+                continue;
+            }
+            for (size_t index = 0; index < job_count; index++) {
+                ProcessJob *job = &jobs[index];
+                if (owners[slot] == &job->output_pipe) {
+                    process_read(&job->output_pipe, &job->output);
+                } else if (owners[slot] == &job->errors_pipe) {
+                    process_read(&job->errors_pipe, &job->errors);
+                } else if (owners[slot] == &job->input) {
+                    ssize_t put = write(job->input, job->input_text + job->fed,
+                                        job->input_length - job->fed);
+                    if (put > 0) {
+                        job->fed += (size_t)put;
+                    }
+                    // Done, or the program stopped reading: either way, no
+                    // more.
+                    if (job->fed == job->input_length ||
+                        (put < 0 && errno != EAGAIN && errno != EINTR)) {
+                        process_close(&job->input);
+                    }
+                }
+            }
+        }
+    }
+    free(watched);
+    free(owners);
+#ifndef F_SETNOSIGPIPE
+    // Take back a SIGPIPE the writes above raised, before unblocking it.
+    sigset_t pending;
+    sigpending(&pending);
+    if (sigismember(&pending, SIGPIPE)) {
+        int taken;
+        sigwait(&pipe_signal, &taken);
+    }
+#endif
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    for (size_t index = 0; index < job_count; index++) {
+        ProcessJob *job = &jobs[index];
+        if (job->running) {
+            process_close(&job->input);
+            int status = 0;
+            while (waitpid(job->child, &status, 0) < 0 && errno == EINTR) {
+            }
+            char message[320];
+            if (job->timed_out) {
+                snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms",
+                         job->program, job->limit);
+                process_job_answer(job, "timeout", 0, message);
+            } else if (WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                snprintf(message, sizeof message, "%.256s exited with code %d", job->program,
+                         code);
+                process_job_answer(job, code == 0 ? "ok" : "exited", code,
+                                   code == 0 ? "" : message);
+            } else {
+                int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+                snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                         job->program, signal_number);
+                process_job_answer(job, "signal", signal_number, message);
+            }
+        }
+        process_field(&answer, job->answer.bytes, job->answer.length);
+        free(job->answer.bytes);
+        free(job->output.bytes);
+        free(job->errors.bytes);
+        for (size_t field = 0; field < job->count; field++) {
+            free(job->fields[field]);
+        }
+        free(job->fields);
+        free(requests[index]);
+    }
+    free(requests);
+    free(jobs);
+    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return string;
+}
+#endif
 
 // A program with an admin: the script adding an account, run instead of the
 // program for `./app admin user add <name>`.

@@ -276,7 +276,7 @@ enum Resolution {
 }
 
 /// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
+const BUILT_IN_FUNCTIONS: [&str; 4] = ["print", "eprint", "read_line", "panic"];
 const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
@@ -5460,9 +5460,9 @@ impl Checker {
             return Some(self.store_call(name, short, arguments, span));
         }
         let (parameters, return_type) = self.built_in_signature(short)?;
-        if short == "print" {
+        if short == "print" || short == "eprint" {
             // Check printability with the dedicated message.
-            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
+            let matched = self.match_arguments(&parameters, arguments, span, &format!("`{short}`"));
             if let Some(Some((ty, value_span))) = matched.first() {
                 let (ty, value_span) = (ty.clone(), *value_span);
                 self.require_printable(&ty, value_span, "printed");
@@ -5538,6 +5538,7 @@ impl Checker {
                     Type::String,
                 )
             }
+            "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
@@ -5624,11 +5625,12 @@ impl Checker {
                 (Vec::new(), instant)
             }
             "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
-            "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
+            "print" | "eprint" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),
             "read_file" => (vec![path()], fallible(Type::String)),
             "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
+            "exit" => (vec![("code".to_string(), Type::Int)], Type::Never),
             _ => return None,
         };
         Some((parameters, return_type))
