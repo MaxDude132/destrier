@@ -94,7 +94,7 @@ const API: &str = r#"atomic {
 }
 
 fun line(name: String, answer: http.Response) -> () {
-    print("{name} {answer.status} {answer.body}")
+    print("{name} {answer.status} {answer.text()!}")
 }
 
 line("anonymous", app.test(Request.get("/admin/api/post")))
@@ -129,7 +129,7 @@ fun picture(content: String) -> String {
 }
 files = headers.with("content-type", "multipart/form-data; boundary=edge")
 photo = app.test(Request.post("/admin/api/author/files/photo", picture("GIF89a \t \t")).with(headers = files))
-print("photo {photo.status} {photo.body.starts_with("\{\"path\":\"author/")} {photo.body.ends_with(".gif\"}")}")
+print("photo {photo.status} {photo.text()!.starts_with("\{\"path\":\"author/")} {photo.text()!.ends_with(".gif\"}")}")
 line("not a picture", app.test(Request.post("/admin/api/author/files/photo", picture("<svg></svg>")).with(headers = files)))
 line("docs", app.test(Request.get("/openapi.json")))
 out = app.test(Request.post("/admin/api/sign-out", "").with(headers = headers))
@@ -236,12 +236,12 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 fun total(headers: Map<String, String>, path: String) -> String {
-    body = app.test(Request.get(path).with(headers = headers)).body
+    body = app.test(Request.get(path).with(headers = headers)).text()!
     parts = body.split("\"total\":")
     (parts.get(1) ?? body).split(",").first() ?? body
 }
 fun hits(headers: Map<String, String>, path: String) -> Int {
-    app.test(Request.get(path).with(headers = headers)).body.split("\"id\":").length() - 1
+    app.test(Request.get(path).with(headers = headers)).text()!.split("\"id\":").length() - 1
 }
 // `app.test` takes the query as written, not percent-encoded.
 for search in ["djan", "Djan", "DJANGO", "éco", "ÉCO", "élan", "0%", "5_", "x"] {
@@ -726,12 +726,12 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 made = app.test(Request.post("/admin/api/project", "\{\"title\": \"Site\", \"technologies\": [1, 2]}").with(headers = headers))
-print("{made.status} {made.body}")
+print("{made.status} {made.text()!}")
 changed = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site\", \"technologies\": [2]}"))
-print("{changed.status} {changed.body}")
+print("{changed.status} {changed.text()!}")
 kept = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site 2\"}"))
-print("{kept.status} {kept.body}")
-print(app.test(Request.get("/admin/api/project").with(headers = headers)).body)
+print("{kept.status} {kept.text()!}")
+print(app.test(Request.get("/admin/api/project").with(headers = headers)).text()!)
 "#;
 
 #[test]
@@ -778,13 +778,13 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 made = app.test(Request.post("/admin/api/post", "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Nouvelles\"}}").with(headers = headers))
-print("{made.status} {made.body}")
+print("{made.status} {made.text()!}")
 changed = app.test(Request("PUT", "/admin/api/post/2", headers, "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Infos\"}, \"summary\": \{\"en\": \"All of it\"}}"))
-print("{changed.status} {changed.body}")
+print("{changed.status} {changed.text()!}")
 missing = app.test(Request.post("/admin/api/post", "\{\"slug\": \"x\", \"title\": \{\"fr\": \"Seul\"}}").with(headers = headers))
-print("{missing.status} {missing.body}")
-print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).body)
-print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).body)
+print("{missing.status} {missing.text()!}")
+print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).text()!)
+print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).text()!)
 "#;
 
 /// A schema in its own file, an admin program and a seed script without
@@ -820,7 +820,7 @@ fun count() -> String {
     }
 }
 
-print(app.test(Request.get("/count")).body)
+print(app.test(Request.get("/count")).text()!)
 "#,
     )
     .unwrap();
@@ -954,7 +954,7 @@ atomic {
 }
 
 fun line(name: String, answer: http.Response) -> () {
-    print("{name} {answer.status} {answer.body}")
+    print("{name} {answer.status} {answer.text()!}")
 }
 
 signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))

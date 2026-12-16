@@ -498,7 +498,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "to_text" => self.bytes_to_text(bytes, span)?,
-            "to_hex" | "to_string" => Value {
+            "to_hex" => Value {
                 value: self.call_runtime_value("destrier_bytes_to_hex", &[bytes])?,
                 ty: CType::String,
             },

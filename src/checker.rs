@@ -4209,6 +4209,9 @@ impl Checker {
             Type::List(_) | Type::Set(_) | Type::Map(..) => diagnostic.with_help(
                 "a list, map or set prints when every item has a `fun to_string() -> String` method",
             ),
+            Type::Bytes => diagnostic.with_help(
+                "show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)",
+            ),
             _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
@@ -4252,6 +4255,19 @@ impl Checker {
             self.display(expected).as_str(),
             "storage.Media" | "storage.Media?"
         );
+        // Bodies became bytes (spec item 137): text is turned into bytes
+        // with `.to_bytes()`, which `dst fix` writes.
+        if matches!(actual, Type::String) && matches!(expected, Type::Bytes) {
+            diagnostic = diagnostic
+                .with_help("turn text into bytes with `.to_bytes()`; `dst fix` writes it")
+                .with_fix(Span::at(span.start), "(")
+                .with_fix(Span::at(span.end), ").to_bytes()");
+        }
+        if matches!(actual, Type::Bytes) && matches!(expected, Type::String) {
+            diagnostic = diagnostic.with_help(
+                "read bytes as text with `.to_text()` (or a body's `.text()`), which fails with a `TextError` when they are not UTF-8",
+            );
+        }
         if media && matches!(actual, Type::String) {
             diagnostic = diagnostic
                 .with_help(

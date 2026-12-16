@@ -94,7 +94,7 @@ fun health() -> String ! Unavailable {
 }
 
 response = app.test(Request.get("/health"))
-print("{response.status} {response.body}")
+print("{response.status} {response.text()!}")
 ```
 
 ```text output

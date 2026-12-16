@@ -39,9 +39,9 @@ fun add(item: Item) -> Item {
     item
 }
 
-print(app.test(Request.get("/items/1")).body)
+print(app.test(Request.get("/items/1")).text()!)
 print(app.test(Request.get("/items/7")).status)
-print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).body)
+print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).text()!)
 ```
 
 ```text output
@@ -118,8 +118,8 @@ fun search(words: String, page: Int = 1, exact: Bool? = none) -> String {
     "{words} on page {page}"
 }
 
-print(app.test(Request.get("/search?words=lamp&page=2")).body)
-print(app.test(Request.get("/search?page=two")).body)
+print(app.test(Request.get("/search?words=lamp&page=2")).text()!)
+print(app.test(Request.get("/search?page=two")).text()!)
 ```
 
 ```text output
@@ -145,7 +145,7 @@ fun items(page: Int = 1) -> String ! Invalid {
     "page {page}"
 }
 
-print(app.test(Request.get("/items?page=0")).body)
+print(app.test(Request.get("/items?page=0")).text()!)
 ```
 
 ```text output
@@ -196,7 +196,7 @@ fun me(user: String = depends(current_user)) -> String {
     "signed in as {user}"
 }
 
-print(app.test(Request.get("/me").with_header("token", "secret")).body)
+print(app.test(Request.get("/me").with_header("token", "secret")).text()!)
 print(app.test(Request.get("/me").with_header("token", "guess")).status)
 ```
 
@@ -256,7 +256,7 @@ fun signup(form: Form<Signup>) -> String {
 }
 
 fun post(body: String) -> String {
-    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).body
+    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).text()!
 }
 
 print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines"))
@@ -302,7 +302,7 @@ not really a picture
 --edge--
 "
 answer = app.test(Request.post("/notes", body).with_header("content-type", "multipart/form-data; boundary=edge"))
-print(answer.body)
+print(answer.text()!)
 ```
 
 ```text output
@@ -335,7 +335,7 @@ content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
 {file}
 --edge--
 "
-    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body
+    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!
 }
 
 print(post("GIF89a \t \t"))
@@ -395,7 +395,7 @@ content-disposition: form-data; name=\"portrait\"; filename=\"me.gif\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -432,7 +432,7 @@ content-disposition: form-data; name=\"photo\"; filename=\"../../etc/cron.d/x\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -533,7 +533,7 @@ signed = app.test(Request.post("/login", form).with_header("content-type", "appl
 print(signed.status)
 set_cookie = signed.headers.get("set-cookie") ?? ""
 session = set_cookie.slice(0, set_cookie.index_of(";") ?? 0)
-print(app.test(Request.get("/me").with_header("cookie", session)).body)
+print(app.test(Request.get("/me").with_header("cookie", session)).text()!)
 print(app.test(Request.get("/me")).status)
 ```
 
@@ -630,7 +630,7 @@ fun stats(user: String = depends(admin)) -> String {
     "stats for {user}"
 }
 
-print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).body)
+print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).text()!)
 answer = app.test(Request.get("/stats"))
 print("{answer.status} {answer.headers.get("www-authenticate") ?? ""}")
 ```
@@ -730,7 +730,7 @@ from users import users
 
 app = Server(routers = [users])
 
-print(app.test(Request.get("/users/3")).body)
+print(app.test(Request.get("/users/3")).text()!)
 ```
 
 ```text output
@@ -754,7 +754,7 @@ fun count(to: Int = 3) -> Generator<String> {
     for number in 1..=to { "{number}\n" }
 }
 
-print(app.test(Request.get("/count")).body)
+print(app.test(Request.get("/count")).text()!)
 ```
 
 ```text output

@@ -451,9 +451,9 @@ bucket.put("notes/hello world.txt", "Hello, bucket", content_type = "text/plain"
 read = bucket.get("files/blob.bin")!
 write_file("back.bin", read.body)!
 note = bucket.get("notes/hello world.txt")!
-print("{note.body} {note.content_type}")
+print("{note.text()!} {note.content_type}")
 print(bucket.get_if_changed("notes/hello world.txt", note.etag)! ? "changed" : "unchanged")
-print(get(bucket.signed_url("notes/hello world.txt"))!.body)
+print(get(bucket.signed_url("notes/hello world.txt"))!.text()!)
 bucket.delete("notes/hello world.txt")!
 match bucket.get("notes/hello world.txt") {
     Failure(error) => print("{error.status ?? 0} {error}")

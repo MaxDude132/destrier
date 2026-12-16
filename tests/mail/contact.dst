@@ -53,7 +53,7 @@ fun post(message: String) -> String {
             .post("/contact", "name=Ana&email=ana%40example.org&message={message}")
             .with_header("Content-Type", "application/x-www-form-urlencoded"),
     )
-    "{answer.status} {answer.body}"
+    "{answer.status} {answer.text()!}"
 }
 
 print(post("hello"))

@@ -49,7 +49,7 @@ from time import Duration
 bucket = Bucket.from_environment() ?? panic("no bucket configured")
 bucket.put("notes/hello.txt", "Hello", content_type = "text/plain")!
 note = bucket.get("notes/hello.txt")!
-print("{note.body} ({note.content_type})")
+print("{note.text()!} ({note.content_type})")
 print(bucket.signed_url("notes/hello.txt", expires_in = Duration.of_hours(1)))
 bucket.delete("notes/hello.txt")!
 ```

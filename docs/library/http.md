@@ -34,7 +34,7 @@ class Package {
 page = get("https://pypi.org/pypi/requests/json")!
 print(page.status)
 print(page.header("Content-Type") ?? "unknown")
-package = parse<Package>(page.body)!
+package = parse<Package>(page.text()!)!
 print(package.info.name)
 ```
 
@@ -106,7 +106,7 @@ from http import post, HttpError
 fun explain(error: HttpError) -> String {
     status = error.status
     status? {
-        "the server said {status}: {error.body ?? ""}"
+        "the server said {status}: {(error.body ?? "".to_bytes()).to_text()!}"
     } else {
         "no answer: {error.message}"
     }
@@ -114,7 +114,7 @@ fun explain(error: HttpError) -> String {
 
 print(match post("https://example.com/notes", "hello") {
     Failure(error) => explain(error)
-    response => "saved: {response.body}"
+    response => "saved: {response.text()!}"
 })
 ```
 
@@ -128,7 +128,7 @@ from http import Client
 with api = Client.open("https://api.example.com", headers = Map("Accept" -> "application/json")) {
     users = api.get("/users")!
     api.post("/users", "\{\"name\": \"Ann\"}")!
-    print(users.body)
+    print(users.text()!)
 }
 ```
 

@@ -344,8 +344,9 @@ impl Types {
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
+            // No `to_string`: bytes are shown on purpose, with `to_hex()`
+            // or `to_text()`, never by interpolation.
             Type::Bytes => vec![
-                method("to_string", Type::String),
                 method("length", Type::Int),
                 method("is_empty", Type::Bool),
                 taking("get", &[("index", Type::Int)], Type::optional(Type::Int)),
