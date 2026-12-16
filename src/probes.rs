@@ -209,6 +209,12 @@ fn expression_positions(expression: &Expression, found: &mut Found) {
                 }
             }
         }
+        // A C function's call: no blocks of its own.
+        ExpressionKind::Foreign(call) => {
+            for argument in &call.arguments {
+                expression_positions(argument, found);
+            }
+        }
         ExpressionKind::List(items) => {
             for item in items {
                 expression_positions(item, found);
