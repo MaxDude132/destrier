@@ -107,6 +107,24 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
 
+/// The names of the library modules, for completion in imports.
+pub fn library_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
+    names.extend(VIRTUAL_MODULES);
+    names.sort_unstable();
+    names
+}
+
+/// The functions a library module offers that the compiler provides
+/// itself (`files.read_file`), leaving out those private to the module.
+pub fn compiler_functions(module: &str) -> Vec<&'static str> {
+    COMPILER_FUNCTIONS
+        .iter()
+        .filter(|(owner, _, private)| *owner == module && !private)
+        .flat_map(|(_, functions, _)| functions.iter().copied())
+        .collect()
+}
+
 /// Whether a full name (`json.Json`, `time.Date.of`) belongs to a library
 /// module.
 pub fn is_library_name(name: &str) -> bool {
@@ -539,6 +557,7 @@ pub fn load_with(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
+    let mut imported_names = Vec::new();
     for module in &modules {
         let mut names: HashMap<String, String> = module
             .declared
@@ -602,6 +621,10 @@ pub fn load_with(
                         .with_related(declared, "declared `private` here"),
                     );
                     continue;
+                }
+                imported_names.push((name.span, declared));
+                if let Some(alias) = &name.alias {
+                    imported_names.push((alias.span, declared));
                 }
                 let (bound, bound_span) = name.bound();
                 if let Some(&earlier) = module.declared.get(bound) {
@@ -710,6 +733,7 @@ pub fn load_with(
         page_paths: Vec::new(),
         admin_accounts: Vec::new(),
         listed_tables,
+        imported_names,
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
@@ -1508,7 +1532,10 @@ impl Renamer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.rename(&mut declaration.name);
-                self.type_expression(&mut declaration.value);
+                let value = &mut declaration.value;
+                self.with_type_parameters(&mut declaration.type_parameters, |renamer| {
+                    renamer.type_expression(value);
+                });
             }
             Item::Statement(statement) => {
                 // Top-level bindings of the entry script are not visible in

@@ -1,0 +1,11 @@
+// Methods of basic types taken from the type: `Int.to_string` is a function
+// `(Int) -> String` taking the value first.
+print([1, 2, 3].map(Int.to_string).join(","))
+print(["a", "bb"].map(String.length).sum())
+print(["Ab", "c"].map(String.uppercase).join(""))
+print([1.5, 2.25].map(Float.to_string).join(" "))
+show = Int.to_string
+print(show(42))
+contains = String.contains
+print(contains("hello", "ell"))
+print([true, false].map(Bool.to_string).join(" "))

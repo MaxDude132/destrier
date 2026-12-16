@@ -618,7 +618,9 @@ impl Formatter<'_> {
             Item::Class(class) => concat(vec![self.private(&class.name), self.class(class)]),
             Item::TypeDeclaration(declaration) => concat(vec![
                 self.private(&declaration.name),
-                text(format!("type {} = ", declaration.name.name)),
+                text(format!("type {}", declaration.name.name)),
+                self.type_parameters(&declaration.type_parameters),
+                text(" = "),
                 self.type_expression(&declaration.value),
             ]),
             Item::Statement(statement) => self.statement(statement),

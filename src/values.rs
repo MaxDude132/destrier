@@ -44,6 +44,9 @@ pub enum Replacement {
     /// `value`: `function(value)`, with spans for the function's name and
     /// for the value inside.
     Wrapped(String, [Span; 2]),
+    /// `value`: `value.method()`, with spans for the method's name and for
+    /// the value inside.
+    Method(String, [Span; 2]),
 }
 
 /// Checks the program, generating wrappers for the built-ins it uses as
@@ -64,7 +67,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     for request in &checked.value_requests {
         match writer.wrapper(request) {
             Some(name) => {
-                let replacement = if request.receiver.is_some() {
+                let replacement = if request.receiver.is_some() && !request.unbound {
                     Replacement::Bound(name)
                 } else {
                     Replacement::Name(name)
@@ -276,6 +279,22 @@ pub fn replaced(kind: &ExpressionKind, replacement: &Replacement) -> Option<Expr
                     span: *value,
                 },
             }],
+        }),
+        (Replacement::Method(method, [name, value]), _) => Some(ExpressionKind::Call {
+            callee: Box::new(Expression {
+                kind: ExpressionKind::Field {
+                    object: Box::new(Expression {
+                        kind: kind.clone(),
+                        span: *value,
+                    }),
+                    field: Identifier {
+                        name: method.clone(),
+                        span: *name,
+                    },
+                },
+                span: *name,
+            }),
+            arguments: Vec::new(),
         }),
         (Replacement::Bound(function), ExpressionKind::Field { object, .. }) => {
             Some(ExpressionKind::Partial {
