@@ -1375,11 +1375,13 @@ impl Parser {
     fn type_declaration(&mut self) -> Result<TypeDeclaration> {
         let start = self.expect(&TokenKind::Type, "`type`")?.span.start;
         let name = self.identifier("a type name")?;
+        let type_parameters = self.type_parameters()?;
         self.expect(&TokenKind::Equal, "`=`")?;
         self.skip_newlines();
         let value = self.type_expression()?;
         Ok(TypeDeclaration {
             name,
+            type_parameters,
             value,
             span: self.span_from(start),
         })

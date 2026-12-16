@@ -405,6 +405,8 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDeclaration {
     pub name: Identifier,
+    /// `type Source<T> = ...`: substituted where the type is used.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub value: TypeExpression,
     pub span: Span,
 }
@@ -766,6 +768,14 @@ impl Expression {
 
     /// Whether this is an integer literal other than zero (`2`, `-3`): a
     /// division by it can never fail.
+    /// `0`, `2`, `10`: an exponent `Int.power` cannot fail with.
+    pub fn is_nonnegative_integer_literal(&self) -> bool {
+        matches!(
+            self.kind,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_)
+        )
+    }
+
     pub fn is_nonzero_integer_literal(&self) -> bool {
         match &self.kind {
             ExpressionKind::Integer(value) => *value != 0,

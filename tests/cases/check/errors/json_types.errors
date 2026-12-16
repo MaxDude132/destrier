@@ -19,11 +19,10 @@ error: `parse` takes one type argument
    |        ^^^^^ expected one type
    = help: write the type to read, as in `parse<User>(text)`
 
-error: `first` takes no type arguments
-  --> check/errors/json_types.dst:25:9
+error: expected `List<Int>`, found `List<String>`
+  --> check/errors/json_types.dst:25:20
    |
-25 | other = first<Int>([1])
-   |         ^^^^^ type arguments given here
-   = help: only `parse` of the `json` module takes one: `parse<User>(text)`
+25 | other = first<Int>(["one"])
+   |                    ^^^^^^^ argument `items`
 
 4 errors found in check/errors/json_types.dst

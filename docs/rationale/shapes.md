@@ -38,7 +38,7 @@ On 2026-12-12 that limit was lifted with runtime dispatch, and the type of such 
 
 Generic functions and classes declare their type parameters explicitly: `fun first<T>(items: List<T>) -> T?`, `class Box<T> { value: T }`, with bounds written as shapes, `<T: Named>` (decided 2026-12-12).
 
-Implicit type parameters (any unknown single capital letter becomes one) were chosen first, then revisited the same day: an explicit list makes a typo in a type name an error instead of a new type parameter, and gives bounds a place to go. Single letters such as `T` are allowed as an exception to the no-abbreviations rule, because that is what every reader expects; full names work too. Calls never write type arguments; the compiler works them out.
+Implicit type parameters (any unknown single capital letter becomes one) were chosen first, then revisited the same day: an explicit list makes a typo in a type name an error instead of a new type parameter, and gives bounds a place to go. Single letters such as `T` are allowed as an exception to the no-abbreviations rule, because that is what every reader expects; full names work too. Calls usually leave type arguments out, since the compiler works them out; when the arguments cannot tell (`first<Int>([])`, a function whose only use of `T` is its result), the call writes them (decided 2026-12-16).
 
 ## Enums are closed
 
