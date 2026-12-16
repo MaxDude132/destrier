@@ -40,9 +40,12 @@ pub fn shim_name(call: &ForeignCall) -> String {
     format!("destrier_foreign_{symbol}_{:08x}", hash as u32)
 }
 
-/// Everything that changes the C function written for a call.
+/// Everything that changes the C function written for a call. Not the
+/// library, which only changes what is linked: a project's C file has a
+/// path of its own on every machine, and a program compiled before (kept in
+/// the cache) must still call the same names.
 fn signature_text(call: &ForeignCall) -> String {
-    let mut text = format!("{}|{}|{}|", call.library, call.symbol, call.closes);
+    let mut text = format!("{}|{}|", call.symbol, call.closes);
     for ty in call.parameters.iter().chain(call.result.iter()) {
         write!(text, "{},", type_key(ty)).expect("write to a String");
     }
