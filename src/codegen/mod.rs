@@ -850,6 +850,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Bool => self.context.bool_type().into(),
             CType::Unit | CType::None | CType::Never => self.unit_type().into(),
             CType::String
+            | CType::Bytes
             | CType::List(_)
             | CType::Generator(_)
             | CType::Map(_, _)
@@ -1276,6 +1277,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<()> {
         match ty {
             CType::String
+            | CType::Bytes
             | CType::List(_)
             | CType::Generator(_)
             | CType::Map(_, _)
@@ -1365,6 +1367,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_float_error_text" => pointer_return.fn_type(&[f64_type], false),
             "destrier_key_error_text" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_get" => self.context.i64_type().fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_slice" => pointer_return.fn_type(&[pointer, i64_type, i64_type], false),
+            "destrier_bytes_index_of" => {
+                self.context.i64_type().fn_type(&[pointer, pointer], false)
+            }
+            "destrier_bytes_to_list" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_bytes_to_base64" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_to_text"
+            | "destrier_bytes_to_text_lossy"
+            | "destrier_bytes_to_hex"
+            | "destrier_bytes_from_hex"
+            | "destrier_bytes_from_base64"
+            | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
@@ -1924,6 +1939,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Float => CType::Float,
             Type::Bool => CType::Bool,
             Type::String => CType::String,
+            Type::Bytes => CType::Bytes,
             Type::Unit => CType::Unit,
             Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
             Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),

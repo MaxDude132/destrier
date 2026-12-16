@@ -164,6 +164,7 @@ impl Writer<'_> {
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
+            Type::Bytes => "Bytes".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::List(item) => format!("List<{}>", self.type_text(item)?),
             Type::Generator(item) => format!("Generator<{}>", self.type_text(item)?),

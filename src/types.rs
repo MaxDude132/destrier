@@ -19,6 +19,9 @@ pub enum Type {
     Float,
     Bool,
     String,
+    /// `Bytes`: an immutable sequence of bytes (0 to 255), for data that is
+    /// not text: pictures, archives, hashes.
+    Bytes,
     Unit,
     List(Box<Type>),
     /// A lazy sequence: ranges and `for` expressions. Nothing runs until it
@@ -186,6 +189,16 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
     }
 }
 
+/// The static functions of `Bytes`: `Bytes.from_hex(text)`, ...
+pub fn bytes_static(name: &str) -> Option<Signature> {
+    let bytes = Type::optional(Type::Bytes);
+    Some(match name {
+        "from_hex" | "from_base64" => taking(name, &[("text", Type::String)], bytes),
+        "from_list" => taking(name, &[("items", Type::List(Box::new(Type::Int)))], bytes),
+        _ => return None,
+    })
+}
+
 /// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
 fn padding(name: &str) -> Signature {
     Signature {
@@ -309,10 +322,37 @@ impl Types {
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
+            Type::Bytes => vec![
+                method("to_string", Type::String),
+                method("length", Type::Int),
+                method("is_empty", Type::Bool),
+                taking("get", &[("index", Type::Int)], Type::optional(Type::Int)),
+                taking(
+                    "slice",
+                    &[("start", Type::Int), ("end", Type::Int)],
+                    Type::Bytes,
+                ),
+                taking("contains", &[("part", Type::Bytes)], Type::Bool),
+                taking("starts_with", &[("prefix", Type::Bytes)], Type::Bool),
+                taking("ends_with", &[("suffix", Type::Bytes)], Type::Bool),
+                taking(
+                    "index_of",
+                    &[("part", Type::Bytes)],
+                    Type::optional(Type::Int),
+                ),
+                method("to_list", Type::List(Box::new(Type::Int))),
+                method("to_text", Type::optional(Type::String)),
+                method("to_text_lossy", Type::String),
+                method("to_hex", Type::String),
+                method("to_base64", Type::String),
+                method("to_base64url", Type::String),
+                method("to_bytes", Type::Bytes),
+            ],
             Type::String => {
                 let strings = Type::List(Box::new(Type::String));
                 vec![
                     method("to_string", Type::String),
+                    method("to_bytes", Type::Bytes),
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     method("to_int", Type::optional(Type::Int)),
@@ -625,6 +665,7 @@ impl Types {
             | (Type::Float, Type::Float)
             | (Type::Bool, Type::Bool)
             | (Type::String, Type::String)
+            | (Type::Bytes, Type::Bytes)
             | (Type::Unit, Type::Unit)
             | (Type::None, Type::None) => true,
             (Type::List(actual), Type::List(expected))
@@ -1419,6 +1460,7 @@ impl Types {
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
+            Type::Bytes => "Bytes".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),

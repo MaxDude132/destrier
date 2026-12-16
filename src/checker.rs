@@ -1633,6 +1633,7 @@ impl Checker {
             "Float" => return Type::Float,
             "Bool" => return Type::Bool,
             "String" => return Type::String,
+            "Bytes" => return Type::Bytes,
             "Unit" => return Type::Unit,
             "List" => {
                 let element = self.resolve_type(&arguments[0], declarations);
@@ -3476,7 +3477,7 @@ impl Checker {
     /// Whether `==` compares two values of a field's type.
     fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit => true,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes | Type::Unit => true,
             Type::Optional(inner) => self.field_comparable(inner, enums),
             _ => {
                 let equals = self
@@ -3545,7 +3546,9 @@ impl Checker {
                 }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
                 if same
-                    && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
+                    && (numeric
+                        || (operator == BinaryOperator::Add
+                            && matches!(left_type, Type::String | Type::Bytes)))
                 {
                     // Dividing an `Int` gives a failure when the divisor is
                     // zero, unless it is a literal other than zero.
@@ -3605,7 +3608,12 @@ impl Checker {
                 let basic = same
                     && matches!(
                         left_type,
-                        Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
+                        Type::Int
+                            | Type::Float
+                            | Type::Bool
+                            | Type::String
+                            | Type::Bytes
+                            | Type::Unit
                     );
                 // Other values opt in with `fun equals(other: T) -> Bool`.
                 let equals = self
@@ -4544,6 +4552,31 @@ impl Checker {
             if self.unknown_enum_member(object, field) {
                 self.skip_arguments(arguments);
                 return Type::Error;
+            }
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.declarations.contains_key(name)
+            {
+                let Some(signature) = crate::types::bytes_static(&field.name) else {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`Bytes` has no static method `{}`", field.name),
+                            field.span,
+                        )
+                        .with_label("not found")
+                        .with_help("make bytes with `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list` or `text.to_bytes()`"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Type::Error;
+                };
+                return self.call_signature(
+                    &signature,
+                    arguments,
+                    span,
+                    &format!("`Bytes.{}`", field.name),
+                );
             }
             // `Class.static_method(...)`
             if let Some(class) = self.class_named(object) {
@@ -5617,7 +5650,13 @@ impl Checker {
     fn supports_equality(&mut self, ty: &Type) -> bool {
         if matches!(
             ty,
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::String
+                | Type::Bytes
+                | Type::Unit
+                | Type::Error
         ) {
             return true;
         }

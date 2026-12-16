@@ -1289,7 +1289,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     _ => self.builder.build_float_rem(a, b, "")?.into(),
                 }
             }
-            CType::String => {
+            CType::String | CType::Bytes => {
                 self.call_runtime_value("destrier_string_concat", &[left.value, right.value])?
             }
             _ => unreachable!("checked arithmetic operands"),
@@ -1430,7 +1430,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 right.value.into_float_value(),
                 "",
             )?,
-            CType::String => self
+            CType::String | CType::Bytes => self
                 .call_runtime_value("destrier_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),

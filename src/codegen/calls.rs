@@ -154,6 +154,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.bytes_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -1035,6 +1043,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
+            CType::Bytes => {
+                let text = self.call_runtime_value("destrier_bytes_to_hex", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Int => {
                 let text = self.call_runtime_value("destrier_int_to_string", &[value.value])?;
                 self.release(value.value, &value.ty)?;
