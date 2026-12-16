@@ -1196,6 +1196,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
+            "bytes_text" => vec!["bytes".into()],
             "server_state" | "security_run" | "mail_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1419,6 +1420,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            // The same object, as the server's protocol text.
+            "bytes_text" => Value {
+                value: values[0].value,
+                ty: CType::String,
+            },
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1590,7 +1596,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
             }
             "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
@@ -1618,7 +1624,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                let ty = if name == "browser_fetch" {
+                    CType::String
+                } else {
+                    CType::Bytes
+                };
+                self.file_result(url, ty, answer.into(), failed, slot, span)?
             }
             "arguments" => {
                 let info = self.type_info(&CType::String)?;

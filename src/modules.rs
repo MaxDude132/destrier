@@ -92,6 +92,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
             "server_stream",
             "server_fields",
             "server_state",
+            "bytes_text",
         ],
         true,
     ),

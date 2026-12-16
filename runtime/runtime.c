@@ -1835,9 +1835,24 @@ String *destrier_read_bytes(String *path, String **error) {
     return contents;
 }
 
-// The whole file, as text.
+int64_t destrier_bytes_text_error(String *bytes);
+
+// The whole file, as text: fails when it is not UTF-8.
 String *destrier_read_file(String *path, String **error) {
-    return destrier_read_bytes(path, error);
+    String *contents = destrier_read_bytes(path, error);
+    if (contents == NULL) {
+        return NULL;
+    }
+    int64_t position = destrier_bytes_text_error(contents);
+    if (position >= 0) {
+        destrier_release(contents);
+        char message[96];
+        snprintf(message, sizeof message,
+                 "not UTF-8 text at byte %lld (read it with read_bytes)", (long long)position);
+        *error = string_from_c(message);
+        return NULL;
+    }
+    return contents;
 }
 
 // NULL on success, or an error message.

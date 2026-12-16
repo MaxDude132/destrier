@@ -246,6 +246,16 @@ impl Type {
             methods: vec![method("to_string", Type::String)],
         }))
     }
+
+    /// `{ fun to_bytes() -> Bytes }`: what a file or a request body takes,
+    /// `String` and `Bytes` alike.
+    pub fn body() -> Type {
+        Type::Shape(Rc::new(Shape {
+            name: Some("Body".to_string()),
+            fields: Vec::new(),
+            methods: vec![method("to_bytes", Type::Bytes)],
+        }))
+    }
 }
 
 /// The class table and the operations that need it.

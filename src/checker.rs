@@ -5108,7 +5108,8 @@ impl Checker {
         let fallible =
             |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
         let path = || ("path".to_string(), Type::String);
-        let contents = || ("contents".to_string(), Type::String);
+        // Text or bytes: anything with `to_bytes()`.
+        let contents = || ("contents".to_string(), Type::body());
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "delete_file" | "create_folder" | "delete_folder" => {
@@ -5161,6 +5162,8 @@ impl Checker {
                     Type::String,
                 )
             }
+            // The server's own fields hold any bytes (a request's body).
+            "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
@@ -5220,23 +5223,29 @@ impl Checker {
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), Type::Bytes),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(Type::Bytes),
                 )
             }
+            // Bytes over the network; text from a page.
             "http_read" | "http_write" | "browser_fetch" => {
                 let text = |name: &str| (name.to_string(), Type::String);
+                let body = if short == "browser_fetch" {
+                    Type::String
+                } else {
+                    Type::Bytes
+                };
                 (
                     vec![
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), body.clone()),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(body),
                 )
             }
             "now" => {
