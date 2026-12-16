@@ -340,7 +340,7 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                     .unwrap_or_default()
             };
             format!(
-                "        Column({field}, {label}, {kind}, {optional}, {has_default}, {widget}, {read_only}, {hidden}, reference = {reference}, variants = {variants}, custom = {custom})",
+                "        Column({field}, {label}, {kind}, {optional}, {has_default}, {widget}, {read_only}, {hidden}, reference = {reference}, variants = {variants}, custom = {custom}, slug_from = {slug_from})",
                 field = quoted(&column.field),
                 label = quoted(&column.label),
                 kind = quoted(column.kind),
@@ -352,6 +352,7 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                 reference = quoted(&reference),
                 variants = string_list(&variants),
                 custom = table.views.contains(&column.field),
+                slug_from = quoted(&column.slug_from),
             )
         })
         .chain(table.many.iter().map(|many| {
@@ -362,9 +363,21 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                 reference = quoted(&spec.tables[many.target].slug),
             )
         }))
+        .chain(table.computed.iter().map(|name| {
+            let label = table
+                .computed_labels
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| crate::web::admin::words(name));
+            format!(
+                "        Column({field}, {label}, \"computed\", true, true, \"text\", true, true)",
+                field = quoted(name),
+                label = quoted(&label),
+            )
+        }))
         .collect();
     format!(
-        "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel})",
+        "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel}, editable = {editable})",
         slug = quoted(&table.slug),
         label = quoted(&table.label),
         columns = columns.join(",\n"),
@@ -373,6 +386,7 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
         searchable = !table.search.is_empty(),
         actions = string_list(&table.actions),
         panel = table.methods.contains_key("view_panel"),
+        editable = string_list(&table.editable),
     )
 }
 

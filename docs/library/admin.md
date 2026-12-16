@@ -127,7 +127,7 @@ The settings, all optional:
 
 | Setting | Type | What it does |
 | --- | --- | --- |
-| `columns` | `List<String>` | The columns the list shows, in order |
+| `columns` | `List<String>` | The columns the list shows, in order; a `column_<name>` method (below) adds one |
 | `search` | `List<String>` | The text columns the search box searches |
 | `filters` | `List<String>` | The columns offered as filters (`Bool`, enum, reference, `Date`, `Instant`) |
 | `order` | `String` | The list's order before a column is clicked: a column, `-` first for the largest first |
@@ -136,6 +136,8 @@ The settings, all optional:
 | `label` | `String` | The table's name in the page (`"Posts"` by default, from `Post`) |
 | `labels` | `Map<String, String>` | A column's name in the page |
 | `widgets` | `Map<String, String>` | How a text column is edited: `text`, `textarea`, `markdown`, `password`, `email`, `url`, `color`, `file` or `image` (below) |
+| `slugs` | `Map<String, String>` | Text columns the form fills from another as you type: `Map("slug" -> "title")` makes `Élan & café` `elan-cafe`, until the slug is changed by hand |
+| `editable` | `List<String>` | Columns of `columns` changed in the list itself, without opening the row: a checkbox for a `Bool`, a list for an enum, an input for a number, a date or text. A change is saved when the box is left, with the row's `validate` and `can_edit`, as from the panel |
 
 A [many-to-many relation](sql.md#many-to-many-relations) (`technologies: List<Technology>`) is a field of the form: the linked rows, each with a button taking it out, and a search box offering the rows that can be added. Saving the row sets its links. A relation declared `through` a table of the database is edited through that table instead, which the admin lists like any other; the tables made for relations are not listed.
 
@@ -152,13 +154,15 @@ The methods, also optional, each taking the table's row class:
 | `label(row) -> String` | The row's name: in references to it, the panel's title and `Ctrl+K`. By default the first text column, or `Post 7` |
 | `validate(row) -> Row ! Invalid` | Checks (or changes) a row before it is saved; its `Invalid` is shown under the `field` it names |
 | `can_view(by: Administrator, row) -> Bool` | Whether the row is listed and shown to this account |
+| `can_add(by: Administrator) -> Bool` | Whether this account may add rows to the table: without it, the list has no New button and `POST` answers 403 |
 | `can_edit(by: Administrator, row) -> Bool` | Whether its form may be saved |
 | `can_delete(by: Administrator, row) -> Bool` | Whether it may be deleted |
 | `action_<name>(rows: List<Row>) -> String ! Invalid` | An action on the rows picked with the list's checkboxes; its text is shown when it is done, its `Invalid` when it fails |
+| `column_<name>(row) -> String` | A column of the list computed on the server, which may use the database (`-> String ! SqlError`); named in `columns` and `labels` like a column, not sorted |
 | `view_<column>(row) -> Html<Message>` | How a column is shown in the list |
 | `view_panel(row) -> Html<Message>` | Something more shown in the row's panel, above the form |
 
-An `Administrator` has the account's `id` and `name`. The `can_...` and `action_...` methods run on the server and may use the database; the `view_...` methods run in the browser, so they may only use what a page can ([browser](browser.md)) and the row they are given:
+An `Administrator` has the account's `id` and `name`. The `can_...`, `action_...` and `column_...` methods run on the server and may use the database; the `view_...` methods run in the browser, so they may only use what a page can ([browser](browser.md)) and the row they are given:
 
 ```destrier error
 from sql import sqlite
@@ -204,7 +208,7 @@ The page calls JSON routes under `/admin/api`, which a script may call too, sign
 
 | Route | What it does |
 | --- | --- |
-| `GET /admin/api/post?search=&sort=&page=&where_<column>=` | A page of rows: `{"rows": [...], "total": 3, "page": 1, "pages": 1}`. `sort` is a column, `-` first for the largest first; dates filter with `where_<column>_from` and `_to` |
+| `GET /admin/api/post?search=&sort=&page=&where_<column>=` | A page of rows: `{"rows": [...], "total": 3, "page": 1, "pages": 1, "can_add": true}`. `sort` is a column, `-` first for the largest first; dates filter with `where_<column>_from` and `_to` |
 | `GET /admin/api/post/7` | One row |
 | `POST /admin/api/post` | A new row (201) |
 | `PUT /admin/api/post/7` | A changed row |
@@ -214,4 +218,4 @@ The page calls JSON routes under `/admin/api`, which a script may call too, sign
 | `POST /admin/api/author/files/photo` | A file for a `file` or `image` column, as a form with the field `file`: `{"path": "author/k3Zq...Xw.png"}` |
 | `GET /admin/api/search?q=` | Rows of every table whose name matches, for `Ctrl+K` |
 
-Each row comes as `{"row": {...}, "label": "...", "labels": {"author_id": "Ann"}, "can_edit": true, "can_delete": false, "many": {...}}`, where `many` holds the linked rows of each many-to-many relation (`{"technologies": [{"id": 1, "label": "Rust"}]}`) for one row, and is empty in lists. Creating or changing a row takes a relation as a list of ids (`"technologies": [1, 2]`); left out, the links stay as they are. A mistake answers `{"message": "...", "field": "...", "code": 422}`, with 401 when no one is signed in, 403 when a `can_...` method refuses and 404 for a row that is not there.
+Each row comes as `{"row": {...}, "label": "...", "labels": {"author_id": "Ann"}, "can_edit": true, "can_delete": false, "many": {...}, "computed": {"posts": "3"}}`, where `computed` holds the values of the `column_...` methods and `many` holds the linked rows of each many-to-many relation (`{"technologies": [{"id": 1, "label": "Rust"}]}`) for one row, and is empty in lists. Creating or changing a row takes a relation as a list of ids (`"technologies": [1, 2]`); left out, the links stay as they are. A mistake answers `{"message": "...", "field": "...", "code": 422}`, with 401 when no one is signed in, 403 when a `can_...` method refuses and 404 for a row that is not there.

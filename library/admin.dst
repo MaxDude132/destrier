@@ -58,6 +58,7 @@ from browser import value,
     replace,
     title
 from json import Json, parse
+from i18n import slugify
 
 // The settings of an admin: `Admin(Blog, title = "Blog admin")`, with the
 // database first. They are read when the program is built, so each is
@@ -103,6 +104,8 @@ class Column {
     variants: List<String> = []
     // A `view_<field>` method shows it.
     custom: Bool = false
+    // The field this one is filled from as a slug (`slugs`), or empty.
+    slug_from: String = ""
 }
 
 // A table as the page shows it.
@@ -117,6 +120,8 @@ class Table {
     actions: List<String>
     // A `view_panel` method adds to a row's panel.
     panel: Bool = false
+    // The fields changed from the list itself (`editable`).
+    editable: List<String> = []
 }
 
 class Schema {
@@ -141,6 +146,8 @@ class Row {
     can_delete: Bool
     // The rows of its many-to-many relations, by field (in its panel).
     many: Map<String, List<Choice>> = Map()
+    // The columns its `column_...` methods compute, by name.
+    computed: Map<String, String> = Map()
 }
 
 class Listing {
@@ -148,6 +155,8 @@ class Listing {
     total: Int
     page: Int
     pages: Int
+    // Whether the administrator may add rows (the table's `can_add`).
+    can_add: Bool = true
 }
 
 class Choice {
@@ -246,6 +255,8 @@ enum Message {
     Choices { field: String, reply: Fetched }
     Save
     Saved { reply: Fetched }
+    ListEdit { id: Int, field: String, text: String }
+    ListSaved { reply: Fetched }
     Delete
     ConfirmDelete
     Deleted { reply: Fetched }
@@ -434,9 +445,8 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             Step(state)
         }
         Message.Edit { field, text } => state.panel? {
-            Step(
-                state.with(panel = state.panel.with(values = state.panel.values.with(field, text))),
-            )
+            values = slugs_filled(current(state), state.panel.values, field, text)
+            Step(state.with(panel = state.panel.with(values = values)))
         } else {
             Step(state)
         }
@@ -547,6 +557,42 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             }
         } else {
             Step(state)
+        }
+        Message.ListEdit { id, field, text } => {
+            table = current(state)
+            listing = state.listing
+            fun this_row(each: Row) -> Bool {
+                each.id == id
+            }
+            found = listing ? listing.rows.find(this_row) : none
+            found? {
+                // Its many-to-many relations are left as they are.
+                fun kept(column: Column) -> Bool {
+                    column.kind != "many"
+                }
+                fields = table.with(columns = table.columns.filter(kept))
+                values = values_of(fields, found).with(field, text)
+                body = body_of(fields, Panel(id, values))
+                Step(
+                    state,
+                    [
+                        fetch(
+                            "/admin/api/{table.slug}/{id}",
+                            Message.ListSaved,
+                            method = "PUT",
+                            body = body,
+                        ),
+                    ],
+                )
+            } else {
+                Step(state)
+            }
+        }
+        Message.ListSaved { reply } => if reply.ok() {
+            row = row_of(reply.json())
+            more(listed(state.with(notice = "Saved {row.label}")), [after(3000, Message.Dismiss)])
+        } else {
+            more(listed(state.with(notice = problem_of(reply).first)), [after(6000, Message.Dismiss)])
         }
         Message.Delete => state.panel? {
             Step(state.with(panel = state.panel.with(confirming = true)))
@@ -843,6 +889,27 @@ fun choice_fetches(table: Table, panel: Panel) -> List<Command<Message>> {
     table.columns.map(fetch_of).present()
 }
 
+// The form's texts after `field` became `text`: a slug column filled from
+// it (`slugs`) follows, unless it was edited by hand (it is neither empty
+// nor the slug of the text before). For a translated column, the same
+// language's slug.
+fun slugs_filled(table: Table, values: Map<String, String>, field: String, text: String) -> Map<String, String> {
+    split = field.index_of(":")
+    base = split ? field.slice(0, split) : field
+    suffix = split ? field.slice(split, field.length()) : ""
+    before = slugify(values.get(field) ?? "")
+    fun fill(found: Map<String, String>, column: Column) -> Map<String, String> {
+        key = column.field + suffix
+        shown = found.get(key) ?? ""
+        if column.slug_from == base && (shown.is_empty() || shown == before) {
+            found.with(key, slugify(text))
+        } else {
+            found
+        }
+    }
+    table.columns.fold(values.with(field, text), fill)
+}
+
 // ----- Reading what the server gives -----------------------------------------------
 
 fun listing_of(json: Json) -> Listing {
@@ -852,6 +919,7 @@ fun listing_of(json: Json) -> Listing {
         json.get("total").as_int() ?? 0,
         json.get("page").as_int() ?? 1,
         json.get("pages").as_int() ?? 1,
+        json.get("can_add").as_bool() ?? true,
     )
 }
 
@@ -867,6 +935,7 @@ fun row_of(json: Json) -> Row {
     }
     no_links: Map<String, List<Choice>> = Map()
     many = (json.get("many").as_object() ?? []).fold(no_links, linked)
+    computed = (json.get("computed").as_object() ?? []).fold(empty, label)
     Row(
         values.get("id").as_int() ?? 0,
         values,
@@ -875,6 +944,7 @@ fun row_of(json: Json) -> Row {
         json.get("can_edit").as_bool() ?? false,
         json.get("can_delete").as_bool() ?? false,
         many,
+        computed,
     )
 }
 
@@ -992,7 +1062,7 @@ fun blank_values(table: Table) -> Map<String, String> {
 // optional.
 fun body_of(table: Table, panel: Panel) -> String {
     fun field(column: Column) -> Pair<String, Json>? {
-        if column.field == "id" {
+        if column.field == "id" || column.kind == "computed" {
             return none
         }
         if column.kind == "translated" {
@@ -1281,16 +1351,20 @@ fun header(state: State) -> Html<Message> {
                 "text-xs text-zinc-400",
                 [text(if state.loading { "Loading…" } else { "" })],
             ),
-            element(
-                "button",
-                [
-                    classes(
-                        "rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500",
-                    ),
-                    on_click(Message.New),
-                ],
-                [text("New")],
-            ),
+            if state.listing ? state.listing.can_add : true {
+                element(
+                    "button",
+                    [
+                        classes(
+                            "rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500",
+                        ),
+                        on_click(Message.New),
+                    ],
+                    [text("New")],
+                )
+            } else {
+                text("")
+            },
         ],
     )
 }
@@ -1454,14 +1528,19 @@ fun list_view(state: State) -> Html<Message> {
                     ),
                 ],
                 [
-                    element(
-                        "button",
-                        [
-                            classes("hover:text-zinc-900 dark:hover:text-zinc-100"),
-                            on_click(Message.Sort(column.field)),
-                        ],
-                        [text(column.label + arrow)],
-                    ),
+                    // The server computes it per row, so it does not sort.
+                    if column.kind == "computed" {
+                        text(column.label)
+                    } else {
+                        element(
+                            "button",
+                            [
+                                classes("hover:text-zinc-900 dark:hover:text-zinc-100"),
+                                on_click(Message.Sort(column.field)),
+                            ],
+                            [text(column.label + arrow)],
+                        )
+                    },
                 ],
             )
         }
@@ -1471,6 +1550,13 @@ fun list_view(state: State) -> Html<Message> {
             chosen = state.panel ? state.panel.id == row.id : false
             picked = state.picked.contains(row.id)
             fun cell(column: Column) -> Html<Message> {
+                if row.can_edit && table.editable.contains(column.field) {
+                    return element(
+                        "td",
+                        [classes("px-4 py-1.5")],
+                        [list_input(column, row)],
+                    )
+                }
                 element(
                     "td",
                     [classes("max-w-xs truncate px-4 py-2.5"), on_click(Message.Open(row.id))],
@@ -1570,6 +1656,9 @@ fun loading_rows() -> Html<Message> {
 
 // A cell of the list: the table's own view of it, or its value.
 fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Message> {
+    if column.kind == "computed" {
+        return text(row.computed.get(column.field) ?? "")
+    }
     if column.custom {
         custom = state.views.cell(table.slug, column.field, row.values)
         custom? {
@@ -1634,6 +1723,83 @@ fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Mess
         } else {
             text(text_of(json))
         }
+    }
+}
+
+// A column changed from the list (`editable`): saved when it changes.
+fun list_input(column: Column, row: Row) -> Html<Message> {
+    current_text = form_text(column, text_of(row.values.get(column.field)))
+    fun edited(text: String) -> Message {
+        Message.ListEdit(row.id, column.field, text)
+    }
+    fun ticked(on: Bool) -> Message {
+        Message.ListEdit(row.id, column.field, if on { "true" } else { "false" })
+    }
+    names = "w-full min-w-20 rounded-md border border-zinc-200 bg-white px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-zinc-800 dark:bg-zinc-900"
+    match column.kind {
+        "bool" => element(
+            "input",
+            [
+                kind("checkbox"),
+                classes("h-4 w-4 rounded border-zinc-300 text-indigo-600"),
+                checked(current_text == "true"),
+                attribute("aria-label", column.label),
+                on_check(ticked),
+            ],
+            [],
+        )
+        "enum" => {
+            fun option(name: String) -> Html<Message> {
+                option_of(name, name, current_text)
+            }
+            first: List<Html<Message>> = if column.optional || current_text.is_empty() {
+                [option_of("", "—", current_text)]
+            } else {
+                []
+            }
+            element(
+                "select",
+                [classes(names), value(current_text), on_change(edited)],
+                first.append_all(column.variants.map(option)),
+            )
+        }
+        "date" => element(
+            "input",
+            [classes(names), kind("date"), value(current_text), on_change(edited)],
+            [],
+        )
+        "int" => element(
+            "input",
+            [
+                classes(names + " w-24"),
+                kind("number"),
+                attribute("step", "1"),
+                value(current_text),
+                on_change(edited),
+            ],
+            [],
+        )
+        "float" => element(
+            "input",
+            [
+                classes(names + " w-24"),
+                kind("number"),
+                attribute("step", "any"),
+                value(current_text),
+                on_change(edited),
+            ],
+            [],
+        )
+        _ => element(
+            "input",
+            [
+                classes(names),
+                kind(if column.widget == "text" { "text" } else { column.widget }),
+                value(current_text),
+                on_change(edited),
+            ],
+            [],
+        )
     }
 }
 

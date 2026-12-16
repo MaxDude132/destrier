@@ -175,8 +175,8 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"wrong 401 {"message":"wrong name or password","field":"","code":401}"#,
         "signed 204",
         r#"me 200 {"id":1,"name":"max"}"#,
-        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}],"total":3,"page":1,"pages":2}"#,
-        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{}}],"total":3,"page":2,"pages":2}"#,
+        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":3,"page":1,"pages":2,"can_add":true}"#,
+        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":3,"page":2,"pages":2,"can_add":true}"#,
         r#"search 200 {"rows":[{"row":{"id":2,"#,
         r#"published 200 {"rows":[{"row":{"id":2,"#,
         r#"status 200 {"rows":[{"row":{"id":3,"#,
@@ -186,7 +186,7 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"missing 404 {"message":"no Post 99","field":"","code":404}"#,
         r#"invalid 422 {"message":"a title is needed","field":"title","code":422}"#,
         r#"unreadable 422 "#,
-        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"changed 200 {"row":{"id":1,"title":"Changed","body":"","published":true,"#,
         r#"refused 403 {"message":"you may not delete this","field":"","code":403}"#,
         r#"deleted 200 {"deleted":1}"#,
@@ -261,6 +261,31 @@ fn mistakes_in_the_settings_are_reported() {
         (
             blog(":memory:", "").replace("fun view_title(", "fun view_colour("),
             "`Post` has no column `colour` to view",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"editable: List<String> = ["body"]"#,
+            ),
+            "`body` cannot be edited in the list",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"editable: List<String> = ["author"]"#,
+            ),
+            "`author_id` cannot be edited in the list",
+        ),
+        (
+            blog(":memory:", "").replace("fun label(post: Post)", "fun column_title(post: Post) -> String {\n        \"\"\n    }\n\n    fun label(post: Post)"),
+            "`Post` already has a column `title`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"labels: Map<String, String> = Map("day" -> "Published on")"#,
+                r#"slugs: Map<String, String> = Map("title" -> "published")"#,
+            ),
+            "a slug is filled from text into text",
         ),
         (
             blog(":memory:", "").replace("    table Author {", "    table AdminUser {\n        name: String\n    }\n    table Author {"),
@@ -563,7 +588,7 @@ fn many_to_many_fields_are_lists_of_rows() {
         // Left out, the links stay.
         r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
         // Lists leave them out: one query for them per row would be slow.
-        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1}"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines, expected, "{output}");
@@ -612,10 +637,10 @@ fn translated_columns_take_a_value_per_language() {
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
-        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
-        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
+        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"400 {"message":"a post needs its title in en","field":"","code":400}"#,
-        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1}"#,
         r#"[{"id":2,"label":"news"}]"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
@@ -728,4 +753,169 @@ fn a_database_made_without_the_admin_gets_its_accounts_table() {
     // And the seed script still accepts the database, now with the table.
     let seeded = dst(&work, &["run", "seed.dst"]);
     assert_eq!(text(&seeded).trim(), "2", "{}", text(&seeded));
+}
+
+#[test]
+fn tables_may_refuse_new_rows_compute_columns_and_edit_in_the_list() {
+    let work = work("shop");
+    std::fs::write(work.join("shop.dst"), SHOP).unwrap();
+    let ran = dst(&work, &["run", "shop.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = [
+        r#"categories 200 {"rows":[{"row":{"id":1,"name":"Tea","slug":"tea"},"label":"Tea","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{"items":"2"}}],"total":1,"page":1,"pages":1,"can_add":false}"#,
+        r#"refused 403 {"message":"you may not add rows here","field":"","code":403}"#,
+        r#"items 200 {"rows":[{"row":{"id":1,"name":"Green","price":4,"featured":false,"category_id":1},"#,
+        r#"cheaper 200 {"row":{"id":1,"name":"Green","price":3,"featured":true,"category_id":1},"#,
+        r#"free 422 {"message":"a price is more than 0","field":"price","code":422}"#,
+    ];
+    let lines: Vec<&str> = output.lines().collect();
+    for wanted in expected {
+        assert!(
+            lines.iter().any(|line| line.starts_with(wanted)),
+            "no line starting with {wanted}\n---\n{output}"
+        );
+    }
+    // The page knows which columns are computed and which are edited
+    // in the list, and which column is filled from which as a slug.
+    let checked = dst(&work, &["check", "shop.dst"]);
+    assert!(checked.status.success(), "{}", text(&checked));
+}
+
+const SHOP: &str = r#"from sql import sqlite, SqlError
+from server import Server, sessions, Invalid
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin, Administrator
+
+database Shop on sqlite(":memory:") {
+    table Category {
+        name: String
+        slug: String = ""
+    }
+    table Item {
+        name: String
+        price: Int
+        featured: Bool = false
+        category: Category
+    }
+}
+
+admin = Admin(Shop)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Category)
+class CategoryAdmin {
+    columns: List<String> = ["name", "slug", "items"]
+    slugs: Map<String, String> = Map("slug" -> "name")
+    labels: Map<String, String> = Map("items" -> "Items in it")
+
+    fun label(category: Category) -> String {
+        category.name
+    }
+
+    fun column_items(category: Category) -> String ! SqlError {
+        "{Item.filter(Item.category_id == category.id).count()!}"
+    }
+
+    fun can_add(by: Administrator) -> Bool {
+        false
+    }
+}
+
+@admin.table(Item)
+class ItemAdmin {
+    columns: List<String> = ["name", "price", "featured"]
+    editable: List<String> = ["price", "featured"]
+
+    fun validate(item: Item) -> Item ! Invalid {
+        if item.price <= 0 {
+            fail Invalid("a price is more than 0", field = "price")
+        }
+        item
+    }
+}
+
+atomic {
+    tea = Category.create(name = "Tea", slug = "tea")!
+    Item.create(name = "Green", price = 4, category_id = tea.id)!
+    Item.create(name = "Black", price = 5, category_id = tea.id)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+
+fun line(name: String, answer: http.Response) -> () {
+    print("{name} {answer.status} {answer.body}")
+}
+
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+line("categories", app.test(Request.get("/admin/api/category").with(headers = headers)))
+line("refused", app.test(Request.post("/admin/api/category", "\{\"name\": \"Coffee\"}").with(headers = headers)))
+line("items", app.test(Request.get("/admin/api/item?sort=id").with(headers = headers)))
+line("cheaper", app.test(Request("PUT", "/admin/api/item/1", headers, "\{\"name\": \"Green\", \"price\": 3, \"featured\": true, \"category_id\": 1}")))
+line("free", app.test(Request("PUT", "/admin/api/item/2", headers, "\{\"name\": \"Black\", \"price\": 0, \"featured\": false, \"category_id\": 1}")))
+"#;
+
+/// The page's side of `can_add`, `slugs`, `column_...` and `editable`.
+#[test]
+fn the_page_edits_in_the_list_and_fills_slugs() {
+    let work = work("page-list");
+    let program = r#"from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update
+from browser import Html, Fetched, Command, location_of, html_text
+from json import Json
+
+fun no_cell(table: String, field: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun no_panel(table: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun commands(run: List<Command<Message>>) -> String {
+    fun shown(command: Command<Message>) -> String {
+        match command {
+            Command.Fetch { method, url, body, headers, done } => "{method} {url} {body}"
+            _ => "other"
+        }
+    }
+    run.map(shown).join(" | ")
+}
+
+items = Table("item", "Items", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("name", "Name", "string", false, false, "text", false, false),
+    Column("slug", "Slug", "string", false, true, "text", false, false, slug_from = "name"),
+    Column("featured", "Featured", "bool", false, true, "text", false, false),
+    Column("sold", "Sold", "computed", true, true, "text", true, true),
+], ["name", "featured", "sold"], [], true, [], editable = ["featured"])
+first = admin_state(Schema("Shop", [items]), Views(no_cell, no_panel))
+opened = admin_update(first, Message.Opened(location_of("/admin?table=item")))
+me = admin_update(opened.state, Message.Me(Fetched(200, "\{\"id\": 1, \"name\": \"max\"}")))
+rows = "\{\"rows\": [\{\"row\": \{\"id\": 3, \"name\": \"Green tea\", \"slug\": \"green-tea\", \"featured\": false}, \"label\": \"Green tea\", \"labels\": \{}, \"can_edit\": true, \"can_delete\": true, \"computed\": \{\"sold\": \"12 sold\"}}], \"total\": 1, \"page\": 1, \"pages\": 1, \"can_add\": false}"
+listed = admin_update(me.state, Message.Listed(Fetched(200, rows), "/admin/api/item?search=&sort=&page=1"))
+html = html_text(admin_view(listed.state))
+print("computed {html.contains("12 sold")} checkbox {html.contains("checkbox")} new {html.contains(">New<")}")
+ticked = admin_update(listed.state, Message.ListEdit(3, "featured", "true"))
+print(commands(ticked.run))
+new = admin_update(listed.state, Message.New)
+named = admin_update(new.state, Message.Edit("name", "Thé Vert"))
+print("slug {named.state.panel ? named.state.panel.values.get("slug") ?? "" : ""}")
+own = admin_update(named.state, Message.Edit("slug", "mine"))
+renamed = admin_update(own.state, Message.Edit("name", "Thé noir"))
+print("kept {renamed.state.panel ? renamed.state.panel.values.get("slug") ?? "" : ""}")
+"#;
+    std::fs::write(work.join("page.dst"), program).unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = "\
+computed true checkbox true new false
+PUT /admin/api/item/3 {\"name\":\"Green tea\",\"slug\":\"green-tea\",\"featured\":true}
+slug the-vert
+kept mine
+";
+    assert_eq!(output, expected);
 }
