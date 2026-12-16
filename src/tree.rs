@@ -123,8 +123,9 @@ impl Printer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.line(format!(
-                    "Type {} = {}",
+                    "Type {}{} = {}",
                     declaration.name.name,
+                    type_parameters_text(&declaration.type_parameters),
                     type_text(&declaration.value)
                 ));
             }
@@ -164,6 +165,16 @@ impl Printer {
                 });
             }
             Item::Table(table) => self.table(table),
+            Item::Store(store) => {
+                self.line(format!(
+                    "Store {}: {}",
+                    store.name.name,
+                    type_text(&store.value_type)
+                ));
+                if let Some(limit) = &store.limit {
+                    self.nested(|printer| printer.labelled("Limit", limit));
+                }
+            }
             Item::Database(database) => {
                 self.line(format!("Database {}", database.name.name));
                 self.nested(|printer| {
