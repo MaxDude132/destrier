@@ -1,0 +1,21 @@
+type Source<T> = {
+    fun next() -> T?
+}
+
+type Named<T: { name: String }> = {
+    thing: T
+}
+
+class Counter {
+    fun next() -> Int? { 1 }
+}
+
+fun count(source: Source) -> Int { 0 }
+fun twice(source: Source<Int, Int>) -> Int { 0 }
+fun label(source: Source<String>) -> String { source.next() ?? "" }
+fun wrong(thing: Named<Int>) -> Int { 0 }
+
+print(label(Counter()))
+fun plain(number: Int) -> Int { number }
+print(plain<Int>(1))
+print(print<Int>(1))

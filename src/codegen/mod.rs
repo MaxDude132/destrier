@@ -315,6 +315,7 @@ pub struct Generator<'ctx, 'program> {
     key_error: ClassId,
     division_by_zero: ClassId,
     float_error: ClassId,
+    negative_exponent: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -346,6 +347,8 @@ pub struct Generator<'ctx, 'program> {
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// `compare` helpers for classes used as keys or sorted, by class.
+    compare_helpers: HashMap<CType, FunctionValue<'ctx>>,
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
@@ -436,6 +439,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let float_error = class_items.len();
         class_names.insert("FloatError".to_string(), float_error);
         class_items.push(None);
+        let negative_exponent = class_items.len();
+        class_names.insert("NegativeExponent".to_string(), negative_exponent);
+        class_items.push(None);
 
         let mut callables: Vec<(Callable, &Function)> = function_items
             .iter()
@@ -489,6 +495,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             key_error,
             division_by_zero,
             float_error,
+            negative_exponent,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
@@ -508,6 +515,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
+            compare_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
@@ -1536,6 +1544,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
+            "destrier_int_power" => self.context.i64_type().fn_type(
+                &[
+                    self.context.i64_type().into(),
+                    self.context.i64_type().into(),
+                ],
+                false,
+            ),
             "destrier_int_clamp" | "destrier_int_absolute" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
@@ -1556,6 +1571,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .f64_type()
                 .fn_type(&[f64_type, f64_type, i64_type], false),
             "destrier_list_reversed" => pointer_return.fn_type(&[pointer], false),
+            "destrier_list_equal" | "destrier_map_equal" => {
+                bool_type.fn_type(&[pointer, pointer, pointer], false)
+            }
             "destrier_list_index_of" => self
                 .context
                 .i64_type()

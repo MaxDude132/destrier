@@ -1,0 +1,43 @@
+error: `Source` needs 1 type argument
+  --> check/errors/generic_shapes.dst:13:19
+   |
+13 | fun count(source: Source) -> Int { 0 }
+   |                   ^^^^^^ given 0
+   = help: write `Source<T>`
+
+error: `Source` needs 1 type argument
+  --> check/errors/generic_shapes.dst:14:19
+   |
+14 | fun twice(source: Source<Int, Int>) -> Int { 0 }
+   |                   ^^^^^^^^^^^^^^^^ given 2
+   = help: write `Source<T>`
+
+error: `Int` does not fit `{ name: String }`, the bound of `T`
+  --> check/errors/generic_shapes.dst:16:18
+   |
+16 | fun wrong(thing: Named<Int>) -> Int { 0 }
+   |                  ^^^^^^^^^^ bound not met
+   = help: `Int` has no field `name`
+
+error: expected `Source<String>`, found `Counter`
+  --> check/errors/generic_shapes.dst:18:13
+   |
+18 | print(label(Counter()))
+   |             ^^^^^^^^^ argument `source`
+   = help: method `next` of `Counter` is `fun next() -> Int?`, but `fun next() -> String?` is needed
+
+error: `plain` takes no type arguments
+  --> check/errors/generic_shapes.dst:20:7
+   |
+20 | print(plain<Int>(1))
+   |       ^^^^^ type arguments given here
+   = help: only generic functions (`fun first<T>(...)`) and `parse` of the `json` module take them
+
+error: `print` takes no type arguments
+  --> check/errors/generic_shapes.dst:21:7
+   |
+21 | print(print<Int>(1))
+   |       ^^^^^ type arguments given here
+   = help: only generic functions (`fun first<T>(...)`) and `parse` of the `json` module take them
+
+6 errors found in check/errors/generic_shapes.dst
