@@ -258,6 +258,9 @@ void destrier_release_last(void *value) {
 static void print_statistics(void);
 
 // Called when the script reaches its end. Returns the exit code.
+// How many `expect` checks failed: the program then ends with code 1.
+static atomic_int_fast64_t expect_failures;
+
 int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
@@ -266,7 +269,7 @@ int32_t destrier_finish(void) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
-    return 0;
+    return atomic_load(&expect_failures) > 0 ? 1 : 0;
 }
 
 // ----- Panics and script failure -------------------------------------------
@@ -332,6 +335,33 @@ _Noreturn void destrier_script_failed(String *message) {
     fprintf(stderr, "error: %s\n", message->bytes);
     print_statistics();
     exit(1);
+}
+
+// ----- expect ----------------------------------------------------------------
+
+static pthread_mutex_t expect_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// A failed `expect(condition)`: where it is and, for a comparison, its two
+// sides. Written to the file `DESTRIER_EXPECT_REPORT` names (`dst test`
+// sets it), else to standard error, at once: an atomic block does not hold
+// it. The program goes on, and ends with code 1.
+void destrier_expect_failed(String *place, String *left, String *right) {
+    atomic_fetch_add(&expect_failures, 1);
+    pthread_mutex_lock(&expect_lock);
+    const char *path = getenv("DESTRIER_EXPECT_REPORT");
+    FILE *report = path != NULL ? fopen(path, "a") : NULL;
+    FILE *out = report != NULL ? report : stderr;
+    fflush(stdout);
+    fprintf(out, "expect failed: %s\n", place->bytes);
+    if (left != NULL && right != NULL) {
+        fprintf(out, "  left:  %s\n  right: %s\n", left->bytes, right->bytes);
+    }
+    if (report != NULL) {
+        fclose(report);
+    } else {
+        fflush(stderr);
+    }
+    pthread_mutex_unlock(&expect_lock);
 }
 
 // ----- Strings ---------------------------------------------------------------

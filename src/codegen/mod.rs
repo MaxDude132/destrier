@@ -1607,6 +1607,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
             "destrier_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "destrier_expect_failed" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
             other => panic!("unknown runtime function `{other}`"),
