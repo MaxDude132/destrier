@@ -33,7 +33,7 @@ Whether a function in a class is a method or a function of the class is inferred
 
 ## Special methods instead of operator overloading
 
-Three methods have a meaning to the language: `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, and `to_bool()` lets a value be an `if` condition. There is no other operator overloading: `+` on a class would hide a call behind a symbol.
+Four methods have a meaning to the language: `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, `to_bool()` lets a value be an `if` condition, and `compare(other)`, beside `equals`, orders a class as map keys, set items and in `sorted()` (decided 2026-12-16, item 139). There is no other operator overloading: `+` on a class would hide a call behind a symbol.
 
 ## Annotations wrap functions
 

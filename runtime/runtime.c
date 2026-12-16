@@ -256,11 +256,14 @@ void destrier_release_last(void *value) {
 }
 
 static void print_statistics(void);
+static void stores_clear(void);
 
 // Called when the script reaches its end. Returns the exit code.
 int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
+    // What stores hold lives until the end, and is not a leak.
+    stores_clear();
     int64_t live = live_total();
     if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
@@ -1308,6 +1311,15 @@ typedef struct Group {
     // The databases the group's block may write, by name, each followed by
     // a line break, or "*" when the compiler cannot tell (a literal string).
     const String *writes;
+    // What the group read from and wrote to stores (`store` declarations),
+    // in order: the writes are made when the outermost group succeeds, if
+    // nothing it read has changed since (see "Stores").
+    struct StoreRead *store_reads;
+    struct StoreChange *store_changes;
+    struct StoreChange **store_changes_end;
+    // Set while the outermost group holds the stores' lock between checking
+    // what it read and making its writes.
+    bool stores_locked;
 } Group;
 
 static _Thread_local Group *current_group = NULL;
@@ -1320,6 +1332,524 @@ static _Thread_local bool atomic_conflict = false;
 // Set while an outermost group runs again after a conflict: its Postgres
 // transaction then runs alone (sql.c), so that it cannot conflict again.
 static _Thread_local bool atomic_retrying = false;
+
+// ----- Stores --------------------------------------------------------------------
+//
+// A `store Visits: Int (limit = 1000)` declaration keeps values of one type
+// by text key, in the program's memory, shared by everything that runs
+// (every request of a server). Values never change, so a store holds the
+// objects themselves, counted: `get` hands out another reference.
+//
+// Outside any atomic group, `put` and `forget` happen at once, and `change`
+// is a compare-and-swap of the object the step started from (the generated
+// code tries again when another write came first). Inside a group (every
+// request handler is one), reads see the group's own writes first, and the
+// writes are held: when the outermost group succeeds, it checks under the
+// stores' lock that every key it read still holds the very object it read
+// (or still none); if so it makes its writes, else the group runs again,
+// like a database transaction that conflicted. A group that wrote nothing
+// to stores checks nothing.
+//
+// Each store keeps its keys in a hash table and in the order they were
+// last used, so that a store with a limit drops the least recently used
+// key when a new one would go over it. A key past its expiry counts as
+// absent and is removed when met, and now and then by a sweep.
+
+typedef struct StoreEntry {
+    char *key;
+    size_t key_length;
+    uint64_t hash;
+    void *value;
+    // Monotonic nanoseconds after which the key is gone; 0 for never.
+    int64_t expires;
+    struct StoreEntry *next_in_bucket;
+    // Most recently used first.
+    struct StoreEntry *newer;
+    struct StoreEntry *older;
+} StoreEntry;
+
+typedef struct Store {
+    char *name;
+    int64_t limit;  // 0 for none
+    StoreEntry **buckets;
+    size_t bucket_count;
+    size_t count;
+    StoreEntry *newest;
+    StoreEntry *oldest;
+    uint64_t writes;
+    struct Store *next;
+} Store;
+
+typedef struct StoreRead {
+    Store *store;
+    char *key;
+    size_t key_length;
+    // The object read (counted), or NULL for none.
+    void *value;
+    struct StoreRead *next;
+} StoreRead;
+
+typedef struct StoreChange {
+    Store *store;
+    char *key;
+    size_t key_length;
+    // The new object (counted), or NULL for a `forget`.
+    void *value;
+    // As in StoreEntry; -1 keeps the expiry the key has.
+    int64_t expires;
+    struct StoreChange *next;
+} StoreChange;
+
+// One lock for every store: held only for a lookup or a few writes, and
+// while an outermost group checks its reads and makes its writes.
+static pthread_mutex_t stores_lock = PTHREAD_MUTEX_INITIALIZER;
+static Store *stores = NULL;
+
+static int64_t store_clock(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
+static uint64_t store_hash(const char *key, size_t length) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)key[index]) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+// A number the generated code gives as an Int: a limit, or an expiry in
+// nanoseconds. A big one counts as very large.
+static int64_t store_number(int64_t word) {
+    if (is_small(word)) {
+        return small_value(word);
+    }
+    return INT64_MAX / 4;
+}
+
+// The store of that name, made on first use. With the lock held.
+static Store *store_named(const String *name, int64_t limit) {
+    for (Store *store = stores; store != NULL; store = store->next) {
+        if (strcmp(store->name, name->bytes) == 0) {
+            return store;
+        }
+    }
+    Store *store = allocate_bytes(sizeof(Store));
+    memset(store, 0, sizeof *store);
+    store->name = copy_text(name->bytes);
+    int64_t most = store_number(limit);
+    store->limit = most > 0 ? most : 0;
+    store->bucket_count = 64;
+    store->buckets = allocate_bytes(store->bucket_count * sizeof(StoreEntry *));
+    memset(store->buckets, 0, store->bucket_count * sizeof(StoreEntry *));
+    store->next = stores;
+    stores = store;
+    return store;
+}
+
+static void store_unlink_order(Store *store, StoreEntry *entry) {
+    if (entry->newer != NULL) {
+        entry->newer->older = entry->older;
+    } else {
+        store->newest = entry->older;
+    }
+    if (entry->older != NULL) {
+        entry->older->newer = entry->newer;
+    } else {
+        store->oldest = entry->newer;
+    }
+    entry->newer = entry->older = NULL;
+}
+
+static void store_mark_used(Store *store, StoreEntry *entry) {
+    if (store->newest == entry) {
+        return;
+    }
+    if (entry->newer != NULL || entry->older != NULL || store->oldest == entry) {
+        store_unlink_order(store, entry);
+    }
+    entry->older = store->newest;
+    if (store->newest != NULL) {
+        store->newest->newer = entry;
+    }
+    store->newest = entry;
+    if (store->oldest == NULL) {
+        store->oldest = entry;
+    }
+}
+
+static void store_remove(Store *store, StoreEntry *entry) {
+    StoreEntry **link = &store->buckets[entry->hash % store->bucket_count];
+    while (*link != entry) {
+        link = &(*link)->next_in_bucket;
+    }
+    *link = entry->next_in_bucket;
+    store_unlink_order(store, entry);
+    store->count--;
+    destrier_release(entry->value);
+    free(entry->key);
+    free(entry);
+}
+
+static bool store_expired(const StoreEntry *entry, int64_t clock) {
+    return entry->expires != 0 && entry->expires <= clock;
+}
+
+// The live entry of a key, or NULL; removes it when it has expired.
+static StoreEntry *store_find(Store *store, const char *key, size_t length, int64_t clock) {
+    uint64_t hash = store_hash(key, length);
+    for (StoreEntry *entry = store->buckets[hash % store->bucket_count]; entry != NULL;
+         entry = entry->next_in_bucket) {
+        if (entry->hash == hash && entry->key_length == length &&
+            memcmp(entry->key, key, length) == 0) {
+            if (store_expired(entry, clock)) {
+                store_remove(store, entry);
+                return NULL;
+            }
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static void store_grow(Store *store) {
+    size_t count = store->bucket_count * 2;
+    StoreEntry **buckets = allocate_bytes(count * sizeof(StoreEntry *));
+    memset(buckets, 0, count * sizeof(StoreEntry *));
+    for (size_t index = 0; index < store->bucket_count; index++) {
+        StoreEntry *entry = store->buckets[index];
+        while (entry != NULL) {
+            StoreEntry *next = entry->next_in_bucket;
+            entry->next_in_bucket = buckets[entry->hash % count];
+            buckets[entry->hash % count] = entry;
+            entry = next;
+        }
+    }
+    free(store->buckets);
+    store->buckets = buckets;
+    store->bucket_count = count;
+}
+
+// Removes every expired key: once in a while, as writes go by.
+static void store_sweep(Store *store, int64_t clock) {
+    StoreEntry *entry = store->oldest;
+    while (entry != NULL) {
+        StoreEntry *newer = entry->newer;
+        if (store_expired(entry, clock)) {
+            store_remove(store, entry);
+        }
+        entry = newer;
+    }
+}
+
+// Writes `value` (taking its reference; NULL forgets the key). With the
+// lock held.
+static void store_write(Store *store, const char *key, size_t length, void *value,
+                        int64_t expires, int64_t clock) {
+    if (++store->writes % 4096 == 0) {
+        store_sweep(store, clock);
+    }
+    StoreEntry *entry = store_find(store, key, length, clock);
+    if (value == NULL) {
+        if (entry != NULL) {
+            store_remove(store, entry);
+        }
+        return;
+    }
+    if (entry != NULL) {
+        destrier_release(entry->value);
+        entry->value = value;
+        if (expires >= 0) {
+            entry->expires = expires;
+        }
+        store_mark_used(store, entry);
+        return;
+    }
+    if (store->limit > 0 && store->count >= (size_t)store->limit) {
+        // Expired keys go first, then the least recently used.
+        store_sweep(store, clock);
+        while (store->count >= (size_t)store->limit && store->oldest != NULL) {
+            store_remove(store, store->oldest);
+        }
+    }
+    if (store->count + 1 > store->bucket_count) {
+        store_grow(store);
+    }
+    entry = allocate_bytes(sizeof(StoreEntry));
+    memset(entry, 0, sizeof *entry);
+    entry->key = allocate_bytes(length + 1);
+    memcpy(entry->key, key, length);
+    entry->key[length] = '\0';
+    entry->key_length = length;
+    entry->hash = store_hash(key, length);
+    entry->value = value;
+    entry->expires = expires > 0 ? expires : 0;
+    size_t bucket = entry->hash % store->bucket_count;
+    entry->next_in_bucket = store->buckets[bucket];
+    store->buckets[bucket] = entry;
+    store->count++;
+    store_mark_used(store, entry);
+}
+
+// An expiry in nanoseconds from now (an Int: -1 for none, -2 to keep the
+// key's) as a deadline on the store's clock: 0 for none, -1 to keep.
+static int64_t store_deadline(int64_t word, int64_t clock) {
+    int64_t nanoseconds = store_number(word);
+    if (nanoseconds == -2) {
+        return -1;
+    }
+    if (nanoseconds < 0) {
+        return 0;
+    }
+    if (nanoseconds > INT64_MAX / 4) {
+        nanoseconds = INT64_MAX / 4;
+    }
+    return clock + nanoseconds;
+}
+
+static bool store_same_key(const char *key, size_t length, const char *other,
+                           size_t other_length) {
+    return length == other_length && memcmp(key, other, length) == 0;
+}
+
+// Lets go of every stored value, when the script ends.
+static void stores_clear(void) {
+    pthread_mutex_lock(&stores_lock);
+    for (Store *store = stores; store != NULL; store = store->next) {
+        while (store->oldest != NULL) {
+            store_remove(store, store->oldest);
+        }
+    }
+    pthread_mutex_unlock(&stores_lock);
+}
+
+// The group's own latest write to a key, its own or an enclosing group's.
+static StoreChange *store_group_change(Group *group, Store *store, const String *key) {
+    StoreChange *found = NULL;
+    for (Group *level = group; level != NULL && found == NULL; level = level->parent) {
+        for (StoreChange *change = level->store_changes; change != NULL; change = change->next) {
+            if (change->store == store &&
+                store_same_key(change->key, change->key_length, key->bytes, (size_t)key->length)) {
+                found = change;
+            }
+        }
+    }
+    return found;
+}
+
+static bool store_group_has_read(Group *group, Store *store, const String *key) {
+    for (Group *level = group; level != NULL; level = level->parent) {
+        for (StoreRead *read = level->store_reads; read != NULL; read = read->next) {
+            if (read->store == store &&
+                store_same_key(read->key, read->key_length, key->bytes, (size_t)key->length)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void store_group_add_change(Group *group, Store *store, const String *key, void *value,
+                                   int64_t expires) {
+    StoreChange *change = allocate_bytes(sizeof(StoreChange));
+    change->store = store;
+    change->key = allocate_bytes((size_t)key->length + 1);
+    memcpy(change->key, key->bytes, (size_t)key->length + 1);
+    change->key_length = (size_t)key->length;
+    change->value = value;
+    change->expires = expires;
+    change->next = NULL;
+    if (group->store_changes_end == NULL) {
+        group->store_changes_end = &group->store_changes;
+    }
+    *group->store_changes_end = change;
+    group->store_changes_end = &change->next;
+}
+
+// `get`: the object under the key (another reference), or NULL.
+void *destrier_store_get(String *name, int64_t limit, String *key) {
+    Group *group = current_group;
+    if (group != NULL) {
+        pthread_mutex_lock(&stores_lock);
+        Store *store = store_named(name, limit);
+        pthread_mutex_unlock(&stores_lock);
+        StoreChange *change = store_group_change(group, store, key);
+        if (change != NULL) {
+            destrier_retain(change->value);
+            return change->value;
+        }
+        pthread_mutex_lock(&stores_lock);
+        StoreEntry *entry =
+            store_find(store, key->bytes, (size_t)key->length, store_clock());
+        void *value = entry == NULL ? NULL : entry->value;
+        if (entry != NULL) {
+            store_mark_used(store, entry);
+        }
+        destrier_retain(value);
+        pthread_mutex_unlock(&stores_lock);
+        if (!store_group_has_read(group, store, key)) {
+            StoreRead *read = allocate_bytes(sizeof(StoreRead));
+            read->store = store;
+            read->key = allocate_bytes((size_t)key->length + 1);
+            memcpy(read->key, key->bytes, (size_t)key->length + 1);
+            read->key_length = (size_t)key->length;
+            read->value = value;
+            destrier_retain(value);
+            read->next = group->store_reads;
+            group->store_reads = read;
+        }
+        return value;
+    }
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, store_clock());
+    void *value = NULL;
+    if (entry != NULL) {
+        value = entry->value;
+        destrier_retain(value);
+        store_mark_used(store, entry);
+    }
+    pthread_mutex_unlock(&stores_lock);
+    return value;
+}
+
+// `put` (value: an object, whose reference the store takes) and `forget`
+// (value NULL). `nanoseconds`: the expiry from now (see store_deadline).
+void destrier_store_put(String *name, int64_t limit, String *key, void *value,
+                        int64_t nanoseconds) {
+    int64_t clock = store_clock();
+    int64_t expires = store_deadline(nanoseconds, clock);
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    if (current_group != NULL) {
+        pthread_mutex_unlock(&stores_lock);
+        store_group_add_change(current_group, store, key, value, expires);
+        return;
+    }
+    store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+    pthread_mutex_unlock(&stores_lock);
+}
+
+// `change`'s last step: writes `value` (taking its reference) if the key
+// still holds `expected` (borrowed; NULL for none), and gives whether it
+// did. Inside a group the write is held, and the check is made when the
+// outermost group succeeds.
+bool destrier_store_swap(String *name, int64_t limit, String *key, void *expected, void *value,
+                         int64_t nanoseconds) {
+    int64_t clock = store_clock();
+    int64_t expires = store_deadline(nanoseconds, clock);
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    if (current_group != NULL) {
+        pthread_mutex_unlock(&stores_lock);
+        store_group_add_change(current_group, store, key, value, expires);
+        return true;
+    }
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, clock);
+    void *current = entry == NULL ? NULL : entry->value;
+    bool same = current == expected;
+    if (same) {
+        store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+    }
+    pthread_mutex_unlock(&stores_lock);
+    if (!same) {
+        destrier_release(value);
+    }
+    return same;
+}
+
+static void store_free_reads(StoreRead *read) {
+    while (read != NULL) {
+        StoreRead *next = read->next;
+        destrier_release(read->value);
+        free(read->key);
+        free(read);
+        read = next;
+    }
+}
+
+static void store_free_changes(StoreChange *change) {
+    while (change != NULL) {
+        StoreChange *next = change->next;
+        destrier_release(change->value);
+        free(change->key);
+        free(change);
+        change = next;
+    }
+}
+
+// Before the outermost group commits: when it wrote to stores, takes the
+// stores' lock and checks that every key it read holds what it read. Gives
+// true on a conflict (the lock is then let go).
+static bool store_group_prepare(Group *group) {
+    if (group->store_changes == NULL) {
+        return false;
+    }
+    pthread_mutex_lock(&stores_lock);
+    int64_t clock = store_clock();
+    for (StoreRead *read = group->store_reads; read != NULL; read = read->next) {
+        StoreEntry *entry = store_find(read->store, read->key, read->key_length, clock);
+        void *current = entry == NULL ? NULL : entry->value;
+        if (current != read->value) {
+            pthread_mutex_unlock(&stores_lock);
+            return true;
+        }
+    }
+    group->stores_locked = true;
+    return false;
+}
+
+// The group succeeded: an inner group hands its reads and writes to its
+// parent; the outermost makes its writes.
+static void store_group_done(Group *group, Group *parent) {
+    if (parent != NULL) {
+        if (group->store_changes != NULL) {
+            if (parent->store_changes_end == NULL) {
+                parent->store_changes_end = &parent->store_changes;
+            }
+            *parent->store_changes_end = group->store_changes;
+            parent->store_changes_end = group->store_changes_end;
+        }
+        StoreRead *read = group->store_reads;
+        while (read != NULL) {
+            StoreRead *next = read->next;
+            read->next = parent->store_reads;
+            parent->store_reads = read;
+            read = next;
+        }
+        return;
+    }
+    if (group->store_changes != NULL) {
+        if (!group->stores_locked) {
+            pthread_mutex_lock(&stores_lock);
+        }
+        int64_t clock = store_clock();
+        StoreChange *change = group->store_changes;
+        while (change != NULL) {
+            StoreChange *next = change->next;
+            store_write(change->store, change->key, change->key_length, change->value,
+                        change->expires, clock);
+            free(change->key);
+            free(change);
+            change = next;
+        }
+        pthread_mutex_unlock(&stores_lock);
+        group->stores_locked = false;
+    }
+    store_free_reads(group->store_reads);
+}
+
+// The group failed: its writes are dropped.
+static void store_group_abort(Group *group) {
+    if (group->stores_locked) {
+        pthread_mutex_unlock(&stores_lock);
+        group->stores_locked = false;
+    }
+    store_free_changes(group->store_changes);
+    store_free_reads(group->store_reads);
+}
+
 
 // Programs that use the `sql` module are built with sql.c, which ends the
 // group's database transactions; other programs have none.
@@ -1571,6 +2101,21 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
+    // Something the group read from a store changed since: it runs again.
+    if (outermost && store_group_prepare(group)) {
+        if (!again_allowed) {
+            char message[128];
+            snprintf(message, sizeof message,
+                     "an atomic group's store writes conflicted with others %d times in a row",
+                     ATOMIC_TRIES);
+            raise_panic(copy_text(message));
+        }
+        destrier_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
     // A conflict at the commit: the transaction is rolled back already.
     if (sql_group_commit(group) && outermost) {
         if (!again_allowed) {
@@ -1692,6 +2237,7 @@ static void atomic_put_in_place(Group *group) {
     } else if (group->printed_length > 0) {
         fwrite(group->printed, 1, group->printed_length, stdout);
     }
+    store_group_done(group, parent);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
     if (parent == NULL) {
@@ -1707,6 +2253,7 @@ void destrier_atomic_abort(void) {
         atomic_retrying = false;
     }
     sql_group_abort(group);
+    store_group_abort(group);
     current_group = group->parent;
     server_group_done(group, group->parent, false);
     mail_group_done(group, group->parent, false);
@@ -3079,6 +3626,30 @@ int64_t destrier_int_absolute(int64_t word) {
     }
     destrier_int_retain(word);
     return word;
+}
+
+// `base` to the power `exponent` (both borrowed), by squaring; `exponent`
+// is not negative.
+int64_t destrier_int_power(int64_t base, int64_t exponent) {
+    int64_t count = destrier_int_clamp(exponent);
+    int64_t result = small_word(1);
+    int64_t square = base;
+    destrier_int_retain(square);
+    while (count > 0) {
+        if (count & 1) {
+            int64_t next = destrier_int_multiply(result, square);
+            destrier_int_release(result);
+            result = next;
+        }
+        count >>= 1;
+        if (count > 0) {
+            int64_t next = destrier_int_multiply(square, square);
+            destrier_int_release(square);
+            square = next;
+        }
+    }
+    destrier_int_release(square);
+    return result;
 }
 
 // The larger (`want_larger`) or smaller of two numbers, retained.
@@ -4667,6 +5238,19 @@ int64_t destrier_list_index_of(List *list, void *item, EqualFunction equal) {
     return -1;
 }
 
+// `==` on two lists (borrowed): the same length and equal items in order.
+bool destrier_list_equal(List *left, List *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    for (int64_t index = 0; index < left->length; index++) {
+        if (!equal(element_at(left, index), element_at(right, index))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Calls a test on each element in order. `mode` 0: the position of the first
 // element that passes, 1: of the first that does not (-1 for none), 2: how
 // many pass.
@@ -5507,6 +6091,46 @@ List *destrier_map_list(Map *map, int64_t keys) {
     list->length = 0;
     collect_entries(map, map->root, list, keys != 0);
     return list;
+}
+
+// The entries of a tree in key order, into `out` (pointers to the entries).
+static void map_entry_pointers(const MapNode *node, char **out, int64_t *count) {
+    if (node == NULL) {
+        return;
+    }
+    map_entry_pointers(node->left, out, count);
+    out[(*count)++] = (char *)node->entry;
+    map_entry_pointers(node->right, out, count);
+}
+
+// `==` on two maps or sets (borrowed): the same keys, and equal values for
+// the same key (`equal` is NULL for a set). Two maps sharing their tree are
+// equal at once.
+bool destrier_map_equal(Map *left, Map *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    if (left->root == right->root) {
+        return true;
+    }
+    char **entries = malloc(sizeof(char *) * (size_t)(2 * left->length + 1));
+    int64_t left_count = 0;
+    int64_t right_count = 0;
+    map_entry_pointers(left->root, entries, &left_count);
+    map_entry_pointers(right->root, entries + left->length, &right_count);
+    bool same = true;
+    int64_t offset = value_offset(left->key_type);
+    for (int64_t index = 0; index < left->length && same; index++) {
+        char *a = entries[index];
+        char *b = entries[left->length + index];
+        if (compare_keys(left, a, b) != 0) {
+            same = false;
+        } else if (equal != NULL && !equal(a + offset, b + offset)) {
+            same = false;
+        }
+    }
+    free(entries);
+    return same;
 }
 
 // ----- Library: showing lists, maps and sets as text -------------------------

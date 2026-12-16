@@ -40,7 +40,10 @@ pub fn is_helper(name: &str) -> bool {
 
 /// Checks the program, first writing the helpers its calls need.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let mut problems = crate::web::expand(program, sources);
+    let mut problems = crate::stores::expand(program, sources);
+    if problems.is_empty() {
+        problems = crate::web::expand(program, sources);
+    }
     if problems.is_empty() {
         problems = crate::sql::expand(program, sources);
     }
@@ -53,6 +56,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
             page_paths: Vec::new(),
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
+            imported_names: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

@@ -182,6 +182,11 @@ impl TokenKind {
     }
 }
 
+/// Whether a word is reserved, so that it cannot be a name.
+pub fn is_keyword(word: &str) -> bool {
+    keyword(word).is_some()
+}
+
 fn keyword(word: &str) -> Option<TokenKind> {
     Some(match word {
         "fun" => TokenKind::Fun,
