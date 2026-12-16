@@ -398,6 +398,16 @@ String *destrier_security_run(String *operation, String *arguments) {
         security_field_c(&out, "ok");
         security_field(&out, text.bytes, text.length);
         free(text.bytes);
+    } else if (strcmp(name, "sha256_base64url") == 0) {
+        // The SHA-256 of the first field, in base64url without padding: a
+        // PKCE code challenge (RFC 7636, S256).
+        unsigned char digest[32];
+        destrier_sha256((const unsigned char *)starts[0], lengths[0], digest);
+        SecurityText text = {0};
+        security_base64(&text, digest, sizeof digest, true);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
     } else if (strcmp(name, "aws4_signature") == 0) {
         // Signature version 4 (S3 and AWS): the signing key made from the
         // secret, the date (YYYYMMDD), the region and the service, then the

@@ -188,6 +188,12 @@ struct Served {
 
 impl Served {
     fn start(name: &str, tls: bool) -> Served {
+        let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
+        Served::start_program(name, PROGRAM, environment)
+    }
+
+    /// Builds `program` as `live.dst` in a new folder and runs it.
+    fn start_program(name: &str, program: &str, environment: &[(&str, &str)]) -> Served {
         let work =
             std::env::temp_dir().join(format!("destrier-server-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
@@ -195,7 +201,7 @@ impl Served {
         std::fs::write(work.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
         std::fs::write(work.join("public/sub/style.css"), "body {}\n").unwrap();
         std::fs::write(work.join("secret.txt"), "do not serve\n").unwrap();
-        std::fs::write(work.join("live.dst"), PROGRAM).unwrap();
+        std::fs::write(work.join("live.dst"), program).unwrap();
         let built = Command::new(env!("CARGO_BIN_EXE_dst"))
             .arg("build")
             .arg("live.dst")
@@ -207,7 +213,6 @@ impl Served {
             "live.dst does not compile:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
         Served::launch(work, "live", environment)
     }
 
@@ -651,6 +656,101 @@ fn websockets_read_path_query_headers_and_dependencies() {
     // A path that fits no websocket is an ordinary request.
     let (_, head) = upgrade(&served, "/rooms", "Token: ada-token\r\n");
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+}
+
+const SIGNED_IN_SOCKETS: &str = r#"from server import Server, Reply, SignIn, SignedIn, sessions
+
+app = Server(middleware = [sessions("a secret of at least thirty-two characters")])
+
+@app.post("/sign-in/{id}")
+fun sign_in(id: Int) -> SignIn<Int> {
+    SignIn(id, token = true)
+}
+
+// `on_open` reads who is signed in, from the cookie or a bearer token.
+@app.websocket("/inbox")
+class Inbox {
+    user: Int = 0
+
+    fun on_open(user: SignedIn<Int>) -> Reply<Inbox> {
+        Reply(self.with(user = user), send = ["hello user {user}"])
+    }
+
+    fun on_message(text: String) -> Reply<Inbox> {
+        Reply(self, send = ["{self.user}: {text}"])
+    }
+}
+
+// `SignedIn<Int>?` lets anyone in.
+@app.websocket("/lobby")
+class Lobby {
+    fun on_open(user: SignedIn<Int>?) -> Reply<Lobby> {
+        who = user? { "user {user}" } else { "a guest" }
+        Reply(self, send = ["hello {who}"])
+    }
+
+    fun on_message(text: String) -> Reply<Lobby> {
+        Reply(self)
+    }
+}
+
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn websockets_read_who_is_signed_in() {
+    let served = Served::start_program("websocket-signed-in", SIGNED_IN_SOCKETS, &[]);
+    let signed = served.post("/sign-in/7", "");
+    assert_eq!(signed.status, 200, "{}", signed.body);
+    assert!(
+        signed.head.contains("set-cookie: session="),
+        "{}",
+        signed.head
+    );
+    let token = signed
+        .body
+        .split("\"access_token\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a bearer token")
+        .to_string();
+    // The cookie holds the same sealed value as the token (the answer's
+    // head is in small letters here, so it is taken from the body).
+    let cookie = format!("session={token}");
+    // The session cookie.
+    let (mut stream, head) = upgrade(&served, "/inbox", &format!("Cookie: {cookie}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
+    send_frame(&mut stream, 1, b"hi");
+    assert_eq!(read_frame(&mut stream).1, "7: hi");
+    // A bearer token.
+    let (mut stream, head) = upgrade(
+        &served,
+        "/inbox",
+        &format!("Authorization: Bearer {token}\r\n"),
+    );
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
+    // Nobody signed in: a 401.
+    let (mut refused, head) = upgrade(&served, "/inbox", "");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(refusal_body(&mut refused, &head).contains("not signed in"));
+    // Another site's page may not open one with the user's cookie.
+    let (_, head) = upgrade(
+        &served,
+        "/inbox",
+        &format!("Cookie: {cookie}\r\nOrigin: https://evil.example\r\n"),
+    );
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    // An optional `SignedIn`.
+    let (mut stream, head) = upgrade(&served, "/lobby", "");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello a guest");
+    let (mut stream, head) = upgrade(&served, "/lobby", &format!("Cookie: {cookie}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
     let (code, printed) = served.stop();
     assert_eq!(code, 0, "{printed}");
 }

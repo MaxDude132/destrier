@@ -644,7 +644,7 @@ stats for admin
 401 Basic realm="api", charset="UTF-8"
 ```
 
-The [security](security.md) module hashes passwords, makes random tokens (for API keys) and reads JSON Web Tokens.
+The [security](security.md) module hashes passwords, makes random tokens (for API keys) and reads JSON Web Tokens. The [oauth](oauth.md) module signs people in with Google, GitHub or any OpenID Connect provider.
 
 ## Cookies
 
@@ -708,9 +708,11 @@ for _ in 1..=3 {
 
 **`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
 
-**`sessions(secret)`** is described in [Signing in](#signing-in).
+**`sessions(secret)`** is described in [Signing in](#signing-in), and **`oauth(providers, secret)`** in [Signing in with Google, GitHub and others](oauth.md).
 
-A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`.
+A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`. A middleware reads the request's query values with `query_values(request)` (a `Map<String, List<String>>`) and its cookies with `request_cookies(request)` (a `Map<String, String>`), both from `server`.
+
+Middleware runs for a websocket's upgrade request too, before `on_open`: a middleware's own answer refuses the connection.
 
 ## Routers
 
@@ -802,7 +804,7 @@ class Chat {
 app.serve(port = 8000)!
 ```
 
-`on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic` and `depends(function)` (it has no body or form, and does not read `SignedIn<T>` yet: sessions are read by the session middleware, which does not run for websockets). When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
+`on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic`, `SignedIn<T>` and `depends(function)` (it has no body or form). The upgrade request goes through the server's middleware first, like any request, so `SignedIn<T>` reads the session cookie or bearer token the way a route does, and a middleware may refuse the connection (`rate_limit` with a 429, for example). Another site's page cannot open a websocket with the user's session cookie: like a cross-site form post, it gets a 403. When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
 
 ```destrier check
 from server import Server, Reply, Header, depends
