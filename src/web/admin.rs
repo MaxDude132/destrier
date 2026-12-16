@@ -150,6 +150,10 @@ impl ColumnSpec {
     }
 }
 
+/// The function a built program with an admin runs for
+/// `./app admin user add <name>` (`destrier_admin_command` in the runtime).
+pub const ADD_ACCOUNT: &str = "admin#add_account";
+
 /// Reads the admin of a loaded program (before the `web` and `sql`
 /// passes): none when it has no `Admin(...)`. Takes nothing out of the
 /// program.
@@ -1295,6 +1299,19 @@ impl Writer<'_> {
         let administrator = self.n("admin.Administrator");
         let accounts = self.accounts();
         let mut out = String::new();
+        // `./app admin user add <name>`: the built program's runtime calls
+        // this instead of the script, with the name and password in its
+        // environment.
+        {
+            let environment = self.n("system.environment");
+            let hash = self.n("security.hash_password");
+            let now = self.n("time.now");
+            let panic = self.n("panic");
+            let _ = write!(
+                out,
+                "fun {ADD_ACCOUNT}() -> () {{\n    name = {environment}(\"DESTRIER_ADMIN_NAME\") ?? \"\"\n    password = {environment}(\"DESTRIER_ADMIN_PASSWORD\") ?? \"\"\n    made = {accounts}.create(name = name, password = {hash}(password), joined = {now}())\n    match made {{\n        Failure(error) => {panic}(\"cannot add the admin account: {{error.message}}\")\n        added => print(\"added the admin account `{{added.name}}`\")\n    }}\n}}\n\n"
+            );
+        }
         let _ = write!(
             out,
             r#"class admin#Session {{

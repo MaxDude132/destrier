@@ -52,7 +52,12 @@ The admin keeps its own accounts: it adds a table `AdminUser` (`name`, `password
 dst admin user add blog.dst max
 ```
 
-It asks for the password twice (8 characters or more), or reads it from `DESTRIER_ADMIN_PASSWORD` when that is set, which suits deployment scripts. Every account may see and change everything; a table's admin class narrows that (below). Sign-in sessions last as long as the server's sessions.
+It asks for the password twice (8 characters or more), or reads it from `DESTRIER_ADMIN_PASSWORD` when that is set, which suits deployment scripts. The built program takes the same command, so a machine that only has the executable (a server, the slim stage of the [Dockerfile](../deployment.md)) adds accounts to its own database; the program's statements do not run then:
+
+```sh
+./blog admin user add max
+```
+ Every account may see and change everything; a table's admin class narrows that (below). Sign-in sessions last as long as the server's sessions.
 
 ## The page
 

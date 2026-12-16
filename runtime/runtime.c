@@ -27,6 +27,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <termios.h>
 #endif
 #include <unistd.h>
 #include <dirent.h>
@@ -7212,10 +7213,107 @@ String *destrier_environment(String *name) {
     return value == NULL ? NULL : string_from_c(value);
 }
 
+// A program with an admin: the script adding an account, run instead of the
+// program for `./app admin user add <name>`.
+static void (*admin_script)(void);
+
+void destrier_admin_command(void (*script)(void)) {
+    admin_script = script;
+}
+
+#ifndef DESTRIER_WEB
+// One line of standard input, without its newline; not shown when it comes
+// from a terminal. NULL at the end of the input.
+static char *admin_read_password(const char *prompt, bool terminal) {
+    fputs(prompt, stderr);
+    fflush(stderr);
+    struct termios before;
+    bool hidden = terminal && tcgetattr(STDIN_FILENO, &before) == 0;
+    if (hidden) {
+        struct termios quiet = before;
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &quiet);
+    }
+    char *line = NULL;
+    size_t size = 0;
+    ssize_t length = getline(&line, &size, stdin);
+    if (hidden) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &before);
+    }
+    if (terminal) {
+        fputc('\n', stderr);
+    }
+    if (length < 0) {
+        free(line);
+        return NULL;
+    }
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
+        line[--length] = '\0';
+    }
+    return line;
+}
+
+// `./app admin user add <name>`: the password from DESTRIER_ADMIN_PASSWORD, or
+// asked for (twice on a terminal), then the admin's script. -1 when the
+// arguments ask for something else, or the exit code.
+static int admin_command(int32_t argument_count, char **arguments) {
+    if (admin_script == NULL || argument_count < 2 || strcmp(arguments[1], "admin") != 0) {
+        return -1;
+    }
+    if (argument_count != 5 || strcmp(arguments[2], "user") != 0 || strcmp(arguments[3], "add") != 0) {
+        fprintf(stderr, "error: write `%s admin user add <name>`\n", arguments[0]);
+        return 2;
+    }
+    const char *given = getenv("DESTRIER_ADMIN_PASSWORD");
+    char *password = given != NULL ? strdup(given) : NULL;
+    if (password == NULL) {
+        bool terminal = isatty(STDIN_FILENO);
+        password = admin_read_password("Password: ", terminal);
+        if (password != NULL && terminal) {
+            char *again = admin_read_password("Again: ", terminal);
+            bool same = again != NULL && strcmp(again, password) == 0;
+            free(again);
+            if (!same) {
+                fprintf(stderr, "error: the passwords differ\n");
+                free(password);
+                return 1;
+            }
+        }
+        if (password == NULL) {
+            fprintf(stderr, "error: no password given\n");
+            return 1;
+        }
+    }
+    // Characters, not bytes.
+    size_t characters = 0;
+    for (const char *at = password; *at != '\0'; at++) {
+        characters += ((unsigned char)*at & 0xC0) != 0x80;
+    }
+    if (characters < 8) {
+        fprintf(stderr, "error: a password needs at least 8 characters\n");
+        free(password);
+        return 1;
+    }
+    setenv("DESTRIER_ADMIN_NAME", arguments[4], 1);
+    setenv("DESTRIER_ADMIN_PASSWORD", password, 1);
+    free(password);
+    return 0;
+}
+#endif
+
 int32_t destrier_main(void (*script)(void), int32_t argument_count, char **arguments) {
     program_argument_count = argument_count;
     program_arguments = arguments;
     script_function = script;
+#ifndef DESTRIER_WEB
+    int adding = admin_command(argument_count, arguments);
+    if (adding > 0) {
+        return adding;
+    }
+    if (adding == 0) {
+        script_function = admin_script;
+    }
+#endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
     prepare_thread_stack();

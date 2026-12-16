@@ -919,3 +919,56 @@ kept mine
 ";
     assert_eq!(output, expected);
 }
+
+/// `./app admin user add <name>`: the built program adds accounts itself,
+/// without `dst` or the source.
+#[test]
+fn the_built_program_adds_accounts() {
+    let work = work("built-accounts");
+    let program = r#"from sql import sqlite
+from server import Server, sessions
+from admin import Admin
+
+database Blog on sqlite("blog.db") {
+    table Author {
+        name: String
+    }
+}
+
+admin = Admin(Blog)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+print("accounts: {AdminUser.count()!}")
+"#;
+    std::fs::write(work.join("blog.dst"), program).unwrap();
+    let built = dst(&work, &["build", "blog.dst"]);
+    assert!(built.status.success(), "{}", text(&built));
+    let run = |arguments: &[&str], password: Option<&str>, input: &[u8]| {
+        let mut command = Command::new(work.join("blog"));
+        command
+            .args(arguments)
+            .current_dir(&work)
+            .env_remove("DESTRIER_ADMIN_PASSWORD")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(password) = password {
+            command.env("DESTRIER_ADMIN_PASSWORD", password);
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let added = run(&["admin", "user", "add", "max"], Some("a long secret"), b"");
+    assert!(added.status.success(), "{}", text(&added));
+    assert!(text(&added).contains("added the admin account `max`"), "{}", text(&added));
+    let piped = run(&["admin", "user", "add", "ana"], None, b"another password\n");
+    assert!(piped.status.success(), "{}", text(&piped));
+    let short = run(&["admin", "user", "add", "bo"], None, b"short\n");
+    assert!(!short.status.success());
+    assert!(text(&short).contains("at least 8 characters"), "{}", text(&short));
+    let wrong = run(&["admin", "user"], None, b"");
+    assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong));
+    let normal = run(&[], None, b"");
+    assert_eq!(text(&normal).trim(), "accounts: 2", "{}", text(&normal));
+}

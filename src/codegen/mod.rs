@@ -603,6 +603,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.build_return(Some(&unit_value))?;
         self.end_function();
 
+        // A program with an admin also adds accounts when it is started as
+        // `./app admin user add <name>`: a second script, picked by the
+        // runtime from the program's arguments.
+        let admin_script = match self
+            .function_names
+            .get(crate::web::admin::ADD_ACCOUNT)
+            .copied()
+        {
+            Some(index) => {
+                let function = self.module.add_function(
+                    "destrier.admin_script",
+                    script_type,
+                    Some(Linkage::Internal),
+                );
+                self.begin_function(function, Returns::Script);
+                self.push_scope();
+                let value =
+                    self.call_function(Callable::Function(index), None, &[], Span::default(), false)?;
+                self.discard(value)?;
+                self.pop_scope()?;
+                let unit_value = self.unit_value();
+                self.builder.build_return(Some(&unit_value))?;
+                self.end_function();
+                Some(function)
+            }
+            None => None,
+        };
+
         // Every function the script reaches, and every function they reach.
         self.finish_functions()?;
 
@@ -622,6 +650,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.intern_literals()?;
         let argument_count = main.get_nth_param(0).expect("argc");
         let arguments = main.get_nth_param(1).expect("argv");
+        if let Some(admin_script) = admin_script {
+            self.call_runtime(
+                "destrier_admin_command",
+                &[admin_script.as_global_value().as_pointer_value().into()],
+            )?;
+        }
         let code = self.call_runtime_value(
             "destrier_main",
             &[
@@ -1377,6 +1411,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_finish" => self.context.i32_type().fn_type(&[], false),
             "destrier_intern_literals" => void.fn_type(&[pointer, i64_type], false),
+            "destrier_admin_command" => void.fn_type(&[pointer], false),
             "destrier_main" => self
                 .context
                 .i32_type()
