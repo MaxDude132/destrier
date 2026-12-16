@@ -36,6 +36,11 @@ class NotFound {
 
 @app.middleware
 fun tag(request: Request, next: (Request) -> Response) -> Response {
+    // Bytes in, bytes out: the body back after a 0 and a 255.
+    if request.url == "/echo" {
+        marks = Bytes.from_list([0, 255]) ?? panic("bytes")
+        return Response(200, "OK", Map("content-type" -> "application/octet-stream"), marks + request.body)
+    }
     response = next(request)
     response.with(headers = response.headers.with("x-tag", "seen"))
 }
@@ -351,6 +356,41 @@ fn routes_answer_over_the_network() {
     assert_eq!(code, 0, "{printed}");
     assert!(printed.contains("server: stopping"), "{printed}");
     assert!(!printed.contains("leak"), "{printed}");
+}
+
+#[test]
+fn bodies_that_are_not_text_go_through_unchanged() {
+    // Since spec item 137 a request's body reaches the program as it was
+    // sent (the runtime used to replace bytes that are not UTF-8), and an
+    // answer's bytes go out as they are.
+    let served = Served::start("bytes", false);
+    let body: Vec<u8> = (0..=255u8).rev().chain(0..=255u8).collect();
+    let mut stream = served.connect();
+    stream
+        .write_all(
+            format!(
+                "POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stream.write_all(&body).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("an HTTP answer");
+    let head = String::from_utf8_lossy(&answer[..split]).to_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(
+        head.contains("content-type: application/octet-stream"),
+        "{head}"
+    );
+    let mut expected = vec![0u8, 255];
+    expected.extend(&body);
+    assert_eq!(&answer[split + 4..], expected.as_slice());
 }
 
 #[test]

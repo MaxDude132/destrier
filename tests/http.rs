@@ -3,7 +3,8 @@
 //!
 //! The server answers by path: `/missing` is 404, `/broken` is 500, `/moved`
 //! redirects to `/hello`, `/log` records the order of the bodies it gets,
-//! `/slow/...` answers after 400 ms, and any other path echoes the method, the path and the body (or the
+//! `/slow/...` answers after 400 ms, `/bytes` answers a 255 then the body's
+//! bytes, and any other path echoes the method, the path and the body (or the
 //! `Accept` header for GET).
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -58,9 +59,21 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
     if path.starts_with("/slow/") {
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    let mut body = vec![0; length];
-    let _ = reader.read_exact(&mut body);
-    let body = String::from_utf8_lossy(&body).to_string();
+    let mut raw = vec![0; length];
+    let _ = reader.read_exact(&mut raw);
+    if path == "/bytes" {
+        // Bytes back as they came, after a 255: not text.
+        let mut stream = stream;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            raw.len() + 1
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&[255]);
+        let _ = stream.write_all(&raw);
+        return;
+    }
+    let body = String::from_utf8_lossy(&raw).to_string();
     let (status, extra, text) = match path.as_str() {
         "/missing" => ("404 Not Found", "", "no such thing".to_string()),
         "/broken" => ("500 Internal Server Error", "", "it broke".to_string()),

@@ -142,9 +142,9 @@ fn tidy(text: &str, mut fixes: Vec<(Span, String)>) -> Vec<(Span, String)> {
     let wraps = fixes.len() >= 2
         && fixes[0].0.is_empty()
         && fixes[0].1.starts_with('(')
-        && fixes
-            .last()
-            .is_some_and(|(span, text)| span.is_empty() && text.ends_with(')'));
+        && fixes.last().is_some_and(|(span, text)| {
+            span.is_empty() && text.ends_with(')') && !text.starts_with(").")
+        });
     if wraps {
         let start = fixes[0].0.start;
         let end = fixes.last().map_or(start, |(span, _)| span.end);

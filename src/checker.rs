@@ -3578,6 +3578,10 @@ impl Checker {
                     diagnostic = diagnostic.with_help(
                         "numbers are never converted implicitly: use `.to_float()` or `.to_int()`",
                     );
+                } else if left_type == Type::Bytes || right_type == Type::Bytes {
+                    diagnostic = diagnostic.with_help(
+                        "bytes join only bytes: turn text into bytes with `.to_bytes()`",
+                    );
                 } else if left_type == Type::String || right_type == Type::String {
                     diagnostic = diagnostic.with_help(
                         "to build text from values, use interpolation: `\"total: {value}\"`",
