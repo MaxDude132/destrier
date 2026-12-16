@@ -520,6 +520,18 @@ impl Server {
                         Vec::new(),
                     ));
                 }
+                Item::Foreign(foreign) => {
+                    for function in &foreign.functions {
+                        symbols.push(symbol(
+                            &text,
+                            &function.name.name,
+                            12,
+                            function.span,
+                            function.name.span,
+                            Vec::new(),
+                        ));
+                    }
+                }
                 Item::Class(class) => {
                     let children = class_children(&text, class);
                     symbols.push(symbol(
@@ -829,7 +841,7 @@ impl<'p> Index<'p> {
                         index.expression(&argument.value, app.span);
                     }
                 }
-                Item::Import(_) | Item::Migration(_) | Item::Annotated(_) => {}
+                Item::Import(_) | Item::Migration(_) | Item::Foreign(_) | Item::Annotated(_) => {}
             }
         }
         index
@@ -974,6 +986,11 @@ impl<'p> Index<'p> {
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::SelfValue => {}
+            ExpressionKind::Foreign(call) => {
+                for value in &call.arguments {
+                    self.expression(value, scope);
+                }
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value, scope);

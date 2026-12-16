@@ -340,7 +340,7 @@ impl Parser {
                             _ => None,
                         },
                         Item::App(app) => Some(&app.name),
-                        Item::Statement(_) | Item::Import(_) | Item::Migration(_) => None,
+                        Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => None,
                     };
                     private.extend(name.cloned());
                 }
@@ -410,6 +410,11 @@ impl Parser {
                 Ok(Item::Database(self.database()?))
             }
             TokenKind::Identifier(word)
+                if word == "foreign" && matches!(self.nth_kind(1), TokenKind::String(_)) =>
+            {
+                Ok(Item::Foreign(self.foreign()?))
+            }
+            TokenKind::Identifier(word)
                 if word == "migration"
                     && matches!(self.nth_kind(1), TokenKind::Identifier(_))
                     && matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
@@ -437,6 +442,133 @@ impl Parser {
             }
             _ => Ok(Item::Statement(self.statement()?)),
         }
+    }
+
+    /// `foreign "library" { fun name(parameter: CType) -> CType = "symbol" }`.
+    /// `foreign` is not a reserved word: it starts a block only at the top
+    /// level, followed by a string.
+    fn foreign(&mut self) -> Result<Foreign> {
+        let start = self.advance().span.start;
+        let library = self.plain_string("the library's name")?;
+        self.expect(&TokenKind::LeftBrace, "`{` to start the foreign block")?;
+        self.skip_newlines();
+        let mut functions = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            match self.foreign_function() {
+                Ok(function) => {
+                    functions.push(function);
+                    if let Err(diagnostic) = self.end_of_statement("foreign function") {
+                        self.recover(diagnostic);
+                    }
+                }
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+            self.skip_newlines();
+        }
+        self.expect(&TokenKind::RightBrace, "`}` to end the foreign block")?;
+        Ok(Foreign {
+            library,
+            functions,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `fun name(parameter: CType, ...) -> CType = "symbol"` in a foreign block.
+    fn foreign_function(&mut self) -> Result<ForeignFunction> {
+        if !self.at(&TokenKind::Fun) {
+            return Err(self.expected("`fun` in the foreign block").with_help(
+                "a foreign block declares C functions: `fun cosine(x: Float) -> Float = \"cos\"`",
+            ));
+        }
+        let start = self.advance().span.start;
+        let name = self.identifier("a function name")?;
+        self.expect(
+            &TokenKind::LeftParenthesis,
+            "`(` to start the parameter list",
+        )?;
+        let mut parameters = Vec::new();
+        while !self.at(&TokenKind::RightParenthesis) {
+            let parameter = self.identifier("a parameter name")?;
+            if !self.eat(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    format!("parameter `{}` needs a C type", parameter.name),
+                    parameter.span,
+                )
+                .with_label("missing type")
+                .with_help(format!("write `{}: Int32` or another C type", parameter.name)));
+            }
+            let ty = self.foreign_type()?;
+            parameters.push((parameter, ty));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect(
+            &TokenKind::RightParenthesis,
+            "`)` to end the parameter list",
+        )?;
+        let result = if self.eat(&TokenKind::Arrow) {
+            Some(self.foreign_type()?)
+        } else {
+            None
+        };
+        let symbol = if self.eat(&TokenKind::Equal) {
+            Some(self.plain_string("the C function's name")?)
+        } else {
+            None
+        };
+        if self.at(&TokenKind::LeftBrace) {
+            return Err(self
+                .expected("a new line")
+                .with_help("a foreign function has no body: its code is the C function's"));
+        }
+        Ok(ForeignFunction {
+            name,
+            parameters,
+            result,
+            symbol,
+            span: self.span_from(start),
+        })
+    }
+
+    /// One of the C type names of a foreign declaration (`Int32`, `String`, ...).
+    fn foreign_type(&mut self) -> Result<ForeignTypeExpression> {
+        let name = self.identifier("a C type")?;
+        let Some(ty) = ForeignType::from_name(&name.name) else {
+            let names: Vec<&str> = ForeignType::ALL.iter().map(|(name, _)| *name).collect();
+            return Err(Diagnostic::error(
+                format!("`{}` is not a C type a foreign function can use", name.name),
+                name.span,
+            )
+            .with_label("unknown C type")
+            .with_help(format!("use one of {}", names.join(", "))));
+        };
+        Ok(ForeignTypeExpression {
+            ty,
+            span: name.span,
+        })
+    }
+
+    /// A string without interpolation.
+    fn plain_string(&mut self, what: &str) -> Result<String> {
+        let token = self.peek().clone();
+        if let TokenKind::String(pieces) = &token.kind {
+            let text = match pieces.as_slice() {
+                [] => String::new(),
+                [StringPiece::Text(text)] => text.clone(),
+                _ => {
+                    return Err(Diagnostic::error(
+                        format!("{what} can't contain interpolation"),
+                        token.span,
+                    )
+                    .with_label("a plain string is needed here"));
+                }
+            };
+            self.advance();
+            return Ok(text);
+        }
+        Err(self.expected(what))
     }
 
     /// `@expression` lines before a function or a class.

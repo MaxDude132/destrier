@@ -108,7 +108,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 Item::Table(table) => &table.name.name,
                 Item::Statement(_)
                 | Item::Import(_)
-                | Item::Migration(_)
+                | Item::Migration(_) | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => return true,
             };

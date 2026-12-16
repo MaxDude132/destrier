@@ -64,6 +64,145 @@ pub enum Item {
     /// attach routes to. The loader makes these out of top-level bindings;
     /// the `web` pass turns them into functions before checking.
     App(App),
+    /// `foreign "m" { fun cosine(x: Float) -> Float = "cos" }`: functions of
+    /// a C library. The module loader turns each into a plain function whose
+    /// body calls the C function ([`ExpressionKind::Foreign`]).
+    Foreign(Foreign),
+}
+
+/// `foreign "library" { declarations }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Foreign {
+    /// What to link, as written: `"m"` links `-lm`.
+    pub library: String,
+    pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// `fun name(parameter: CType, ...) -> CType = "c_name"` in a `foreign`
+/// block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignFunction {
+    pub name: Identifier,
+    pub parameters: Vec<(Identifier, ForeignTypeExpression)>,
+    /// `None` when the C function returns nothing (`void`).
+    pub result: Option<ForeignTypeExpression>,
+    /// The C function's name, when it differs from `name`.
+    pub symbol: Option<String>,
+    pub span: Span,
+}
+
+/// A C type in a foreign declaration, as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignTypeExpression {
+    pub ty: ForeignType,
+    pub span: Span,
+}
+
+/// The C types a foreign function may take and give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForeignType {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    /// `size_t`.
+    Size,
+    /// `float`.
+    Float32,
+    /// `double`.
+    Float,
+    /// `bool` (C99 `_Bool`).
+    Bool,
+    /// `const char *`, text in UTF-8 ending with a NUL.
+    String,
+    /// `void *`.
+    Pointer,
+}
+
+impl ForeignType {
+    /// Every type, with the name it is written by.
+    pub const ALL: [(&'static str, ForeignType); 14] = [
+        ("Int8", ForeignType::Int8),
+        ("Int16", ForeignType::Int16),
+        ("Int32", ForeignType::Int32),
+        ("Int64", ForeignType::Int64),
+        ("UInt8", ForeignType::UInt8),
+        ("UInt16", ForeignType::UInt16),
+        ("UInt32", ForeignType::UInt32),
+        ("UInt64", ForeignType::UInt64),
+        ("Size", ForeignType::Size),
+        ("Float32", ForeignType::Float32),
+        ("Float", ForeignType::Float),
+        ("Bool", ForeignType::Bool),
+        ("String", ForeignType::String),
+        ("Pointer", ForeignType::Pointer),
+    ];
+
+    pub fn from_name(name: &str) -> Option<ForeignType> {
+        Self::ALL
+            .iter()
+            .find(|(written, _)| *written == name)
+            .map(|(_, ty)| *ty)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, ty)| *ty == self)
+            .map(|(name, _)| *name)
+            .unwrap_or("?")
+    }
+
+    /// The C spelling, for the generated C code.
+    pub fn c_name(self) -> &'static str {
+        match self {
+            ForeignType::Int8 => "int8_t",
+            ForeignType::Int16 => "int16_t",
+            ForeignType::Int32 => "int32_t",
+            ForeignType::Int64 => "int64_t",
+            ForeignType::UInt8 => "uint8_t",
+            ForeignType::UInt16 => "uint16_t",
+            ForeignType::UInt32 => "uint32_t",
+            ForeignType::UInt64 => "uint64_t",
+            ForeignType::Size => "size_t",
+            ForeignType::Float32 => "float",
+            ForeignType::Float => "double",
+            ForeignType::Bool => "bool",
+            ForeignType::String => "const char *",
+            ForeignType::Pointer => "void *",
+        }
+    }
+
+    /// Whether this is one of the integer types, seen as `Int` in Destrier.
+    pub fn is_integer(self) -> bool {
+        !matches!(
+            self,
+            ForeignType::Float32
+                | ForeignType::Float
+                | ForeignType::Bool
+                | ForeignType::String
+                | ForeignType::Pointer
+        )
+    }
+}
+
+/// The call of a C function that a foreign function's body is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignCall {
+    /// The library, as written after `foreign`.
+    pub library: String,
+    /// The C function's name.
+    pub symbol: String,
+    /// The C types of the parameters, in order; the arguments are the
+    /// function's parameters, of the matching Destrier types.
+    pub parameters: Vec<ForeignType>,
+    pub result: Option<ForeignType>,
+    pub arguments: Vec<Expression>,
 }
 
 /// Annotations before a declaration, outermost first.
@@ -643,6 +782,9 @@ pub enum ExpressionKind {
         function: String,
         captured: Vec<Expression>,
     },
+    /// A call of a C function: the whole body of a function declared in a
+    /// `foreign` block. Never written by hand; made by the module loader.
+    Foreign(Box<ForeignCall>),
     Return(Option<Box<Expression>>),
     Fail(Box<Expression>),
     /// `...arguments` as a call argument: passes every value of an argument
@@ -753,6 +895,7 @@ impl Expression {
                 bindings.iter().any(|binding| binding.value.mentions_self()) || body.mentions_self()
             }
             ExpressionKind::Partial { captured, .. } => any(captured),
+            ExpressionKind::Foreign(call) => any(&call.arguments),
             ExpressionKind::Return(value) => {
                 value.as_ref().is_some_and(|value| value.mentions_self())
             }

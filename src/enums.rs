@@ -129,7 +129,7 @@ pub fn resolve(program: &mut Program) {
                     resolver.expression(&mut argument.value);
                 }
             }
-            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Migration(_) => {}
+            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
         }
     }
     let mut used: Vec<String> = resolver.constructors.into_inner().into_iter().collect();
@@ -300,6 +300,11 @@ impl Resolver {
             | ExpressionKind::Name(_)
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &mut call.arguments {
+                    self.expression(argument);
+                }
+            }
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {

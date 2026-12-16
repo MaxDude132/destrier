@@ -109,7 +109,7 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
         Item::App(app) => {
             visitor.arguments(&mut app.arguments);
         }
-        Item::Enum(_) | Item::Import(_) | Item::Migration(_) => {}
+        Item::Enum(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
     }
 }
 
@@ -259,6 +259,11 @@ pub fn walk_expression<V: Visitor + ?Sized>(visitor: &mut V, expression: &mut Ex
         }
         ExpressionKind::Partial { captured, .. } => {
             for value in captured {
+                visitor.expression(value);
+            }
+        }
+        ExpressionKind::Foreign(call) => {
+            for value in &mut call.arguments {
                 visitor.expression(value);
             }
         }

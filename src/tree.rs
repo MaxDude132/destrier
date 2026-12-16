@@ -198,6 +198,33 @@ impl Printer {
                     }
                 });
             }
+            Item::Foreign(foreign) => {
+                self.line(format!("Foreign {:?}", foreign.library));
+                self.nested(|printer| {
+                    for function in &foreign.functions {
+                        let parameters: Vec<String> = function
+                            .parameters
+                            .iter()
+                            .map(|(name, ty)| format!("{}: {}", name.name, ty.ty.name()))
+                            .collect();
+                        let result = function
+                            .result
+                            .as_ref()
+                            .map(|ty| format!(" -> {}", ty.ty.name()))
+                            .unwrap_or_default();
+                        let symbol = function
+                            .symbol
+                            .as_ref()
+                            .map(|symbol| format!(" = {symbol:?}"))
+                            .unwrap_or_default();
+                        printer.line(format!(
+                            "Fun {}({}){result}{symbol}",
+                            function.name.name,
+                            parameters.join(", ")
+                        ));
+                    }
+                });
+            }
             Item::Migration(migration) => {
                 self.line(format!("Migration {}", migration.database.name));
                 self.nested(|printer| {
@@ -513,6 +540,14 @@ impl Printer {
                             .labelled(&format!("Resource {}", binding.name.name), &binding.value);
                     }
                     printer.block("Body", body);
+                });
+            }
+            ExpressionKind::Foreign(call) => {
+                self.line(format!("Foreign {:?} {}", call.library, call.symbol));
+                self.nested(|printer| {
+                    for value in &call.arguments {
+                        printer.expression(value);
+                    }
                 });
             }
             ExpressionKind::Partial { function, captured } => {

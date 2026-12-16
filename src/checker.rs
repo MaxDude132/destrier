@@ -573,7 +573,7 @@ impl Checker {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_)
+                | Item::Migration(_) | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {
                     continue;
@@ -3056,6 +3056,14 @@ impl Checker {
                 let ty = self.block(block, used);
                 self.context.as_mut().expect("context").atomic_depth -= 1;
                 ty
+            }
+            // The body of a foreign function: its arguments are the
+            // function's parameters and its value the function's result.
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    self.expression(argument, true);
+                }
+                self.context().return_type.clone()
             }
             // A built-in method used as a value, after its wrapper was
             // generated: the wrapper with the value filled in first.
@@ -6325,7 +6333,7 @@ impl Checker {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_)
+                | Item::Migration(_) | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}
             }

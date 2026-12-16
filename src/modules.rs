@@ -161,6 +161,97 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
         .find(|function| *function == name)
 }
 
+/// Turns each function of a `foreign` block into a plain function, taking
+/// and giving the Destrier types of its C types, whose body is the call of
+/// the C function ([`ExpressionKind::Foreign`]).
+fn expand_foreign(program: &mut Program) {
+    if !program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Foreign(_)))
+    {
+        return;
+    }
+    let items = std::mem::take(&mut program.items);
+    for item in items {
+        let Item::Foreign(foreign) = item else {
+            program.items.push(item);
+            continue;
+        };
+        for function in foreign.functions {
+            program
+                .items
+                .push(Item::Function(foreign_function(&foreign.library, function)));
+        }
+    }
+}
+
+/// The Destrier type a C type is seen as.
+pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
+    let name = match ty.ty {
+        ForeignType::Float32 | ForeignType::Float => "Float",
+        ForeignType::Bool => "Bool",
+        ForeignType::String => "String",
+        ForeignType::Pointer => "Pointer",
+        _ => "Int",
+    };
+    TypeExpression {
+        kind: TypeKind::Named {
+            name: Identifier {
+                name: name.to_string(),
+                span: ty.span,
+            },
+            arguments: Vec::new(),
+        },
+        span: ty.span,
+    }
+}
+
+fn foreign_function(library: &str, function: ForeignFunction) -> Function {
+    let span = function.span;
+    let arguments = function
+        .parameters
+        .iter()
+        .map(|(name, _)| Expression {
+            kind: ExpressionKind::Name(name.name.clone()),
+            span: name.span,
+        })
+        .collect();
+    let call = ForeignCall {
+        library: library.to_string(),
+        symbol: function
+            .symbol
+            .clone()
+            .unwrap_or_else(|| function.name.name.clone()),
+        parameters: function.parameters.iter().map(|(_, ty)| ty.ty).collect(),
+        result: function.result.as_ref().map(|ty| ty.ty),
+        arguments,
+    };
+    let body = Block {
+        statements: vec![Statement::Expression(Expression {
+            kind: ExpressionKind::Foreign(Box::new(call)),
+            span,
+        })],
+        span,
+    };
+    Function {
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(name, ty)| Parameter::Named {
+                name: name.clone(),
+                type_expression: foreign_type_expression(ty),
+                default: None,
+            })
+            .collect(),
+        return_type: function.result.as_ref().map(foreign_type_expression),
+        name: function.name,
+        type_parameters: Vec::new(),
+        body,
+        span,
+    }
+}
+
 /// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
 /// file that imports `Server` or `Router` from the `server` module (and
 /// `name = Page(...)`, with `Page` from `browser`) into an
@@ -721,6 +812,7 @@ pub fn load_with(
 
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
+        expand_foreign(&mut program);
         make_apps(&mut program);
         let mut declared = HashMap::new();
         for item in &program.items {
@@ -747,7 +839,7 @@ impl Module {
                     }
                     &database.name
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => continue,
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
             if !name.name.contains('.') {
@@ -1533,7 +1625,7 @@ impl Renamer {
                 }
                 self.locals = saved;
             }
-            Item::Import(_) | Item::Migration(_) => {}
+            Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
         }
     }
 
@@ -1716,6 +1808,11 @@ impl Renamer {
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::SelfValue => {}
+            ExpressionKind::Foreign(call) => {
+                for value in &mut call.arguments {
+                    self.expression(value);
+                }
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value);

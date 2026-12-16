@@ -32,6 +32,7 @@ mod borrow;
 mod calls;
 mod dynamic;
 pub(crate) mod inline;
+mod foreign;
 mod integers;
 mod library;
 mod lower;

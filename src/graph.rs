@@ -855,7 +855,7 @@ impl<'a> Analyzer<'a> {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_)
+                | Item::Migration(_) | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}
             }
@@ -1234,6 +1234,16 @@ impl<'a> Analyzer<'a> {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    let result = self.expression(argument, true);
+                    value.effects.extend(result.effects);
+                }
+                // Calls into one C library run in the order written, and
+                // alongside every other target.
+                let path = FilePath::Literal(format!("<foreign {}>", call.library));
+                value.effects.insert(Target::File(path, FileUse::Write));
+            }
             ExpressionKind::Partial { function, captured } => {
                 // A local function used as a value: calling it later runs
                 // the lifted function with these captured values first.
@@ -2937,6 +2947,11 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
         }
         ExpressionKind::Partial { captured, .. } => {
             for value in captured {
+                expression_names(value, names);
+            }
+        }
+        ExpressionKind::Foreign(call) => {
+            for value in &call.arguments {
                 expression_names(value, names);
             }
         }
