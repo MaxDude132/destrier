@@ -392,7 +392,7 @@ String *destrier_security_run(String *operation, String *arguments) {
     } else if (strcmp(name, "digest") == 0 || strcmp(name, "hmac") == 0) {
         // The digest of the last field with the algorithm named by the
         // first (and, for `hmac`, the secret in the second), in lowercase
-        // hex (spec item 141).
+        // hex (spec item 142).
         bool keyed = name[0] == 'h';
         char algorithm[16] = {0};
         memcpy(algorithm, starts[0], lengths[0] < 15 ? lengths[0] : 15);
@@ -454,6 +454,16 @@ String *destrier_security_run(String *operation, String *arguments) {
                       digest);
         SecurityText text = {0};
         security_hex(&text, digest, sizeof digest);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "sha256_base64url") == 0) {
+        // The SHA-256 of the first field, in base64url without padding: a
+        // PKCE code challenge (RFC 7636, S256).
+        unsigned char digest[32];
+        destrier_sha256((const unsigned char *)starts[0], lengths[0], digest);
+        SecurityText text = {0};
+        security_base64(&text, digest, sizeof digest, true);
         security_field_c(&out, "ok");
         security_field(&out, text.bytes, text.length);
         free(text.bytes);

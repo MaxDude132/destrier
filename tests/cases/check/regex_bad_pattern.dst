@@ -1,4 +1,4 @@
-// A literal pattern is checked when the program is compiled (spec item 141).
+// A literal pattern is checked when the program is compiled (spec item 142).
 from regex import Regex
 
 dates = Regex(r"(\d{4})-(\d{2}")

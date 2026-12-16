@@ -22,7 +22,7 @@ use std::sync::Once;
 const RUNTIME: &str = concat!(
     include_str!("../runtime/runtime.c"),
     "\n",
-    // Regular expressions (spec item 141), in every program and page.
+    // Regular expressions (spec item 142), in every program and page.
     include_str!("../runtime/regex.c")
 );
 
@@ -837,8 +837,9 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 10] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage", "hashing", "uuid",
+pub const NOT_IN_BROWSER: [&str; 11] = [
+    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "hashing",
+    "uuid",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

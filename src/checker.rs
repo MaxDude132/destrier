@@ -506,7 +506,7 @@ struct Checker {
 
 impl Checker {
     /// Reports a pattern written as a literal in `Regex(...)` that is not
-    /// a valid one, with the parser the program uses (spec item 141).
+    /// a valid one, with the parser the program uses (spec item 142).
     fn check_regex_literal(&mut self, arguments: &[Argument]) {
         let pattern = arguments
             .iter()

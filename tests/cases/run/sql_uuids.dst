@@ -1,4 +1,4 @@
-// Uuid columns (spec item 141): UUID in Postgres, text in SQLite; created,
+// Uuid columns (spec item 142): UUID in Postgres, text in SQLite; created,
 // compared, referenced, read by raw SQL and written as JSON.
 from sql import sqlite, SqlError
 from uuid import Uuid

@@ -116,7 +116,8 @@ pub fn document(
                 Source::Request
                 | Source::Dependency(_)
                 | Source::Language
-                | Source::Translation => {}
+                | Source::Translation
+                | Source::OAuthUser => {}
             }
         }
         let (success, error) = match placed.route.return_type.as_ref().map(|ty| &ty.kind) {

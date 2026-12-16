@@ -53,6 +53,9 @@ pub enum Source {
     Language,
     /// `server.Translation`: that language's catalog.
     Translation,
+    /// `oauth.OAuthUser`: who signed in with a provider, as the `oauth(...)`
+    /// middleware found on its callback path.
+    OAuthUser,
 }
 
 /// A parameter as the generated code sees it.
@@ -794,7 +797,8 @@ impl Generator {
                     | Source::Bearer { .. }
                     | Source::Basic { .. }
                     | Source::Language
-                    | Source::Translation => {
+                    | Source::Translation
+                    | Source::OAuthUser => {
                         let same = |known: &Input| {
                             known.name == input.name
                                 && std::mem::discriminant(&known.source)
@@ -861,6 +865,8 @@ impl Generator {
                 Source::Translation
             } else if location.is_none() && plain == "server.Basic" {
                 Source::Basic { optional }
+            } else if location.is_none() && type_text(&inner) == "oauth.OAuthUser" {
+                Source::OAuthUser
             } else if location == Some("form") {
                 bodies += 1;
                 if bodies > 1 {
@@ -1014,6 +1020,10 @@ impl Generator {
                     };
                     writeln!(out, "    {binding} = {reader}(context)!").unwrap();
                 }
+                Source::OAuthUser => {
+                    let reader = self.name("oauth.read_oauth_user");
+                    writeln!(out, "    {binding} = {reader}(context)!").unwrap();
+                }
                 _ => {}
             }
         }
@@ -1028,7 +1038,8 @@ impl Generator {
                 | Source::Bearer { .. }
                 | Source::Basic { .. }
                 | Source::Language
-                | Source::Translation => {
+                | Source::Translation
+                | Source::OAuthUser => {
                     passed.push(binding);
                     continue;
                 }
@@ -1607,16 +1618,6 @@ impl Generator {
                     .inputs(&declaration.parameters, &path_names, declaration.span)
                     .unwrap_or_default();
                 for input in &inputs {
-                    if matches!(input.source, Source::SignedIn { .. }) {
-                        self.error(
-                            Diagnostic::error(
-                                "`on_open` does not read `SignedIn` yet",
-                                declaration.name.span,
-                            )
-                            .with_label(format!("`{}` is read from the session", input.name))
-                            .with_help("read a `Bearer` token or a dependency instead"),
-                        );
-                    }
                     if matches!(
                         input.source,
                         Source::Body | Source::Request | Source::Form(_)
@@ -1782,7 +1783,7 @@ pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static s
             "Float" => Some("float"),
             "String" => Some("string"),
             "Bool" => Some("bool"),
-            // Read with `Uuid.parse` (spec item 141).
+            // Read with `Uuid.parse` (spec item 142).
             "uuid.Uuid" => Some("uuid"),
             _ => None,
         },
