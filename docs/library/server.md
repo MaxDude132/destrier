@@ -798,7 +798,7 @@ class Chat {
 app.serve(port = 8000)!
 ```
 
-`on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic` and `depends(function)` (it has no body or form, and does not read `SignedIn<T>` yet: sessions are read by the session middleware, which does not run for websockets). When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
+`on_open` takes parameters the way a route's handler does, read from the upgrade request: the path's `{name}` parts, query values, `Header<T>`, `Cookie<T>`, `Bearer`, `Basic`, `SignedIn<T>` and `depends(function)` (it has no body or form). The upgrade request goes through the server's middleware first, like any request, so `SignedIn<T>` reads the session cookie or bearer token the way a route does, and a middleware may refuse the connection (`rate_limit` with a 429, for example). Another site's page cannot open a websocket with the user's session cookie: like a cross-site form post, it gets a 403. When a value is missing or wrong, when a dependency fails, or when `on_open` itself fails (`-> Reply<C> ! E`, with `E` having `status`), the connection is refused with that answer, a 401 or a 422 for example, and never opens:
 
 ```destrier check
 from server import Server, Reply, Header, depends

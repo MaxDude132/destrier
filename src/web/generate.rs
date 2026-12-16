@@ -1607,16 +1607,6 @@ impl Generator {
                     .inputs(&declaration.parameters, &path_names, declaration.span)
                     .unwrap_or_default();
                 for input in &inputs {
-                    if matches!(input.source, Source::SignedIn { .. }) {
-                        self.error(
-                            Diagnostic::error(
-                                "`on_open` does not read `SignedIn` yet",
-                                declaration.name.span,
-                            )
-                            .with_label(format!("`{}` is read from the session", input.name))
-                            .with_help("read a `Bearer` token or a dependency instead"),
-                        );
-                    }
                     if matches!(
                         input.source,
                         Source::Body | Source::Request | Source::Form(_)
