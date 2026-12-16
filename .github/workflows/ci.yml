@@ -17,11 +17,14 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # pgvector for the vector columns, its extension made by a superuser.
       - name: Start Postgres for the sql tests
         run: |
+          sudo apt-get install -y postgresql-16-pgvector
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
+          sudo -u postgres psql -d destrier_test -c "CREATE EXTENSION vector;"
       # The runner's MySQL 8 (user root, password root), and MariaDB in a
       # container beside it.
       - name: Start MySQL and MariaDB for the sql tests
@@ -30,11 +33,20 @@ jobs:
           mysql -uroot -proot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
           docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
           for try in $(seq 1 30); do docker exec mariadb mariadb -uroot -proot -e "GRANT ALL ON *.* TO 'destrier'@'%'" && break; sleep 2; done
+      # Vectors need MySQL 9 and MariaDB 11.7: newer servers beside them.
+      - name: Start MySQL 9 and MariaDB 11.8 for vector columns
+        run: |
+          docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
+          docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
+          for try in $(seq 1 60); do docker exec mysql9 mysql -uroot -proot -e "SELECT 1" && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
       - run: cargo test
         env:
           DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
           DESTRIER_MYSQL_URL: mysql://destrier:secret@127.0.0.1:3306/destrier_test
           DESTRIER_MARIADB_URL: mariadb://destrier:secret@127.0.0.1:3307/destrier_test
+          DESTRIER_MYSQL_VECTOR_URL: mysql://destrier:secret@127.0.0.1:3308/destrier_test
+          DESTRIER_MARIADB_VECTOR_URL: mariadb://destrier:secret@127.0.0.1:3309/destrier_test
           # The runner's default `clang` is a newer one without the
           # WebAssembly runtime library; clang-18 has it (installed above).
           DESTRIER_WEB_CC: clang-18

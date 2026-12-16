@@ -776,7 +776,28 @@ impl Formatter<'_> {
 
     /// `name: Type unique on delete cascade`.
     fn column(&self, column: &Column) -> Doc {
-        let mut parts = vec![self.field(&column.field)];
+        let mut parts = match column.dimensions {
+            // `embedding: Vector(1536)?`: the size inside the type.
+            Some((size, _)) => {
+                let field = &column.field;
+                let optional = matches!(field.type_expression.kind, TypeKind::Optional(_));
+                vec![
+                    text(format!(
+                        "{}: Vector({size}){}",
+                        field.name.name,
+                        if optional { "?" } else { "" }
+                    )),
+                    self.default_value(&field.default),
+                ]
+            }
+            None => vec![self.field(&column.field)],
+        };
+        if let Some((distance, _)) = &column.index {
+            parts.push(text(match distance {
+                Some(distance) => format!(" (index = {})", distance.name),
+                None => " (index)".to_string(),
+            }));
+        }
         if column.unique {
             parts.push(text(" unique"));
         }

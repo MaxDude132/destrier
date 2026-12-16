@@ -174,7 +174,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 let known = matches!(
                     name.name.as_str(),
                     "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid"
-                        | "Translated" | "sql.Translated"
+                        | "Translated" | "sql.Translated" | "Vector" | "sql.Vector"
                 )
                     || database.members.iter().any(|other| {
                         matches!(other, DatabaseMember::Table(other) if other.name.name == name.name)
@@ -183,7 +183,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 if !known {
                     errors.push(
                         Diagnostic::error(
-                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid or enum, or refers to a table",
+                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Vector or enum, or refers to a table",
                             base.span,
                         )
                         .with_label("not a column type")
@@ -502,6 +502,15 @@ fn literal(text: &str) -> String {
     out
 }
 
+/// `sql.encode_int(value)`, as text: a vector with its size, which it
+/// is checked against.
+fn encode_text(sql: &str, kind: Kind, optional: bool, value: &str) -> String {
+    match kind {
+        Kind::Vector(size) => format!("{sql}.{}_sized({value}, {size})", encoder(kind, optional)),
+        _ => format!("{sql}.{}({value})", encoder(kind, optional)),
+    }
+}
+
 fn encoder(kind: Kind, optional: bool) -> String {
     let base = match kind {
         Kind::Int => "int",
@@ -511,6 +520,7 @@ fn encoder(kind: Kind, optional: bool) -> String {
         Kind::Date => "date",
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
+        Kind::Vector(_) => "vector",
     };
     if optional {
         format!("encode_optional_{base}")
@@ -528,6 +538,7 @@ fn reader(kind: Kind, optional: bool) -> String {
         Kind::Date => "date",
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
+        Kind::Vector(_) => "vector",
     };
     if optional {
         format!("optional_{base}")
@@ -824,10 +835,11 @@ impl Generator<'_> {
                     position + 1,
                     self.type_text(*kind, *optional)
                 ));
-                list.push(format!(
-                    "{sql}.{}(value{})",
-                    encoder(*kind, *optional),
-                    position + 1
+                list.push(encode_text(
+                    &sql,
+                    *kind,
+                    *optional,
+                    &format!("value{}", position + 1),
                 ));
             }
             let call = self.run(
@@ -1143,10 +1155,11 @@ impl Generator<'_> {
         for column in &table.translated {
             let ty = self.type_text(column.kind, column.optional);
             map_parameters.push(format!("values_{}: Map<String, {ty}>", column.name));
-            encoded.push(format!(
-                "{sql}.{}(values_{}.get(language))",
-                encoder(column.kind, true),
-                column.name
+            encoded.push(encode_text(
+                &sql,
+                column.kind,
+                true,
+                &format!("values_{}.get(language)", column.name),
             ));
         }
         let upsert = self.upsert(schema_index, table_index);
@@ -1183,10 +1196,18 @@ impl Generator<'_> {
         let sql = self.sql();
         let error = format!("{sql}.SqlError");
         let short = literal(&schema.short);
+        // A vector column is read as its text, whatever the database keeps.
         let columns: Vec<Value> = table
             .columns
             .iter()
-            .map(|column| query::column(None, &column.name))
+            .map(|column| {
+                let value = query::column(None, &column.name);
+                if matches!(column.kind, Kind::Vector(_)) {
+                    Value::VectorText(Box::new(value))
+                } else {
+                    value
+                }
+            })
             .collect();
         let by_id = |number: usize| {
             Condition::compare(
@@ -1284,7 +1305,7 @@ impl Generator<'_> {
         // Queries start from the table.
         let _ = writeln!(
             out,
-            "\n    fun query#() -> {query} {{\n        {query}(\"\", [], \"\", none, 0, none)\n    }}\n"
+            "\n    fun query#() -> {query} {{\n        {query}(\"\", [], \"\", none, 0, none, [])\n    }}\n"
         );
         for (name, call) in [
             (
@@ -1295,7 +1316,10 @@ impl Generator<'_> {
                 "exclude#(condition: String, values: List<String>)",
                 "exclude#(condition, values)",
             ),
-            ("order_by#(order: String)", "order_by#(order)"),
+            (
+                "order_by#(order: String, values: List<String>)",
+                "order_by#(order, values)",
+            ),
             ("limit(count: Int)", "limit(count)"),
             ("skip(count: Int)", "skip(count)"),
         ] {
@@ -1358,10 +1382,11 @@ impl Generator<'_> {
         let values: Vec<String> = inserted
             .iter()
             .map(|column| {
-                format!(
-                    "{sql}.{}({})",
-                    encoder(column.kind, column.optional),
-                    column_text(&class, column, &column.name)
+                encode_text(
+                    &sql,
+                    column.kind,
+                    column.optional,
+                    &column_text(&class, column, &column.name),
                 )
             })
             .collect();
@@ -1468,10 +1493,11 @@ impl Generator<'_> {
         let mut values: Vec<String> = changed
             .iter()
             .map(|column| {
-                format!(
-                    "{sql}.{}({})",
-                    encoder(column.kind, column.optional),
-                    column_text(&class, column, &format!("self.{}", column.name))
+                encode_text(
+                    &sql,
+                    column.kind,
+                    column.optional,
+                    &column_text(&class, column, &format!("self.{}", column.name)),
                 )
             })
             .collect();
@@ -1543,11 +1569,7 @@ impl Generator<'_> {
             for column in &table.translated {
                 let ty = self.type_text(column.kind, true);
                 parameters.push(format!("{}: {ty} = none", column.name));
-                values.push(format!(
-                    "{sql}.{}({})",
-                    encoder(column.kind, true),
-                    column.name
-                ));
+                values.push(encode_text(&sql, column.kind, true, &column.name));
             }
             let upsert = self.upsert(schema_index, table_index);
             let call = self.run(
@@ -1645,7 +1667,7 @@ impl Generator<'_> {
             schema_index,
             &reads,
             &format!("{sql}.number_parameters({rows_text}, 1)"),
-            "self.parameters",
+            "self.parameters.append_all(self.order_values#)",
         );
         let ones = selecting(self, vec![Value::Integer(1)]);
         let count_statement = self.statement(
@@ -1660,7 +1682,14 @@ impl Generator<'_> {
             }),
             &[&format!("{sql}.number_parameters({ones}, 1)")],
         );
-        let count_call = self.run(schema_index, &reads, &count_statement, "self.parameters");
+        // The values of a query's order (a vector searched with) follow its
+        // condition's, as its text does.
+        let count_call = self.run(
+            schema_index,
+            &reads,
+            &count_statement,
+            "self.parameters.append_all(self.order_values#)",
+        );
         let ids = selecting(self, vec![query::column(None, "id")]);
         let of_ids = |splice: usize| Condition::InRows {
             value: query::column(None, "id"),
@@ -1674,7 +1703,12 @@ impl Generator<'_> {
             },
             &[&format!("{sql}.number_parameters({ids}, 1)")],
         );
-        let delete_call = self.run(schema_index, &deletes, &delete_statement, "self.parameters");
+        let delete_call = self.run(
+            schema_index,
+            &deletes,
+            &delete_statement,
+            "self.parameters.append_all(self.order_values#)",
+        );
         let update_statement = self.statement(
             schema_index,
             &query::Statement::Update {
@@ -1692,7 +1726,7 @@ impl Generator<'_> {
             schema_index,
             &updates,
             &update_statement,
-            "values.append_all(self.parameters)",
+            "values.append_all(self.parameters).append_all(self.order_values#)",
         );
         let excluded = self.statement_condition(
             schema_index,
@@ -1711,7 +1745,7 @@ impl Generator<'_> {
             .to_string();
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
@@ -1790,7 +1824,7 @@ impl Generator<'_> {
             .collect();
         let order = self.pick(schema_index, &texts, &["\"{self.id}\""]);
         let query = format!(
-            "{far_class}.query#().filter#({condition}, [{sql}.encode_int(self.id)]).order_by#({order})"
+            "{far_class}.query#().filter#({condition}, [{sql}.encode_int(self.id)]).order_by#({order}, [])"
         );
         let mut methods = String::new();
         let _ = writeln!(
@@ -1904,10 +1938,11 @@ impl Generator<'_> {
         ];
         for column in &extras {
             names.push(column.name.clone());
-            values.push(format!(
-                "{sql}.{}({})",
-                encoder(column.kind, column.optional),
-                column_text(&link_class, column, &column.name)
+            values.push(encode_text(
+                &sql,
+                column.kind,
+                column.optional,
+                &column_text(&link_class, column, &column.name),
             ));
         }
         let places: Vec<Value> = (1..=names.len()).map(Value::Numbered).collect();
@@ -2010,7 +2045,10 @@ impl Generator<'_> {
                 "exclude#(condition: String, values: List<String>)",
                 "exclude#(condition, values)",
             ),
-            ("order_by#(order: String)", "order_by#(order)"),
+            (
+                "order_by#(order: String, values: List<String>)",
+                "order_by#(order, values)",
+            ),
             ("limit(count: Int)", "limit(count)"),
             ("skip(count: Int)", "skip(count)"),
         ] {
@@ -2220,6 +2258,17 @@ fn encode_column(
 
 fn encode(value: Expression, kind: Kind, optional: bool) -> Expression {
     let span = value.span;
+    if let Kind::Vector(size) = kind {
+        let size = Expression {
+            kind: ExpressionKind::Integer(i64::from(size)),
+            span,
+        };
+        return call(
+            name_expression(&format!("sql.{}_sized", encoder(kind, optional)), span),
+            vec![value, size],
+            span,
+        );
+    }
     call(
         name_expression(&format!("sql.{}", encoder(kind, optional)), span),
         vec![value],
@@ -3073,6 +3122,20 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 right,
             } if matches!(
                 operator,
+                BinaryOperator::Less
+                    | BinaryOperator::LessOrEqual
+                    | BinaryOperator::Greater
+                    | BinaryOperator::GreaterOrEqual
+            ) && (self.is_distance(left) || self.is_distance(right)) =>
+            {
+                self.distance_comparison(expression, table, parameters)
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } if matches!(
+                operator,
                 BinaryOperator::Equal
                     | BinaryOperator::NotEqual
                     | BinaryOperator::Less
@@ -3744,6 +3807,151 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         })
     }
 
+    // ----- Vector distances ----------------------------------------------
+
+    /// Whether an expression is a distance of a column:
+    /// `Doc.embedding.distance(v)`, `l2_distance` or `inner_product`.
+    fn is_distance(&self, expression: &Expression) -> bool {
+        matches!(&expression.kind, ExpressionKind::Call { callee, arguments }
+            if arguments.len() == 1
+                && matches!(&callee.kind, ExpressionKind::Field { object, field }
+                    if query::Distance::from_method(&field.name).is_some()
+                        && self.column_path(object).is_some_and(|path| !path.steps.is_empty())))
+    }
+
+    /// `Doc.embedding.distance(v)` as a value: the distance between the
+    /// vector column and `v`, given as a parameter of the column's size.
+    /// None when the expression is not a distance; Some(None) when it is
+    /// one the compiler reported.
+    fn distance_value(
+        &mut self,
+        expression: &Expression,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<Option<(TableId, String, bool, Value)>> {
+        if !self.is_distance(expression) {
+            return None;
+        }
+        let ExpressionKind::Call { callee, arguments } = &expression.kind else {
+            return None;
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return None;
+        };
+        let distance = query::Distance::from_method(&field.name)?;
+        let path = self.column_path(object)?;
+        let argument = &arguments[0];
+        if path.steps.len() > 1 || path.language.is_some() || argument.name.is_some() {
+            self.errors.push(
+                Diagnostic::error(
+                    "a distance is of a vector column of the table, with a vector",
+                    expression.span,
+                )
+                .with_label("not a column of the table")
+                .with_help("like `Doc.embedding.distance(vector)`"),
+            );
+            return Some(None);
+        }
+        let Some(column) = self.column_of(path.root, &path.steps[0]) else {
+            return Some(None);
+        };
+        let Kind::Vector(size) = column.kind else {
+            self.errors.push(
+                Diagnostic::error(
+                    format!("`{}` is for vector columns", field.name),
+                    field.span,
+                )
+                .with_label(format!("column `{}` holds no vector", column.name))
+                .with_help("declare one as `embedding: Vector(1536)`"),
+            );
+            return Some(None);
+        };
+        let name = column.name.clone();
+        let optional = column.optional;
+        let mut vector = argument.value.clone();
+        self.expression(&mut vector);
+        let span = vector.span;
+        parameters.push(call(
+            name_expression("sql.encode_vector_sized", span),
+            vec![
+                vector,
+                Expression {
+                    kind: ExpressionKind::Integer(i64::from(size)),
+                    span,
+                },
+            ],
+            span,
+        ));
+        let value = Value::Distance {
+            column: Box::new(query::column(None, &name)),
+            distance,
+            vector: Box::new(Value::Parameter),
+        };
+        Some(Some((path.root, name, optional, value)))
+    }
+
+    /// `Doc.embedding.distance(v) < limit`.
+    fn distance_comparison(
+        &mut self,
+        expression: &Expression,
+        table: TableId,
+        parameters: &mut Vec<Expression>,
+    ) -> Option<Condition> {
+        let ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let (distance, limit, operator) = if self.is_distance(left) {
+            (left, right, *operator)
+        } else {
+            let flipped = match operator {
+                BinaryOperator::Less => BinaryOperator::Greater,
+                BinaryOperator::LessOrEqual => BinaryOperator::GreaterOrEqual,
+                BinaryOperator::Greater => BinaryOperator::Less,
+                BinaryOperator::GreaterOrEqual => BinaryOperator::LessOrEqual,
+                other => *other,
+            };
+            (right, left, flipped)
+        };
+        if self.mentions_column(limit) {
+            self.errors.push(
+                Diagnostic::error("a distance is compared with a number", limit.span)
+                    .with_label("a column")
+                    .with_help("like `Doc.embedding.distance(vector) < 0.3`"),
+            );
+            return None;
+        }
+        let (root, name, _, value) = self.distance_value(distance, parameters)??;
+        if root != table {
+            self.errors.push(
+                Diagnostic::error("this column is not of the query's table", distance.span)
+                    .with_label("of another table"),
+            );
+            return None;
+        }
+        let value = match value {
+            Value::Distance {
+                distance, vector, ..
+            } => Value::Distance {
+                column: Box::new(self.qualified(&name)),
+                distance,
+                vector,
+            },
+            other => other,
+        };
+        let mut limit = (**limit).clone();
+        self.expression(&mut limit);
+        parameters.push(encode(limit, Kind::Float, false));
+        Some(Condition::compare(
+            value,
+            comparison(operator),
+            Value::Parameter,
+        ))
+    }
+
     // ----- Ordering and updates ------------------------------------------
 
     /// `order_by(User.name, User.age.descending())`.
@@ -3759,6 +3967,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         // The languages of translated columns, put in when the query runs:
         // splice `n` is `languages[n]`.
         let mut languages: Vec<Expression> = Vec::new();
+        // The vectors of distances, bound when the query runs.
+        let mut values: Vec<Expression> = Vec::new();
         let mut root: Option<TableId> = None;
         for argument in arguments {
             let (column, descending) = match &argument.value.kind {
@@ -3774,6 +3984,29 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 }
                 _ => (&argument.value, false),
             };
+            // `Doc.embedding.distance(v)`: nearest first.
+            if let Some(found) = self.distance_value(column, &mut values) {
+                let Some((table, _, nullable, value)) = found else {
+                    return true;
+                };
+                if root.is_some_and(|root| root != table) {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "these columns are of different tables",
+                            argument.value.span,
+                        )
+                        .with_label("of another table"),
+                    );
+                    return true;
+                }
+                root = Some(table);
+                keys.push(OrderKey {
+                    value,
+                    descending,
+                    nullable,
+                });
+                continue;
+            }
             let Some(path) = self
                 .column_path(column)
                 .filter(|path| !path.steps.is_empty())
@@ -3917,7 +4150,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             self.picked(table.schema, span, texts)
         };
-        *expression = call(field(receiver, "order_by#", span), vec![text], span);
+        let values = Expression {
+            kind: ExpressionKind::List(values),
+            span,
+        };
+        *expression = call(field(receiver, "order_by#", span), vec![text, values], span);
         true
     }
 

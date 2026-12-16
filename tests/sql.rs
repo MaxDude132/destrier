@@ -10,6 +10,10 @@
 //! The MySQL and MariaDB tests do the same with `DESTRIER_MYSQL_URL`
 //! (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL`
 //! (`mariadb://...`); they drop and create again the database named.
+//! Vectors need MySQL 9 and MariaDB 11.7: their case runs on the servers
+//! named by `DESTRIER_MYSQL_VECTOR_URL` and `DESTRIER_MARIADB_VECTOR_URL`,
+//! and on Postgres, which needs pgvector (`CREATE EXTENSION vector` made by
+//! a superuser when the user cannot).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -218,6 +222,7 @@ fn postgres() {
         "sql_relations",
         "sql_case",
         "sql_uuids",
+        "sql_vectors",
     ] {
         let (source, expected) = case(name);
         let source = source
@@ -379,6 +384,59 @@ fn mysql_like(variable: &str, kind: &str) {
     race(&work, &url);
     clear();
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The vector case on a MySQL (9 or newer) or MariaDB (11.7 or newer)
+/// server, named by its own variable: older servers have no vectors, and
+/// need them only for a schema with a vector column.
+fn vectors_on(variable: &str, kind: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test vectors on {kind}");
+        return;
+    };
+    let work = work(&format!("{kind}-vectors"));
+    let location = format!("{kind}({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP TABLE IF EXISTS doc, destrier_migration\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let (source, expected) = case("sql_vectors");
+    let source = source.replace("sqlite(\":memory:\")", &location).replace(
+        "from sql import sqlite, ",
+        &format!("from sql import {kind}, "),
+    );
+    let program = build(&work, "sql_vectors", &source);
+    for threads in [1, 4] {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = run(&work, &program, threads);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "sql_vectors on {kind} with {threads} threads; errors:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "sql_vectors on {kind}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn mysql_vectors() {
+    vectors_on("DESTRIER_MYSQL_VECTOR_URL", "mysql");
+}
+
+#[test]
+fn mariadb_vectors() {
+    vectors_on("DESTRIER_MARIADB_VECTOR_URL", "mariadb");
 }
 
 #[test]

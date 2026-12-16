@@ -77,6 +77,8 @@ void sqlite3_result_null(sqlite3_context *context);
 void sqlite3_result_text(sqlite3_context *context, const char *text, int bytes,
                          void (*destructor)(void *));
 void sqlite3_result_error_nomem(sqlite3_context *context);
+void sqlite3_result_error(sqlite3_context *context, const char *message, int bytes);
+void sqlite3_result_double(sqlite3_context *context, double value);
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -1149,6 +1151,16 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         cells_add(&cells, tagged('i', number, strlen(number)));
         return cells_list(&cells, 1, 0, info);
     }
+    // A value the program could not give (a vector of the wrong size):
+    // its failure, before the database is asked.
+    for (int64_t index = 0; parameters != NULL && index < parameters->length; index++) {
+        String *value;
+        memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+        if (value->length > 0 && value->bytes[0] == 'e') {
+            *error = string_from_c(value->bytes + 1);
+            return NULL;
+        }
+    }
     bool grouped = current_group != NULL;
     Connection *connection = NULL;
     char *failure = grouped ? group_connection(database, schema->bytes, &connection)
@@ -1281,6 +1293,104 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
     slot->statement = prepared;
 }
 
+// ----- Vectors -----
+
+// The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (grown as
+// needed): their count, or -1 when the text is not a vector.
+static int64_t vector_numbers(const char *text, size_t length, double **numbers) {
+    size_t at = 0;
+    while (at < length && isspace((unsigned char)text[at])) {
+        at++;
+    }
+    if (at >= length || text[at] != '[') {
+        return -1;
+    }
+    at++;
+    int64_t count = 0;
+    size_t room = 0;
+    for (;;) {
+        while (at < length && isspace((unsigned char)text[at])) {
+            at++;
+        }
+        if (at < length && text[at] == ']' && count == 0) {
+            return 0;
+        }
+        char piece[64];
+        size_t size = 0;
+        while (at < length && text[at] != ',' && text[at] != ']' && size + 1 < sizeof piece) {
+            piece[size++] = text[at++];
+        }
+        piece[size] = '\0';
+        char *end;
+        double number = strtod(piece, &end);
+        while (*end != '\0' && isspace((unsigned char)*end)) {
+            end++;
+        }
+        if (size == 0 || *end != '\0' || at >= length) {
+            return -1;
+        }
+        if ((size_t)count == room) {
+            room = room == 0 ? 16 : room * 2;
+            double *grown = realloc(*numbers, room * sizeof(double));
+            if (grown == NULL) {
+                return -1;
+            }
+            *numbers = grown;
+        }
+        (*numbers)[count++] = number;
+        if (text[at++] == ']') {
+            return count;
+        }
+    }
+}
+
+// `destrier_vector_distance(a, b, 'cosine' | 'l2' | 'inner_product')`, on
+// SQLite: the distance between two vectors kept as text, as pgvector
+// measures it (the inner product negated).
+static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_value **values) {
+    (void)count;
+    if (sqlite3_value_type(values[0]) == SQLITE_NULL ||
+        sqlite3_value_type(values[1]) == SQLITE_NULL) {
+        sqlite3_result_null(context);
+        return;
+    }
+    double *a = NULL;
+    double *b = NULL;
+    int64_t size_a = vector_numbers((const char *)sqlite3_value_text(values[0]),
+                                    (size_t)sqlite3_value_bytes(values[0]), &a);
+    int64_t size_b = vector_numbers((const char *)sqlite3_value_text(values[1]),
+                                    (size_t)sqlite3_value_bytes(values[1]), &b);
+    const char *kind = (const char *)sqlite3_value_text(values[2]);
+    if (size_a < 0 || size_b < 0) {
+        sqlite3_result_error(context, "a vector is written `[1,2.5,3]`", -1);
+    } else if (size_a != size_b) {
+        char message[96];
+        snprintf(message, sizeof message, "vectors of %" PRId64 " and %" PRId64 " dimensions",
+                 size_a, size_b);
+        sqlite3_result_error(context, message, -1);
+    } else {
+        double dot = 0, norm_a = 0, norm_b = 0, squares = 0;
+        for (int64_t index = 0; index < size_a; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+            norm_b += b[index] * b[index];
+            double difference = a[index] - b[index];
+            squares += difference * difference;
+        }
+        if (kind != NULL && strcmp(kind, "l2") == 0) {
+            sqlite3_result_double(context, sqrt(squares));
+        } else if (kind != NULL && strcmp(kind, "inner_product") == 0) {
+            sqlite3_result_double(context, -dot);
+        } else if (norm_a == 0 || norm_b == 0) {
+            sqlite3_result_null(context);
+        } else {
+            sqlite3_result_double(context, 1 - dot / (sqrt(norm_a) * sqrt(norm_b)));
+        }
+    }
+    free(a);
+    free(b);
+}
+
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
 // and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
 // `User.name.icontains(text)` then finds the same rows as on Postgres, whose
@@ -1349,6 +1459,8 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
     sqlite3_create_function_v2(db, "lower", 1, flags_case, NULL, sqlite_case, NULL, NULL, NULL);
     sqlite3_create_function_v2(db, "upper", 1, flags_case, &upper_flag, sqlite_case, NULL, NULL,
                                NULL);
+    sqlite3_create_function_v2(db, "destrier_vector_distance", 3, flags_case, NULL,
+                               sqlite_vector_distance, NULL, NULL, NULL);
     *out = db;
     return NULL;
 }
@@ -1445,6 +1557,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
         case 'd':  // a date, `YYYY-MM-DD`
         case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
         case 'u':  // a UUID, lowercase text (spec item 147)
+        case 'v':  // a vector, `[1,2.5,3]`
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;

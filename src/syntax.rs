@@ -354,6 +354,11 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
+    /// `Vector(1536)`: a vector column's number of dimensions.
+    pub dimensions: Option<(i64, Span)>,
+    /// `(index)` or `(index = l2)`, after a vector column: an approximate
+    /// search index, by the distance given (cosine when none is).
+    pub index: Option<(Option<Identifier>, Span)>,
 }
 
 /// What deleting a referenced row does to the rows referring to it.

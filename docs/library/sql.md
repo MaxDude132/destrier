@@ -63,7 +63,8 @@ database Name on location {
 | `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` | `DATE` |
 | `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
 | `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` | `CHAR(36)`, lowercase |
-| `Translated<T>`, `T` one of the above but a `Uuid` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
+| `Vector(n)`, `n` numbers (see [Vector columns](#vector-columns)) | `TEXT`: `[0.1,0.2,0.3]` | `vector(n)`, from pgvector | `VECTOR(n)`: MySQL 9 or newer, MariaDB 11.7 or newer |
+| `Translated<T>`, `T` one of the above but a `Uuid`, a `Vector` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same | `TEXT` (`VARCHAR(255)` when unique), the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` | the same, allowing `NULL` |
 
@@ -527,6 +528,65 @@ A language the database does not list fails with a `SqlError`. `update` on a que
 
 **Migrations.** `dst migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
 
+## Vector columns
+
+A `Vector(n)` column holds `n` numbers, such as an embedding of a text, and a query finds the rows whose vector is nearest to another: similarity search. A row's field is a `List<Float>`.
+
+```destrier
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String
+        embedding: Vector(3) (index)
+    }
+}
+
+fun title_of(doc: Doc) -> String {
+    doc.title
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.create("cats", [1.0, 0.0, 0.0])!
+    Doc.create("dogs", [0.9, 0.1, 0.0])!
+    Doc.create("cars", [0.0, 0.0, 1.0])!
+    query = [1.0, 0.0, 0.1]
+    nearest = Doc.order_by(Doc.embedding.distance(query)).limit(2).all()!
+    print(nearest.map(title_of))
+    close = Doc.filter(Doc.embedding.distance(query) < 0.1 && Doc.title != "cats").count()!
+    print(close)
+}
+
+run()!
+```
+
+```text output
+["cats", "dogs"]
+1
+```
+
+**Distances.** A vector column has three, each a number that is smaller for nearer vectors, used in `order_by` (nearest first; `.descending()` for farthest) and compared with a number in `filter`, `exclude` and the rest of a condition:
+
+| | |
+| --- | --- |
+| `Doc.embedding.distance(v)` | cosine distance: one minus the cosine of the angle between them, from 0 (same direction) to 2 |
+| `Doc.embedding.l2_distance(v)` | straight-line (Euclidean) distance |
+| `Doc.embedding.inner_product(v)` | the inner product, negated (as pgvector gives it), so that a larger product sorts first |
+
+**Sizes.** Every vector written to the column or searched with has its `n` numbers: another size fails with a `SqlError` (`a vector of size 2 where one of size 3 goes`) before the database is asked. `n` is 1 to 16000.
+
+**Each database's own vectors.** Postgres uses pgvector (`vector(n)` and its operators `<=>`, `<->`, `<#>`): its extension must be installed on the server, and the schema creates it (`CREATE EXTENSION IF NOT EXISTS vector`, which needs a superuser where the extension is not trusted: a superuser can create it once beforehand). MariaDB uses its `VECTOR(n)` with `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`; MySQL its `VECTOR(n)`, with the distances written as plain SQL over the numbers, since its own distance function comes only with HeatWave; SQLite keeps the text `[0.1,0.2,0.3]` and measures with a function of the runtime. All give the same rows. Only a schema with a vector column needs MySQL 9 or MariaDB 11.7; older servers serve the others.
+
+**Indexes.** Without an index a search measures every row: exact, and fine for thousands of rows. `(index)` after the type (cosine) or `(index = l2)`, `(index = inner_product)` asks for an approximate index where the database has one, which is much faster on large tables but may miss a few of the nearest rows:
+
+- Postgres: an HNSW index for that distance (`doc_embedding_cosine`), at most 2000 numbers;
+- MariaDB: its `VECTOR INDEX`, for cosine or `l2`, one a table (the first column asking for one), on a column that is not optional;
+- MySQL and SQLite have none: the search stays exact.
+
+A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
+
+Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
+
 ## Raw SQL
 
 `Shop.query(sql)` runs a statement that gives rows, and `Shop.execute(sql)` one that changes them:
@@ -762,6 +822,7 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 
 - Undoing a migration: a mistake is fixed by a new migration.
 - Column types beyond those in the table above (times of day, bytes, JSON), and keys other than `id`.
+- Changing a vector column's size in a migration: add a new column instead. Half-precision and sparse vectors.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
 - Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.

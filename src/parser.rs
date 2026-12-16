@@ -1497,7 +1497,56 @@ impl Parser {
     /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
-        let field = self.field()?;
+        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")
+            && matches!(self.nth_kind(3), TokenKind::LeftParenthesis);
+        let mut dimensions = None;
+        let field = if sized {
+            // `embedding: Vector(1536)`: a vector column with its size.
+            let name = self.identifier("a field name")?;
+            self.expect(&TokenKind::Colon, "`:` and a type")?;
+            let type_name = self.identifier("a type")?;
+            let mut type_expression = TypeExpression {
+                span: type_name.span,
+                kind: TypeKind::Named {
+                    name: type_name,
+                    arguments: Vec::new(),
+                },
+            };
+            let start = self.advance().span.start;
+            let size = match self.peek_kind() {
+                TokenKind::Integer(size) => *size,
+                _ => {
+                    return Err(self
+                        .expected("the vector's number of dimensions")
+                        .with_help("like `Vector(1536)`"));
+                }
+            };
+            self.advance();
+            self.expect(&TokenKind::RightParenthesis, "`)`")?;
+            dimensions = Some((size, self.span_from(start)));
+            // `Vector(3)?`: a vector a row may not have.
+            if self.eat(&TokenKind::Question) {
+                type_expression = TypeExpression {
+                    span: self.span_from(type_expression.span.start),
+                    kind: TypeKind::Optional(Box::new(type_expression)),
+                };
+            }
+            let default = if self.eat(&TokenKind::Equal) {
+                self.skip_newlines();
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            Field {
+                name,
+                type_expression,
+                exposed: false,
+                default,
+            }
+        } else {
+            self.field()?
+        };
+        let mut index = None;
         let mut unique = false;
         let mut on_delete = None;
         let mut through = None;
@@ -1523,6 +1572,21 @@ impl Parser {
                 TokenKind::Identifier(word) if word == "unique" && !unique => {
                     self.advance();
                     unique = true;
+                }
+                TokenKind::LeftParenthesis
+                    if index.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "index") =>
+                {
+                    // `(index)` or `(index = l2)`.
+                    let start = self.advance().span.start;
+                    self.advance();
+                    let distance = if self.eat(&TokenKind::Equal) {
+                        Some(self.identifier("`cosine`, `l2` or `inner_product`")?)
+                    } else {
+                        None
+                    };
+                    self.expect(&TokenKind::RightParenthesis, "`)`")?;
+                    index = Some((distance, self.span_from(start)));
                 }
                 TokenKind::Identifier(word)
                     if word == "on"
@@ -1555,6 +1619,8 @@ impl Parser {
             on_delete,
             through,
             back,
+            dimensions,
+            index,
         })
     }
 
