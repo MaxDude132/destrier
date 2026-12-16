@@ -251,41 +251,68 @@ pub fn build(
     build_with(program, checked, source, output, &[])
 }
 
-/// The C source of files a server keeps in the program and serves itself
-/// (its frontend): `(served path, bytes)`.
-fn embedded_source(files: &[(String, Vec<u8>)]) -> String {
-    use std::fmt::Write;
-    let mut source = String::from(
-        "typedef struct WebEmbedded {\n    const char *path;\n    const unsigned char *bytes;\n    size_t length;\n} WebEmbedded;\n",
-    );
-    for (index, (_, bytes)) in files.iter().enumerate() {
-        let _ = write!(
-            source,
-            "static const unsigned char destrier_frontend_{index}[] = {{"
-        );
-        for (at, byte) in bytes.iter().enumerate() {
-            if at % 24 == 0 {
-                source.push('\n');
-            }
-            let _ = write!(source, "{byte},");
-        }
-        source.push_str("0};\n");
-    }
-    source.push_str("static const WebEmbedded destrier_frontend_files[] = {\n");
+/// What the runtime sees of the files a server keeps in the program and
+/// serves itself (its frontend and admin). Their bytes are in an object of
+/// their own ([`embedded_object`]), so that the runtime compiled with this
+/// is the same for every page and is kept in the cache.
+const EMBEDDED_DECLARATIONS: &str = "typedef struct WebEmbedded {\n    const char *path;\n    const unsigned char *bytes;\n    size_t length;\n} WebEmbedded;\nextern const WebEmbedded destrier_frontend_files[];\nextern const size_t destrier_frontend_count;\n";
+
+/// Writes the object holding the files a server serves from memory:
+/// `destrier_frontend_files`, a `WebEmbedded` per file (its served path and
+/// bytes, each followed by a zero byte), and `destrier_frontend_count`.
+/// LLVM writes it directly: compiling the bytes as a C array took seconds
+/// for a page of a megabyte.
+fn embedded_object(
+    machine: &TargetMachine,
+    files: &[(String, Vec<u8>)],
+    object: &Path,
+) -> Result<(), BuildError> {
+    use inkwell::AddressSpace;
+    use inkwell::module::Linkage;
+    use inkwell::values::{BasicValue, GlobalValue};
+    let context = Context::create();
+    let module = context.create_module("embedded");
+    let data = machine.get_target_data();
+    module.set_triple(&machine.get_triple());
+    module.set_data_layout(&data.get_data_layout());
+    let size = context.ptr_sized_int_type(&data, None);
+    let pointer = context.ptr_type(AddressSpace::default());
+    let entry = context.struct_type(&[pointer.into(), pointer.into(), size.into()], false);
+    let constant = |name: &str, bytes: &[u8]| -> GlobalValue {
+        let value = context.const_string(bytes, true);
+        let global = module.add_global(value.get_type(), None, name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        global
+    };
+    let mut entries = Vec::new();
     for (index, (path, bytes)) in files.iter().enumerate() {
-        let _ = writeln!(
-            source,
-            "    {{\"{}\", destrier_frontend_{index}, {}}},",
-            path.replace('\\', "\\\\").replace('"', "\\\""),
-            bytes.len()
+        let path = constant(&format!("destrier_frontend_path_{index}"), path.as_bytes());
+        let bytes_global = constant(&format!("destrier_frontend_{index}"), bytes);
+        entries.push(
+            entry.const_named_struct(&[
+                path.as_pointer_value().as_basic_value_enum(),
+                bytes_global.as_pointer_value().as_basic_value_enum(),
+                size.const_int(bytes.len() as u64, false)
+                    .as_basic_value_enum(),
+            ]),
         );
     }
-    let _ = writeln!(
-        source,
-        "}};\nstatic const size_t destrier_frontend_count = {};",
-        files.len()
-    );
-    source
+    let table = entry.const_array(&entries);
+    let global = module.add_global(table.get_type(), None, "destrier_frontend_files");
+    global.set_initializer(&table);
+    global.set_constant(true);
+    let count = module.add_global(size, None, "destrier_frontend_count");
+    count.set_initializer(&size.const_int(files.len() as u64, false));
+    count.set_constant(true);
+    machine
+        .write_to_file(&module, FileType::Object, object)
+        .map_err(|error| {
+            BuildError::Tool(format!(
+                "LLVM could not write the object of the served files: {error}"
+            ))
+        })
 }
 
 /// Like [`build`], with files a server serves from memory (its frontend).
@@ -296,71 +323,188 @@ pub fn build_with(
     output: &Path,
     embedded: &[(String, Vec<u8>)],
 ) -> Result<(), BuildError> {
+    let compiled = compile_program(program, checked, source, None)?;
+    link_program(&compiled, output, embedded)
+}
+
+/// The runtime's parts a program uses, read from the functions its module
+/// declares.
+#[derive(Clone, Copy, Default)]
+struct Uses {
+    sql: bool,
+    server: bool,
+    security: bool,
+    mail: bool,
+}
+
+impl Uses {
+    fn of(module: &Module) -> Self {
+        Uses {
+            sql: module.get_function("destrier_sql_run").is_some(),
+            server: [
+                "destrier_server_run",
+                "destrier_server_publish",
+                "destrier_server_stream",
+                "destrier_server_fields",
+                "destrier_server_state",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
+            security: module.get_function("destrier_security_run").is_some(),
+            mail: module.get_function("destrier_mail_run").is_some(),
+        }
+    }
+
+    /// As kept beside a cached object: a letter per part used.
+    fn text(self) -> String {
+        [
+            (self.sql, 'q'),
+            (self.server, 's'),
+            (self.security, 'c'),
+            (self.mail, 'm'),
+        ]
+        .iter()
+        .filter(|(used, _)| *used)
+        .map(|(_, letter)| *letter)
+        .collect()
+    }
+
+    fn read(text: &str) -> Self {
+        Uses {
+            sql: text.contains('q'),
+            server: text.contains('s'),
+            security: text.contains('c'),
+            mail: text.contains('m'),
+        }
+    }
+}
+
+/// Whether [`compile_program`] has the program made from `key` in the cache.
+pub fn program_cached(key: u64) -> bool {
+    cache_folder().is_some_and(|folder| {
+        folder.join(format!("program-{key:016x}.o")).is_file()
+            && folder.join(format!("program-{key:016x}.uses")).is_file()
+    })
+}
+
+/// A program compiled to an object file, not linked yet.
+pub struct ProgramObject {
+    work: WorkDirectory,
+    object: PathBuf,
+    uses: Uses,
+}
+
+/// Compiles a program to an object file. With `key` (a [`cache_key`] of
+/// everything the program is made from: its files, and how they were
+/// changed for the command), an object built before from the same is taken
+/// from the cache folder, and a new one kept there: a server whose own files
+/// did not change is not compiled again when only its page did.
+pub fn compile_program(
+    program: &Program,
+    checked: &Checked,
+    source: Option<&SourceMap>,
+    key: Option<u64>,
+) -> Result<ProgramObject, BuildError> {
+    let started = std::time::Instant::now();
+    let work = WorkDirectory::new()?;
+    let object = work.path.join("program.o");
+    // Looking at the IR wants it made.
+    let key = key.filter(|_| std::env::var_os("DESTRIER_DUMP_IR").is_none());
+    let names = key.map(|key| {
+        (
+            format!("program-{key:016x}.o"),
+            format!("program-{key:016x}.uses"),
+        )
+    });
+    if let Some((object_name, uses_name)) = &names
+        && let Some(uses) =
+            cached_file(uses_name).and_then(|file| std::fs::read_to_string(file).ok())
+        && let Some(found) = cached_file(object_name)
+        && std::fs::copy(&found, &object).is_ok()
+    {
+        timed("program: object from the cache", started);
+        return Ok(ProgramObject {
+            work,
+            object,
+            uses: Uses::read(&uses),
+        });
+    }
     let machine = target_machine()?;
     let context = Context::create();
     let module = optimized_module(&context, program, checked, source, &machine)?;
-    let frames = keep_frame_pointers();
-    if frames {
+    timed("program: LLVM code and optimization", started);
+    if keep_frame_pointers() {
         keep_frames(&context, &module);
     }
     name_every_function(&module);
-
-    let work = WorkDirectory::new()?;
-    let object = work.path.join("program.o");
     machine
         .write_to_file(&module, FileType::Object, &object)
         .map_err(|error| {
             BuildError::Tool(format!("LLVM could not write the object file: {error}"))
         })?;
+    timed("program: object file", started);
+    let uses = Uses::of(&module);
+    if let Some((object_name, uses_name)) = &names {
+        // The parts first: an object is used only with them.
+        let parts = work.path.join("program.uses");
+        if std::fs::write(&parts, uses.text()).is_ok() {
+            keep_in_cache(&parts, uses_name);
+            keep_in_cache(&object, object_name);
+        }
+    }
+    Ok(ProgramObject { work, object, uses })
+}
+
+/// Links a compiled program with the runtime into the executable `output`,
+/// with the files a server serves from memory (`embedded`).
+pub fn link_program(
+    compiled: &ProgramObject,
+    output: &Path,
+    embedded: &[(String, Vec<u8>)],
+) -> Result<(), BuildError> {
+    let started = std::time::Instant::now();
+    let work = &compiled.work;
+    let uses = compiled.uses;
     let runtime = work.path.join("runtime.c");
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     // A program that runs SQL gets the runtime's SQL part, one that serves
     // the server part, and both the bundled libraries (SQLite, Mbed TLS).
-    let uses_sql = module.get_function("destrier_sql_run").is_some();
-    let uses_server = [
-        "destrier_server_run",
-        "destrier_server_publish",
-        "destrier_server_stream",
-        "destrier_server_fields",
-        "destrier_server_state",
-    ]
-    .iter()
-    .any(|name| module.get_function(name).is_some());
-    let uses_security = module.get_function("destrier_security_run").is_some();
-    let uses_mail = module.get_function("destrier_mail_run").is_some();
     // Objects come from mimalloc (runtime/mimalloc), linked below.
     let mut extra: Vec<std::ffi::OsString> = vec!["-DDESTRIER_MIMALLOC".into()];
     let mut source = RUNTIME.to_string();
-    if uses_sql {
+    if uses.sql {
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SQL".into());
     }
-    if uses_server && !embedded.is_empty() {
+    let mut objects = vec![compiled.object.clone()];
+    if uses.server && !embedded.is_empty() {
         source.push_str("\n#include \"frontend.c\"\n");
-        std::fs::write(work.path.join("frontend.c"), embedded_source(embedded))
-            .map_err(write_error)?;
+        std::fs::write(work.path.join("frontend.c"), EMBEDDED_DECLARATIONS).map_err(write_error)?;
         extra.push("-DDESTRIER_FRONTEND".into());
+        let files = work.path.join("embedded.o");
+        embedded_object(&target_machine()?, embedded, &files)?;
+        objects.push(files);
     }
-    if uses_server {
+    if uses.server {
         source.push_str("\n#include \"server.c\"\n");
         std::fs::write(work.path.join("server.c"), SERVER_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SERVER".into());
     }
-    if uses_security {
+    if uses.security {
         source.push_str("\n#include \"security.c\"\n");
         std::fs::write(work.path.join("security.c"), SECURITY_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SECURITY".into());
     }
-    if uses_mail {
+    if uses.mail {
         source.push_str("\n#include \"mail.c\"\n");
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_MAIL".into());
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
-    if uses_sql || uses_server || uses_security || uses_mail {
+    if uses.sql || uses.server || uses.security || uses.mail {
         let library = work.path.join("libdestrier_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
@@ -376,18 +520,16 @@ pub fn build_with(
         vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
     flags.extend(defines);
     // Part of the cache's key, so a build without frame pointers has its own.
-    if frames {
+    if keep_frame_pointers() {
         flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
     }
-    // The page kept in a server's program makes its runtime its own: that
-    // one is not cached.
-    let cached = embedded.is_empty() || !uses_server;
-    let runtime_object = compiled_runtime(&compiler, &flags, &source, &work, cached)?;
+    let runtime_object = compiled_runtime(&compiler, &flags, &source, work)?;
+    timed("program: runtime", started);
     let result = Command::new(&compiler)
         .arg("-O2")
         .arg("-o")
         .arg(output)
-        .arg(&object)
+        .args(&objects)
         .arg(&runtime_object)
         .args(&extra)
         .arg("-lm")
@@ -405,6 +547,7 @@ pub fn build_with(
             String::from_utf8_lossy(&result.stderr)
         )));
     }
+    timed("program: linked", started);
     Ok(())
 }
 
@@ -414,14 +557,13 @@ pub fn build_with(
 /// program itself), and it is the same for most programs, so the object is
 /// kept in the cache folder ([`cache_folder`]) under a name made from
 /// everything that goes into it: the source, the flags, and the compiler's
-/// path and version. When `cached` is false, or the cache folder cannot be
-/// used, the runtime is compiled in `work`.
+/// path and version. When the cache folder cannot be used, the runtime is
+/// compiled in `work`.
 fn compiled_runtime(
     compiler: &str,
     flags: &[std::ffi::OsString],
     source: &str,
     work: &WorkDirectory,
-    cached: bool,
 ) -> Result<PathBuf, BuildError> {
     let compile = |object: &Path| -> Result<(), BuildError> {
         let result = Command::new(compiler)
@@ -445,7 +587,7 @@ fn compiled_runtime(
         Ok(())
     };
     let in_work = work.path.join("runtime.o");
-    let Some(folder) = cache_folder().filter(|_| cached) else {
+    let Some(folder) = cache_folder() else {
         compile(&in_work)?;
         return Ok(in_work);
     };
@@ -470,6 +612,7 @@ fn compiled_runtime(
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        EMBEDDED_DECLARATIONS,
     ] {
         key.add(part.as_bytes());
     }
@@ -522,6 +665,7 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
         "CC",
         "DESTRIER_FRAME_POINTERS",
         "DESTRIER_NO_STACK_OBJECTS",
+        "DESTRIER_SPLIT",
     ] {
         key.add(std::env::var(variable).unwrap_or_default().as_bytes());
     }
@@ -561,29 +705,48 @@ pub fn keep_in_cache(file: &Path, name: &str) {
     }
 }
 
-/// Removes the runtime objects and admin pages unused for 30 days (those of
-/// older `dst` versions, compilers and programs).
+/// Removes the runtime objects, pages and programs unused for 30 days (those
+/// of older `dst` versions, compilers and programs), and the least recently
+/// used past [`CACHE_FILES`] of a kind.
 fn prune_cache(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    const KINDS: [&str; 4] = ["runtime-", "admin-", "page-", "program-"];
+    // Per kind, the files left with when they were last used.
+    let mut kept: Vec<Vec<(std::time::SystemTime, PathBuf)>> = vec![Vec::new(); KINDS.len()];
     for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > month));
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if stale
-            && ["runtime-", "admin-", "page-"]
-                .iter()
-                .any(|kind| name.starts_with(kind))
-        {
+        let Some(kind) = KINDS.iter().position(|kind| name.starts_with(kind)) else {
+            continue;
+        };
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if modified.elapsed().is_ok_and(|age| age > month) {
             let _ = std::fs::remove_file(entry.path());
+        } else if !name.ends_with(".partial") {
+            kept[kind].push((modified, entry.path()));
+        }
+    }
+    // Every edit of a page or a server makes new files: past
+    // [`CACHE_FILES`] of a kind, the least recently used go.
+    for mut files in kept {
+        if files.len() > CACHE_FILES {
+            files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, path) in &files[CACHE_FILES..] {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
+
+/// The most files of one kind (pages, programs, ...) the cache keeps: a
+/// server with an admin compiles to a megabyte or more, and `dst dev` makes
+/// one per save.
+const CACHE_FILES: usize = 60;
 
 /// Where `dst` keeps what it reuses between builds: `DESTRIER_CACHE`, or
 /// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
@@ -626,6 +789,14 @@ impl Fnv {
 
     fn finish(&self) -> u64 {
         self.0
+    }
+}
+
+/// Prints how long a part of a build took, since `since`, when
+/// `DESTRIER_BUILD_TIMES` is set: for finding where a slow build's time goes.
+pub fn timed(part: &str, since: std::time::Instant) {
+    if std::env::var_os("DESTRIER_BUILD_TIMES").is_some() {
+        eprintln!("{part}: {:.2} s", since.elapsed().as_secs_f64());
     }
 }
 
@@ -818,7 +989,7 @@ pub fn build_web(
     if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
         flags.push(format!("--sysroot={sysroot}").into());
     }
-    let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work, true)?;
+    let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work)?;
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")
