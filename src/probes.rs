@@ -295,6 +295,11 @@ fn expression_positions(expression: &Expression, found: &mut Found) {
             }
             block_positions(body, found);
         }
+        ExpressionKind::Foreign(call) => {
+            for argument in &call.arguments {
+                expression_positions(argument, found);
+            }
+        }
         ExpressionKind::Partial { captured, .. } => {
             for item in captured {
                 expression_positions(item, found);
