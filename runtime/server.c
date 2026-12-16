@@ -8,7 +8,7 @@
 // waits costs no thread: only requests being answered do.
 //
 // Requests cross to Destrier as text made of fields, each written as its
-// length in characters, `:`, then the text (see library/server.dst): the
+// length in bytes, `:`, then the text (see library/server.dst): the
 // generated `answer` function reads them and gives the response the same
 // way.
 //
@@ -171,13 +171,13 @@ static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
     return length;
 }
 
-// Adds text as a field: its length in characters, `:`, then the text, with
-// each byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs
-// of well-formed text are copied whole.
+// Adds text as a field: its length in bytes, `:`, then the text, with each
+// byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs of
+// well-formed text are copied whole.
 static void web_field(WebText *text, const char *bytes, size_t length) {
     const unsigned char *at = (const unsigned char *)bytes;
     size_t index = 0;
-    // The usual case, well-formed text, is counted and copied at once.
+    // The usual case, well-formed text, is checked and copied at once.
     while (index < length) {
         if (at[index] < 0x80) {
             index++;
@@ -190,13 +190,12 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
         index += sequence;
     }
     if (index == length) {
-        web_add_format(text, "%lld:", (long long)utf8_characters(bytes, (int64_t)length));
+        web_add_format(text, "%zu:", length);
         web_add(text, bytes, length);
         return;
     }
     WebText clean = {0};
     web_add(&clean, bytes, index);
-    size_t characters = (size_t)utf8_characters(bytes, (int64_t)index);
     while (index < length) {
         size_t start = index;
         while (index < length) {
@@ -205,59 +204,24 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
                 break;
             }
             index += sequence;
-            characters++;
         }
         web_add(&clean, bytes + start, index - start);
         if (index < length) {
             web_add(&clean, "\xEF\xBF\xBD", 3);
             index++;
-            characters++;
         }
     }
-    web_add_format(text, "%zu:", characters);
+    web_add_format(text, "%zu:", clean.length);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
     }
     free(clean.bytes);
 }
 
-// The byte just past `characters` characters of UTF-8 from `cursor`, or NULL
-// when the text ends first.
-static const char *web_skip_characters(const char *cursor, const char *end, size_t characters) {
-    // Bytes that do not start a character (a text that is not UTF-8, such
-    // as a picture's bytes) belong to the text before its first character,
-    // as `String.length` counts them.
-    while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-        cursor++;
-    }
-    // Whole words of 8 bytes while the field ends after them.
-    while (characters > 8 && end - cursor >= 16) {
-        uint64_t word;
-        memcpy(&word, cursor, 8);
-        size_t starts = (size_t)starts_in_word(word);
-        if (starts >= characters) {
-            break;
-        }
-        // The word's first byte starts a character (`cursor` always does).
-        // Its last characters may go on past it: they are counted once
-        // the continuation bytes after it are skipped below.
-        characters -= starts;
-        cursor += 8;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-    }
-    while (characters > 0) {
-        if (cursor >= end) {
-            return NULL;
-        }
-        cursor++;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-        characters--;
-    }
-    return cursor;
+// Adds bytes as a field as they are: a request's body.
+static void web_field_bytes(WebText *text, const char *bytes, size_t length) {
+    web_add_format(text, "%zu:", length);
+    web_add(text, bytes, length);
 }
 
 static void web_field_c(WebText *text, const char *bytes) {
@@ -269,12 +233,12 @@ static void web_field_c(WebText *text, const char *bytes) {
 static bool web_read_field(const char **at, const char *end, const char **bytes,
                            size_t *length) {
     const char *cursor = *at;
-    size_t characters = 0;
+    size_t size = 0;
     if (cursor >= end || !isdigit((unsigned char)*cursor)) {
         return false;
     }
     while (cursor < end && isdigit((unsigned char)*cursor)) {
-        characters = characters * 10 + (size_t)(*cursor - '0');
+        size = size * 10 + (size_t)(*cursor - '0');
         cursor++;
     }
     if (cursor >= end || *cursor != ':') {
@@ -282,10 +246,10 @@ static bool web_read_field(const char **at, const char *end, const char **bytes,
     }
     cursor++;
     const char *start = cursor;
-    cursor = web_skip_characters(cursor, end, characters);
-    if (cursor == NULL) {
+    if ((size_t)(end - cursor) < size) {
         return false;
     }
+    cursor += size;
     *bytes = start;
     *length = (size_t)(cursor - start);
     *at = cursor;
@@ -1215,9 +1179,21 @@ static String *web_call(WebText *text) {
         return result;
     }
     boundary = here.outer;
+    if (is_exit(panic_message)) {
+        // `exit` in a handler stops the whole server, its request undone.
+        while (current_group != NULL) {
+            destrier_atomic_abort();
+        }
+        finish_exit(panic_message);
+    }
     fflush(stdout);
-    fprintf(stderr, "server: a request panicked: %s\n",
-            panic_message != NULL ? panic_message : "(no message)");
+    const char *panicked = panic_message != NULL ? panic_message : "(no message)";
+    if (log_server_on) {
+        LogField fields[] = {{"panic", panicked, false}};
+        log_server_line(LOG_ERROR, "a request panicked", fields, 1);
+    } else {
+        fprintf(stderr, "server: a request panicked: %s\n", panicked);
+    }
     free(panic_message);
     panic_message = NULL;
     // Undo what the handler's open atomic groups did.
@@ -1407,7 +1383,7 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
     if (multipart) {
         web_field(text, "", 0);
     } else {
-        web_field(text, request->body, request->body_length);
+        web_field_bytes(text, request->body, request->body_length);
     }
     web_field_c(text, connection->address);
     web_field_c(text, web_tls != NULL ? "https" : "http");
@@ -3495,35 +3471,28 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
 
 // ----- Logging ---------------------------------------------------------------------------
 
-// One line on standard error per request, written with one call: no lock
-// on `stderr` for the connections' threads to wait on.
+// One line per request, through the server's logger (`Server(logger =
+// ...)`): an error for a 5xx answer, else info.
 static void web_log(WebConnection *connection, const char *method, const char *path, int status,
                     int64_t started) {
+    if (!log_server_on) {
+        return;
+    }
     double milliseconds = (double)(now() - started) / 1e6;
-    char line[1024];
-    int length = snprintf(line, sizeof line, "server: %s %s %s %d %.1f ms\n", connection->address,
-                          method, path, status, milliseconds);
-    if (length < 0) {
-        return;
-    }
-    if ((size_t)length >= sizeof line) {
-        // A long path: as before, through stdio.
-        fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
-                milliseconds);
-        return;
-    }
-    const char *at = line;
-    while (length > 0) {
-        ssize_t written = write(STDERR_FILENO, at, (size_t)length);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
-            return;
-        }
-        at += written;
-        length -= (int)written;
-    }
+    size_t size = strlen(method) + strlen(path) + 2;
+    char *message = allocate_bytes(size);
+    snprintf(message, size, "%s %s", method, path);
+    char status_text[16];
+    snprintf(status_text, sizeof status_text, "%d", status);
+    char duration_text[32];
+    snprintf(duration_text, sizeof duration_text, "%.1f", milliseconds);
+    LogField fields[] = {
+        {"status", status_text, true},
+        {"milliseconds", duration_text, true},
+        {"client", connection->address, false},
+    };
+    log_server_line(status >= 500 ? LOG_ERROR : LOG_INFO, message, fields, 3);
+    free(message);
 }
 
 // Writes out what the handler printed. Only when there is something:

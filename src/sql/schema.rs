@@ -399,14 +399,16 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 // The `time` module's, whether imported by name or not.
                 Some("Date" | "time.Date") => Some(Kind::Date),
                 Some("Instant" | "time.Instant") => Some(Kind::Instant),
+                Some("Uuid" | "uuid.Uuid") => Some(Kind::Uuid),
                 _ => None,
             };
             let referenced = type_name
                 .as_deref()
                 .and_then(|name| table_index.get(name).copied());
-            // A table of the database named `Date` or `Instant` wins.
-            let kind = kind
-                .filter(|kind| !matches!(kind, Kind::Date | Kind::Instant) || referenced.is_none());
+            // A table of the database named `Date`, `Instant` or `Uuid` wins.
+            let kind = kind.filter(|kind| {
+                !matches!(kind, Kind::Date | Kind::Instant | Kind::Uuid) || referenced.is_none()
+            });
             match (kind, referenced) {
                 (Some(kind), _) => {
                     if let Some((_, span)) = column.on_delete {

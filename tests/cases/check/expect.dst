@@ -1,0 +1,11 @@
+// `@test` marks a function `dst test` runs; `expect` checks a condition.
+@test
+fun adds() {
+    expect(1 + 1 == 2)
+}
+
+@test
+fun may_fail() -> () ! String {
+    value = "4".to_int() ?? fail "not a number"
+    expect(value == 4)
+}

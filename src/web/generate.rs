@@ -923,7 +923,7 @@ impl Generator {
                     },
                     _ => {
                         self.error(
-                            Diagnostic::error(format!("the path part `{}` must be an Int, a Float, a String or a Bool", name.name), name.span)
+                            Diagnostic::error(format!("the path part `{}` must be an Int, a Float, a String, a Bool or a Uuid", name.name), name.span)
                                 .with_label("not a basic type"),
                         );
                         continue;
@@ -1132,7 +1132,10 @@ impl Generator {
                     let parse = self.name("json.parse");
                     let problem = self.server("body_problem");
                     let ty = self.type_text(&input.type_expression);
-                    let read = format!("{problem}({parse}<{ty}>(context.request.body))");
+                    let text = self.server("body_text");
+                    let checked = self.server("text_problem");
+                    let read =
+                        format!("{checked}(context, {problem}({parse}<{ty}>({text}(context))))");
                     let class = type_text(&input.type_expression);
                     if self.has_method(&class, "validate") {
                         let validator = self.validator(&class);
@@ -1153,7 +1156,7 @@ impl Generator {
                                 input.name
                             )
                         }
-                        _ => "!context.request.body.trim().is_empty()".to_string(),
+                        _ => format!("!{}(context).trim().is_empty()", self.server("body_text")),
                     };
                     format!("if {present} {{ {read} }} else {{ {helper}() }}")
                 }
@@ -2235,8 +2238,8 @@ impl Generator {
     }
 }
 
-/// `Int`, `Float`, `String` or `Bool` (as `int`...), optional, or a list of
-/// one: (kind, optional, list).
+/// `Int`, `Float`, `String`, `Bool` or `uuid.Uuid` (as `int`...), optional,
+/// or a list of one: (kind, optional, list).
 pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static str, bool, bool)> {
     let simple = |type_expression: &TypeExpression| match &type_expression.kind {
         TypeKind::Named { name, arguments } if arguments.is_empty() => match name.name.as_str() {
@@ -2244,6 +2247,8 @@ pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static s
             "Float" => Some("float"),
             "String" => Some("string"),
             "Bool" => Some("bool"),
+            // Read with `Uuid.parse` (spec item 147).
+            "uuid.Uuid" => Some("uuid"),
             _ => None,
         },
         _ => None,

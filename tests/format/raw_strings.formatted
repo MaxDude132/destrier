@@ -1,0 +1,2 @@
+pattern = r"(\d{4})-\w+"
+quoted = r#"say "hi" {x}"#

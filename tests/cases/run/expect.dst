@@ -1,0 +1,29 @@
+// `expect` records a failed check and goes on; the program ends with code 1.
+class Money {
+    cents: Int
+
+    fun to_string() -> String {
+        "{self.cents} cents"
+    }
+}
+
+fun total(prices: List<Int>) -> Int {
+    prices.fold(0, add)
+}
+
+fun add(sum: Int, price: Int) -> Int {
+    sum + price
+}
+
+expect(total([1, 2, 3]) == 6)
+expect(total([1, 2]) == 4)
+expect(Money(cents = 3).to_string() != "3 cents")
+expect("ab".length() >= 3)
+expect(Money(cents = 3).cents > 2 && total([]) > 0)
+print("still running")
+
+fun check_inside() {
+    expect(total([5]) < 5)
+}
+
+check_inside()

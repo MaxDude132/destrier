@@ -20,6 +20,7 @@ Usage: dst <command> <file.dst>
        dst admin user add <file.dst> <name>
        dst format [--check] <file.dst or folder>...
        dst fix <file.dst, file.md or folder>...
+       dst test [file.dst or folder] [--match words] [--jobs n]
        dst lsp
        dst --version
 
@@ -58,6 +59,11 @@ Commands:
   fix      Apply the fixes the compiler suggests, such as `?` to `!` on
            a value that can fail. A folder means every .dst and .md file
            in it; in a .md file, the code of each destrier block is fixed.
+  test     Run every function marked `@test` in the .dst files below the
+           folder (default: the current one), or in the file given, each
+           in its own process, several at once; --match keeps the tests
+           whose name or file contains the words, --jobs sets how many
+           run at once (default: one per core)
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
   --version
@@ -359,7 +365,34 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     {
         return make_migrations(&arguments[1..]);
     }
+    // `dst test [path] [--match words] [--jobs n]`: the program written to
+    // run the tests found, from the folder they are below.
+    let mut testing: Option<(destrier::testing::Found, usize)> = None;
+    let test_path: String;
+    if arguments.first().is_some_and(|command| command == "test") {
+        match test_options(&arguments[1..]) {
+            Ok((found, jobs)) => {
+                for skipped in &found.skipped {
+                    eprintln!("warning: {skipped}");
+                }
+                if found.tests.is_empty() {
+                    println!("no tests found (a test is a function marked `@test`)");
+                    return ExitCode::SUCCESS;
+                }
+                test_path = found
+                    .root
+                    .join(destrier::testing::ENTRY)
+                    .display()
+                    .to_string();
+                testing = Some((found, jobs));
+            }
+            Err(code) => return code,
+        }
+    } else {
+        test_path = String::new();
+    }
     let (command, path) = match arguments.as_slice() {
+        _ if testing.is_some() => ("test", test_path.as_str()),
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -394,12 +427,17 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             | "migrate"
             | "openapi"
             | "admin-account"
+            | "test"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
-    let text = match std::fs::read_to_string(path) {
+    let text = match &testing {
+        Some((found, _)) => Ok(destrier::testing::program_text(&found.tests)),
+        None => std::fs::read_to_string(path),
+    };
+    let text = match text {
         Ok(text) => text,
         Err(error) => {
             eprintln!("error: cannot read `{path}`: {error}");
@@ -413,7 +451,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     // The other commands work on the whole program: the entry script and
     // the files it imports.
     let started = std::time::Instant::now();
-    let (mut program, mut source) = match modules::load(path, text) {
+    let loaded = match &testing {
+        Some((found, _)) => modules::load_tests(path, text, &found.root),
+        None => modules::load(path, text),
+    };
+    let (mut program, mut source) = match loaded {
         Ok(loaded) => (loaded.program, loaded.sources),
         Err((diagnostics, sources)) => {
             eprint!("{}", render_all(&diagnostics, &sources));
@@ -491,7 +533,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     driver::timed("program: lifted", started);
     // What the program is made from, for the cache: its files as checked.
     // `migrate` and `admin-account` change it, and are not kept.
-    let key = matches!(command, "build" | "run").then(|| {
+    let key = matches!(command, "build" | "run" | "test").then(|| {
         let mut parts: Vec<&[u8]> = vec![b"program", destrier::probes::mode_key()];
         let bases: Vec<[u8; 8]> = source
             .files
@@ -615,6 +657,13 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             {
                 return report(error);
             }
+            if let Some((found, jobs)) = &testing {
+                return if destrier::testing::run(&executable, &found.tests, *jobs, &work.path) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
             let counts = work.path.join("coverage.txt");
             let mut child = std::process::Command::new(&executable);
             child.args(if command == "run" {
@@ -682,6 +731,49 @@ fn pages_beside_program(
         });
         (files, compiled)
     })
+}
+
+/// The tests `dst test` runs and how many at once, from its arguments.
+fn test_options(arguments: &[String]) -> Result<(destrier::testing::Found, usize), ExitCode> {
+    let mut path = None;
+    let mut filter = None;
+    let mut jobs = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--match" | "--jobs" => {
+                let Some(value) = rest.next() else {
+                    eprintln!("error: `{argument}` needs a value");
+                    return Err(ExitCode::from(2));
+                };
+                if argument == "--match" {
+                    filter = Some(value.clone());
+                } else {
+                    match value.parse::<usize>() {
+                        Ok(count) if count > 0 => jobs = count,
+                        _ => {
+                            eprintln!("error: `--jobs` takes a number of tests, 1 or more");
+                            return Err(ExitCode::from(2));
+                        }
+                    }
+                }
+            }
+            other if path.is_none() && !other.starts_with("--") => path = Some(other.to_string()),
+            other => {
+                eprintln!("error: unexpected `{other}`\n");
+                eprint!("{USAGE}");
+                return Err(ExitCode::from(2));
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| ".".to_string());
+    match destrier::testing::discover(std::path::Path::new(&path), filter.as_deref()) {
+        Ok(found) => Ok((found, jobs)),
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            Err(ExitCode::from(2))
+        }
+    }
 }
 
 /// `tokens` and `parse` look at the one file given, without its imports.

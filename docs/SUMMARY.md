@@ -19,12 +19,15 @@
 
 - [Overview](library/README.md)
   - [Text, lists and numbers](library/text-lists-numbers.md)
+  - [Regular expressions](library/regex.md)
+  - [Hashes and UUIDs](library/hashes-and-ids.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)
   - [Files and paths](library/files-and-paths.md)
   - [Random numbers and time](library/random-and-time.md)
   - [JSON](library/json.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
+  - [Logging](library/log.md)
   - [Translations and dates in other languages](library/i18n.md)
 
 # Building applications
@@ -43,6 +46,7 @@
 # Tools
 
 - [The dst command](tools/commands.md)
+- [Testing](tools/testing.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)

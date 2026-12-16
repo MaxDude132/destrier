@@ -320,6 +320,29 @@ impl Expander<'_> {
     }
 
     fn function(&mut self, annotations: Vec<Expression>, mut function: Function) {
+        // `@test` marks a test for `dst test` (spec item 148): it leaves the
+        // function as it is.
+        let (tests, annotations): (Vec<Expression>, Vec<Expression>) =
+            annotations.into_iter().partition(is_test);
+        if !tests.is_empty() {
+            if !function.parameters.is_empty() || !function.type_parameters.is_empty() {
+                self.error(
+                    Diagnostic::error("a test takes no parameters", function.name.span)
+                        .with_label("has parameters")
+                        .with_help("`dst test` calls each `@test` function with no arguments"),
+                );
+            }
+            if tests.len() > 1 {
+                self.error(
+                    Diagnostic::error("`@test` is written twice", tests[1].span)
+                        .with_label("once is enough"),
+                );
+            }
+            if annotations.is_empty() {
+                self.new_items.push(Item::Function(function));
+                return;
+            }
+        }
         if !function.type_parameters.is_empty() {
             self.error(
                 Diagnostic::error(
@@ -953,4 +976,9 @@ fn mentions(type_expression: &TypeExpression, name: &str) -> bool {
     let mut finder = Finder(name, false);
     finder.type_expression(&mut type_expression.clone());
     finder.1
+}
+
+/// Whether an annotation is `@test`, which marks a test for `dst test`.
+pub fn is_test(annotation: &Expression) -> bool {
+    matches!(&annotation.kind, ExpressionKind::Name(name) if name == "test")
 }

@@ -41,9 +41,9 @@ fun add(item: Item) -> Item {
     item
 }
 
-print(app.test(Request.get("/items/1")).body)
+print(app.test(Request.get("/items/1")).text()!)
 print(app.test(Request.get("/items/7")).status)
-print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).body)
+print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).text()!)
 ```
 
 ```text output
@@ -70,6 +70,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `image_pixels` | `Int` | `40000000` | The most pixels of an `Image` a form takes (see [Limits](#limits)) |
 | `media` | `storage.Media?` | `Folder("media")` | Where `upload.store(...)` saves files, served at `/media/`: a `Folder(path)` or an S3-compatible `Bucket` (see [Storing files](#storing-files) and [Files in a bucket](#files-in-a-bucket)); `none` keeps no files |
 | `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
+| `logger` | `log.Logger?` | `Logger(name = "server")` | Writes a line per request, and one when a handler panics (see [Logging](log.md#the-servers-lines)); `none` writes none |
 | `jobs` | a database | none (memory) | The database [background jobs](#background-jobs) wait in, so that they survive restarts and processes share them (see [Jobs kept in a database](#jobs-kept-in-a-database)) |
 | `job_workers` | `Int` | `4` | How many jobs run at the same time while serving |
 
@@ -93,7 +94,7 @@ Each parameter of a handler is read from the request, by its name and its type:
 | Parameter | Read from |
 | --- | --- |
 | named in the path (`id` in `/users/{id}`) | the path |
-| `Int`, `Float`, `String`, `Bool`, or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
+| `Int`, `Float`, `String`, `Bool`, a [`Uuid`](hashes-and-ids.md#uuids), or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
 | a class | the body, as JSON (decoded like `parse<T>`) |
 | `Header<T>` | the header of that name, with `_` as `-`: `user_agent: Header<String>` reads `user-agent` |
 | `Cookie<T>` | the cookie of that name |
@@ -122,8 +123,8 @@ fun search(words: String, page: Int = 1, exact: Bool? = none) -> String {
     "{words} on page {page}"
 }
 
-print(app.test(Request.get("/search?words=lamp&page=2")).body)
-print(app.test(Request.get("/search?page=two")).body)
+print(app.test(Request.get("/search?words=lamp&page=2")).text()!)
+print(app.test(Request.get("/search?page=two")).text()!)
 ```
 
 ```text output
@@ -149,7 +150,7 @@ fun items(page: Int = 1) -> String ! Invalid {
     "page {page}"
 }
 
-print(app.test(Request.get("/items?page=0")).body)
+print(app.test(Request.get("/items?page=0")).text()!)
 ```
 
 ```text output
@@ -171,7 +172,7 @@ What the handler gives becomes the answer:
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
-A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
+A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and writes the panic through the server's `logger` (on standard error when it has none); the server goes on.
 
 ## Dependencies
 
@@ -200,7 +201,7 @@ fun me(user: String = depends(current_user)) -> String {
     "signed in as {user}"
 }
 
-print(app.test(Request.get("/me").with_header("token", "secret")).body)
+print(app.test(Request.get("/me").with_header("token", "secret")).text()!)
 print(app.test(Request.get("/me").with_header("token", "guess")).status)
 ```
 
@@ -259,12 +260,12 @@ fun signup(form: Form<Signup>) -> String {
     "{form.email}, {form.age}, {form.newsletter}, {form.topics}"
 }
 
-fun post(body: String) -> String {
-    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).body
+fun post(body: String) -> String ! TextError {
+    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).text()!
 }
 
-print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines"))
-print(post("email=bo%40example.com&age=old"))
+print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines")!)
+print(post("email=bo%40example.com&age=old")!)
 ```
 
 ```text output
@@ -306,7 +307,7 @@ not really a picture
 --edge--
 "
 answer = app.test(Request.post("/notes", body).with_header("content-type", "multipart/form-data; boundary=edge"))
-print(answer.body)
+print(answer.text()!)
 ```
 
 ```text output
@@ -332,18 +333,18 @@ fun add(form: Form<Post>) -> String {
     "{form.photo.kind}, {form.photo.width} × {form.photo.height}"
 }
 
-fun post(file: String) -> String {
+fun post(file: String) -> String ! TextError {
     body = "--edge
 content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
 
 {file}
 --edge--
 "
-    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body
+    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!
 }
 
-print(post("GIF89a \t \t"))
-print(post("<svg onload=\"alert(1)\"></svg>"))
+print(post("GIF89a \t \t")!)
+print(post("<svg onload=\"alert(1)\"></svg>")!)
 ```
 
 ```text output
@@ -399,7 +400,7 @@ content-disposition: form-data; name=\"portrait\"; filename=\"me.gif\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -436,7 +437,7 @@ content-disposition: form-data; name=\"photo\"; filename=\"../../etc/cron.d/x\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -537,7 +538,7 @@ signed = app.test(Request.post("/login", form).with_header("content-type", "appl
 print(signed.status)
 set_cookie = signed.headers.get("set-cookie") ?? ""
 session = set_cookie.slice(0, set_cookie.index_of(";") ?? 0)
-print(app.test(Request.get("/me").with_header("cookie", session)).body)
+print(app.test(Request.get("/me").with_header("cookie", session)).text()!)
 print(app.test(Request.get("/me")).status)
 ```
 
@@ -634,7 +635,7 @@ fun stats(user: String = depends(admin)) -> String {
     "stats for {user}"
 }
 
-print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).body)
+print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).text()!)
 answer = app.test(Request.get("/stats"))
 print("{answer.status} {answer.headers.get("www-authenticate") ?? ""}")
 ```
@@ -736,7 +737,7 @@ from users import users
 
 app = Server(routers = [users])
 
-print(app.test(Request.get("/users/3")).body)
+print(app.test(Request.get("/users/3")).text()!)
 ```
 
 ```text output
@@ -760,7 +761,7 @@ fun count(to: Int = 3) -> Generator<String> {
     for number in 1..=to { "{number}\n" }
 }
 
-print(app.test(Request.get("/count")).body)
+print(app.test(Request.get("/count")).text()!)
 ```
 
 ```text output
@@ -873,7 +874,7 @@ fun join(who: String) -> String {
     "joined"
 }
 
-print(app.test(Request.post("/members?who=Ana", "")).body)
+print(app.test(Request.post("/members?who=Ana", "")).text()!)
 print(app.run_jobs())
 ```
 
@@ -932,7 +933,7 @@ fun join(who: String) -> String ! Broken {
     "joined"
 }
 
-print(app.test(Request.post("/members?who=Ana", "")).body)
+print(app.test(Request.post("/members?who=Ana", "")).text()!)
 print(app.run_jobs())
 ```
 
@@ -990,11 +991,11 @@ app.serve(port = 8000)!
 
 ## Serving
 
-`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens and one line per request on standard error:
+`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens on standard error, and its `logger` writes one line per request (on standard output, unless the logger says otherwise; see [Logging](log.md#the-servers-lines)):
 
 ```text
 server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
-server: 127.0.0.1 GET /items/1 200 0.2 ms
+2026-12-16T18:15:00.123Z INFO    server: GET /items/1 status=200 milliseconds=0.2 client=127.0.0.1
 ```
 
 `host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.

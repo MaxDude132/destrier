@@ -1,0 +1,10 @@
+hello two words
+err
+
+3
+/tmp
+bonjour
+sh exited with code 4 4 partial
+surely-no-such-program: program not found -1
+sleep took longer than 200 ms
+cannot run ls in /no/such/folder: No such file or directory

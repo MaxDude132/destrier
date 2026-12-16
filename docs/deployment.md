@@ -94,14 +94,14 @@ fun health() -> String ! Unavailable {
 }
 
 response = app.test(Request.get("/health"))
-print("{response.status} {response.body}")
+print("{response.status} {response.text()!}")
 ```
 
 ```text output
 200 ok
 ```
 
-**Logs.** The server writes one line per request, and the line saying where it listens, to standard error; what the program prints goes to standard output. Both are plain lines, which Docker, systemd and every log collector read as they are. Nothing is written to files.
+**Logs.** The server's `logger` writes one line per request, and the program's own [loggers](library/log.md) their lines, to standard output by default, beside what the program prints. Away from a terminal (in Docker, under systemd) each is one JSON object per line, which log collectors read field by field; `DESTRIER_LOG_LEVEL=debug` or `DESTRIER_LOG_FORMAT=text` change every logger that does not set its own level or format. The lines saying where the server listens and when it stops go to standard error. Nothing is written to files unless a logger's `output` is a file.
 
 ## Docker
 
@@ -133,6 +133,8 @@ cd deploy
 docker compose up --build
 curl -X POST localhost:8000/notes -d '{"text": "hello"}'
 ```
+
+**Postgres settings.** `atomic` blocks and handlers that write run `SERIALIZABLE`, and Postgres keeps a record of what each one read (predicate locks) until the transactions that overlapped it end, in a table of fixed size: `max_pred_locks_per_transaction` (64 by default) times `max_connections`. Handlers that only read take none, so a stock Postgres serves any number of concurrent reads. A write-heavy app with many connections can still fill it; a block that does is run again, but if `out of shared memory` shows up often in the logs, raise the setting (`ALTER SYSTEM SET max_pred_locks_per_transaction = 256`, then restart Postgres; managed services such as Railway take it as a server setting).
 
 ## HTTPS
 
