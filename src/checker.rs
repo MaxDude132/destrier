@@ -445,7 +445,7 @@ struct Checker {
     script_bindings: Vec<(String, Type)>,
     /// Set by an `if` or presence block whose absent or failing branch always
     /// exits: after that statement, the name keeps its narrowed type.
-    exit_narrowing: Option<(Span, String, Type)>,
+    exit_narrowing: Option<(Span, Vec<(String, Type)>)>,
     annotations: HashMap<Span, Type>,
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
@@ -2200,6 +2200,69 @@ impl Checker {
         }
     }
 
+    /// The narrowed types a condition gives names and paths when it is
+    /// `outcome`: `x is none` false gives `x` without `none`, `x is
+    /// Failure(_)` false without the failure, `!` swaps, `||` false and `&&`
+    /// true give what both sides give.
+    fn condition_facts(&self, condition: &Expression, outcome: bool, facts: &mut Vec<(String, Type)>) {
+        match &condition.kind {
+            ExpressionKind::Is { value, pattern } if !outcome => {
+                let Some(name) = self.path_key(value) else {
+                    return;
+                };
+                let Some(ty) = self.expression_types.get(&value.span) else {
+                    return;
+                };
+                let Parts {
+                    success,
+                    optional,
+                    error,
+                } = parts(ty);
+                let narrowed = match &pattern.kind {
+                    PatternKind::None if optional => rebuild(&success, false, error.as_ref()),
+                    PatternKind::Failure(_) if error.is_some() => {
+                        rebuild(&success, optional, None)
+                    }
+                    _ => return,
+                };
+                match facts.iter_mut().find(|(known, _)| *known == name) {
+                    // `x is none || x is Failure(_)`: neither.
+                    Some((_, known)) => {
+                        let both = parts(known);
+                        let this = parts(&narrowed);
+                        *known = rebuild(
+                            &both.success,
+                            both.optional && this.optional,
+                            if this.error.is_some() { both.error.as_ref() } else { None },
+                        );
+                    }
+                    None => facts.push((name, narrowed)),
+                }
+            }
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Not,
+                operand,
+            } => self.condition_facts(operand, !outcome, facts),
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Or,
+                left,
+                right,
+            } if !outcome => {
+                self.condition_facts(left, false, facts);
+                self.condition_facts(right, false, facts);
+            }
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left,
+                right,
+            } if outcome => {
+                self.condition_facts(left, true, facts);
+                self.condition_facts(right, true, facts);
+            }
+            _ => {}
+        }
+    }
+
     /// What a presence check narrows: a name, or a path of fields from a
     /// name or `self` (`item.supplier`, `self.owner.email`).
     fn path_key(&self, expression: &Expression) -> Option<String> {
@@ -2328,13 +2391,15 @@ impl Checker {
     /// After `if user is none { return 0 }` or `user? { } else { fail error }`,
     /// `user` is known to be present for the rest of the block.
     fn narrow_after(&mut self, statement: &Statement) {
-        let Some((span, name, ty)) = self.exit_narrowing.take() else {
+        let Some((span, narrowed)) = self.exit_narrowing.take() else {
             return;
         };
         if let Statement::Expression(expression) = statement
             && expression.span == span
         {
-            self.narrow(&name, ty);
+            for (name, ty) in narrowed {
+                self.narrow(&name, ty);
+            }
         }
     }
 
@@ -2640,7 +2705,7 @@ impl Checker {
                             && let Some(name) = subject_key
                             && !success_type.is_error()
                         {
-                            self.exit_narrowing = Some((span, name, success_type));
+                            self.exit_narrowing = Some((span, vec![(name, success_type)]));
                         }
                         self.join_branches(&then_type, &else_type, else_block.span, used)
                     }
@@ -2690,8 +2755,6 @@ impl Checker {
                 else_branch,
             } => {
                 self.push_scope();
-                // `if name is none { exit }` narrows `name` afterwards.
-                let mut narrowed_after_exit = None;
                 if let ExpressionKind::Is { value, pattern } = &condition.kind {
                     let value_type = self.expression(value, true);
                     let mut bindings = Vec::new();
@@ -2699,40 +2762,38 @@ impl Checker {
                     for (name, ty, span) in bindings {
                         self.bind(&name, ty, span);
                     }
-                    if let Some(name) = self.path_key(value) {
-                        let Parts {
-                            success,
-                            optional,
-                            error,
-                        } = parts(&value_type);
-                        narrowed_after_exit = match &pattern.kind {
-                            PatternKind::None if optional => {
-                                Some((name.clone(), rebuild(&success, false, error.as_ref())))
-                            }
-                            PatternKind::Failure(_) if error.is_some() => {
-                                Some((name.clone(), rebuild(&success, optional, None)))
-                            }
-                            _ => None,
-                        };
-                    }
                 } else {
                     let condition_type = self.expression(condition, true);
                     self.require_condition(&condition_type, condition.span);
+                }
+                // What the condition tells of names and paths in each branch:
+                // in `if a is none || b is none { } else { }`, the else branch
+                // has both, and so has the rest of the block when the then
+                // branch always exits.
+                let mut when_true = Vec::new();
+                self.condition_facts(condition, true, &mut when_true);
+                let mut when_false = Vec::new();
+                self.condition_facts(condition, false, &mut when_false);
+                for (name, ty) in &when_true {
+                    self.narrow(name, ty.clone());
                 }
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
                 self.next_branch(&before, &mut done);
-                let else_type = else_branch
-                    .as_ref()
-                    .map(|else_branch| self.expression(else_branch, used));
+                let else_type = else_branch.as_ref().map(|else_branch| {
+                    self.push_scope();
+                    for (name, ty) in &when_false {
+                        self.narrow(name, ty.clone());
+                    }
+                    let else_type = self.expression(else_branch, used);
+                    self.pop_scope();
+                    else_type
+                });
                 self.end_branches(done);
-                if else_branch.is_none()
-                    && then_type == Type::Never
-                    && let Some((name, ty)) = narrowed_after_exit
-                {
-                    self.exit_narrowing = Some((span, name, ty));
+                if else_branch.is_none() && then_type == Type::Never && !when_false.is_empty() {
+                    self.exit_narrowing = Some((span, when_false));
                 }
                 match else_branch {
                     Some(else_branch) => {

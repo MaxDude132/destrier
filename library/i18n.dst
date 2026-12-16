@@ -486,7 +486,7 @@ class Translations {
 private fun catalog_for(translations: Translations, wanted: String) -> Catalog {
     exact = translations.catalogs.find(speaks(wanted))
     if !(exact is none) {
-        return exact ?? Catalog.empty(wanted)
+        return exact
     }
     base = translations.catalogs.find(speaks(base_language(wanted)))
     base ?? Catalog.empty(translations.default)

@@ -440,15 +440,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             // Statements narrowing a name it reads must come first.
             let mut narrowed = Vec::new();
             for narrowing in &narrowings {
-                if reads[index].contains(&narrowing.narrowing.name) {
+                let read: Vec<super::lower::NarrowedName> = narrowing
+                    .narrowing
+                    .names
+                    .iter()
+                    .filter(|narrowed| reads[index].contains(&narrowed.name))
+                    .cloned()
+                    .collect();
+                if !read.is_empty() {
                     edges.push((narrowing.node, index, false));
                     edge_reasons.push(Vec::new());
-                    narrowed.push(super::lower::ExitNarrowing {
-                        span: narrowing.narrowing.span,
-                        name: narrowing.narrowing.name.clone(),
-                        none: narrowing.narrowing.none,
-                        failure: narrowing.narrowing.failure,
-                    });
+                    narrowed.extend(read);
                 }
             }
 
@@ -476,13 +478,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     let value = this.load_frame_slot(frame, *slot, ty)?;
                     this.bind(name, value, ty.clone(), false);
                 }
-                for narrowing in narrowed {
-                    if let Some(local) = this.lookup(&narrowing.name).cloned() {
-                        let value =
-                            this.strip(local.value, &local.ty, narrowing.none, narrowing.failure)?;
-                        this.bind(&narrowing.name, value.value, value.ty, false);
-                    }
-                }
+                this.narrow_names(&narrowed)?;
                 let made = match statement {
                     Statement::Binding { .. } => {
                         let value = this.lower_binding_value(statement)?;
@@ -611,9 +607,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             if !ty.is_counted()
                 || read_after.contains(&name.name)
-                || narrowings
-                    .iter()
-                    .any(|narrowing| narrowing.narrowing.name == name.name)
+                || narrowings.iter().any(|narrowing| {
+                    narrowing
+                        .narrowing
+                        .names
+                        .iter()
+                        .any(|narrowed| narrowed.name == name.name)
+                })
             {
                 continue;
             }
@@ -686,15 +686,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         for narrowing in &narrowings {
-            if let Some(local) = self.lookup(&narrowing.narrowing.name).cloned() {
-                let value = self.strip(
-                    local.value,
-                    &local.ty,
-                    narrowing.narrowing.none,
-                    narrowing.narrowing.failure,
-                )?;
-                self.bind(&narrowing.narrowing.name, value.value, value.ty, false);
-            }
+            self.narrow_names(&narrowing.narrowing.names)?;
         }
 
         // Leaving early: the earliest exit wins, the others are released.

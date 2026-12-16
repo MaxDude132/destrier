@@ -507,7 +507,7 @@ false
 true
 ```
 
-The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. Paths of fields narrow the same way, since nothing can change between two reads:
+The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. The `else` branch of `if user is none` narrows it the same way, and tests combine: after `if first is none || second is none { return ... }`, and in its `else`, both are there; in the body of `if !(first is none) && !(second is none)`, too. Paths of fields narrow the same way, since nothing can change between two reads:
 
 ```destrier
 class Item {

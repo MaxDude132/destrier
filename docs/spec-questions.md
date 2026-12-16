@@ -992,3 +992,9 @@ Build step 5 (the thread pool) needed these.
     - An enum's own `equals` method, when written, is used instead, as for classes.
     - The compiler writes the method as Destrier (`fun equals(other: E) -> Bool`, a `match` on both values) only for the enums a program compares, at `<equality>` positions, and checks the program again. Classes still opt in with their own `equals`: a class's fields can be anything, an enum's variants are usually plain values.
 
+122. **Narrowing from combined conditions (issue #108).** Only `if x is none { exit }` narrowed `x`, for the rest of the block; its `else` branch did not, and neither did a condition testing two values. Built on 2026-12-16:
+    - An `if` condition narrows names and paths of fields in the branch where its outcome is known: `x is none` false (the `else` branch) gives `x` without `none`, `x is Failure(_)` false gives `x` without its failure; `!` swaps the branches, `a || b` false gives what both give, and `a && b` true gives what both give. So the `else` of `if first is none || second is none` has both present, and so does the rest of the block when the `then` branch always exits; `if !(first is none) && !(second is none)` has both in its body.
+    - Testing one name twice (`x is none || x is Failure(_)`) narrows it of both.
+    - A program that wrote `x ?? fallback` where `x` is now known to be there gets the existing "always present" error; `library/i18n.dst` had one such line.
+    - Not done: narrowing inside the right side of `&&` and `||` by the left side (`x is none || x.length() == 0`); write two tests or a `?` there.
+
