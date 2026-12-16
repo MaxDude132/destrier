@@ -2632,14 +2632,17 @@ static int web_response_status(String *response) {
 }
 #endif
 
-// Serves a file from a folder given in `files`, when the path is under one
-// and the file exists. Otherwise the app answers.
-static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
-                       int *status) {
-    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
-        return false;
-    }
 #ifdef DESTRIER_FRONTEND
+// A file of the frontend built from `Server(frontend = ...)` at the
+// request's path: its pages (`/`, or one of its `paths`) when `pages`, else
+// its other files (script, WebAssembly, styles). Gives the status sent, or
+// 0. Pages are served only after the app's own routes did not answer, so
+// that a route at `/` comes first.
+static int web_frontend_file(WebConnection *connection, WebRequest *request, bool keep_alive,
+                             bool pages) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return 0;
+    }
     // The page built from `Server(frontend = ...)`, kept in the program. A
     // path of the page (`/`, or one of its `paths`) is rendered for each
     // request when the page's renderer works, or else served as rendered
@@ -2669,10 +2672,12 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
         const char *slash = strrchr(embedded->path, '/');
         bool page = strcmp(embedded->path, "/index.html") == 0 || strchr(slash, '.') == NULL;
+        if (page != pages) {
+            return 0;
+        }
         int rendered = page ? web_page(connection, request, keep_alive, 200) : 0;
         if (rendered != 0) {
-            *status = rendered;
-            return true;
+            return rendered;
         }
         WebText head = {0};
         web_add_format(&head,
@@ -2687,7 +2692,23 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         if (sent && !connection->head_only) {
             web_send(connection, (const char *)embedded->bytes, embedded->length);
         }
-        *status = 200;
+        return 200;
+    }
+    return 0;
+}
+#endif
+
+// Serves a file from a folder given in `files`, when the path is under one
+// and the file exists. Otherwise the app answers.
+static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
+                       int *status) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return false;
+    }
+#ifdef DESTRIER_FRONTEND
+    int file_status = web_frontend_file(connection, request, keep_alive, false);
+    if (file_status != 0) {
+        *status = file_status;
         return true;
     }
 #endif
@@ -3291,6 +3312,9 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
 #ifdef DESTRIER_FRONTEND
         int page_status = 0;
         if (web_response_status(response) == 404) {
+            page_status = web_frontend_file(connection, request, *keep_alive, true);
+        }
+        if (page_status == 0 && web_response_status(response) == 404) {
             page_status = web_page_route(connection, request, *keep_alive);
         }
         if (page_status != 0) {

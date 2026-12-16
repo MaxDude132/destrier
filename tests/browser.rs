@@ -1331,3 +1331,89 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Starts a built server in `work` and gives it with its port.
+fn start_server(work: &Path, program: &str) -> (std::process::Child, u16) {
+    let mut child = Command::new(work.join(program))
+        .current_dir(work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    (child, port)
+}
+
+#[test]
+fn a_server_route_at_the_root_comes_before_its_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("root-route");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, h1, text
+
+enum Msg {
+    Nothing
+}
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    Step(shown)
+}
+
+Page("page", view, update).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+from http import Response
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/")
+fun root() -> Response {
+    Response(302, "Found", Map("location" -> "/en"), "")
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    // The server's route answers `/`, whatever the request accepts.
+    let (status, head, _) = get(port, "/");
+    assert!(status.contains("302"), "{status}");
+    assert!(head.contains("location: /en"), "{head}");
+    let (status, _) = get_html(port, "/");
+    assert!(status.contains("302"), "{status}");
+    // The page still answers the paths no route takes, and its files load.
+    let (status, body) = get_html(port, "/index.html");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<h1>page</h1>"));
+    let (status, _, body) = get(port, "/app.wasm");
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(&body[..4], b"\0asm");
+    let _ = child.kill();
+    let _ = child.wait();
+}
