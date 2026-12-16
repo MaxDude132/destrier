@@ -224,6 +224,12 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
 // The byte just past `characters` characters of UTF-8 from `cursor`, or NULL
 // when the text ends first.
 static const char *web_skip_characters(const char *cursor, const char *end, size_t characters) {
+    // Bytes that do not start a character (a text that is not UTF-8, such
+    // as a picture's bytes) belong to the text before its first character,
+    // as `String.length` counts them.
+    while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
+        cursor++;
+    }
     // Whole words of 8 bytes while the field ends after them.
     while (characters > 8 && end - cursor >= 16) {
         uint64_t word;

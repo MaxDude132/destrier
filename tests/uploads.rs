@@ -11,8 +11,9 @@ use std::time::Duration;
 
 const PROGRAM: &str = r#"from server import Server, Form, Upload, Image, Invalid, kilobytes
 from http import Request
+from storage import Folder
 
-app = Server(upload_limit = kilobytes(64), image_pixels = 1000000, media = "uploaded")
+app = Server(upload_limit = kilobytes(64), image_pixels = 1000000, media = Folder("uploaded"))
 
 class Post {
     title: String

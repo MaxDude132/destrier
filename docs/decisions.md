@@ -123,5 +123,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Calls inside one statement (`f(a) + f(b)`) run apart on the pool while a thread is idle, when they act on nothing; `DESTRIER_SPLIT=0` turns it off | 2026-12-15 | [item 117](spec-questions.md#item-117) |
 | `with name = value { }` closes resources (anything with `close()`) after the block and on early exits; explicit, not on last use; `close()` failures make it `T ! E`; library: `temporary_folder()`, `http.Client`, `mailer.connect()` | 2026-12-16 | [item 129](spec-questions.md#item-129) |
 | Tables declared in files of their own, listed in their database as `table User`; the database's file is loaded with a table that a program imports | 2026-12-16 | [item 130](spec-questions.md#item-130) |
+| Uploads in S3-compatible buckets: `media` takes `Folder(path)` or a `storage.Bucket` (a shape both fit; `dst fix` rewrites `media = "..."`); `/media/` answered from the bucket through the server | 2026-12-16 | [item 135](spec-questions.md#item-135) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
