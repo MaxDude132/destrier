@@ -328,6 +328,12 @@ impl Fetcher<'_> {
                 self.block(body);
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&mut binding.value);
+                }
+                self.block(body);
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value);

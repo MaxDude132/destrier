@@ -891,17 +891,41 @@ fun choice_fetches(table: Table, panel: Panel) -> List<Command<Message>> {
 
 // The form's texts after `field` became `text`: a slug column filled from
 // it (`slugs`) follows, unless it was edited by hand (it is neither empty
-// nor the slug of the text before). For a translated column, the same
-// language's slug.
+// nor the slug of the text before). Between translated columns, the same
+// language's slug; a plain slug follows the default language of a
+// translated column, and a translated slug fills its default language from
+// a plain column.
 fun slugs_filled(table: Table, values: Map<String, String>, field: String, text: String) -> Map<String, String> {
     split = field.index_of(":")
     base = split ? field.slice(0, split) : field
-    suffix = split ? field.slice(split, field.length()) : ""
+    language = split ? field.slice(split + 1, field.length()) : ""
     before = slugify(values.get(field) ?? "")
+    fun default_language(column: Column) -> String {
+        column.variants.first() ?? ""
+    }
+    fun named(wanted: String) -> (Column) -> Bool {
+        fun check(column: Column) -> Bool {
+            column.field == wanted
+        }
+        check
+    }
+    source = table.columns.find(named(base))
+    source_default = source ? default_language(source) : ""
+    // The key of `column` that the text typed in fills, or empty.
+    fun key_of(column: Column) -> String {
+        if column.kind == "translated" {
+            chosen = if language.is_empty() { default_language(column) } else { language }
+            "{column.field}:{chosen}"
+        } else if language.is_empty() || language == source_default {
+            column.field
+        } else {
+            ""
+        }
+    }
     fun fill(found: Map<String, String>, column: Column) -> Map<String, String> {
-        key = column.field + suffix
+        key = key_of(column)
         shown = found.get(key) ?? ""
-        if column.slug_from == base && (shown.is_empty() || shown == before) {
+        if column.slug_from == base && !key.is_empty() && (shown.is_empty() || shown == before) {
             found.with(key, slugify(text))
         } else {
             found

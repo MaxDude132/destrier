@@ -1353,6 +1353,13 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
             block(body, f);
         }
         ExpressionKind::Block(inner) | ExpressionKind::Atomic(inner) => block(inner, f),
+        ExpressionKind::With { bindings, body } => {
+            for binding in bindings {
+                visit(&binding.value, f);
+                visit(&binding.close, f);
+            }
+            block(body, f);
+        }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 visit(value, f);

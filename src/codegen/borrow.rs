@@ -402,6 +402,13 @@ pub(super) fn visit_expression<'a>(
             visit_block(body, visit);
         }
         ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => visit_block(block, visit),
+        ExpressionKind::With { bindings, body } => {
+            for binding in bindings {
+                visit_expression(&binding.value, visit);
+                visit_expression(&binding.close, visit);
+            }
+            visit_block(body, visit);
+        }
         ExpressionKind::Return(Some(value)) => visit_expression(value, visit),
         _ => {}
     }

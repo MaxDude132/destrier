@@ -1156,10 +1156,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let names: Vec<String> = match name {
             "print" => vec!["value".into()],
-            "read_line" | "system_seed" | "now" | "local_zone" | "arguments" => Vec::new(),
+            "read_line"
+            | "system_seed"
+            | "now"
+            | "local_zone"
+            | "arguments"
+            | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
             "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-            | "zone_data" => {
+            | "delete_folder" | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
@@ -1190,6 +1195,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "tables".into(),
                 "statement".into(),
                 "parameters".into(),
+            ],
+            "http_open" => Vec::new(),
+            "http_close" => vec!["client".into()],
+            "client_read" | "client_write" => vec![
+                "client".into(),
+                "method".into(),
+                "url".into(),
+                "headers".into(),
+                "body".into(),
+                "milliseconds".into(),
             ],
             "http_read" | "http_write" | "browser_fetch" => vec![
                 "method".into(),
@@ -1509,6 +1524,52 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
             }
+            "http_open" => {
+                let number = self.call_runtime_value("destrier_http_open", &[])?;
+                Value {
+                    value: number,
+                    ty: CType::Int,
+                }
+            }
+            "http_close" => {
+                let client = values[0].clone();
+                self.call_runtime("destrier_http_close", &[client.value])?;
+                self.release(client.value, &CType::Int)?;
+                Value {
+                    value: self.unit_value(),
+                    ty: CType::Unit,
+                }
+            }
+            "client_read" | "client_write" => {
+                let [client, method, url, headers, body, milliseconds] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let answer = self
+                    .call_runtime_value(
+                        "destrier_http_client",
+                        &[
+                            client.value,
+                            method.value,
+                            url.value,
+                            headers.value,
+                            body.value,
+                            milliseconds.value,
+                            slot.into(),
+                        ],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (client, CType::Int),
+                    (method, CType::String),
+                    (headers, CType::String),
+                    (body, CType::String),
+                    (milliseconds, CType::Int),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let failed = self.builder.build_is_null(answer, "")?;
+                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+            }
             "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
                     <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
@@ -1576,12 +1637,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Bool,
                 }
             }
-            "delete_file" | "create_folder" => {
+            "temporary_folder_path" => {
+                let slot = self.entry_alloca(&CType::String)?;
+                let made = self
+                    .call_runtime_value("destrier_temporary_folder", &[slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(made, "")?;
+                let path = Value {
+                    value: self.string_literal("temporary folder").into(),
+                    ty: CType::String,
+                };
+                self.file_result(path, CType::String, made.into(), failed, slot, span)?
+            }
+            "delete_file" | "create_folder" | "delete_folder" => {
                 let path = values[0].clone();
-                let function = if name == "delete_file" {
-                    "destrier_delete_file"
-                } else {
-                    "destrier_create_folder"
+                let function = match name {
+                    "delete_file" => "destrier_delete_file",
+                    "delete_folder" => "destrier_delete_folder",
+                    _ => "destrier_create_folder",
                 };
                 let message = self
                     .call_runtime_value(function, &[path.value])?

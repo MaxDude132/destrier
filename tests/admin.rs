@@ -960,6 +960,69 @@ kept mine
     assert_eq!(output, expected);
 }
 
+/// `slugs` between plain and translated columns (issue #112): a plain slug
+/// follows the default language of a translated column, a translated slug
+/// follows the same language, and a plain column fills a translated slug's
+/// default language.
+#[test]
+fn the_page_fills_slugs_from_translated_columns() {
+    let work = work("page-translated-slugs");
+    let program = r#"from admin import Schema, Table, Column, Views, Message, admin_state, admin_update
+from browser import Html, location_of
+from json import Json
+
+fun no_cell(table: String, field: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun no_panel(table: String, row: Json) -> Html<Message>? {
+    none
+}
+
+languages = ["en", "fr"]
+categories = Table("category", "Categories", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("slug", "Slug", "string", false, false, "text", false, false, slug_from = "name"),
+    Column("name", "Name", "translated", false, false, "text", false, false, variants = languages),
+    Column("path", "Path", "translated", false, false, "text", false, false, variants = languages, slug_from = "name"),
+    Column("code", "Code", "string", false, false, "text", false, false),
+    Column("handle", "Handle", "translated", false, false, "text", false, false, variants = languages, slug_from = "code"),
+], ["slug"], [], true, [])
+first = admin_state(Schema("Blog", [categories]), Views(no_cell, no_panel))
+opened = admin_update(first, Message.Opened(location_of("/admin?table=category")))
+new = admin_update(opened.state, Message.New)
+
+fun shown(state: admin.State) -> String {
+    values = state.panel ? state.panel.values : Map()
+    fun value(key: String) -> String {
+        "{key}={values.get(key) ?? ""}"
+    }
+    ["slug", "path:en", "path:fr", "handle:en", "handle:fr"].map(value).join(" ")
+}
+
+english = admin_update(new.state, Message.Edit("name:en", "Été à Tromsø"))
+print("en {shown(english.state)}")
+french = admin_update(english.state, Message.Edit("name:fr", "Hiver à Oslo"))
+print("fr {shown(french.state)}")
+coded = admin_update(french.state, Message.Edit("code", "Nord 2026"))
+print("code {shown(coded.state)}")
+own = admin_update(coded.state, Message.Edit("slug", "mine"))
+again = admin_update(own.state, Message.Edit("name:en", "Automne"))
+print("kept {shown(again.state)}")
+"#;
+    std::fs::write(work.join("page.dst"), program).unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = "\
+en slug=ete-a-tromso path:en=ete-a-tromso path:fr= handle:en= handle:fr=
+fr slug=ete-a-tromso path:en=ete-a-tromso path:fr=hiver-a-oslo handle:en= handle:fr=
+code slug=ete-a-tromso path:en=ete-a-tromso path:fr=hiver-a-oslo handle:en=nord-2026 handle:fr=
+kept slug=mine path:en=automne path:fr=hiver-a-oslo handle:en=nord-2026 handle:fr=
+";
+    assert_eq!(output, expected);
+}
+
 /// `./app admin user add <name>`: the built program adds accounts itself,
 /// without `dst` or the source.
 #[test]

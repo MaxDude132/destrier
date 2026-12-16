@@ -2198,6 +2198,14 @@ impl Parser {
                 self.advance();
                 ExpressionKind::Atomic(self.block()?)
             }
+            TokenKind::Identifier(name)
+                if name == "with"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && *self.nth_kind(2) == TokenKind::Equal
+                    && !self.no_block =>
+            {
+                return self.with_expression();
+            }
             TokenKind::Identifier(name) => {
                 self.advance();
                 ExpressionKind::Name(name)
@@ -2416,6 +2424,34 @@ impl Parser {
             pattern,
             guard,
             body,
+        })
+    }
+
+    /// `with name = value, other = value { body }`, `with` being a word
+    /// only there (`value.with(...)` copies stay what they were).
+    fn with_expression(&mut self) -> Result<Expression> {
+        let start = self.advance().span.start;
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.identifier("a name for the resource")?;
+            self.expect(&TokenKind::Equal, "`=`")?;
+            let value = self.condition()?;
+            let close = closing_call(&name);
+            bindings.push(WithBinding { name, value, close });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        if !self.at(&TokenKind::LeftBrace) {
+            return Err(self.expected("`{` to start the block").with_help(
+                "the resources are used in a block: `with file = open(path)! { ... }`",
+            ));
+        }
+        let body = self.block()?;
+        Ok(Expression {
+            kind: ExpressionKind::With { bindings, body },
+            span: self.span_from(start),
         })
     }
 
@@ -2639,4 +2675,37 @@ fn double_optional(span: Span) -> Diagnostic {
     Diagnostic::error("an optional type can't be optional again", span)
         .with_label("`T??` is not allowed")
         .with_help("when \"absent\" needs a reason, return a failure instead: `T ! E`")
+}
+
+/// Spans for the `close()` calls the parser writes, past every source file.
+static NEXT_CLOSE_SPAN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1 << 42);
+
+/// `name.close()` for a resource of `with`, with spans of its own.
+pub fn closing_call(name: &Identifier) -> Expression {
+    let span = || {
+        let start = NEXT_CLOSE_SPAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Span::new(start, start)
+    };
+    let object = Expression {
+        kind: ExpressionKind::Name(name.name.clone()),
+        span: span(),
+    };
+    let callee = Expression {
+        kind: ExpressionKind::Field {
+            object: Box::new(object),
+            field: Identifier {
+                name: "close".to_string(),
+                span: span(),
+            },
+        },
+        span: span(),
+    };
+    Expression {
+        kind: ExpressionKind::Call {
+            callee: Box::new(callee),
+            arguments: Vec::new(),
+        },
+        span: span(),
+    }
 }

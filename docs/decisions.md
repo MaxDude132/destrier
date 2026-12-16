@@ -121,6 +121,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | The admin: `Server(admin = Admin(Blog))` at `/admin`, a class per table (`@admin.table`), own accounts, view methods in the browser, list with side panel, Tailwind, `can_...` methods | 2026-12-15 | [item 104](spec-questions.md#item-104) |
 | Profiling: frame pointers kept by default (`DESTRIER_FRAME_POINTERS=0` to leave them out), every compiler-written function named after its function and line | 2026-12-15 | [item 109](spec-questions.md#item-109) |
 | Calls inside one statement (`f(a) + f(b)`) run apart on the pool while a thread is idle, when they act on nothing; `DESTRIER_SPLIT=0` turns it off | 2026-12-15 | [item 117](spec-questions.md#item-117) |
+| `with name = value { }` closes resources (anything with `close()`) after the block and on early exits; explicit, not on last use; `close()` failures make it `T ! E`; library: `temporary_folder()`, `http.Client`, `mailer.connect()` | 2026-12-16 | [item 129](spec-questions.md#item-129) |
 | Tables declared in files of their own, listed in their database as `table User`; the database's file is loaded with a table that a program imports | 2026-12-16 | [item 130](spec-questions.md#item-130) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

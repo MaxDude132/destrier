@@ -141,7 +141,7 @@ The settings, all optional:
 | `label` | `String` | The table's name in the page (`"Posts"` by default, from `Post`) |
 | `labels` | `Map<String, String>` | A column's name in the page |
 | `widgets` | `Map<String, String>` | How a text column is edited: `text`, `textarea`, `markdown`, `password`, `email`, `url`, `color`, `file` or `image` (below) |
-| `slugs` | `Map<String, String>` | Text columns the form fills from another as you type: `Map("slug" -> "title")` makes `Élan & café` `elan-cafe`, until the slug is changed by hand |
+| `slugs` | `Map<String, String>` | Text columns the form fills from another as you type: `Map("slug" -> "title")` makes `Élan & café` `elan-cafe`, until the slug is changed by hand. A plain slug filled from a translated column follows its default language; between two translated columns, each language follows its own |
 | `editable` | `List<String>` | Columns of `columns` changed in the list itself, without opening the row: a checkbox for a `Bool`, a list for an enum, an input for a number, a date or text. A change is saved when the box is left, with the row's `validate` and `can_edit`, as from the panel |
 
 A [many-to-many relation](sql.md#many-to-many-relations) (`technologies: List<Technology>`) is a field of the form: the linked rows, each with a button taking it out, and a search box offering the rows that can be added. Saving the row sets its links. A relation declared `through` a table of the database is edited through that table instead, which the admin lists like any other; the tables made for relations are not listed.

@@ -1,0 +1,40 @@
+// Run by tests/mail.rs against tests/mail/fake_smtp.py: a session sends
+// every message over one connection, signed in once.
+from mail import Mailer, Message, Security
+from system import environment
+
+port = (environment("MAIL_PORT") ?? "").to_int() ?? 0
+security = match environment("MAIL_SECURITY") ?? "" {
+    "tls" => Security.Tls
+    "plain" => Security.Plain
+    _ => Security.StartTls
+}
+mailer = Mailer(
+    "localhost",
+    port = port,
+    security = security,
+    user = "site",
+    password = "secret",
+    trusted_certificates = "cert.pem",
+)
+
+fun message(to: String, subject: String) -> Message {
+    Message(sender = "site@example.com", to = [to], subject = subject, text = "Hello")
+}
+
+with session = mailer.connect()! {
+    session.send(message("one@example.com", "1"))!
+    refused = match session.send(message("nobody@example.com", "2")) {
+        Failure(error) => "refused: {error.code ?? 0}"
+        _ => "sent"
+    }
+    print(refused)
+    session.send(message("three@example.com", "3"))!
+    print("sent in a session")
+}
+
+wrong = mailer.with(user = "wrong")
+print(match wrong.connect() {
+    Failure(error) => "cannot connect: {error.code ?? 0}"
+    _ => "connected"
+})

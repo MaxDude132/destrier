@@ -361,6 +361,13 @@ impl Lifter<'_> {
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
                 self.block(block, outer)
             }
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&mut binding.value, outer);
+                    self.expression(&mut binding.close, outer);
+                }
+                self.block(body, outer);
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value, outer);

@@ -322,3 +322,51 @@ fn a_failed_handler_sends_nothing() {
     assert_eq!(dropped, 1);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A session signs in once and sends every message over one connection; a
+/// refused message leaves it usable (RSET), and `with` ends it with QUIT.
+#[test]
+fn sessions_send_over_one_connection() {
+    if !tool("python3") || !tool("openssl") {
+        eprintln!("skipped: needs python3 and openssl");
+        return;
+    }
+    let work = work("session");
+    build(&work, &cases().join("session.dst"));
+    for mode in ["tls", "starttls", "plain"] {
+        let server = FakeServer::start(&work, mode);
+        let output = run(&work.join("session"), &work, &server, mode, 4);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "refused: 550\nsent in a session\ncannot connect: 535\n",
+            "{mode}; errors:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{mode}");
+        let commands: Vec<String> = server
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("command")
+                    .map(|command| text(command).to_string())
+            })
+            .collect();
+        let count = |word: &str| commands.iter().filter(|c| c.starts_with(word)).count();
+        // The session's sign-in and the wrong user's.
+        assert_eq!(count("AUTH"), 2, "{mode}: {commands:?}");
+        assert_eq!(count("QUIT"), 2, "{mode}: {commands:?}");
+        assert_eq!(count("RSET"), 1, "{mode}: {commands:?}");
+        let recipients: Vec<String> = server
+            .delivered()
+            .iter()
+            .map(|message| message["recipients"].to_string())
+            .collect();
+        assert_eq!(
+            recipients,
+            [r#"["one@example.com"]"#, r#"["three@example.com"]"#],
+            "{mode}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}

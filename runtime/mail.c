@@ -727,6 +727,8 @@ enum {
     MAIL_HTML,
     MAIL_HAS_HTML,
     MAIL_HEADERS,
+    // The session (`mailer.connect()`) to send through, or empty.
+    MAIL_SESSION,
     MAIL_FIELD_COUNT,
 };
 
@@ -842,32 +844,22 @@ static bool mail_finish(MailConnection *connection, char **reply, MailFailure *f
         *reply = NULL;
         return false;
     }
-    mail_send_line(connection, "QUIT");
     return true;
+}
+
+// Says goodbye to the server and closes the connection.
+static void mail_quit(MailConnection *connection) {
+    if (connection->socket >= 0) {
+        mail_send_line(connection, "QUIT");
+    }
+    mail_close(connection);
 }
 
 static _Thread_local MailConnection *mail_held = NULL;
 
-// Connects, signs in and sends everything but the end of the data. Gives
-// the open connection, or NULL with `failure` set.
-static MailConnection *mail_start(char **fields, MailFailure *failure) {
-    MailAddresses sender = {0}, to = {0}, cc = {0}, bcc = {0}, reply_to = {0};
-    MailConnection *connection = NULL;
-    MailText message = {0};
-    bool good = mail_address_list(fields[MAIL_SENDER], "sender", &sender, failure) &&
-                mail_address_list(fields[MAIL_TO], "to", &to, failure) &&
-                mail_address_list(fields[MAIL_CC], "cc", &cc, failure) &&
-                mail_address_list(fields[MAIL_BCC], "bcc", &bcc, failure) &&
-                mail_address_list(fields[MAIL_REPLY_TO], "reply-to", &reply_to, failure);
-    if (good && sender.count != 1) {
-        good = mail_fail(failure, 0, "a message has one sender address");
-    }
-    if (good && to.count + cc.count + bcc.count == 0) {
-        good = mail_fail(failure, 0, "a message needs at least one address in to, cc or bcc");
-    }
-    if (good) {
-        good = mail_compose(fields, &sender, &to, &cc, &reply_to, &message, failure);
-    }
+// Connects to the server of `fields` and signs in. Gives the open
+// connection, or NULL with `failure` set.
+static MailConnection *mail_open(char **fields, MailFailure *failure) {
     const char *security = fields[MAIL_SECURITY];
     bool tls = strcmp(security, "tls") == 0;
     bool starttls = strcmp(security, "starttls") == 0;
@@ -879,12 +871,10 @@ static MailConnection *mail_start(char **fields, MailFailure *failure) {
     if (milliseconds <= 0) {
         milliseconds = 30000;
     }
-    if (good) {
-        connection = calloc(1, sizeof(MailConnection));
-        connection->socket = -1;
-        connection->host = strdup(fields[MAIL_HOST]);
-        good = mail_connect(connection, fields[MAIL_HOST], port, milliseconds, failure);
-    }
+    MailConnection *connection = calloc(1, sizeof(MailConnection));
+    connection->socket = -1;
+    connection->host = strdup(fields[MAIL_HOST]);
+    bool good = mail_connect(connection, fields[MAIL_HOST], port, milliseconds, failure);
     if (good && tls) {
         good = mail_tls(connection, fields[MAIL_ROOTS], failure);
     }
@@ -918,6 +908,38 @@ static MailConnection *mail_start(char **fields, MailFailure *failure) {
         } else {
             good = mail_sign_in(connection, fields[MAIL_USER], fields[MAIL_PASSWORD], failure);
         }
+    }
+    if (!good) {
+        mail_quit(connection);
+        return NULL;
+    }
+    return connection;
+}
+
+// Sends everything but the end of the data: over `reused` when given (a
+// session's connection, left open on failure after a RSET), else over a
+// new connection. Gives the connection, or NULL with `failure` set.
+static MailConnection *mail_start(char **fields, MailConnection *reused, MailFailure *failure) {
+    MailAddresses sender = {0}, to = {0}, cc = {0}, bcc = {0}, reply_to = {0};
+    MailConnection *connection = NULL;
+    MailText message = {0};
+    bool good = mail_address_list(fields[MAIL_SENDER], "sender", &sender, failure) &&
+                mail_address_list(fields[MAIL_TO], "to", &to, failure) &&
+                mail_address_list(fields[MAIL_CC], "cc", &cc, failure) &&
+                mail_address_list(fields[MAIL_BCC], "bcc", &bcc, failure) &&
+                mail_address_list(fields[MAIL_REPLY_TO], "reply-to", &reply_to, failure);
+    if (good && sender.count != 1) {
+        good = mail_fail(failure, 0, "a message has one sender address");
+    }
+    if (good && to.count + cc.count + bcc.count == 0) {
+        good = mail_fail(failure, 0, "a message needs at least one address in to, cc or bcc");
+    }
+    if (good) {
+        good = mail_compose(fields, &sender, &to, &cc, &reply_to, &message, failure);
+    }
+    if (good) {
+        connection = reused != NULL ? reused : mail_open(fields, failure);
+        good = connection != NULL;
     }
     bool international = !mail_is_ascii(fields[MAIL_SENDER]) ||
                          !mail_is_ascii(fields[MAIL_TO]) || !mail_is_ascii(fields[MAIL_CC]) ||
@@ -970,13 +992,129 @@ static MailConnection *mail_start(char **fields, MailFailure *failure) {
     mail_addresses_free(&bcc);
     mail_addresses_free(&reply_to);
     if (!good && connection != NULL) {
-        if (connection->socket >= 0) {
-            mail_send_line(connection, "QUIT");
+        if (connection == reused) {
+            // The session stays: the half-made message goes.
+            mail_send_line(connection, "RSET");
+            char *reply = NULL;
+            mail_reply(connection, &reply);
+            free(reply);
+        } else {
+            mail_quit(connection);
         }
-        mail_close(connection);
         connection = NULL;
     }
     return connection;
+}
+
+// Sessions (`mailer.connect()`): one connection kept open for many
+// messages, by number from 1. Sends keep their source order, so a session
+// is used by one send at a time; the lock guards the table.
+typedef struct {
+    MailConnection *connection;
+    bool open;
+} MailSession;
+
+static pthread_mutex_t mail_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
+static MailSession *mail_sessions = NULL;
+static size_t mail_session_count = 0;
+
+static MailSession *mail_session(const char *number_text) {
+    long number = strtol(number_text, NULL, 10);
+    if (number < 1 || (size_t)number > mail_session_count || !mail_sessions[number - 1].open) {
+        return NULL;
+    }
+    return &mail_sessions[number - 1];
+}
+
+// Sends one message: through the session's connection when there is one
+// and the code is not in an atomic group (where each message holds a
+// connection of its own until the commit). A session whose connection was
+// lost connects again once.
+static void mail_send(char **fields, MailText *out, MailFailure *failure) {
+    MailSession *session = NULL;
+    if (current_group == NULL && fields[MAIL_SESSION][0] != '\0') {
+        pthread_mutex_lock(&mail_sessions_lock);
+        session = mail_session(fields[MAIL_SESSION]);
+        pthread_mutex_unlock(&mail_sessions_lock);
+    }
+    if (session != NULL) {
+        MailConnection *connection = mail_start(fields, session->connection, failure);
+        if (connection == NULL && failure->code == 0 && strstr(failure->message, "lost") != NULL) {
+            mail_close(session->connection);
+            session->connection = mail_open(fields, failure);
+            if (session->connection == NULL) {
+                session->open = false;
+                return;
+            }
+            failure->message[0] = '\0';
+            connection = mail_start(fields, session->connection, failure);
+        }
+        if (connection == NULL) {
+            return;
+        }
+        char *reply = NULL;
+        if (mail_finish(connection, &reply, failure)) {
+            mail_field_c(out, "ok");
+            mail_field_c(out, reply);
+        }
+        free(reply);
+        return;
+    }
+    MailConnection *connection = mail_start(fields, NULL, failure);
+    if (connection != NULL && current_group != NULL) {
+        // Held until the outermost group commits.
+        connection->group = current_group;
+        connection->next = mail_held;
+        mail_held = connection;
+        mail_field_c(out, "ok");
+        mail_field_c(out, "");
+    } else if (connection != NULL) {
+        char *reply = NULL;
+        if (mail_finish(connection, &reply, failure)) {
+            mail_field_c(out, "ok");
+            mail_field_c(out, reply);
+        }
+        free(reply);
+        mail_quit(connection);
+    }
+}
+
+// Opens a session: connects and signs in now, so that a wrong password
+// fails here.
+static void mail_connect_session(char **fields, MailText *out, MailFailure *failure) {
+    MailConnection *connection = mail_open(fields, failure);
+    if (connection == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&mail_sessions_lock);
+    mail_sessions = realloc(mail_sessions, (mail_session_count + 1) * sizeof(MailSession));
+    if (mail_sessions == NULL) {
+        abort();
+    }
+    mail_sessions[mail_session_count] = (MailSession){.connection = connection, .open = true};
+    size_t number = ++mail_session_count;
+    pthread_mutex_unlock(&mail_sessions_lock);
+    char text[32];
+    snprintf(text, sizeof text, "%zu", number);
+    mail_field_c(out, "ok");
+    mail_field_c(out, text);
+}
+
+static void mail_close_session(char **fields, MailText *out) {
+    pthread_mutex_lock(&mail_sessions_lock);
+    MailSession *session = mail_session(fields[MAIL_SESSION]);
+    MailConnection *connection = NULL;
+    if (session != NULL) {
+        session->open = false;
+        connection = session->connection;
+        session->connection = NULL;
+    }
+    pthread_mutex_unlock(&mail_sessions_lock);
+    if (connection != NULL) {
+        mail_quit(connection);
+    }
+    mail_field_c(out, "ok");
+    mail_field_c(out, "");
 }
 
 String *destrier_mail_run(String *operation, String *arguments) {
@@ -989,26 +1127,14 @@ String *destrier_mail_run(String *operation, String *arguments) {
         fields[index] = strdup("");
     }
     MailFailure failure = {0, ""};
-    if (strcmp(operation->bytes, "send") != 0) {
-        mail_fail(&failure, 0, "mail: unknown operation %s", operation->bytes);
+    if (strcmp(operation->bytes, "send") == 0) {
+        mail_send(fields, &out, &failure);
+    } else if (strcmp(operation->bytes, "connect") == 0) {
+        mail_connect_session(fields, &out, &failure);
+    } else if (strcmp(operation->bytes, "close") == 0) {
+        mail_close_session(fields, &out);
     } else {
-        MailConnection *connection = mail_start(fields, &failure);
-        if (connection != NULL && current_group != NULL) {
-            // Held until the outermost group commits.
-            connection->group = current_group;
-            connection->next = mail_held;
-            mail_held = connection;
-            mail_field_c(&out, "ok");
-            mail_field_c(&out, "");
-        } else if (connection != NULL) {
-            char *reply = NULL;
-            if (mail_finish(connection, &reply, &failure)) {
-                mail_field_c(&out, "ok");
-                mail_field_c(&out, reply);
-            }
-            free(reply);
-            mail_close(connection);
-        }
+        mail_fail(&failure, 0, "mail: unknown operation %s", operation->bytes);
     }
     if (out.length == 0) {
         char code[16] = "";
@@ -1049,6 +1175,8 @@ static void mail_group_done(Group *group, Group *parent, bool committed) {
             if (!mail_finish(held, &reply, &failure)) {
                 fprintf(stderr, "mail: a message to send after an atomic block was refused: %s\n",
                         failure.message);
+            } else {
+                mail_send_line(held, "QUIT");
             }
             free(reply);
         }
