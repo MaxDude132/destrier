@@ -146,9 +146,18 @@ impl Server {
             collect(&analysis, None);
             let mut done: HashSet<PathBuf> = HashSet::new();
             done.insert(canonical(&analysis.document));
+            if let Some(owner) = migration_owner(&analysis.document) {
+                done.insert(canonical(&owner));
+            }
             for file in self.workspace_files(&analysis.document) {
                 let path = canonical(&file);
                 if !done.insert(path.clone()) {
+                    continue;
+                }
+                // A migration file is checked with its database's file.
+                if let Some(owner) = migration_owner(&path)
+                    && !done.insert(canonical(&owner))
+                {
                     continue;
                 }
                 let file_uri = path_to_uri(&path);
