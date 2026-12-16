@@ -20,7 +20,9 @@ print(send(typed)!.text()!)
 accept = Map("Accept" -> "application/json")
 print(get("{base}/typed", headers = accept, timeout = Duration.of_seconds(5))!.text()!)
 print(post("{base}/typed", "x", headers = accept)!.text()!)
-patched = send(Request("patch", "{base}/items/2", Map(), "plum", Duration.of_seconds(5)))!
+patched = send(
+    Request("patch", "{base}/items/2", Map(), "plum".to_bytes(), Duration.of_seconds(5)),
+)!
 print(patched.text()!)
 print(send(Request.head("{base}/hello"))!.text()!.is_empty())
 

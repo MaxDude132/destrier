@@ -47,7 +47,7 @@ fun contact(form: Form<Contact>) -> String ! Refused {
     "thanks"
 }
 
-fun post(message: String) -> String {
+fun post(message: String) -> String ! TextError {
     answer = app.test(
         Request
             .post("/contact", "name=Ana&email=ana%40example.org&message={message}")
@@ -56,5 +56,5 @@ fun post(message: String) -> String {
     "{answer.status} {answer.text()!}"
 }
 
-print(post("hello"))
-print(post("fail afterwards"))
+print(post("hello")!)
+print(post("fail afterwards")!)

@@ -225,7 +225,7 @@ fun announce(what: String, task: TaskView) {
 @app.middleware
 fun cors(request: Request, next: (Request) -> Response) -> Response {
     response = if request.method.uppercase() == "OPTIONS" {
-        Response(204, "No Content", Map(), "")
+        Response.of(204, "No Content", Map(), "")
     } else {
         next(request)
     }
