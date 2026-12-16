@@ -26,6 +26,7 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer::{self, StringPiece, Token, TokenKind};
 use crate::source::Span;
 use crate::syntax::*;
+use std::collections::HashMap;
 
 /// Stop after this many errors: past this point they are mostly noise.
 const MAXIMUM_ERRORS: usize = 50;
@@ -368,6 +369,7 @@ impl Parser {
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
         }
+        resolve_handles(&mut program, &mut self.diagnostics);
         program
     }
 
@@ -453,7 +455,21 @@ impl Parser {
         self.expect(&TokenKind::LeftBrace, "`{` to start the foreign block")?;
         self.skip_newlines();
         let mut functions = Vec::new();
+        let mut handles = Vec::new();
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            if matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "handle") {
+                match self.foreign_handle() {
+                    Ok(handle) => {
+                        handles.push(handle);
+                        if let Err(diagnostic) = self.end_of_statement("handle") {
+                            self.recover(diagnostic);
+                        }
+                    }
+                    Err(diagnostic) => self.recover(diagnostic),
+                }
+                self.skip_newlines();
+                continue;
+            }
             match self.foreign_function() {
                 Ok(function) => {
                     functions.push(function);
@@ -468,7 +484,27 @@ impl Parser {
         self.expect(&TokenKind::RightBrace, "`}` to end the foreign block")?;
         Ok(Foreign {
             library,
+            handles,
             functions,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `handle Name = "release"` in a foreign block.
+    fn foreign_handle(&mut self) -> Result<ForeignHandle> {
+        let start = self.advance().span.start;
+        let name = self.identifier("the handle's name")?;
+        if !self.eat(&TokenKind::Equal) {
+            return Err(self.expected("`=` and the C function releasing it").with_help(format!(
+                "name the function that frees a {0}: `handle {0} = \"{1}_free\"`",
+                name.name,
+                name.name.to_lowercase()
+            )));
+        }
+        let release = self.plain_string("the release function's name")?;
+        Ok(ForeignHandle {
+            name,
+            release,
             span: self.span_from(start),
         })
     }
@@ -532,21 +568,21 @@ impl Parser {
         })
     }
 
-    /// One of the C type names of a foreign declaration (`Int32`, `String`, ...).
+    /// One of the C type names of a foreign declaration (`Int32`, `String`,
+    /// ...), or a handle's name, with `?` after it when null stands for none.
+    /// Handles are looked up once the file is read ([`resolve_handles`]).
     fn foreign_type(&mut self) -> Result<ForeignTypeExpression> {
         let name = self.identifier("a C type")?;
-        let Some(ty) = ForeignType::from_name(&name.name) else {
-            let names: Vec<&str> = ForeignType::ALL.iter().map(|(name, _)| *name).collect();
-            return Err(Diagnostic::error(
-                format!("`{}` is not a C type a foreign function can use", name.name),
-                name.span,
-            )
-            .with_label("unknown C type")
-            .with_help(format!("use one of {}", names.join(", "))));
+        let (ty, handle) = match ForeignType::from_name(&name.name) {
+            Some(ty) => (ty, None),
+            None => (ForeignType::Handle, Some((name.name.clone(), String::new()))),
         };
+        let optional = self.eat(&TokenKind::Question);
         Ok(ForeignTypeExpression {
             ty,
-            span: name.span,
+            handle,
+            optional,
+            span: self.span_from(name.span.start),
         })
     }
 
@@ -2814,6 +2850,79 @@ static NEXT_CLOSE_SPAN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1 << 42);
 
 /// `name.close()` for a resource of `with`, with spans of its own.
+/// Gives each handle named in the foreign blocks of a file its release
+/// function, and checks what a foreign function may take and give.
+fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
+    let mut handles: HashMap<String, String> = HashMap::new();
+    for item in &program.items {
+        if let Item::Foreign(foreign) = item {
+            for handle in &foreign.handles {
+                if ForeignType::from_name(&handle.name.name).is_some() {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("`{}` is a C type already", handle.name.name),
+                            handle.name.span,
+                        )
+                        .with_label("pick another name for the handle"),
+                    );
+                }
+                handles.insert(handle.name.name.clone(), handle.release.clone());
+            }
+        }
+    }
+    for item in &mut program.items {
+        let Item::Foreign(foreign) = item else {
+            continue;
+        };
+        for function in &mut foreign.functions {
+            let types = function
+                .parameters
+                .iter_mut()
+                .map(|(_, ty)| ty)
+                .chain(function.result.iter_mut());
+            for ty in types {
+                if let Some((name, release)) = &mut ty.handle {
+                    match handles.get(name.as_str()) {
+                        Some(found) => *release = found.clone(),
+                        None => {
+                            let names: Vec<&str> =
+                                ForeignType::ALL.iter().map(|(name, _)| *name).collect();
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{name}` is not a C type a foreign function can use"
+                                    ),
+                                    ty.span,
+                                )
+                                .with_label("unknown C type")
+                                .with_help(format!(
+                                    "use one of {}, or a handle declared in a foreign block of this file: `handle {name} = \"release_function\"`",
+                                    names.join(", ")
+                                )),
+                            );
+                        }
+                    }
+                }
+                if ty.optional
+                    && !matches!(
+                        ty.ty,
+                        ForeignType::String | ForeignType::Pointer | ForeignType::Handle
+                    )
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("a C `{}` can't be absent", ty.ty.name()),
+                            ty.span,
+                        )
+                        .with_label("only pointers can be null")
+                        .with_help("`?` goes after String, Pointer or a handle"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn closing_call(name: &Identifier) -> Expression {
     let span = || {
         let start = NEXT_CLOSE_SPAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -392,6 +392,24 @@ pub struct ProgramObject {
     work: WorkDirectory,
     object: PathBuf,
     uses: Uses,
+    foreign: Foreign,
+}
+
+/// The C side of a program's `foreign` blocks: the functions written for
+/// its calls (`None` without foreign functions) and the libraries to link.
+#[derive(Clone, Default)]
+struct Foreign {
+    source: Option<String>,
+    libraries: Vec<String>,
+}
+
+impl Foreign {
+    fn of(program: &Program) -> Self {
+        Foreign {
+            source: crate::foreign::source(program),
+            libraries: crate::foreign::libraries(program),
+        }
+    }
 }
 
 /// Compiles a program to an object file. With `key` (a [`cache_key`] of
@@ -427,6 +445,7 @@ pub fn compile_program(
             work,
             object,
             uses: Uses::read(&uses),
+            foreign: Foreign::of(program),
         });
     }
     let machine = target_machine()?;
@@ -452,7 +471,12 @@ pub fn compile_program(
             keep_in_cache(&object, object_name);
         }
     }
-    Ok(ProgramObject { work, object, uses })
+    Ok(ProgramObject {
+        work,
+        object,
+        uses,
+        foreign: Foreign::of(program),
+    })
 }
 
 /// Links a compiled program with the runtime into the executable `output`,
@@ -525,12 +549,43 @@ pub fn link_program(
     }
     let runtime_object = compiled_runtime(&compiler, &flags, &source, work)?;
     timed("program: runtime", started);
+    // The functions calling C libraries, compiled with the program (they
+    // are small, and change with its declarations), then the libraries.
+    if let Some(glue) = &compiled.foreign.source {
+        let glue_source = work.path.join("foreign.c");
+        std::fs::write(&glue_source, glue).map_err(write_error)?;
+        let glue_object = work.path.join("foreign.o");
+        let result = Command::new(&compiler)
+            .args(["-O2", "-std=c11", "-w", "-fno-builtin", "-fPIC", "-c", "-o"])
+            .arg(&glue_object)
+            .arg(&glue_source)
+            .output()
+            .map_err(|error| {
+                BuildError::Tool(format!(
+                    "cannot run the C compiler `{compiler}` for the foreign functions: {error}"
+                ))
+            })?;
+        if !result.status.success() {
+            return Err(BuildError::Tool(format!(
+                "compiling the foreign functions with `{compiler}` failed:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            )));
+        }
+        objects.push(glue_object);
+    }
+    let libraries: Vec<String> = compiled
+        .foreign
+        .libraries
+        .iter()
+        .map(|library| format!("-l{library}"))
+        .collect();
     let result = Command::new(&compiler)
         .arg("-O2")
         .arg("-o")
         .arg(output)
         .args(&objects)
         .arg(&runtime_object)
+        .args(&libraries)
         .args(&extra)
         .arg("-lm")
         .arg("-pthread")

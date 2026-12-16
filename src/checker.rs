@@ -4839,6 +4839,18 @@ impl Checker {
     /// `Class(field = value, ...)`
     fn construct(&mut self, class: ClassId, arguments: &[Argument], span: Span) -> Type {
         let info = self.types.classes[class].clone();
+        if info
+            .fields
+            .iter()
+            .any(|(name, _)| name == crate::modules::HANDLE_FIELD)
+        {
+            self.error(
+                Diagnostic::error(format!("`{}` is a handle of a C library", info.name), span)
+                    .with_label("it can't be made here")
+                    .with_help("a handle comes from a foreign function that gives it"),
+            );
+            return Type::Class(class);
+        }
         // Fields are passed like function arguments: positional ones in
         // declaration order, then named ones.
         let description = format!("`{}`", info.name);

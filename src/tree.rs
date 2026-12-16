@@ -205,12 +205,12 @@ impl Printer {
                         let parameters: Vec<String> = function
                             .parameters
                             .iter()
-                            .map(|(name, ty)| format!("{}: {}", name.name, ty.ty.name()))
+                            .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
                             .collect();
                         let result = function
                             .result
                             .as_ref()
-                            .map(|ty| format!(" -> {}", ty.ty.name()))
+                            .map(|ty| format!(" -> {}", ty.written()))
                             .unwrap_or_default();
                         let symbol = function
                             .symbol

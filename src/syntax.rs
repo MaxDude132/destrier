@@ -75,7 +75,19 @@ pub enum Item {
 pub struct Foreign {
     /// What to link, as written: `"m"` links `-lm`.
     pub library: String,
+    /// `handle Database = "sqlite3_close"` lines.
+    pub handles: Vec<ForeignHandle>,
     pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// `handle Name = "release"` in a foreign block: a pointer the program
+/// owns, seen as a class of its own, given to the C function `release`
+/// after its last use (or when a `with` block closes it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignHandle {
+    pub name: Identifier,
+    pub release: String,
     pub span: Span,
 }
 
@@ -96,7 +108,23 @@ pub struct ForeignFunction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForeignTypeExpression {
     pub ty: ForeignType,
+    /// For [`ForeignType::Handle`]: the handle's name, then its release
+    /// function, once the parser has found its declaration.
+    pub handle: Option<(String, String)>,
+    /// `String?`, `Pointer?` or `Database?`: a null pointer stands for none.
+    pub optional: bool,
     pub span: Span,
+}
+
+impl ForeignTypeExpression {
+    /// As written: `Int32`, `Database?`.
+    pub fn written(&self) -> String {
+        let name = match &self.handle {
+            Some((name, _)) => name.as_str(),
+            None => self.ty.name(),
+        };
+        format!("{name}{}", if self.optional { "?" } else { "" })
+    }
 }
 
 /// The C types a foreign function may take and give.
@@ -122,6 +150,8 @@ pub enum ForeignType {
     String,
     /// `void *`.
     Pointer,
+    /// A `handle` of a foreign block: a `void *` the program owns.
+    Handle,
 }
 
 impl ForeignType {
@@ -174,7 +204,7 @@ impl ForeignType {
             ForeignType::Float => "double",
             ForeignType::Bool => "bool",
             ForeignType::String => "const char *",
-            ForeignType::Pointer => "void *",
+            ForeignType::Pointer | ForeignType::Handle => "void *",
         }
     }
 
@@ -187,6 +217,7 @@ impl ForeignType {
                 | ForeignType::Bool
                 | ForeignType::String
                 | ForeignType::Pointer
+                | ForeignType::Handle
         )
     }
 }
@@ -200,9 +231,12 @@ pub struct ForeignCall {
     pub symbol: String,
     /// The C types of the parameters, in order; the arguments are the
     /// function's parameters, of the matching Destrier types.
-    pub parameters: Vec<ForeignType>,
-    pub result: Option<ForeignType>,
+    pub parameters: Vec<ForeignTypeExpression>,
+    pub result: Option<ForeignTypeExpression>,
     pub arguments: Vec<Expression>,
+    /// The `close()` method of a handle: gives the pointer to its release
+    /// function now (`symbol`), and leaves the handle closed.
+    pub closes: bool,
 }
 
 /// Annotations before a declaration, outermost first.

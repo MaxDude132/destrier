@@ -815,11 +815,11 @@ impl Formatter<'_> {
                 let parameters: Vec<String> = function
                     .parameters
                     .iter()
-                    .map(|(name, ty)| format!("{}: {}", name.name, ty.ty.name()))
+                    .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
                     .collect();
                 let mut line = format!("fun {}({})", function.name.name, parameters.join(", "));
                 if let Some(result) = &function.result {
-                    line.push_str(&format!(" -> {}", result.ty.name()));
+                    line.push_str(&format!(" -> {}", result.written()));
                 }
                 if let Some(symbol) = &function.symbol {
                     line.push_str(&format!(" = {}", quoted(symbol)));
