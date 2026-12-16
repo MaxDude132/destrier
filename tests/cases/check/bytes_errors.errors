@@ -40,7 +40,7 @@ error: expected `String`, found `String ! TextError`
    |                ^^^^^^^^^^^^^^ `text` is declared as `String`
    = help: the value may be a failure: pass it up with `!`, or handle it with `match` or `value! { } else { }`
 
-error: set items must be `Int`, `Float`, `String` or `Bool`, not `Bytes`
+error: set items must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `Bytes`
   --> check/bytes_errors.dst:16:11
    |
 16 | seen: Set<Bytes> = Set()
