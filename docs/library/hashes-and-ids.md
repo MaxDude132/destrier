@@ -38,30 +38,41 @@ Hashes take text for now; `Bytes` will be accepted too once binary data is part 
 
 ## UUIDs
 
-The `uuid` module makes UUIDs (RFC 9562) as text in their usual lowercase form, so they go wherever a `String` goes: JSON fields, database columns, route parameters.
+The `uuid` module's `Uuid` is an id made without asking anyone, unique everywhere (RFC 9562). A `Uuid` goes where ids go: it is written as text in JSON, is a `UUID` column in Postgres (text in SQLite, see [databases](sql.md)), and a server reads it from a route's path or query, answering 422 to a text that is not one (see [web servers](server.md)).
 
-| Function | Gives | Notes |
+| Method | Gives | Notes |
 | --- | --- | --- |
-| `uuid4()` | `String` | Random (version 4), 122 random bits |
-| `uuid7()` | `String` | Starts with the Unix time in milliseconds (version 7), then 74 random bits: UUIDs made later sort after, which keeps a database index on them compact. It shows when it was made, so prefer `uuid4()` where that must stay private |
-| `is_uuid(text)` | `Bool` | 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12 joined by `-`, in either case |
-| `uuid_version(text)` | `Int?` | The version digit, `none` when `text` is not a UUID |
+| `Uuid.random()` | `Uuid` | Random (version 4): 122 random bits |
+| `Uuid.time_ordered()` | `Uuid` | The Unix time in milliseconds, then 74 random bits (version 7): UUIDs made later sort after, which keeps a database index on them compact. It shows when it was made, so prefer `Uuid.random()` where that must stay private |
+| `Uuid.parse(text)` | `Uuid ! UuidError` | 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12 joined by `-`, in either case, of any version |
+| `Uuid.nil()` | `Uuid` | Every bit 0 |
+| `text` | `String` | The field: lowercase, as `to_string` gives it |
+| `version()` | `Int` | 4 for `random`, 7 for `time_ordered` |
+| `made_at()` | `Instant?` | When a time-ordered UUID was made, to the millisecond; `none` for other versions |
+| `==` | `Bool` | The same UUID, whatever the case it was written in |
 
 ```destrier
-from uuid import uuid4, uuid7, is_uuid, uuid_version
+from uuid import Uuid, UuidError
 
-order = uuid7()
-print(order.length())
-print(is_uuid(order))
-print(uuid_version(order) ?? 0)
-print(uuid_version(uuid4()) ?? 0)
-print(is_uuid("not-a-uuid"))
+order = Uuid.time_ordered()
+print(order.text.length())
+print(order.version())
+print(Uuid.random().version())
+print(order == Uuid.parse(order.text.uppercase())!)
+print(Uuid.parse("0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F")!)
+match Uuid.parse("order 12") {
+    Failure(error) => print(error)
+    found => print(found)
+}
 ```
 
 ```text output
 36
-true
 7
 4
-false
+true
+0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f
+not a UUID: "order 12"
 ```
+
+`Uuid` is not available in browser pages yet: a page reads a UUID from JSON as a `String`.

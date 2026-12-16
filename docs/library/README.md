@@ -10,7 +10,7 @@ Destrier's standard library comes in two parts.
 **Modules, imported by name.** `from json import parse`, with no prefix:
 
 - [Regular expressions](regex.md): the `regex` module (patterns in RE2 syntax matched in linear time: finding, checking, replacing, splitting, named groups; literal patterns checked by the compiler), and raw strings `r"..."` to write them.
-- [Hashes and UUIDs](hashes-and-ids.md): the `hashing` module (SHA-2, SHA-3, MD5 and SHA-1 in hexadecimal, HMAC signatures) and the `uuid` module (random and time-ordered UUIDs as text).
+- [Hashes and UUIDs](hashes-and-ids.md): the `hashing` module (SHA-2, SHA-3, MD5 and SHA-1 in hexadecimal, HMAC signatures) and the `uuid` module (`Uuid`: random and time-ordered UUIDs, read and written by JSON, database columns and routes).
 - [Files and paths](files-and-paths.md): the `files` module (reading, writing, appending, deleting, folders) and the `path` module (pure helpers on path text).
 - [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).

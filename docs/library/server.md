@@ -89,7 +89,7 @@ Each parameter of a handler is read from the request, by its name and its type:
 | Parameter | Read from |
 | --- | --- |
 | named in the path (`id` in `/users/{id}`) | the path |
-| `Int`, `Float`, `String`, `Bool`, or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
+| `Int`, `Float`, `String`, `Bool`, a [`Uuid`](hashes-and-ids.md#uuids), or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
 | a class | the body, as JSON (decoded like `parse<T>`) |
 | `Header<T>` | the header of that name, with `_` as `-`: `user_agent: Header<String>` reads `user-agent` |
 | `Cookie<T>` | the cookie of that name |
