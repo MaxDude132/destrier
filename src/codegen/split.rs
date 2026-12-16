@@ -547,7 +547,7 @@ fn stays(expression: &Expression) -> bool {
         | ExpressionKind::Atomic(_)
         | ExpressionKind::With { .. }
         | ExpressionKind::Spread(_) => stays = false,
-        ExpressionKind::Name(name) if name == "panic" => stays = false,
+        ExpressionKind::Name(name) if name == "panic" || name == "exit" => stays = false,
         _ => {}
     });
     stays

@@ -92,7 +92,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | JSON: both `Json` values and typed classes, exact key names | 2026-12-13 | [item 69](spec-questions.md#item-69) |
 | HTTP: exact URL targets, status 400+ fails, simple and full forms | 2026-12-13 | [item 70](spec-questions.md#item-70) |
 | Library additions from the sample programs; `system` module | 2026-12-14 | [item 73](spec-questions.md#item-73), [item 74](spec-questions.md#item-74) |
-| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 144](spec-questions.md#item-144) |
+| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 146](spec-questions.md#item-146) |
 
 ## Applications
 
@@ -131,5 +131,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Stores, shared state in memory: `store Visits: Int (limit = 1000)` declared like a database, `get`/`put`/`change`/`forget` by text key with optional expiry; writes held in atomic blocks and handlers (a clash reruns them); optional limit drops the least recently used key | 2026-12-16 | [item 140](spec-questions.md#item-140) |
 | OAuth sign-in: an `oauth([google(), github(), oidc(name, issuer)], secret)` middleware handles state, PKCE and the code exchange, and the app's own callback handler gets `who: OAuthUser` and answers `SignIn`; the app links identities to its users; websockets read `SignedIn` (upgrades go through the middleware) | 2026-12-16 | [item 141](spec-questions.md#item-141) |
 | Calling C libraries: `foreign "m" { fun cosine(x: Float) -> Float = "cos" }` with sized C types (`Int32`, `Size`, `Float32`, `String`, `Pointer`), `handle Name = "release"` freed after last use or by `with`, every call `T ! ForeignError` (range, NUL, `errno`, null), one target per library with `pure fun`, libraries by name, C file or library file | 2026-12-16 | [item 142](spec-questions.md#item-142) |
+| Process basics: `eprint` beside `print`; `system.exit(code)` (a barrier, drops open atomic blocks); `system.run(program, arguments, ...)` gives `Output ! RunError`, a non-zero exit code being a failure, and is a barrier like `sleep`; `run_all(commands)` runs several at once as one barrier | 2026-12-16 | [item 144](spec-questions.md#item-144) |
+| Postgres: atomic blocks that only read run `SERIALIZABLE READ ONLY DEFERRABLE` (no predicate locks); "out of shared memory" (53200) runs the block again; a failed statement in an atomic block is undone alone (statement savepoints, except plain `SELECT`s), so the block's other writes commit as on SQLite | 2026-12-16 | [item 145](spec-questions.md#item-145) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
