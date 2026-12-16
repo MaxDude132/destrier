@@ -302,11 +302,19 @@ static void security_unseal(SecurityText *out, const char *secret, size_t secret
     free(sealed);
 }
 
+static void security_hex(SecurityText *text, const unsigned char *bytes, size_t length) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t index = 0; index < length; index++) {
+        char pair[2] = {digits[bytes[index] >> 4], digits[bytes[index] & 15]};
+        security_add(text, pair, 2);
+    }
+}
+
 String *destrier_security_run(String *operation, String *arguments) {
-    const char *starts[4] = {0};
-    size_t lengths[4] = {0};
-    size_t count = security_fields(arguments->bytes, (size_t)arguments->length, starts, lengths, 4);
-    for (size_t index = count; index < 4; index++) {
+    const char *starts[5] = {0};
+    size_t lengths[5] = {0};
+    size_t count = security_fields(arguments->bytes, (size_t)arguments->length, starts, lengths, 5);
+    for (size_t index = count; index < 5; index++) {
         starts[index] = "";
         lengths[index] = 0;
     }
@@ -379,6 +387,62 @@ String *destrier_security_run(String *operation, String *arguments) {
             security_field(&out, (const char *)bytes, length);
         }
         free(bytes);
+    } else if (strcmp(name, "sha256_hex") == 0) {
+        // The SHA-256 of the whole argument text's bytes (not a field, so
+        // that bytes that are not UTF-8 count as they are), in lowercase hex.
+        unsigned char digest[32];
+        destrier_sha256((const unsigned char *)arguments->bytes, (size_t)arguments->length,
+                      digest);
+        SecurityText text = {0};
+        security_hex(&text, digest, sizeof digest);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "aws4_signature") == 0) {
+        // Signature version 4 (S3 and AWS): the signing key made from the
+        // secret, the date (YYYYMMDD), the region and the service, then the
+        // HMAC of the string to sign with it, in hex.
+        SecurityText key = {0};
+        security_add(&key, "AWS4", 4);
+        security_add(&key, starts[0], lengths[0]);
+        unsigned char step[32];
+        destrier_hmac_sha256((const unsigned char *)key.bytes, key.length,
+                           (const unsigned char *)starts[1], lengths[1], step);
+        free(key.bytes);
+        for (int part = 2; part <= 4; part++) {
+            unsigned char next[32];
+            const char *input = part == 4 ? "aws4_request" : starts[part];
+            size_t length = part == 4 ? 12 : lengths[part];
+            destrier_hmac_sha256(step, 32, (const unsigned char *)input, length, next);
+            memcpy(step, next, 32);
+        }
+        unsigned char signature[32];
+        destrier_hmac_sha256(step, 32, (const unsigned char *)starts[4], lengths[4], signature);
+        SecurityText text = {0};
+        security_hex(&text, signature, sizeof signature);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "uri_encode") == 0) {
+        // Every byte but letters, digits and `-._~` as %XX (uppercase), as
+        // signature version 4 asks; `/` kept when the second field is "1".
+        bool keep_slash = lengths[1] == 1 && starts[1][0] == '1';
+        SecurityText text = {0};
+        static const char digits[] = "0123456789ABCDEF";
+        for (size_t index = 0; index < lengths[0]; index++) {
+            unsigned char byte = (unsigned char)starts[0][index];
+            if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+                (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_' ||
+                byte == '~' || (byte == '/' && keep_slash)) {
+                security_add(&text, (const char *)&byte, 1);
+            } else {
+                char escaped[3] = {'%', digits[byte >> 4], digits[byte & 15]};
+                security_add(&text, escaped, 3);
+            }
+        }
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes == NULL ? "" : text.bytes, text.length);
+        free(text.bytes);
     } else {
         security_field_c(&out, "error");
         security_field_c(&out, "unknown operation");

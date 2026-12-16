@@ -1,0 +1,16 @@
+// Columns named like the locals of the generated code (issue #93).
+from sql import sqlite, SqlError, Translated
+
+database Site on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Post {
+        created: Int = 0
+        rows: Int = 1
+        empty: Int = 2
+        title: Translated<String>
+        languages: Translated<String?>
+    }
+}
+
+post = Post.create(title = "Hello")!
+print("{post.id} {post.created} {post.rows} {post.empty} {post.title.in("en")}")

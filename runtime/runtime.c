@@ -27,6 +27,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <termios.h>
 #endif
 #include <unistd.h>
 #include <dirent.h>
@@ -1295,6 +1296,10 @@ typedef struct Group {
     // Folders the group created, removed again (when empty) if it fails.
     char **folders;
     size_t folder_count;
+    // Folders the group deleted with everything in them (`delete_folder`),
+    // removed when the outermost group succeeds.
+    char **deleted_folders;
+    size_t deleted_folder_count;
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
@@ -1465,6 +1470,50 @@ void destrier_atomic_begin(const String *writes) {
     current_group = group;
 }
 
+static void add_deleted_folder(Group *group, char *folder) {
+    group->deleted_folders =
+        realloc(group->deleted_folders, (group->deleted_folder_count + 1) * sizeof(char *));
+    if (group->deleted_folders == NULL) {
+        abort();
+    }
+    group->deleted_folders[group->deleted_folder_count++] = folder;
+}
+
+// Deletes a folder and everything inside it (links are removed, not
+// followed); 0 on success, else errno is set.
+static int remove_tree(const char *path) {
+    struct stat information;
+    if (lstat(path, &information) != 0) {
+        return -1;
+    }
+    if (S_ISDIR(information.st_mode)) {
+        DIR *folder = opendir(path);
+        if (folder == NULL) {
+            return -1;
+        }
+        struct dirent *entry;
+        while ((entry = readdir(folder)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            size_t length = strlen(path) + strlen(entry->d_name) + 2;
+            char *inner = allocate_bytes(length);
+            snprintf(inner, length, "%s/%s", path, entry->d_name);
+            int result = remove_tree(inner);
+            free(inner);
+            if (result != 0) {
+                int error = errno;
+                closedir(folder);
+                errno = error;
+                return -1;
+            }
+        }
+        closedir(folder);
+        return rmdir(path);
+    }
+    return unlink(path);
+}
+
 static void add_folder(Group *group, char *folder) {
     group->folders = realloc(group->folders, (group->folder_count + 1) * sizeof(char *));
     if (group->folders == NULL) {
@@ -1624,6 +1673,20 @@ static void atomic_put_in_place(Group *group) {
         }
     }
     free(group->folders);
+    for (size_t index = 0; index < group->deleted_folder_count; index++) {
+        if (parent != NULL) {
+            add_deleted_folder(parent, group->deleted_folders[index]);
+        } else {
+            if (remove_tree(group->deleted_folders[index]) != 0 && errno != ENOENT) {
+                char message[512];
+                snprintf(message, sizeof message, "an atomic group could not delete %s: %s",
+                         group->deleted_folders[index], strerror(errno));
+                raise_panic(copy_text(message));
+            }
+            free(group->deleted_folders[index]);
+        }
+    }
+    free(group->deleted_folders);
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
@@ -1666,6 +1729,10 @@ void destrier_atomic_abort(void) {
         free(group->folders[index - 1]);
     }
     free(group->folders);
+    for (size_t index = 0; index < group->deleted_folder_count; index++) {
+        free(group->deleted_folders[index]);
+    }
+    free(group->deleted_folders);
     free(group->printed);
     free(group);
 }
@@ -1970,6 +2037,62 @@ String *destrier_create_folder(String *path) {
     }
     free(copy);
     return NULL;
+}
+
+// NULL on success, or an error message. Deletes a folder and everything in
+// it. Inside an atomic group the folder goes when the outermost group
+// succeeds.
+String *destrier_delete_folder(String *path) {
+    struct stat information;
+    if (lstat(path->bytes, &information) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    if (!S_ISDIR(information.st_mode)) {
+        return string_from_c(strerror(ENOTDIR));
+    }
+    if (current_group != NULL) {
+        add_deleted_folder(current_group, copy_text(path->bytes));
+        return NULL;
+    }
+    if (remove_tree(path->bytes) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    return NULL;
+}
+
+// A new, empty folder of a name no one else has, in the system's temporary
+// folder (`TMPDIR`, else /tmp), readable by this user only; NULL with
+// `error` set when it cannot be made. Made inside an atomic group, it is
+// removed again (when empty) if the group fails.
+String *destrier_temporary_folder(String **error) {
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] == '\0') {
+        base = "/tmp";
+    }
+    size_t base_length = strlen(base);
+    while (base_length > 1 && base[base_length - 1] == '/') {
+        base_length--;
+    }
+    size_t length = base_length + 32;
+    char *path = allocate_bytes(length);
+    snprintf(path, length, "%.*s/destrier-XXXXXX", (int)base_length, base);
+#ifdef DESTRIER_WEB
+    errno = ENOSYS;
+    if (true) {
+#else
+    if (mkdtemp(path) == NULL) {
+#endif
+        *error = string_from_c(strerror(errno));
+        free(path);
+        return NULL;
+    }
+    String *made = string_from_c(path);
+    if (current_group != NULL) {
+        add_folder(current_group, path);
+    } else {
+        free(path);
+    }
+    return made;
 }
 
 // 47 random bits from the system, to seed a generator.
@@ -2443,6 +2566,65 @@ static uint32_t change_case(uint32_t code, bool upper) {
         }
     }
     return code;
+}
+
+// The length in bytes of the start of `string` (from `at`) that is `part`
+// ignoring the case of the letters `lowercase` changes, or -1: the two are
+// compared a character at a time in lowercase.
+static int64_t match_ignoring_case(String *string, int64_t at, String *part) {
+    int64_t start = at;
+    int64_t in_part = 0;
+    while (in_part < part->length) {
+        if (at >= string->length) {
+            return -1;
+        }
+        int64_t length;
+        int64_t part_length;
+        uint32_t mine = decode_character(string->bytes + at, string->length - at, &length);
+        uint32_t theirs =
+            decode_character(part->bytes + in_part, part->length - in_part, &part_length);
+        if (change_case(mine, false) != change_case(theirs, false)) {
+            return -1;
+        }
+        at += length > 0 ? length : 1;
+        in_part += part_length > 0 ? part_length : 1;
+    }
+    return at - start;
+}
+
+bool destrier_string_icontains(String *string, String *part) {
+    if (part->length == 0) {
+        return true;
+    }
+    for (int64_t start = 0; start < string->length;) {
+        if (match_ignoring_case(string, start, part) >= 0) {
+            return true;
+        }
+        int64_t length;
+        decode_character(string->bytes + start, string->length - start, &length);
+        start += length > 0 ? length : 1;
+    }
+    return false;
+}
+
+bool destrier_string_istarts_with(String *string, String *prefix) {
+    return match_ignoring_case(string, 0, prefix) >= 0;
+}
+
+// Tries each character boundary from which the rest of `string` is `suffix`.
+bool destrier_string_iends_with(String *string, String *suffix) {
+    if (suffix->length == 0) {
+        return true;
+    }
+    for (int64_t start = 0; start < string->length;) {
+        if (match_ignoring_case(string, start, suffix) == string->length - start) {
+            return true;
+        }
+        int64_t length;
+        decode_character(string->bytes + start, string->length - start, &length);
+        start += length > 0 ? length : 1;
+    }
+    return false;
 }
 
 String *destrier_string_case(String *string, int64_t upper) {
@@ -3719,6 +3901,7 @@ static struct {
     int (*easy_perform)(Curl *);
     int (*easy_getinfo)(Curl *, int, ...);
     void (*easy_cleanup)(Curl *);
+    void (*easy_reset)(Curl *);
     const char *(*easy_strerror)(int);
     CurlList *(*slist_append)(CurlList *, const char *);
     void (*slist_free_all)(CurlList *);
@@ -3774,6 +3957,7 @@ static void load_curl(void) {
     CURL_FUNCTION(easy_perform, "curl_easy_perform")
     CURL_FUNCTION(easy_getinfo, "curl_easy_getinfo")
     CURL_FUNCTION(easy_cleanup, "curl_easy_cleanup")
+    CURL_FUNCTION(easy_reset, "curl_easy_reset")
     CURL_FUNCTION(easy_strerror, "curl_easy_strerror")
     CURL_FUNCTION(slist_append, "curl_slist_append")
     CURL_FUNCTION(slist_free_all, "curl_slist_free_all")
@@ -3834,6 +4018,9 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 // the status code on the first line, then the status line and the header
 // lines of the response, an empty line, and the body; on failure, NULL with
 // the reason in `error`.
+static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
+                             String *body, int64_t timeout_word, String **error);
+
 String *destrier_http(String *method, String *url, String *headers, String *body,
                     int64_t timeout_word, String **error) {
     pthread_once(&curl_once, load_curl);
@@ -3846,6 +4033,110 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         *error = string_from_c("cannot start an HTTP request");
         return NULL;
     }
+    String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
+    curl.easy_cleanup(handle);
+    return answer;
+}
+
+// HTTP clients (`http.Client`): each keeps the handles of its finished
+// requests, and with them their open connections, for its next requests,
+// until it is closed. Requests running at the same time each take a handle
+// of their own.
+typedef struct {
+    bool open;
+    Curl **idle;
+    size_t idle_count;
+} HttpClient;
+
+static pthread_mutex_t http_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static HttpClient *http_clients = NULL;
+static size_t http_client_count = 0;
+
+// A new client, by number (from 1).
+int64_t destrier_http_open(void) {
+    pthread_mutex_lock(&http_clients_lock);
+    http_clients = realloc(http_clients, (http_client_count + 1) * sizeof(HttpClient));
+    if (http_clients == NULL) {
+        out_of_memory();
+    }
+    http_clients[http_client_count] = (HttpClient){.open = true};
+    int64_t number = (int64_t)++http_client_count;
+    pthread_mutex_unlock(&http_clients_lock);
+    return small_word(number);
+}
+
+// Closes a client's connections. Its requests still running close theirs
+// when they finish.
+void destrier_http_close(int64_t number_word) {
+    int64_t number = is_small(number_word) ? small_value(number_word) : 0;
+    Curl **idle = NULL;
+    size_t count = 0;
+    pthread_mutex_lock(&http_clients_lock);
+    if (number >= 1 && (size_t)number <= http_client_count && http_clients[number - 1].open) {
+        HttpClient *client = &http_clients[number - 1];
+        client->open = false;
+        idle = client->idle;
+        count = client->idle_count;
+        client->idle = NULL;
+        client->idle_count = 0;
+    }
+    pthread_mutex_unlock(&http_clients_lock);
+    for (size_t index = 0; index < count; index++) {
+        curl.easy_cleanup(idle[index]);
+    }
+    free(idle);
+}
+
+// One request of a client: as `destrier_http`, on a handle that may already
+// hold a connection to the server.
+String *destrier_http_client(int64_t number_word, String *method, String *url, String *headers,
+                           String *body, int64_t timeout_word, String **error) {
+    pthread_once(&curl_once, load_curl);
+    if (curl.problem != NULL) {
+        *error = string_from_c(curl.problem);
+        return NULL;
+    }
+    int64_t number = is_small(number_word) ? small_value(number_word) : 0;
+    Curl *handle = NULL;
+    pthread_mutex_lock(&http_clients_lock);
+    if (number >= 1 && (size_t)number <= http_client_count) {
+        HttpClient *client = &http_clients[number - 1];
+        if (client->idle_count > 0) {
+            handle = client->idle[--client->idle_count];
+        }
+    }
+    pthread_mutex_unlock(&http_clients_lock);
+    if (handle == NULL) {
+        handle = curl.easy_init();
+        if (handle == NULL) {
+            *error = string_from_c("cannot start an HTTP request");
+            return NULL;
+        }
+    } else {
+        // The options of the last request go; its connection stays.
+        curl.easy_reset(handle);
+    }
+    String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
+    bool kept = false;
+    pthread_mutex_lock(&http_clients_lock);
+    if (number >= 1 && (size_t)number <= http_client_count && http_clients[number - 1].open) {
+        HttpClient *client = &http_clients[number - 1];
+        client->idle = realloc(client->idle, (client->idle_count + 1) * sizeof(Curl *));
+        if (client->idle == NULL) {
+            out_of_memory();
+        }
+        client->idle[client->idle_count++] = handle;
+        kept = true;
+    }
+    pthread_mutex_unlock(&http_clients_lock);
+    if (!kept) {
+        curl.easy_cleanup(handle);
+    }
+    return answer;
+}
+
+static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
+                             String *body, int64_t timeout_word, String **error) {
     char problem[256] = "";
     Buffer received = {0}, head = {0};
     CurlList *list = NULL;
@@ -3859,6 +4150,42 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         list = curl.slist_append(list, copy);
         free(copy);
         line += length + (end == NULL ? 0 : 1);
+    }
+    // A page rendered for a request passes on the request's language
+    // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
+    // the fetch names that header itself.
+    const char *page_base = getenv("DESTRIER_PAGE_BASE");
+    const char *forwarded = getenv("DESTRIER_PAGE_HEADERS");
+    if (page_base != NULL && forwarded != NULL &&
+        strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
+        for (const char *at = forwarded; *at != '\0';) {
+            const char *end = strchr(at, '\n');
+            size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
+            const char *colon = memchr(at, ':', length);
+            bool named = false;
+            if (colon != NULL) {
+                size_t name_length = (size_t)(colon - at);
+                for (const char *given = headers->bytes; *given != '\0';) {
+                    if (strncasecmp(given, at, name_length) == 0 && given[name_length] == ':') {
+                        named = true;
+                        break;
+                    }
+                    const char *next = strchr(given, '\n');
+                    if (next == NULL) {
+                        break;
+                    }
+                    given = next + 1;
+                }
+            }
+            if (colon != NULL && !named) {
+                char *copy = allocate_bytes(length + 1);
+                memcpy(copy, at, length);
+                copy[length] = '\0';
+                list = curl.slist_append(list, copy);
+                free(copy);
+            }
+            at += length + (end == NULL ? 0 : 1);
+        }
     }
     int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
     curl.easy_setopt(handle, CURL_URL, url->bytes);
@@ -3893,7 +4220,6 @@ String *destrier_http(String *method, String *url, String *headers, String *body
     int code = curl.easy_perform(handle);
     long status = 0;
     curl.easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
-    curl.easy_cleanup(handle);
     curl.slist_free_all(list);
     if (code != 0) {
         *error = string_from_c(problem[0] != '\0' ? problem : curl.easy_strerror(code));
@@ -7176,10 +7502,107 @@ String *destrier_environment(String *name) {
     return value == NULL ? NULL : string_from_c(value);
 }
 
+// A program with an admin: the script adding an account, run instead of the
+// program for `./app admin user add <name>`.
+static void (*admin_script)(void);
+
+void destrier_admin_command(void (*script)(void)) {
+    admin_script = script;
+}
+
+#ifndef DESTRIER_WEB
+// One line of standard input, without its newline; not shown when it comes
+// from a terminal. NULL at the end of the input.
+static char *admin_read_password(const char *prompt, bool terminal) {
+    fputs(prompt, stderr);
+    fflush(stderr);
+    struct termios before;
+    bool hidden = terminal && tcgetattr(STDIN_FILENO, &before) == 0;
+    if (hidden) {
+        struct termios quiet = before;
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &quiet);
+    }
+    char *line = NULL;
+    size_t size = 0;
+    ssize_t length = getline(&line, &size, stdin);
+    if (hidden) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &before);
+    }
+    if (terminal) {
+        fputc('\n', stderr);
+    }
+    if (length < 0) {
+        free(line);
+        return NULL;
+    }
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
+        line[--length] = '\0';
+    }
+    return line;
+}
+
+// `./app admin user add <name>`: the password from DESTRIER_ADMIN_PASSWORD, or
+// asked for (twice on a terminal), then the admin's script. -1 when the
+// arguments ask for something else, or the exit code.
+static int admin_command(int32_t argument_count, char **arguments) {
+    if (admin_script == NULL || argument_count < 2 || strcmp(arguments[1], "admin") != 0) {
+        return -1;
+    }
+    if (argument_count != 5 || strcmp(arguments[2], "user") != 0 || strcmp(arguments[3], "add") != 0) {
+        fprintf(stderr, "error: write `%s admin user add <name>`\n", arguments[0]);
+        return 2;
+    }
+    const char *given = getenv("DESTRIER_ADMIN_PASSWORD");
+    char *password = given != NULL ? strdup(given) : NULL;
+    if (password == NULL) {
+        bool terminal = isatty(STDIN_FILENO);
+        password = admin_read_password("Password: ", terminal);
+        if (password != NULL && terminal) {
+            char *again = admin_read_password("Again: ", terminal);
+            bool same = again != NULL && strcmp(again, password) == 0;
+            free(again);
+            if (!same) {
+                fprintf(stderr, "error: the passwords differ\n");
+                free(password);
+                return 1;
+            }
+        }
+        if (password == NULL) {
+            fprintf(stderr, "error: no password given\n");
+            return 1;
+        }
+    }
+    // Characters, not bytes.
+    size_t characters = 0;
+    for (const char *at = password; *at != '\0'; at++) {
+        characters += ((unsigned char)*at & 0xC0) != 0x80;
+    }
+    if (characters < 8) {
+        fprintf(stderr, "error: a password needs at least 8 characters\n");
+        free(password);
+        return 1;
+    }
+    setenv("DESTRIER_ADMIN_NAME", arguments[4], 1);
+    setenv("DESTRIER_ADMIN_PASSWORD", password, 1);
+    free(password);
+    return 0;
+}
+#endif
+
 int32_t destrier_main(void (*script)(void), int32_t argument_count, char **arguments) {
     program_argument_count = argument_count;
     program_arguments = arguments;
     script_function = script;
+#ifndef DESTRIER_WEB
+    int adding = admin_command(argument_count, arguments);
+    if (adding > 0) {
+        return adding;
+    }
+    if (adding == 0) {
+        script_function = admin_script;
+    }
+#endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
     prepare_thread_stack();

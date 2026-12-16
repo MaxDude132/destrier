@@ -115,10 +115,11 @@ docker run --rm -p 8000:8000 -v notes-data:/data -e DATABASE_URL=sqlite:/data/no
 What the Dockerfile does, and the arguments it takes:
 
 - `--build-arg APP=src/main.dst` names the entry file (default `app.dst`). The files it imports, and its `migrations/` folders, are compiled into the program: the image holds no source.
-- `--build-arg DST_VERSION=1.0.0` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
-- Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1.0.0 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
+- `--build-arg DST_VERSION=1.0.1` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
+- Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1.0.1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
 - The runtime stage installs `curl`, for the health check, and `ca-certificates`. `curl` brings `libcurl`, which programs using the [http module](library/http.md) load when they run.
 - The program runs as the user `destrier`, in `/app`. `/data` is a volume, owned by that user, for an SQLite database; a Postgres app does not need it.
+- Uploaded files (`upload.store`, the admin's file and picture columns) go to the media folder, which a fresh deploy loses unless it is on a volume. On platforms without volumes, or with several instances, keep them in a bucket with `Server(media = Bucket.from_environment() ?? Folder("media"))` ([files in a bucket](library/server.md#files-in-a-bucket)).
 - `HOST=0.0.0.0` and `PORT=8000` are set, and port 8000 is exposed.
 - `HEALTHCHECK` asks `http://127.0.0.1:$PORT/health` every 30 seconds, so `docker ps` shows the container as `healthy` or `unhealthy`. Change the path if your health check is elsewhere, or delete the line if there is none.
 - The program is started in the exec form, as process 1, so `docker stop` sends SIGTERM to the server itself (see [Shutting down](#shutting-down)).
@@ -243,6 +244,14 @@ docker run --rm -e DATABASE_URL=postgres://... notes-build dst migrate app.dst
 Run it as a release step of your platform (a Kubernetes Job, a CI step before the rollout, Fly's `release_command`), with the same `DATABASE_URL` as the app.
 
 Either way, the old version keeps running while the migration runs, and until the new version replaces it, so each migration must leave a schema the old version still works with. `dst migrations make` [splits a change](library/sql.md#migrations) that would break it into expand, backfill and contract steps: deploy them one release at a time. A program that starts against a database with a migration it does not know refuses to use it, so rolling back to an older version after a migration does not write to a schema it does not expect; a mistake is fixed by a new migration, not by undoing one.
+
+## The first admin account
+
+An app with an [admin](library/admin.md) adds its accounts itself, so the running image needs nothing more: the program takes `admin user add`, reads the password from `DESTRIER_ADMIN_PASSWORD` (or asks for it twice on a terminal) and adds the account to the database it uses, without starting the server:
+
+```sh
+docker run --rm -it -v notes-data:/data -e DATABASE_URL=sqlite:/data/notes.db notes /app/server admin user add max
+```
 
 ## Without containers
 

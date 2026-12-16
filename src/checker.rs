@@ -46,6 +46,10 @@ pub struct Checked {
     /// The calls `parse<T>(text)` and `to_json(value)` of the `json` module,
     /// for which code is generated (see [`crate::json`]).
     pub json_requests: Vec<JsonRequest>,
+    /// The enums compared with `==` that have no `equals` method, and every
+    /// enum their fields compare, for which `equals` is generated (see
+    /// [`crate::equality`]).
+    pub equality_requests: Vec<EnumId>,
     /// The calls that leave out arguments with default values, for which
     /// helper functions are generated (see [`crate::defaults`]).
     pub default_requests: Vec<DefaultRequest>,
@@ -143,6 +147,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
         json_requests: std::mem::take(&mut checker.json_requests),
+        equality_requests: std::mem::take(&mut checker.equality_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         value_requests: std::mem::take(&mut checker.value_requests),
         failure_requests: std::mem::take(&mut checker.failure_requests),
@@ -323,6 +328,9 @@ struct Context {
     bindings: Vec<(String, Type)>,
     /// How many `atomic` blocks the checker is inside.
     atomic_depth: usize,
+    /// The types of the resources of the `with` blocks the checker is
+    /// inside: a `return` or `fail` may not carry one out.
+    resources: Vec<Type>,
 }
 
 /// Which cases of a matched value a pattern, or a set of arms, covers.
@@ -440,10 +448,11 @@ struct Checker {
     script_bindings: Vec<(String, Type)>,
     /// Set by an `if` or presence block whose absent or failing branch always
     /// exits: after that statement, the name keeps its narrowed type.
-    exit_narrowing: Option<(Span, String, Type)>,
+    exit_narrowing: Option<(Span, Vec<(String, Type)>)>,
     annotations: HashMap<Span, Type>,
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
+    equality_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     failure_requests: Vec<FailureRequest>,
@@ -563,6 +572,7 @@ impl Checker {
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Database(_)
+                | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {
@@ -1884,6 +1894,7 @@ impl Checker {
             self_class: None,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -1918,6 +1929,7 @@ impl Checker {
             self_class: if has_self { class } else { None },
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -2013,6 +2025,7 @@ impl Checker {
             self_class: None,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -2194,6 +2207,76 @@ impl Checker {
         }
     }
 
+    /// The narrowed types a condition gives names and paths when it is
+    /// `outcome`: `x is none` false gives `x` without `none`, `x is
+    /// Failure(_)` false without the failure, `!` swaps, `||` false and `&&`
+    /// true give what both sides give.
+    fn condition_facts(
+        &self,
+        condition: &Expression,
+        outcome: bool,
+        facts: &mut Vec<(String, Type)>,
+    ) {
+        match &condition.kind {
+            ExpressionKind::Is { value, pattern } if !outcome => {
+                let Some(name) = self.path_key(value) else {
+                    return;
+                };
+                let Some(ty) = self.expression_types.get(&value.span) else {
+                    return;
+                };
+                let Parts {
+                    success,
+                    optional,
+                    error,
+                } = parts(ty);
+                let narrowed = match &pattern.kind {
+                    PatternKind::None if optional => rebuild(&success, false, error.as_ref()),
+                    PatternKind::Failure(_) if error.is_some() => rebuild(&success, optional, None),
+                    _ => return,
+                };
+                match facts.iter_mut().find(|(known, _)| *known == name) {
+                    // `x is none || x is Failure(_)`: neither.
+                    Some((_, known)) => {
+                        let both = parts(known);
+                        let this = parts(&narrowed);
+                        *known = rebuild(
+                            &both.success,
+                            both.optional && this.optional,
+                            if this.error.is_some() {
+                                both.error.as_ref()
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    None => facts.push((name, narrowed)),
+                }
+            }
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Not,
+                operand,
+            } => self.condition_facts(operand, !outcome, facts),
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Or,
+                left,
+                right,
+            } if !outcome => {
+                self.condition_facts(left, false, facts);
+                self.condition_facts(right, false, facts);
+            }
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left,
+                right,
+            } if outcome => {
+                self.condition_facts(left, true, facts);
+                self.condition_facts(right, true, facts);
+            }
+            _ => {}
+        }
+    }
+
     /// What a presence check narrows: a name, or a path of fields from a
     /// name or `self` (`item.supplier`, `self.owner.email`).
     fn path_key(&self, expression: &Expression) -> Option<String> {
@@ -2322,13 +2405,15 @@ impl Checker {
     /// After `if user is none { return 0 }` or `user? { } else { fail error }`,
     /// `user` is known to be present for the rest of the block.
     fn narrow_after(&mut self, statement: &Statement) {
-        let Some((span, name, ty)) = self.exit_narrowing.take() else {
+        let Some((span, narrowed)) = self.exit_narrowing.take() else {
             return;
         };
         if let Statement::Expression(expression) = statement
             && expression.span == span
         {
-            self.narrow(&name, ty);
+            for (name, ty) in narrowed {
+                self.narrow(&name, ty);
+            }
         }
     }
 
@@ -2453,6 +2538,171 @@ impl Checker {
         let ty = self.expression_type(expression, used);
         self.expression_types.insert(expression.span, ty.clone());
         ty
+    }
+
+    /// `with name = value, ... { body }`: each value is bound for the block
+    /// and closed after it. The value is the block's, with the failures of
+    /// `close()` added when it can fail.
+    fn with_expression(&mut self, bindings: &[WithBinding], body: &Block, used: bool) -> Type {
+        self.push_scope();
+        let mut failures: Vec<(Type, Span)> = Vec::new();
+        let mut resources = Vec::new();
+        for binding in bindings {
+            let ty = self.expression(&binding.value, true);
+            let ty = match ty {
+                Type::Optional(_) | Type::None => {
+                    self.error(
+                        Diagnostic::error("a resource of `with` may be absent", binding.value.span)
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help("pass absence up with `?`, or give a default with `??`: the block only runs with a value"),
+                    );
+                    Type::Error
+                }
+                Type::Fallible(..) => {
+                    self.error(
+                        Diagnostic::error("a resource of `with` may be a failure", binding.value.span)
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help("pass the failure up with `!`: a value that failed to open never enters the block"),
+                    );
+                    Type::Error
+                }
+                other => other,
+            };
+            self.bind(&binding.name.name, ty.clone(), binding.name.span);
+            if ty.is_error() || ty == Type::Never {
+                continue;
+            }
+            let close = self
+                .types
+                .members(&ty)
+                .and_then(|members| members.method("close").cloned());
+            match close {
+                None => {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`{}` has no `close()` method", self.display(&ty)),
+                            binding.value.span,
+                        )
+                        .with_label("a resource of `with` is closed with `close()` after the block")
+                        .with_help("give the class a method `fun close() -> Unit` (or `-> Unit ! SomeError`)"),
+                    );
+                    continue;
+                }
+                Some(signature)
+                    if signature
+                        .defaults
+                        .as_ref()
+                        .map_or(signature.parameters.len(), |defaults| defaults.required)
+                        > 0 =>
+                {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the `close` method of `{}` takes arguments", self.display(&ty)),
+                            binding.value.span,
+                        )
+                        .with_label("`with` calls `close()` with none")
+                        .with_help("give every parameter of `close` a default value, or write a `close()` without parameters"),
+                    );
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let closed = self.expression(&binding.close, true);
+            match closed {
+                Type::Unit | Type::Error | Type::Never => {}
+                Type::Fallible(value, failure) if *value == Type::Unit => {
+                    failures.push((*failure, binding.value.span));
+                }
+                other => {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the `close` method of `{}` gives `{}`", self.display(&ty), self.display(&other)),
+                            binding.value.span,
+                        )
+                        .with_label("`close()` must give `Unit`, or `Unit ! SomeError`")
+                        .with_help("make `close()` return `Unit`, or `Unit ! SomeError` when closing can fail"),
+                    );
+                }
+            }
+            resources.push(ty);
+        }
+        let depth = self.context().resources.len();
+        self.context
+            .as_mut()
+            .expect("context")
+            .resources
+            .extend(resources);
+        let body_type = self.block(body, used);
+        let value_span = match body.statements.last() {
+            Some(Statement::Expression(last)) => last.span,
+            _ => body.span,
+        };
+        self.check_kept_resource(&body_type, value_span, "the block's value");
+        self.context
+            .as_mut()
+            .expect("context")
+            .resources
+            .truncate(depth);
+        self.pop_scope();
+        // One failure type for the whole: the block's own (when its value is
+        // a failure) and those of every `close()` must agree.
+        let (value, mut failure) = match body_type {
+            Type::Fallible(value, failure) if !failures.is_empty() => (*value, Some(*failure)),
+            other => (other, None),
+        };
+        if failures.is_empty() {
+            return value;
+        }
+        for (ty, span) in failures {
+            match &failure {
+                None => failure = Some(ty),
+                Some(existing) => {
+                    if self.types.fits(&ty, existing) {
+                    } else if self.types.fits(existing, &ty) {
+                        failure = Some(ty);
+                    } else {
+                        let message = format!(
+                            "closing fails with `{}`, which is not `{}`",
+                            self.display(&ty),
+                            self.display(existing)
+                        );
+                        self.error(
+                            Diagnostic::error(message, span)
+                                .with_label("the `with` gives one failure type")
+                                .with_help("close resources failing the same way in one `with`, or nest two `with` blocks and convert one failure with `map_failure`"),
+                        );
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(failure) => Type::Fallible(Box::new(value), Box::new(failure)),
+            None => value,
+        }
+    }
+
+    /// Reports a resource of an enclosing `with` that `ty` could carry out of
+    /// its block, where it would be used after `close()`.
+    fn check_kept_resource(&mut self, ty: &Type, span: Span, what: &str) {
+        let Some(context) = &self.context else { return };
+        let found = context
+            .resources
+            .iter()
+            .find(|resource| type_holds(&self.types, ty, resource, &mut Vec::new()))
+            .cloned();
+        if let Some(resource) = found {
+            let message = format!(
+                "{what} could carry a `{}` out of its `with` block",
+                self.display(&resource)
+            );
+            self.error(
+                Diagnostic::error(message, span)
+                    .with_label("it is closed when the block ends")
+                    .with_help(
+                        "keep a resource inside its block: give back what you read from it instead",
+                    ),
+            );
+        }
     }
 
     fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
@@ -2634,7 +2884,7 @@ impl Checker {
                             && let Some(name) = subject_key
                             && !success_type.is_error()
                         {
-                            self.exit_narrowing = Some((span, name, success_type));
+                            self.exit_narrowing = Some((span, vec![(name, success_type)]));
                         }
                         self.join_branches(&then_type, &else_type, else_block.span, used)
                     }
@@ -2684,8 +2934,6 @@ impl Checker {
                 else_branch,
             } => {
                 self.push_scope();
-                // `if name is none { exit }` narrows `name` afterwards.
-                let mut narrowed_after_exit = None;
                 if let ExpressionKind::Is { value, pattern } = &condition.kind {
                     let value_type = self.expression(value, true);
                     let mut bindings = Vec::new();
@@ -2693,40 +2941,38 @@ impl Checker {
                     for (name, ty, span) in bindings {
                         self.bind(&name, ty, span);
                     }
-                    if let Some(name) = self.path_key(value) {
-                        let Parts {
-                            success,
-                            optional,
-                            error,
-                        } = parts(&value_type);
-                        narrowed_after_exit = match &pattern.kind {
-                            PatternKind::None if optional => {
-                                Some((name.clone(), rebuild(&success, false, error.as_ref())))
-                            }
-                            PatternKind::Failure(_) if error.is_some() => {
-                                Some((name.clone(), rebuild(&success, optional, None)))
-                            }
-                            _ => None,
-                        };
-                    }
                 } else {
                     let condition_type = self.expression(condition, true);
                     self.require_condition(&condition_type, condition.span);
+                }
+                // What the condition tells of names and paths in each branch:
+                // in `if a is none || b is none { } else { }`, the else branch
+                // has both, and so has the rest of the block when the then
+                // branch always exits.
+                let mut when_true = Vec::new();
+                self.condition_facts(condition, true, &mut when_true);
+                let mut when_false = Vec::new();
+                self.condition_facts(condition, false, &mut when_false);
+                for (name, ty) in &when_true {
+                    self.narrow(name, ty.clone());
                 }
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
                 self.next_branch(&before, &mut done);
-                let else_type = else_branch
-                    .as_ref()
-                    .map(|else_branch| self.expression(else_branch, used));
+                let else_type = else_branch.as_ref().map(|else_branch| {
+                    self.push_scope();
+                    for (name, ty) in &when_false {
+                        self.narrow(name, ty.clone());
+                    }
+                    let else_type = self.expression(else_branch, used);
+                    self.pop_scope();
+                    else_type
+                });
                 self.end_branches(done);
-                if else_branch.is_none()
-                    && then_type == Type::Never
-                    && let Some((name, ty)) = narrowed_after_exit
-                {
-                    self.exit_narrowing = Some((span, name, ty));
+                if else_branch.is_none() && then_type == Type::Never && !when_false.is_empty() {
+                    self.exit_narrowing = Some((span, when_false));
                 }
                 match else_branch {
                     Some(else_branch) => {
@@ -2804,6 +3050,7 @@ impl Checker {
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::With { bindings, body } => self.with_expression(bindings, body, used),
             ExpressionKind::Atomic(block) => {
                 self.context.as_mut().expect("context").atomic_depth += 1;
                 let ty = self.block(block, used);
@@ -2857,6 +3104,7 @@ impl Checker {
                 match value {
                     Some(value) => {
                         let ty = self.expression(value, true);
+                        self.check_kept_resource(&ty, value.span, "`return`");
                         if !self.types.fits(&ty, &return_type) {
                             let message =
                                 format!("the function returns `{}`", self.display(&return_type));
@@ -2893,6 +3141,7 @@ impl Checker {
             ExpressionKind::Fail(value) => {
                 self.note_lazy_exit(span, "`fail`");
                 let ty = self.expression(value, true);
+                self.check_kept_resource(&ty, value.span, "`fail`");
                 match self.context().return_type.clone() {
                     Type::Fallible(_, error) => {
                         if !self.types.fits(&ty, &error) {
@@ -3127,6 +3376,7 @@ impl Checker {
             self_class: enclosing.self_class,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         let consumed = std::mem::take(&mut self.consumed);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
@@ -3191,6 +3441,59 @@ impl Checker {
                 signature,
             },
         );
+    }
+    /// Whether `==` can compare two values of an enum with no `equals`
+    /// method: every field of every variant compares with `==`. Fills
+    /// `enums` with it and the enums its fields compare the same way; the
+    /// error is a help line naming a field that does not compare.
+    fn enum_comparable(&self, enumeration: EnumId, enums: &mut Vec<EnumId>) -> Result<(), String> {
+        if enums.contains(&enumeration) {
+            return Ok(());
+        }
+        let info = &self.types.enums[enumeration];
+        if !info.type_parameters.is_empty() || info.instance_of.is_some() {
+            return Err(format!(
+                "`==` compares the values of an enum without type parameters; give `{}` a `fun equals(other: {}) -> Bool` method",
+                info.name, info.name
+            ));
+        }
+        enums.push(enumeration);
+        for &variant in &info.variants {
+            for (field, ty) in &self.types.classes[variant].fields {
+                if !self.field_comparable(ty, enums) {
+                    return Err(format!(
+                        "`==` compares two `{}` values field by field, but the field `{field}` of `{}` is `{}`, which `==` cannot compare",
+                        info.name,
+                        self.types.classes[variant].name,
+                        self.display(ty)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `==` compares two values of a field's type.
+    fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit => true,
+            Type::Optional(inner) => self.field_comparable(inner, enums),
+            _ => {
+                let equals = self
+                    .types
+                    .members(ty)
+                    .and_then(|members| members.method("equals").cloned());
+                if let Some(equals) = equals {
+                    return equals.parameters.len() == 1
+                        && equals.return_type == Type::Bool
+                        && self.types.fits(ty, &equals.parameters[0].1);
+                }
+                match self.types.enum_of(ty) {
+                    Some(enumeration) => self.enum_comparable(enumeration, enums).is_ok(),
+                    None => false,
+                }
+            }
+        }
     }
 
     fn binary(
@@ -3314,6 +3617,27 @@ impl Checker {
                         && equals.return_type == Type::Bool
                         && self.types.fits(&right_type, &equals.parameters[0].1)
                 });
+                // Two values of one enum compare variant and fields, when
+                // every field compares with `==`.
+                let mut enum_problem = None;
+                if !(basic || opted_in)
+                    && equals.is_none()
+                    && let Some(enumeration) = self.types.enum_of(&left_type)
+                    && self.types.enum_of(&right_type) == Some(enumeration)
+                {
+                    let mut enums = Vec::new();
+                    match self.enum_comparable(enumeration, &mut enums) {
+                        Ok(()) => {
+                            for enumeration in enums {
+                                if !self.equality_requests.contains(&enumeration) {
+                                    self.equality_requests.push(enumeration);
+                                }
+                            }
+                            return Type::Bool;
+                        }
+                        Err(problem) => enum_problem = Some(problem),
+                    }
+                }
                 if !(basic || opted_in) {
                     let mut diagnostic = Diagnostic::error(
                         format!(
@@ -3331,6 +3655,8 @@ impl Checker {
                         diagnostic = diagnostic.with_help(
                             "to test for absence, use `value is none` or `value ? a : b`",
                         );
+                    } else if let Some(problem) = enum_problem {
+                        diagnostic = diagnostic.with_help(problem);
                     } else if let Some(equals) = &equals {
                         diagnostic = diagnostic.with_help(format!(
                             "`==` calls `equals`, but `{}` is not `fun equals(other: {}) -> Bool`",
@@ -3910,6 +4236,21 @@ impl Checker {
         let mut diagnostic = Diagnostic::error(message, span).with_label(context.to_string());
         for help in self.mismatch_help(actual, expected) {
             diagnostic = diagnostic.with_help(help);
+        }
+        // A server's `media` was a folder's path until it took a folder or
+        // a bucket (spec item 135): `dst fix` writes `Folder(...)` around
+        // it (and the import, see fix.rs).
+        let media = matches!(
+            self.display(expected).as_str(),
+            "storage.Media" | "storage.Media?"
+        );
+        if media && matches!(actual, Type::String) {
+            diagnostic = diagnostic
+                .with_help(
+                    "a server's `media` is a `Folder(...)` or a `Bucket` from the `storage` module: `media = Folder(\"uploads\")`; `dst fix` writes it",
+                )
+                .with_fix(Span::at(span.start), "Folder(")
+                .with_fix(Span::at(span.end), ")");
         }
         self.error(diagnostic);
     }
@@ -4737,7 +5078,10 @@ impl Checker {
         let contents = || ("contents".to_string(), Type::String);
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
-            "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
+            "delete_file" | "create_folder" | "delete_folder" => {
+                (vec![path()], fallible(Type::Unit))
+            }
+            "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
@@ -4831,6 +5175,22 @@ impl Checker {
                         ("parameters".to_string(), Type::List(Box::new(Type::String))),
                     ],
                     fallible(Type::List(Box::new(Type::String))),
+                )
+            }
+            "http_open" => (Vec::new(), Type::Int),
+            "http_close" => (vec![("client".to_string(), Type::Int)], Type::Unit),
+            "client_read" | "client_write" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        ("client".to_string(), Type::Int),
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        text("body"),
+                        ("milliseconds".to_string(), Type::Int),
+                    ],
+                    fallible(Type::String),
                 )
             }
             "http_read" | "http_write" | "browser_fetch" => {
@@ -5251,23 +5611,38 @@ impl Checker {
         }
     }
 
-    /// Whether `==` works on two values of this type: basic types, and
-    /// values with a fitting `equals` method.
-    fn supports_equality(&self, ty: &Type) -> bool {
+    /// Whether `==` works on two values of this type: basic types, values
+    /// with a fitting `equals` method, and enums whose fields all compare
+    /// (recorded, for their `equals` to be generated).
+    fn supports_equality(&mut self, ty: &Type) -> bool {
         if matches!(
             ty,
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
         ) {
             return true;
         }
-        self.types
+        let equals = self
+            .types
             .members(ty)
-            .and_then(|members| members.method("equals").cloned())
-            .is_some_and(|equals| {
-                equals.parameters.len() == 1
-                    && equals.return_type == Type::Bool
-                    && self.types.fits(ty, &equals.parameters[0].1)
-            })
+            .and_then(|members| members.method("equals").cloned());
+        if let Some(equals) = equals {
+            return equals.parameters.len() == 1
+                && equals.return_type == Type::Bool
+                && self.types.fits(ty, &equals.parameters[0].1);
+        }
+        let Some(enumeration) = self.types.enum_of(ty) else {
+            return false;
+        };
+        let mut enums = Vec::new();
+        if self.enum_comparable(enumeration, &mut enums).is_err() {
+            return false;
+        }
+        for enumeration in enums {
+            if !self.equality_requests.contains(&enumeration) {
+                self.equality_requests.push(enumeration);
+            }
+        }
+        true
     }
 
     /// List methods that need something of the items: `contains` and
@@ -5949,6 +6324,7 @@ impl Checker {
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Database(_)
+                | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}
@@ -6037,6 +6413,38 @@ fn is_ordered(ty: &Type) -> bool {
         ty,
         Type::Int | Type::Float | Type::String | Type::Never | Type::Error
     )
+}
+
+/// Whether a value of type `ty` can hold a `resource`: it is one, or a list,
+/// optional, failure, map, set or class field of `ty` holds one.
+fn type_holds(types: &Types, ty: &Type, resource: &Type, seen: &mut Vec<ClassId>) -> bool {
+    if ty == resource {
+        return true;
+    }
+    match ty {
+        Type::List(inner) | Type::Generator(inner) | Type::Set(inner) | Type::Optional(inner) => {
+            type_holds(types, inner, resource, seen)
+        }
+        Type::Fallible(value, failure) => {
+            type_holds(types, value, resource, seen) || type_holds(types, failure, resource, seen)
+        }
+        Type::Map(key, value) => {
+            type_holds(types, key, resource, seen) || type_holds(types, value, resource, seen)
+        }
+        Type::Class(class) => {
+            if seen.contains(class) {
+                return false;
+            }
+            seen.push(*class);
+            types.members(ty).is_some_and(|members| {
+                members
+                    .fields
+                    .iter()
+                    .any(|(_, field)| type_holds(types, field, resource, seen))
+            })
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

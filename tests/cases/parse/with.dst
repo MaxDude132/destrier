@@ -1,0 +1,7 @@
+with file = open("a")!, other = open(file.name)! {
+    print(file.name)
+}
+total = with connection = connect() {
+    connection.count()
+}
+copy = person.with(name = "Ann")

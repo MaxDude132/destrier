@@ -439,13 +439,42 @@ fun both(first: String, second: String) -> String {
     "(" + first + ") AND (" + second + ")"
 }
 
-// A select statement with its condition, order, limit and offset.
-fun select(base: String, where_sql: String, order: String, limit: Int?, skip: Int) -> String {
+// What the running program puts together, by kind of database (its
+// driver): the compiler writes everything else for each kind (see
+// src/sql/query.rs), and picks the one of the database's driver with `pick`.
+
+// The text of `texts` for `driver`: the one at its place in `drivers`, else
+// the first.
+fun pick(driver: String, drivers: List<String>, texts: List<String>) -> String {
+    pick_from(driver, drivers, texts, 0)
+}
+
+private fun pick_from(driver: String, drivers: List<String>, texts: List<String>, index: Int) -> String {
+    found = drivers.get(index) ?? return texts.first() ?? ""
+    if found == driver {
+        return texts.get(index) ?? ""
+    }
+    pick_from(driver, drivers, texts, index + 1)
+}
+
+// A select statement of a query with its condition, order, limit and
+// offset, chained when the program runs.
+fun select(driver: String, base: String, where_sql: String, order: String, limit: Int?, skip: Int) -> String {
     condition = if where_sql.is_empty() { "" } else { " WHERE " + where_sql }
     sorting = if order.is_empty() { "" } else { " ORDER BY " + order }
-    most = limit ? " LIMIT {limit}" : (if skip > 0 { " LIMIT 9223372036854775807" } else { "" })
+    base + condition + sorting + limits(driver, limit, skip)
+}
+
+// `LIMIT` and `OFFSET`. SQLite takes an `OFFSET` only after a `LIMIT`, so
+// skipping rows without a limit is the largest one there; Postgres takes
+// `OFFSET` alone.
+fun limits(driver: String, limit: Int?, skip: Int) -> String {
     offset = if skip > 0 { " OFFSET {skip}" } else { "" }
-    base + condition + sorting + most + offset
+    if driver == "postgres" {
+        return (limit ? " LIMIT {limit}" : "") + offset
+    }
+    most = limit ? " LIMIT {limit}" : (if skip > 0 { " LIMIT 9223372036854775807" } else { "" })
+    most + offset
 }
 
 // A list of encoded values given to a condition as one value (`ids.contains(

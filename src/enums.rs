@@ -86,6 +86,13 @@ pub fn resolve(program: &mut Program) {
                 }
             }
             Item::Statement(statement) => resolver.statement(statement),
+            Item::Table(table) => {
+                for column in &mut table.columns {
+                    if let Some(default) = &mut column.field.default {
+                        resolver.expression(default);
+                    }
+                }
+            }
             Item::Database(database) => {
                 resolver.expression(&mut database.location);
                 for member in &mut database.members {
@@ -372,6 +379,13 @@ impl Resolver {
                 self.block(body);
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&mut binding.value);
+                    self.expression(&mut binding.close);
+                }
+                self.block(body);
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

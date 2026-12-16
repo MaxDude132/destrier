@@ -46,6 +46,7 @@ Ana is 31
 database Name on location {
     languages ["en", "fr"]
     table Name { fields }
+    table Other
     view name { "SELECT ..." }
     trigger name before|after insert|update|delete on Table { "SQL; SQL" }
 }
@@ -103,6 +104,48 @@ database Shop on sqlite("shop.db") {
     }
 }
 ```
+
+### Tables in files of their own
+
+A big project need not keep every table in one block. A table can be declared at the top level of any file, as `table Name { fields }`, and its database lists it on a line of its own as `table Name`, with no body. The database's file imports it like any other name. Listed tables and tables written in the block mix freely:
+
+```text
+// shop/users.dst
+enum Role { Customer, Staff }
+
+table User {
+    name: String
+    role: Role = Role.Customer
+}
+
+// shop/orders.dst
+from .users import User
+
+table Order {
+    user: User on delete cascade
+    total: Float
+}
+
+// shop/database.dst
+from sql import sqlite
+from .users import User
+from .orders import Order
+
+database Shop on sqlite("shop.db") {
+    table User
+    table Order
+    table Note {
+        order: Order on delete cascade
+        text: String
+    }
+}
+```
+
+- A table declared outside a database is the same table as one written inside it: a class of rows named like it, the same columns, references, many-to-many relations (`through` names a table imported like any other), triggers and views, and the same SQL name.
+- References between tables in different files import the other table (`from .users import User`). Files may import each other in a cycle (`User` with a `teams: List<Team> back users` and `Team` referring back to `User`).
+- Each table declared outside a database is listed by exactly one database. A table no database lists, a table listed twice, and a listed name that is no such table (not declared or imported, or a class) are errors. A database lists a table under its own name: importing it with `as` and listing the new name is an error.
+- A program that imports a table but not its database (a script using `from shop.users import User` only) still gets the database: the loader finds the file of the project that lists the table and loads it too, as if imported. The language server checks a table's file the same way.
+- Migrations stay beside the file that declares the database (`shop/migrations/Shop/` above). `dst migrations make` reads the listed tables from their own files, and writes them in the migration as it would any table. A migration's `data` block sees the tables as they were, and the names their columns use (an enum declared beside a table) from the tables' files.
 
 ## Where it lives
 
@@ -209,7 +252,7 @@ A condition is a Destrier expression about the table's columns, written with the
 
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
 - `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
-- On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included) and `is_empty()`.
+- On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included, and the case of letters too, on SQLite as on Postgres), `istarts_with(text)`, `iends_with(text)` and `icontains(text)` (the same, ignoring the case of letters, accented ones too: `ILIKE` on Postgres, `lower(...) LIKE lower(...)` on SQLite) and `is_empty()`. The compiler writes each statement for the kind of database it runs on, every kind for `connect(URL)`, so each can be spelled the way its database does best. On SQLite the runtime makes `LIKE` case-sensitive and gives `lower`/`upper` the case mapping of `lowercase`/`uppercase`, so a program's own SQL there agrees with Postgres too (on Postgres, `lower` follows the database's locale: one made with the `C` locale changes ASCII letters only).
 - Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep; through [relations](#conditions-through-relations), about some related row.
 - One of several values: `ids.contains(User.id)`, `["Ana", "Ben"].contains(User.name)`, with a list of values of the column's type (not for enum columns). An empty list matches no row.
 - Values may be any expression that does not mention the table: `User.age > limit + 1`.

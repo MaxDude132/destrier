@@ -282,6 +282,10 @@ struct FunctionState<'ctx> {
         PointerValue<'ctx>,
         usize,
     )>,
+    /// The `close()` calls of the `with` blocks open at this point, the
+    /// outermost first, each with the number of `atomic` blocks around it in
+    /// this function: an early exit runs them before leaving.
+    closing: Vec<(crate::syntax::Expression, usize)>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -603,6 +607,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.build_return(Some(&unit_value))?;
         self.end_function();
 
+        // A program with an admin also adds accounts when it is started as
+        // `./app admin user add <name>`: a second script, picked by the
+        // runtime from the program's arguments.
+        let admin_script = match self
+            .function_names
+            .get(crate::web::admin::ADD_ACCOUNT)
+            .copied()
+        {
+            Some(index) => {
+                let function = self.module.add_function(
+                    "destrier.admin_script",
+                    script_type,
+                    Some(Linkage::Internal),
+                );
+                self.begin_function(function, Returns::Script);
+                self.push_scope();
+                let value = self.call_function(
+                    Callable::Function(index),
+                    None,
+                    &[],
+                    Span::default(),
+                    false,
+                )?;
+                self.discard(value)?;
+                self.pop_scope()?;
+                let unit_value = self.unit_value();
+                self.builder.build_return(Some(&unit_value))?;
+                self.end_function();
+                Some(function)
+            }
+            None => None,
+        };
+
         // Every function the script reaches, and every function they reach.
         self.finish_functions()?;
 
@@ -622,6 +659,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.intern_literals()?;
         let argument_count = main.get_nth_param(0).expect("argc");
         let arguments = main.get_nth_param(1).expect("argv");
+        if let Some(admin_script) = admin_script {
+            self.call_runtime(
+                "destrier_admin_command",
+                &[admin_script.as_global_value().as_pointer_value().into()],
+            )?;
+        }
         let code = self.call_runtime_value(
             "destrier_main",
             &[
@@ -649,6 +692,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             lent: Vec::new(),
             atomic_depth: 0,
             atomic_retry: None,
+            closing: Vec::new(),
         });
     }
 
@@ -1377,6 +1421,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_finish" => self.context.i32_type().fn_type(&[], false),
             "destrier_intern_literals" => void.fn_type(&[pointer, i64_type], false),
+            "destrier_admin_command" => void.fn_type(&[pointer], false),
             "destrier_main" => self
                 .context
                 .i32_type()
@@ -1387,7 +1432,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_read_file" | "destrier_write_file" | "destrier_append_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
-            "destrier_delete_file" | "destrier_create_folder" => {
+            "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
+            "destrier_delete_file" | "destrier_create_folder" | "destrier_delete_folder" => {
                 pointer_return.fn_type(&[pointer], false)
             }
             "destrier_file_exists" => bool_type.fn_type(&[pointer], false),
@@ -1407,6 +1453,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 &[pointer, pointer, pointer, pointer, i64_type, pointer],
                 false,
             ),
+            "destrier_http_client" => pointer_return.fn_type(
+                &[
+                    i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
+                ],
+                false,
+            ),
+            "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
+            "destrier_http_close" => void.fn_type(&[i64_type], false),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
@@ -1455,6 +1509,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
             "destrier_string_contains"
+            | "destrier_string_icontains"
+            | "destrier_string_istarts_with"
+            | "destrier_string_iends_with"
             | "destrier_string_starts_with"
             | "destrier_string_ends_with" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_string_index_of"

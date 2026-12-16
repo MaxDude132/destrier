@@ -201,6 +201,7 @@ fn postgres() {
         "sql_translated",
         "sql_translated_relations",
         "sql_relations",
+        "sql_case",
     ] {
         let (source, expected) = case(name);
         let source = source
@@ -585,6 +586,132 @@ run()!
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             format!("{}taken\ntaken\n3\n{}", expected(2), expected(3))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// One program for either kind of database, chosen by `connect(URL)` when it
+/// runs: the compiler writes each statement for every backend, and the
+/// program picks its database's (spec item 136).
+const EITHER: &str = r#"from sql import connect, SqlError
+from system import environment
+
+database Library on connect(environment("EITHER_DATABASE") ?? "sqlite::memory:") {
+    table Book {
+        title: String
+        copies: Int
+    }
+}
+
+fun title(book: Book) -> String {
+    book.title
+}
+
+fun titles(books: List<Book>) -> String {
+    books.map(title).join(", ")
+}
+
+fun run() -> Unit ! SqlError {
+    Book.create("Django unchained", 3)!
+    Book.create("École des femmes", 1)!
+    Book.create("Dune", 0)!
+    Book.create("Emma", 2)!
+    print(titles(Book.filter(Book.title.icontains("DJAN")).all()!))
+    print(titles(Book.filter(Book.title.istarts_with("éc")).all()!))
+    print(titles(Book.exclude(Book.title.icontains("u")).order_by(Book.title).all()!))
+    print(titles(Book.order_by(Book.title).skip(1).all()!))
+    print(titles(Book.order_by(Book.copies.descending()).skip(1).limit(2).all()!))
+    print(Book.filter(Book.copies > 0).update(copies = Book.copies - 1)!)
+    print(titles(Book.filter(Book.copies == 0).order_by(Book.title).all()!))
+    print(Book.filter(Book.title.iends_with("MA")).delete()!)
+    print(Book.count()!)
+}
+
+run()!
+"#;
+
+const EITHER_OUTPUT: &str = "Django unchained\nÉcole des femmes\nEmma, École des femmes\nDune, Emma, École des femmes\nEmma, École des femmes\n3\nDune, École des femmes\n1\n3\n";
+
+/// Whether the built program holds `text`.
+fn holds(program: &Path, text: &str) -> bool {
+    let bytes = std::fs::read(program).expect("the built program");
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+#[test]
+fn statements_are_written_per_backend() {
+    let work = work("backends");
+    let either = build(&work, "either", EITHER);
+    // Ignoring case is `ILIKE` on Postgres and `lower(...) LIKE lower(...)`
+    // on SQLite: a program for either holds both.
+    assert!(holds(&either, " ILIKE ? ESCAPE"));
+    assert!(holds(&either, "lower(\"title\") LIKE lower(?)"));
+    let output = run(&work, &either, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        EITHER_OUTPUT,
+        "on SQLite; errors:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // A database fixed to one kind gets only that kind's text.
+    let sqlite_only = build(
+        &work,
+        "sqlite_only",
+        &EITHER
+            .replace(
+                "connect(environment(\"EITHER_DATABASE\") ?? \"sqlite::memory:\")",
+                "sqlite(\":memory:\")",
+            )
+            .replace("import connect,", "import sqlite,"),
+    );
+    assert!(!holds(&sqlite_only, " ILIKE ? ESCAPE"));
+    assert!(holds(&sqlite_only, "lower(\"title\") LIKE lower(?)"));
+    let output = run(&work, &sqlite_only, 1);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), EITHER_OUTPUT);
+    let postgres_only = build(
+        &work,
+        "postgres_only",
+        &EITHER
+            .replace(
+                "connect(environment(\"EITHER_DATABASE\") ?? \"sqlite::memory:\")",
+                "postgres(environment(\"EITHER_DATABASE\") ?? \"\")",
+            )
+            .replace("import connect,", "import postgres,"),
+    );
+    assert!(holds(&postgres_only, " ILIKE ? ESCAPE"));
+    assert!(!holds(&postgres_only, "lower(\"title\") LIKE lower(?)"));
+
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped on Postgres: set DESTRIER_POSTGRES_URL to test it");
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    };
+    for program in [&either, &postgres_only] {
+        // Each run starts from an empty table.
+        let clear = build(
+            &work,
+            "clear",
+            &format!(
+                "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+                 fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
+            ),
+        );
+        let cleared = run(&work, &clear, 1);
+        assert!(cleared.status.success());
+        let output = Command::new(program)
+            .current_dir(&work)
+            .env("EITHER_DATABASE", &url)
+            .output()
+            .expect("the program runs");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            EITHER_OUTPUT,
+            "{} on Postgres; errors:\n{}",
+            program.display(),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
     let _ = std::fs::remove_dir_all(&work);

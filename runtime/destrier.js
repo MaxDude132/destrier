@@ -479,6 +479,9 @@ function perform(command, send, replay) {
     case "title":
       document.title = command.text;
       break;
+    case "language":
+      document.documentElement.lang = command.code;
+      break;
     case "go":
       queueMicrotask(() => navigate(command.url, send, false));
       break;

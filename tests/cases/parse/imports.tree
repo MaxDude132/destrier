@@ -1,5 +1,5 @@
 Import Circle, area from geometry.shapes
-Import double from .numbers
+Import double, triple as thrice from .numbers
 Import first, second from ..parent.module
 Function helper() -> Int
   Integer 1

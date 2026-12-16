@@ -51,6 +51,8 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
             migrations: Vec::new(),
             openapi: Vec::new(),
             page_paths: Vec::new(),
+            admin_accounts: Vec::new(),
+            listed_tables: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

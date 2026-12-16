@@ -1,0 +1,14 @@
+from sql import SqlError
+from modules.shop.teams import Team, team_named
+
+// Only the tables are imported: the file declaring their database is
+// loaded because it lists them.
+fun run() -> Unit ! SqlError {
+    Team.create("Green")!
+    found = team_named("Green")!
+    found? {
+        print("found {found.name}")
+    }
+}
+
+run()!

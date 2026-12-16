@@ -486,7 +486,7 @@ class Translations {
 private fun catalog_for(translations: Translations, wanted: String) -> Catalog {
     exact = translations.catalogs.find(speaks(wanted))
     if !(exact is none) {
-        return exact ?? Catalog.empty(wanted)
+        return exact
     }
     base = translations.catalogs.find(speaks(base_language(wanted)))
     base ?? Catalog.empty(translations.default)
@@ -1294,4 +1294,35 @@ private fun month_text(month: Int, count: Int, names: DateNames) -> String {
         return names.short_months.get(month - 1) ?? ""
     }
     padded(month, count)
+}
+
+// A URL slug of a text: lower case, accented letters folded to their
+// letter (`é` to `e`, `ß` to `ss`, `æ` to `ae`), and each run of other
+// characters one `-`, none at either end. `slugify("Élan & café")` is
+// `"elan-cafe"`.
+fun slugify(text: String) -> String {
+    folded = text.lowercase().characters().map(slug_letter).join("")
+    fun kept(letter: String) -> String {
+        if "abcdefghijklmnopqrstuvwxyz0123456789".contains(letter) { letter } else { " " }
+    }
+    folded.characters().map(kept).join("").words().join("-")
+}
+
+private fun slug_letter(letter: String) -> String {
+    accented = "àáâãäåçèéêëìíîïñòóôõöùúûüýÿāăąćĉċčďēĕėęěĝğġģĥĩīĭįĵķĺļľńņňōŏőŕŗřśŝşšţťũūŭůűųŵŷźżž"
+    plain = "aaaaaaceeeeiiiinooooouuuuyyaaaccccdeeeeegggghiiiijklllnnnooorrrssssttuuuuuuwyzzz"
+    at = accented.index_of(letter)
+    at ? plain.slice(at, at + 1) : match letter {
+        "ß" => "ss"
+        "æ" => "ae"
+        "œ" => "oe"
+        "ø" => "o"
+        "đ" => "d"
+        "ð" => "d"
+        "þ" => "th"
+        "ł" => "l"
+        "ħ" => "h"
+        "ı" => "i"
+        _ => letter
+    }
 }

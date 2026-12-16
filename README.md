@@ -43,7 +43,7 @@ dst --version
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.0
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.1
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --nightly
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
@@ -76,7 +76,7 @@ The `maxdude132/destrier` image on Docker Hub holds `dst` and the C compiler it 
 docker run --rm -v "$PWD:/src" maxdude132/destrier run hello.dst
 ```
 
-It also works as the build stage of an app's own image (`FROM maxdude132/destrier:1.0.0 AS build`); see [docs/deployment.md](docs/deployment.md) for a complete Dockerfile.
+It also works as the build stage of an app's own image (`FROM maxdude132/destrier:1.0.1 AS build`); see [docs/deployment.md](docs/deployment.md) for a complete Dockerfile.
 
 To build from source instead, see [Building](#building).
 
@@ -201,7 +201,7 @@ private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
 
 ## Editor support
 
-`dst lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods, tables and their columns), and an outline of each file. It knows `database` blocks and migration files: a migration file is checked with the file that declares its database. Module paths are found from the workspace folder the editor opens.
+`dst lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods, tables and their columns), and an outline of each file. It knows `database` blocks and migration files: a migration file is checked with the file that declares its database, and so is a file of tables that database lists. Module paths are found from the workspace folder the editor opens.
 
 - **VS Code:** the extension in [editors/vscode](editors/vscode) adds syntax colors and starts `dst lsp`; its README says how to build and install it.
 - **Neovim** (0.11 or later), in `init.lua`:

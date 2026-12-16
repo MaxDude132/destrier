@@ -1,0 +1,17 @@
+from .users import User
+
+table Team {
+    name: String unique
+}
+
+table Membership {
+    team: Team on delete cascade
+    user: User on delete cascade
+    role: String = "member"
+}
+
+fun team_named(name: String) -> Team? ! SqlError {
+    Team.filter(Team.name == name).first()!
+}
+
+from sql import SqlError

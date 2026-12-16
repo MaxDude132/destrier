@@ -608,6 +608,7 @@ impl Server {
                         children,
                     ));
                 }
+                Item::Table(table) => symbols.push(table_symbol(&text, table)),
                 Item::Migration(migration) => {
                     // The tables, views and triggers it creates.
                     let children = migration
@@ -729,8 +730,27 @@ impl Analysis {
 }
 
 impl<'p> Index<'p> {
+    /// A table's name, columns, column types and defaults.
+    fn table(&mut self, table: &'p Table) {
+        self.declarations
+            .push((table.name.name.clone(), table.name.span, table.span));
+        self.tables.insert(table.name.name.clone(), table);
+        for column in &table.columns {
+            self.columns
+                .push((column.field.name.span, column_span(column)));
+            self.type_expression(&column.field.type_expression);
+            if let Some(default) = &column.field.default {
+                self.expression(default, table.span);
+            }
+        }
+    }
+
     fn build(program: &'p Program) -> Self {
         let mut index = Index::default();
+        // `table User` in a database: a use of the table declared elsewhere.
+        for name in &program.listed_tables {
+            index.names.push((name.span, name.name.clone()));
+        }
         for item in &program.items {
             let item = match item {
                 Item::Annotated(annotated) => {
@@ -796,24 +816,11 @@ impl<'p> Index<'p> {
                     index.expression(&database.location, database.span);
                     for member in &database.members {
                         if let DatabaseMember::Table(table) = member {
-                            index.declarations.push((
-                                table.name.name.clone(),
-                                table.name.span,
-                                table.span,
-                            ));
-                            index.tables.insert(table.name.name.clone(), table);
-                            for column in &table.columns {
-                                index
-                                    .columns
-                                    .push((column.field.name.span, column_span(column)));
-                                index.type_expression(&column.field.type_expression);
-                                if let Some(default) = &column.field.default {
-                                    index.expression(default, table.span);
-                                }
-                            }
+                            index.table(table);
                         }
                     }
                 }
+                Item::Table(table) => index.table(table),
                 Item::App(app) => {
                     index
                         .declarations
@@ -1065,6 +1072,13 @@ impl<'p> Index<'p> {
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
                 self.block(block, scope)
+            }
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&binding.value, scope);
+                    self.local(&binding.name.name, binding.name.span, scope);
+                }
+                self.block(body, scope);
             }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
@@ -1358,6 +1372,9 @@ fn class_children(text: &str, class: &Class) -> Vec<Value> {
 fn database_member_symbol(text: &str, member: &DatabaseMember) -> Value {
     match member {
         DatabaseMember::Table(table) => table_symbol(text, table),
+        DatabaseMember::Listed(name) => {
+            symbol(text, &name.name, 5, name.span, name.span, Vec::new())
+        }
         DatabaseMember::View(view) => symbol(
             text,
             &view.name.name,

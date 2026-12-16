@@ -44,6 +44,9 @@ pub struct ReadyPage {
     pub location: Option<String>,
     /// The paths (`/api/posts/hello`) its fetches asked for.
     pub fetched: Vec<String>,
+    /// The `<html lang>`: the page's `language(...)` command's, or its
+    /// head's, escaped.
+    pub language: String,
 }
 
 /// How `dst build --target web` builds a site of static files.
@@ -88,7 +91,7 @@ fn stem(path: &Path) -> String {
 /// Builds the page program at `path` into `folder`. A failure comes as the
 /// text to show (diagnostics rendered with their source).
 pub fn build(path: &str, folder: &Path, reload: Option<u16>) -> Result<Built, String> {
-    build_from(path, folder, reload, None, false)
+    build_from(path, folder, reload, None, false, &[])
 }
 
 /// `dst build --target web`: builds the page into `folder`, its paths
@@ -143,6 +146,7 @@ pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result
         None,
         base.as_deref().map(|base| (base, data)),
         true,
+        &[],
     )?;
     // Redirects: a file for the hosts that read one (Netlify, Cloudflare
     // Pages), and absolute canonical links when the site's address is known.
@@ -254,13 +258,17 @@ fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
 /// (with the data folder behind it, for messages), when there is one;
 /// `alone` when the build is the site (`dst build --target web`), not a
 /// server's frontend, which renders `paths_from`'s paths per request.
+/// `owned` are the paths its server answers with routes of its own: the
+/// page never gets them, so they are not rendered.
 fn build_from(
     path: &str,
     folder: &Path,
     reload: Option<u16>,
     given: Option<(&str, Option<&Path>)>,
     alone: bool,
+    owned: &[String],
 ) -> Result<Built, String> {
+    let started = std::time::Instant::now();
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
     let loaded = modules::load(path, text)
@@ -293,13 +301,55 @@ fn build_from(
         return Err(render_all(&diagnostics, &sources));
     }
     let head = head.map_err(|problems| render_all(&problems, &sources))?;
+    driver::timed("page: loaded and checked", started);
     lift::lift(&mut program, &mut checked);
     let name = stem(Path::new(path));
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     };
-    driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
+    // The page's files decide what is built: an unchanged page is taken
+    // from the cache (its WebAssembly, and its native renderer).
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for file in &sources.files {
+        parts.push(file.name.as_bytes());
+        parts.push(file.text.as_bytes());
+    }
+    let key = driver::cache_key(&parts);
+    let wasm = folder.join(format!("{name}.wasm"));
+    let cached_wasm = format!("page-{key:016x}.wasm");
+    let routes = !program.page_paths.is_empty();
+    let from_cache = driver::cached_file(&cached_wasm).is_some_and(|found| {
+        std::fs::create_dir_all(folder).is_ok()
+            && std::fs::copy(&found, &wasm).is_ok()
+            && driver::write_page_files(folder, &name, reload, &head, routes).is_ok()
+    });
+    // The native renderer (none for `dst dev`, which rebuilds on each save)
+    // is built on a thread of its own while the WebAssembly is.
+    let work = driver::WorkDirectory::new().map_err(shown)?;
+    let renderer = work.path.join("renderer");
+    let cached_renderer = format!("page-{key:016x}.renderer");
+    let renderer_wanted = reload.is_none()
+        && !driver::cached_file(&cached_renderer)
+            .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
+    std::thread::scope(|scope| -> Result<(), String> {
+        let native = renderer_wanted.then(|| scope.spawn(|| native_renderer(path, &renderer)));
+        let web = if from_cache {
+            Ok(())
+        } else {
+            driver::build_web(&program, &checked, folder, &name, reload, &head)
+                .map_err(shown)
+                .map(|()| driver::keep_in_cache(&wasm, &cached_wasm))
+        };
+        driver::timed("page: WebAssembly", started);
+        if let Some(native) = native {
+            native
+                .join()
+                .unwrap_or_else(|_| Err("error: building the page's renderer stopped\n".into()))?;
+            driver::keep_in_cache(&renderer, &cached_renderer);
+        }
+        web
+    })?;
     // `dst dev` rebuilds on each save: it skips the native build.
     if reload.is_some() {
         return Ok(Built {
@@ -312,10 +362,9 @@ fn build_from(
             notes: Vec::new(),
         });
     }
-    let work = driver::WorkDirectory::new().map_err(shown)?;
-    let renderer = work.path.join("renderer");
-    driver::build(&program, &checked, Some(&sources), &renderer).map_err(shown)?;
-    let ready = render_paths(&renderer, given, alone)?;
+    driver::timed("page: native renderer", started);
+    let ready = render_paths(&renderer, given, alone, owned)?;
+    driver::timed("page: rendered", started);
     let notes = Vec::new();
     for page in &ready {
         if page.status >= 400 {
@@ -348,6 +397,7 @@ fn build_from(
                 Some(&driver::Ready {
                     head: &page.head,
                     view: &page.view,
+                    language: Some(&page.language),
                 }),
             ),
         };
@@ -373,6 +423,27 @@ fn build_from(
     })
 }
 
+/// Builds the page at `path` natively, as its renderer, into `output`. It
+/// loads and checks the page again (a few milliseconds), so that it can run
+/// beside the WebAssembly build, which has the checked page.
+fn native_renderer(path: &str, output: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
+    let loaded = modules::load(path, text)
+        .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
+    let mut program = loaded.program;
+    let mut sources = loaded.sources;
+    let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
+    if !diagnostics.is_empty() {
+        return Err(render_all(&diagnostics, &sources));
+    }
+    lift::lift(&mut program, &mut checked);
+    driver::build(&program, &checked, Some(&sources), output).map_err(|error| match error {
+        BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
+        BuildError::Tool(message) => format!("error: {message}\n"),
+    })
+}
+
 /// Runs the page's renderer: the page's `paths`, then each one's HTML,
 /// with its first fetches made against `given`'s address when there is
 /// one (and none otherwise).
@@ -380,6 +451,7 @@ fn render_paths(
     renderer: &Path,
     given: Option<(&str, Option<&Path>)>,
     alone: bool,
+    owned: &[String],
 ) -> Result<Vec<ReadyPage>, String> {
     let run = |wanted: &str| -> Result<Option<String>, String> {
         let mut command = std::process::Command::new(renderer);
@@ -430,16 +502,18 @@ fn render_paths(
                  write `/` or `/about`, without `?`, `#` or `..`\n"
             )
         })?;
-        if ready.iter().any(|page| page.path == path) {
+        if ready.iter().any(|page| page.path == path) || owned.contains(&path) {
             continue;
         }
         let answer = run(&path)?.unwrap_or_default();
         // A line with the number of the head's lines, the status the page
-        // set (0 for none) and where it redirects; the head, then the view.
+        // set (0 for none), its `<html lang>` and where it redirects; the
+        // head, then the view.
         let (first, rest) = answer.split_once('\n').unwrap_or((&answer, ""));
-        let mut parts = first.splitn(3, ' ');
+        let mut parts = first.splitn(4, ' ');
         let count: usize = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
         let status: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+        let language = parts.next().unwrap_or("").trim().to_string();
         let location = parts
             .next()
             .map(str::trim)
@@ -464,6 +538,7 @@ fn render_paths(
             status,
             location,
             fetched,
+            language,
         });
     }
     Ok(ready)
@@ -682,13 +757,23 @@ fn program_files(sources: &SourceMap) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The pages servers declare with `Server(frontend = "web/app.dst")`: each
-/// path, from the entry script's folder, or a problem with how it is
-/// written.
+/// A page a server builds in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frontend {
+    /// The page's file, from the entry script's folder.
+    pub path: PathBuf,
+    /// The paths without `{name}` parts that its server's own `GET` routes
+    /// answer (`@app.get("/")`): the page never gets them, so they are not
+    /// rendered ahead.
+    pub owned: Vec<String>,
+}
+
+/// The pages servers declare with `Server(frontend = "web/app.dst")`, or
+/// a problem with how one is written.
 pub fn frontends(
     program: &crate::syntax::Program,
     entry: &str,
-) -> Result<Vec<PathBuf>, Vec<Diagnostic>> {
+) -> Result<Vec<Frontend>, Vec<Diagnostic>> {
     use crate::syntax::{AppKind, ExpressionKind, Item, StringPart};
     let base = Path::new(entry)
         .parent()
@@ -718,7 +803,10 @@ pub fn frontends(
                             StringPart::Interpolation(_) => "",
                         })
                         .collect();
-                    found.push(base.join(text));
+                    found.push(Frontend {
+                        path: base.join(text),
+                        owned: server_paths(program, &app.name.name),
+                    });
                 }
                 _ => problems.push(
                     Diagnostic::error("a frontend is named by a plain string", argument.value.span)
@@ -735,6 +823,54 @@ pub fn frontends(
     }
 }
 
+/// The paths without `{name}` parts that `app`'s `@app.get(path)` routes
+/// answer, as the page reads them (no final `/`).
+fn server_paths(program: &crate::syntax::Program, app: &str) -> Vec<String> {
+    use crate::syntax::{ExpressionKind, Item, StringPart};
+    let mut paths = Vec::new();
+    for item in &program.items {
+        let Item::Annotated(annotated) = item else {
+            continue;
+        };
+        for annotation in &annotated.annotations {
+            let ExpressionKind::Call { callee, arguments } = &annotation.kind else {
+                continue;
+            };
+            let ExpressionKind::Field { object, field } = &callee.kind else {
+                continue;
+            };
+            if field.name != "get"
+                || !matches!(&object.kind, ExpressionKind::Name(name) if name == app)
+            {
+                continue;
+            }
+            let Some(ExpressionKind::String(parts)) = arguments
+                .iter()
+                .find(|argument| argument.name.is_none())
+                .map(|argument| &argument.value.kind)
+            else {
+                continue;
+            };
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    StringPart::Text(part) => text.push_str(part),
+                    StringPart::Interpolation(_) => text.push('{'),
+                }
+            }
+            if text.contains('{') {
+                continue;
+            }
+            if let Some(path) = page_path(&text)
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 /// Builds each frontend and gives the files a server serves from memory:
 /// `/` and `/index.html`, `/destrier.js` and `/<name>.wasm`, each of the
 /// page's `paths` as rendered when built, and, for rendering a page per
@@ -745,7 +881,7 @@ pub fn frontends(
 /// never served. `reload` is the
 /// port of `dst dev`'s reloads, when it runs the server.
 pub fn embedded_files(
-    pages: &[PathBuf],
+    pages: &[Frontend],
     reload: Option<u16>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = Vec::new();
@@ -754,8 +890,8 @@ pub fn embedded_files(
             BuildError::Tool(message) => format!("error: {message}\n"),
             BuildError::Program(_) => "error: cannot build the frontend\n".to_string(),
         })?;
-        let path = page.to_string_lossy().into_owned();
-        let built = build(&path, &work.path, reload)?;
+        let path = page.path.to_string_lossy().into_owned();
+        let built = build_from(&path, &work.path, reload, None, false, &page.owned)?;
         for (served, file) in [
             ("/destrier.js".to_string(), "destrier.js".to_string()),
             (
@@ -772,7 +908,9 @@ pub fn embedded_files(
             files.push(("!routes".to_string(), built.paths.join("\n").into_bytes()));
         }
         let name = &built.name;
-        if built.ready.is_empty() {
+        // The page without content, for the paths not rendered ahead (`/`
+        // too when it is not: deep links are served this page).
+        if !built.ready.iter().any(|ready| ready.path == "/") {
             files.push((
                 "/index.html".to_string(),
                 driver::page_html(name, reload, &built.head, "/", None).into_bytes(),
@@ -787,6 +925,7 @@ pub fn embedded_files(
                 Some(&driver::Ready {
                     head: &ready.head,
                     view: &ready.view,
+                    language: Some(&ready.language),
                 }),
             );
             let served = if ready.path == "/" {
@@ -800,6 +939,7 @@ pub fn embedded_files(
             let room = driver::Ready {
                 head: "\u{1}",
                 view: "\u{2}",
+                language: Some("\u{3}"),
             };
             files.push((
                 "!page".to_string(),

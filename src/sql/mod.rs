@@ -11,8 +11,13 @@
 //!   to a function written for that statement, which binds each `{value}`
 //!   as a parameter and builds rows of the type the statement gives;
 //! - `User.filter(User.age > 18)` and the other model calls whose arguments
-//!   name columns become calls taking the condition as SQL text with bound
-//!   values.
+//!   name columns become calls taking the condition as SQL text (each
+//!   backend's) with bound values.
+//!
+//! Statements are built as database-neutral values ([`query`]) that each
+//! backend writes as its own text when the program is compiled: only the
+//! database's backend for `sqlite(...)` or `postgres(...)`, each of them for
+//! `connect(URL)`, picked by the driver when the program runs.
 //!
 //! Every statement goes to the runtime through the private `sql.sql_run`,
 //! with the tables it may reach written out as a literal, which the effect
@@ -20,9 +25,11 @@
 //! contain `#`, which no name in a source file can.
 
 pub mod analyze;
+pub mod backend;
 pub mod fetch;
 pub mod make;
 pub mod migrate;
+pub mod query;
 pub mod schema;
 
 use crate::diagnostic::Diagnostic;
@@ -30,7 +37,12 @@ use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::syntax::*;
 use analyze::{Column, Kind, Operation};
-use schema::{Schema, quote};
+use backend::{BACKENDS, Backend};
+use query::{
+    Arithmetic, Assignments, Comparison, Condition, Conflict, Join, OrderKey, Rows, Select, Source,
+    Value,
+};
+use schema::Schema;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -55,6 +67,21 @@ const MODEL_NAMES: [&str; 15] = [
     "create", "save", "delete", "update", "query",
 ];
 
+/// The creation of a migrated schema without the admin's accounts table,
+/// when it has one.
+fn without_accounts(state: &Database) -> Option<String> {
+    let accounts = crate::web::admin::ACCOUNTS;
+    let mut state = state.clone();
+    let before = state.members.len();
+    state.members.retain(
+        |member| !matches!(member, DatabaseMember::Table(table) if table.name.name == accounts),
+    );
+    if state.members.len() == before {
+        return None;
+    }
+    schema::read(&state).ok()?.creation().ok()
+}
+
 /// Expands the program's `database` items and the calls that use them.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
     // The code of migration files is needed only by a program that applies
@@ -78,6 +105,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 Item::Enum(enumeration) => &enumeration.name.name,
                 Item::TypeDeclaration(declaration) => &declaration.name.name,
                 Item::Database(database) => &database.name.name,
+                Item::Table(table) => &table.name.name,
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Migration(_)
@@ -262,6 +290,15 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         if found.files.is_empty() {
             continue;
         }
+        // A program without the admin (a seed script) may leave out the
+        // accounts table its migrations make; the database it creates
+        // still has it, as the migrations do.
+        if !migrate::same_schema(&creations[index], &found.last)
+            && without_accounts(&found.state)
+                .is_some_and(|creation| migrate::same_schema(&creations[index], &creation))
+        {
+            creations[index] = found.last.clone();
+        }
         if !migrate::same_schema(&creations[index], &found.last) {
             errors.push(migrate::difference(
                 &creations[index],
@@ -280,7 +317,39 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     if !errors.is_empty() {
         return errors;
     }
+    // Without migrations, a database the program's admin shows gets the
+    // accounts table when it already has the others (made by a program
+    // without the admin): the runtime makes these statements, sections
+    // 5 and 6 (each backend's, as in `BACKENDS`), when the database differs.
+    for (index, schema) in schemas.iter().enumerate() {
+        if histories[index].is_some() {
+            continue;
+        }
+        let Some(table) = schema
+            .tables
+            .iter()
+            .position(|table| program.admin_accounts.contains(&table.class))
+        else {
+            continue;
+        };
+        if creations[index].split('\x1e').count() < 5 {
+            creations[index].push('\x1e');
+        }
+        for backend in BACKENDS {
+            creations[index].push('\x1e');
+            creations[index].push_str(&backend.create_table(schema, table));
+        }
+    }
 
+    // A data block's database is written for the real one's backends.
+    let backends = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let real = schemas.iter().find(|schema| schema.name == *key);
+            backends_of(&real.unwrap_or(&schemas[index]).location)
+        })
+        .collect();
     let mut generator = Generator {
         schemas: &schemas,
         keys,
@@ -292,6 +361,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         count: 0,
         raw: Vec::new(),
         top_level: Vec::new(),
+        backends,
     };
 
     // The calls first: raw statements add functions to their database.
@@ -394,6 +464,22 @@ struct Generator<'a> {
     raw: Vec<RawStatement>,
     /// Statements to run before the program's own: applying migrations.
     top_level: Vec<String>,
+    /// The backends each database's statements are written for: the one
+    /// its location names (`sqlite(...)`, `postgres(...)`), else every one,
+    /// picked from by the driver when the program runs.
+    backends: Vec<Vec<&'static dyn Backend>>,
+}
+
+/// The backends a database at `location` may be.
+fn backends_of(location: &Expression) -> Vec<&'static dyn Backend> {
+    if let ExpressionKind::Call { callee, .. } = &location.kind
+        && let ExpressionKind::Name(name) = &callee.kind
+        && let Some(driver) = name.strip_prefix("sql.")
+        && let Some(backend) = backend::backend(driver)
+    {
+        return vec![backend];
+    }
+    BACKENDS.to_vec()
 }
 
 /// A Destrier string literal holding `text`.
@@ -552,6 +638,70 @@ impl Generator<'_> {
         .replace("location.", &format!("{database}.location()."))
     }
 
+    /// Destrier text giving `statement` as `schema`'s database's text: each
+    /// splice is the Destrier text (giving a String) of the same number in
+    /// `splices`. When its backends write it differently, the one of the
+    /// database's driver is picked when the program runs.
+    fn statement(
+        &mut self,
+        schema: usize,
+        statement: &query::Statement,
+        splices: &[&str],
+    ) -> String {
+        let texts: Vec<String> = self.backends[schema]
+            .iter()
+            .map(|backend| backend.statement(statement))
+            .collect();
+        self.pick(schema, &texts, splices)
+    }
+
+    /// Destrier text giving `condition` as `schema`'s database's text, as
+    /// [`Generator::statement`] does.
+    fn statement_condition(
+        &mut self,
+        schema: usize,
+        condition: &Condition,
+        splices: &[&str],
+    ) -> String {
+        let texts: Vec<String> = self.backends[schema]
+            .iter()
+            .map(|backend| backend.condition(condition))
+            .collect();
+        self.pick(schema, &texts, splices)
+    }
+
+    /// Destrier text giving the one of `texts` (one per backend) of the
+    /// database's driver, with the splices put in.
+    fn pick(&mut self, schema: usize, texts: &[String], splices: &[&str]) -> String {
+        let spliced = |text: &str| {
+            let (pieces, numbers) = query::split_splices(text);
+            let mut parts = Vec::new();
+            for (index, piece) in pieces.iter().enumerate() {
+                if !piece.is_empty() || (index == 0 && numbers.is_empty()) {
+                    parts.push(literal(piece));
+                }
+                if let Some(number) = numbers.get(index) {
+                    parts.push(format!("({})", splices[*number]));
+                }
+            }
+            parts.join(" + ")
+        };
+        if texts.iter().all(|text| *text == texts[0]) {
+            return spliced(&texts[0]);
+        }
+        let database = self.name(&self.schemas[schema].name.clone());
+        let backends = self.backends[schema].clone();
+        let mut out = spliced(texts.last().expect("a backend"));
+        for (backend, text) in backends.iter().zip(texts).rev().skip(1) {
+            out = format!(
+                "(if {database}.driver#() == {} {{ {} }} else {{ {out} }})",
+                literal(backend.driver()),
+                spliced(text)
+            );
+        }
+        out
+    }
+
     /// `migrate#()`, which applies the database's pending migrations: each
     /// in a transaction of its own, skipping those it already had. Every
     /// step is a pause, so they run in order.
@@ -587,13 +737,19 @@ impl Generator<'_> {
             let begin = self.run(index, MIGRATE, &literal("begin"), &list(&[&file.name]));
             let _ = writeln!(body, "        go{position} = {begin}!");
             let _ = writeln!(body, "        if go{position}.changed == 1 {{");
-            if !file.sqlite.is_empty() || !file.postgres.is_empty() {
-                let ddl = self.run(
-                    index,
-                    MIGRATE,
-                    &literal("ddl"),
-                    &list(&[&file.sqlite.join("\x1f"), &file.postgres.join("\x1f")]),
-                );
+            if file
+                .statements
+                .iter()
+                .any(|statements| !statements.is_empty())
+            {
+                // Each backend's statements, in the order of `BACKENDS`.
+                let texts: Vec<String> = file
+                    .statements
+                    .iter()
+                    .map(|statements| statements.join("\x1f"))
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let ddl = self.run(index, MIGRATE, &literal("ddl"), &list(&texts));
                 let _ = writeln!(body, "            {ddl}!");
             }
             if let Some(data) = &file.data {
@@ -622,6 +778,17 @@ impl Generator<'_> {
             self.source,
             "class {class} {{\n    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
             literal(creation)
+        );
+        // The driver its statements are picked by: the real database's for
+        // the one a migration's `data` block sees.
+        let real = if self.historical[index] {
+            self.name(&self.keys[index].clone())
+        } else {
+            class.clone()
+        };
+        let _ = writeln!(
+            self.source,
+            "    fun driver#() -> String {{\n        {real}.location().driver\n    }}\n"
         );
         if self.histories[index]
             .as_ref()
@@ -675,14 +842,14 @@ impl Generator<'_> {
                         .any(|table| table.class == row && !table.translated.is_empty());
                     let read = if translated {
                         format!(
-                            "found = {row_type}.read_all#(rows, 0, empty)!\n        {row_type}.translate_all#(found, none)"
+                            "found# = {row_type}.read_all#(rows#, 0, empty#)!\n        {row_type}.translate_all#(found#, none)"
                         )
                     } else {
-                        format!("{row_type}.read_all#(rows, 0, empty)")
+                        format!("{row_type}.read_all#(rows#, 0, empty#)")
                     };
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
+                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows# = {call}!\n        empty#: List<{row_type}> = []\n        {read}\n    }}\n",
                         declared.join(", ")
                     );
                     rows_classes.push(row);
@@ -690,7 +857,7 @@ impl Generator<'_> {
                 None => {
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n",
+                        "    fun {function}({}) -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n",
                         declared.join(", ")
                     );
                 }
@@ -743,31 +910,39 @@ impl Generator<'_> {
         ])
     }
 
-    /// The statement that writes one language of a row's translated
-    /// columns, `$1` the row's id, `$2` the language, then the columns:
-    /// those given as `NULL` keep their value.
-    fn upsert(&self, schema_index: usize, table_index: usize) -> String {
+    /// Destrier text giving the statement that writes one language of a
+    /// row's translated columns, `$1` the row's id, `$2` the language, then
+    /// the columns: those given as `NULL` keep their value.
+    fn upsert(&mut self, schema_index: usize, table_index: usize) -> String {
         let schema = &self.schemas[schema_index];
         let table = &schema.tables[table_index];
-        let translation = quote(&schema.tables[table.translation.expect("translated")].sql);
+        let translation = schema.tables[table.translation.expect("translated")]
+            .sql
+            .clone();
         let names: Vec<String> = table
             .translated
             .iter()
-            .map(|column| quote(&column.name))
+            .map(|column| column.name.clone())
             .collect();
-        let places: Vec<String> = (0..names.len())
-            .map(|index| format!("${}", index + 3))
-            .collect();
-        let keep: Vec<String> = names
+        let keep = names
             .iter()
-            .map(|name| format!("{name} = COALESCE(excluded.{name}, {translation}.{name})"))
+            .map(|name| {
+                let value = Value::Coalesce(vec![
+                    Value::Excluded(name.clone()),
+                    query::column(Some(&translation), name),
+                ]);
+                (name.clone(), value)
+            })
             .collect();
-        format!(
-            "INSERT INTO {translation} (\"row_id\", \"language\", {}) VALUES ($1, $2, {}) ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {}",
-            names.join(", "),
-            places.join(", "),
-            keep.join(", ")
-        )
+        let key = vec!["row_id".to_string(), "language".to_string()];
+        let statement = query::Statement::Insert {
+            table: translation,
+            columns: key.iter().chain(&names).cloned().collect(),
+            rows: Rows::Values((1..=names.len() + 2).map(Value::Numbered).collect()),
+            conflict: Some(Conflict::Update { key, set: keep }),
+            returning: Vec::new(),
+        };
+        self.statement(schema_index, &statement, &[])
     }
 
     /// The functions of a class with translated columns that read and
@@ -809,18 +984,43 @@ impl Generator<'_> {
             "    fun known_language#(language: String) -> Bool ! {error} {{\n        if !{known}.contains(language) {{\n            fail {sql}.SqlError({short}, \"the database has no language \\\"{{language}}\\\" (it has {listed})\")\n        }}\n        true\n    }}\n"
         );
         // Reading: every language of the rows, or one and the default.
-        let mut selected = vec!["\"row_id\"".to_string(), "\"language\"".to_string()];
-        selected.extend(table.translated.iter().map(|column| quote(&column.name)));
-        let base = format!(
-            "SELECT {} FROM {} WHERE \"row_id\" IN (",
-            selected.join(", "),
-            quote(&translation.sql)
+        let mut selected = vec![
+            query::column(None, "row_id"),
+            query::column(None, "language"),
+        ];
+        selected.extend(
+            table
+                .translated
+                .iter()
+                .map(|column| query::column(None, &column.name)),
         );
+        let of_rows = Condition::In {
+            value: query::column(None, "row_id"),
+            values: vec![Value::Splice(0)],
+            negated: false,
+        };
+        let rows = Select::new(selected, Source::table(&translation.sql));
         let reads = schema.reach(&[(translation.sql.clone(), Operation::Read)]);
-        let statement = format!(
-            "{} + {sql}.parameter_list(ids.length()) + (language ? \") AND \\\"language\\\" IN ($\" + \"{{ids.length() + 1}}, $\" + \"{{ids.length() + 2}})\" : \")\")",
-            literal(&base)
+        let splices = [
+            &format!("{sql}.parameter_list(ids.length())") as &str,
+            &format!("{sql}.number_place(ids.length() + 1)"),
+            &format!("{sql}.number_place(ids.length() + 2)"),
+        ];
+        let in_languages = self.statement(
+            schema_index,
+            &query::Statement::Select(rows.clone().filter(of_rows.clone().and(Condition::In {
+                value: query::column(None, "language"),
+                values: vec![Value::Splice(1), Value::Splice(2)],
+                negated: false,
+            }))),
+            &splices,
         );
+        let every_language = self.statement(
+            schema_index,
+            &query::Statement::Select(rows.filter(of_rows)),
+            &splices,
+        );
+        let statement = format!("(language ? {in_languages} : {every_language})");
         let parameters = format!(
             "language ? ids.map({sql}.encode_int).append({sql}.encode_string(language)).append({sql}.encode_string({default_text})) : ids.map({sql}.encode_int)"
         );
@@ -914,17 +1114,17 @@ impl Generator<'_> {
         let values: Vec<String> = names
             .iter()
             .map(|name| {
-                format!("        values_{name} = {sql}.translated_values({name}, {default_text})")
+                format!("        {name}#values = {sql}.translated_values({name}, {default_text})")
             })
             .collect();
         let keys: Vec<String> = names
             .iter()
-            .map(|name| format!("values_{name}.keys()"))
+            .map(|name| format!("{name}#values.keys()"))
             .collect();
-        let maps: Vec<String> = names.iter().map(|name| format!("values_{name}")).collect();
+        let maps: Vec<String> = names.iter().map(|name| format!("{name}#values")).collect();
         let _ = writeln!(
             out,
-            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty: List<String> = []\n        languages = empty.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages, 0, {})\n    }}\n",
+            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty#: List<String> = []\n        languages# = empty#.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages#, 0, {})\n    }}\n",
             declared.join(", "),
             values.join("\n"),
             keys.join(").append_all("),
@@ -944,17 +1144,22 @@ impl Generator<'_> {
                 column.name
             ));
         }
+        let upsert = self.upsert(schema_index, table_index);
         let call = self.run(
             schema_index,
             &self.translation_writes(schema_index, table_index),
-            &literal(&self.upsert(schema_index, table_index)),
+            &upsert,
             &format!("[{}]", encoded.join(", ")),
         );
         let _ = writeln!(
             out,
             "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)!\n        {call}!\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
             map_parameters.join(", "),
-            maps.join(", ")
+            names
+                .iter()
+                .map(|name| format!("values_{name}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         out
     }
@@ -973,8 +1178,18 @@ impl Generator<'_> {
         let sql = self.sql();
         let error = format!("{sql}.SqlError");
         let short = literal(&schema.short);
-        let table_sql = quote(&table.sql);
-        let columns = table.column_list();
+        let columns: Vec<Value> = table
+            .columns
+            .iter()
+            .map(|column| query::column(None, &column.name))
+            .collect();
+        let by_id = |number: usize| {
+            Condition::compare(
+                query::column(None, "id"),
+                Comparison::Equal,
+                Value::Numbered(number),
+            )
+        };
         let what = snake_case_words(&table.short);
 
         // The tables each kind of statement reaches.
@@ -1135,10 +1350,6 @@ impl Generator<'_> {
         }
         let parameters: Vec<String> = required.into_iter().chain(defaulted).collect();
         let inserted: Vec<&schema::TableColumn> = table.columns.iter().skip(1).collect();
-        let names: Vec<String> = inserted.iter().map(|column| quote(&column.name)).collect();
-        let placeholders: Vec<String> = (1..=inserted.len())
-            .map(|index| format!("${index}"))
-            .collect();
         let values: Vec<String> = inserted
             .iter()
             .map(|column| {
@@ -1149,25 +1360,28 @@ impl Generator<'_> {
                 )
             })
             .collect();
-        let statement = if inserted.is_empty() {
-            format!("INSERT INTO {table_sql} DEFAULT VALUES RETURNING {columns}")
-        } else {
-            format!(
-                "INSERT INTO {table_sql} ({}) VALUES ({}) RETURNING {columns}",
-                names.join(", "),
-                placeholders.join(", ")
-            )
+        let statement = query::Statement::Insert {
+            table: table.sql.clone(),
+            columns: inserted.iter().map(|column| column.name.clone()).collect(),
+            rows: if inserted.is_empty() {
+                Rows::Defaults
+            } else {
+                Rows::Values((1..=inserted.len()).map(Value::Numbered).collect())
+            },
+            conflict: None,
+            returning: columns.clone(),
         };
+        let statement = self.statement(schema_index, &statement, &[]);
         let call = self.run(
             schema_index,
             &inserts,
-            &literal(&statement),
+            &statement,
             &format!("[{}]", values.join(", ")),
         );
         if table.translated.is_empty() {
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        rows# = {call}!\n        {class}.read#(rows#, 0)\n    }}\n",
                 parameters.join(", ")
             );
         } else {
@@ -1179,7 +1393,7 @@ impl Generator<'_> {
             let names = names.join(", ");
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows = {call}!\n        created = {class}.read#(rows, 0)!\n        {class}.write_translations#(created.id, {names})!\n        {class}.by_id#(created.id)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows# = {call}!\n        created# = {class}.read#(rows#, 0)!\n        {class}.write_translations#(created#.id, {names})!\n        {class}.by_id#(created#.id)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -1191,11 +1405,16 @@ impl Generator<'_> {
             "    fun version#() -> Int ! {error} {{\n        rows = {call}!\n        rows.int(0, 0)\n    }}\n"
         );
         // A row by its id, and the rows of several ids.
-        let statement = format!("SELECT {columns} FROM {table_sql} WHERE \"id\" = $1");
+        let rows = Select::new(columns.clone(), Source::table(&table.sql));
+        let statement = self.statement(
+            schema_index,
+            &query::Statement::Select(rows.clone().filter(by_id(1))),
+            &[],
+        );
         let call = self.run(
             schema_index,
             &read_self,
-            &literal(&statement),
+            &statement,
             &format!("[{sql}.encode_int(id)]"),
         );
         let _ = writeln!(
@@ -1203,11 +1422,14 @@ impl Generator<'_> {
             "    fun by_id#(id: Int) -> {class} ! {error} {{\n        rows = {call}!\n        if rows.count == 0 {{\n            fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n        }}\n        found = {class}.read#(rows, 0)!\n        translated = {}\n        translated.first() ?? fail {sql}.SqlError({short}, \"no {what} has id {{id}}\")\n    }}\n",
             translate_all("[found]", "none")
         );
-        let statement_text = format!(
-            "{} + {sql}.parameter_list(ids.length()) + \")\"",
-            literal(&format!(
-                "SELECT {columns} FROM {table_sql} WHERE \"id\" IN ("
-            ))
+        let statement_text = self.statement(
+            schema_index,
+            &query::Statement::Select(rows.clone().filter(Condition::In {
+                value: query::column(None, "id"),
+                values: vec![Value::Splice(0)],
+                negated: false,
+            })),
+            &[&format!("{sql}.parameter_list(ids.length())")],
         );
         let call = self.run(
             schema_index,
@@ -1233,10 +1455,10 @@ impl Generator<'_> {
 
         // save and delete, on a row.
         let changed: Vec<&schema::TableColumn> = table.columns.iter().skip(1).collect();
-        let assignments: Vec<String> = changed
+        let assignments: Vec<(String, Value)> = changed
             .iter()
             .enumerate()
-            .map(|(index, column)| format!("{} = ${}", quote(&column.name), index + 1))
+            .map(|(index, column)| (column.name.clone(), Value::Numbered(index + 1)))
             .collect();
         let mut values: Vec<String> = changed
             .iter()
@@ -1250,15 +1472,17 @@ impl Generator<'_> {
             .collect();
         values.push(format!("{sql}.encode_int(self.id)"));
         if !changed.is_empty() || !table.translated.is_empty() {
-            let statement = format!(
-                "UPDATE {table_sql} SET {} WHERE \"id\" = ${} RETURNING {columns}",
-                assignments.join(", "),
-                changed.len() + 1
-            );
+            let statement = query::Statement::Update {
+                table: table.sql.clone(),
+                set: Assignments::Columns(assignments),
+                condition: Some(by_id(changed.len() + 1)),
+                returning: columns.clone(),
+            };
+            let statement = self.statement(schema_index, &statement, &[]);
             let call = self.run(
                 schema_index,
                 &updates,
-                &literal(&statement),
+                &statement,
                 &format!("[{}]", values.join(", ")),
             );
             if table.translated.is_empty() {
@@ -1288,16 +1512,20 @@ impl Generator<'_> {
                 );
             }
         }
-        let statement = format!("DELETE FROM {table_sql} WHERE \"id\" = $1");
+        let statement = query::Statement::Delete {
+            table: table.sql.clone(),
+            condition: Some(by_id(1)),
+        };
+        let statement = self.statement(schema_index, &statement, &[]);
         let call = self.run(
             schema_index,
             &deletes,
-            &literal(&statement),
+            &statement,
             &format!("[{sql}.encode_int(self.id)]"),
         );
         let _ = writeln!(
             out,
-            "    fun delete() -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n"
+            "    fun delete() -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n"
         );
 
         // One language of the row's translated columns.
@@ -1316,10 +1544,11 @@ impl Generator<'_> {
                     column.name
                 ));
             }
+            let upsert = self.upsert(schema_index, table_index);
             let call = self.run(
                 schema_index,
                 &self.translation_writes(schema_index, table_index),
-                &literal(&self.upsert(schema_index, table_index)),
+                &upsert,
                 &format!("[{}]", values.join(", ")),
             );
             let _ = writeln!(
@@ -1393,29 +1622,67 @@ impl Generator<'_> {
             "class {fetched} {{\n    rows: Map<Int, {class}>\n    version: Int\n\n    fun find(id: Int) -> {class} ! {error} {{\n        current = {class}.version#()!\n        if current != self.version {{\n            return {class}.by_id#(id)\n        }}\n        self.rows.get(id) ?? {class}.by_id#(id)\n    }}\n}}\n"
         );
 
-        // The query class.
-        let select = |columns: &str| {
+        // The query class. Its condition, order, limit and offset are put
+        // together when the query runs, by the backend's `select`.
+        let database = self.name(&schema.name.clone());
+        let selecting = |generator: &mut Self, columns: Vec<Value>| {
+            let base = generator.statement(
+                schema_index,
+                &query::Statement::Select(Select::new(columns, Source::table(&table.sql))),
+                &[],
+            );
             format!(
-                "{sql}.select({}, self.where_sql, self.order, self.limit#, self.skip#)",
-                literal(&format!("SELECT {columns} FROM {table_sql}"))
+                "{sql}.select({database}.driver#(), {base}, self.where_sql, self.order, self.limit#, self.skip#)"
             )
         };
-        let all_call = self.run(schema_index, &reads, &select(&columns), "self.parameters");
-        let count_statement = format!(
-            "\"SELECT COUNT(*) FROM (\" + {} + \") AS counted\"",
-            select("1")
+        let rows_text = selecting(self, columns.clone());
+        let all_call = self.run(
+            schema_index,
+            &reads,
+            &format!("{sql}.number_parameters({rows_text}, 1)"),
+            "self.parameters",
+        );
+        let ones = selecting(self, vec![Value::Integer(1)]);
+        let count_statement = self.statement(
+            schema_index,
+            &query::Statement::Select(Select {
+                columns: vec![Value::CountAll],
+                from: Some(Source::Select {
+                    select: Value::Splice(0),
+                    alias: "counted".to_string(),
+                }),
+                ..Select::default()
+            }),
+            &[&format!("{sql}.number_parameters({ones}, 1)")],
         );
         let count_call = self.run(schema_index, &reads, &count_statement, "self.parameters");
-        let ids = select("\"id\"");
-        let delete_statement = format!(
-            "{} + {sql}.number_parameters({ids}, 1) + \")\"",
-            literal(&format!("DELETE FROM {table_sql} WHERE \"id\" IN ("))
+        let ids = selecting(self, vec![query::column(None, "id")]);
+        let of_ids = |splice: usize| Condition::In {
+            value: query::column(None, "id"),
+            values: vec![Value::Splice(splice)],
+            negated: false,
+        };
+        let delete_statement = self.statement(
+            schema_index,
+            &query::Statement::Delete {
+                table: table.sql.clone(),
+                condition: Some(of_ids(0)),
+            },
+            &[&format!("{sql}.number_parameters({ids}, 1)")],
         );
         let delete_call = self.run(schema_index, &deletes, &delete_statement, "self.parameters");
-        let update_statement = format!(
-            "{} + {sql}.number_parameters(assignments, 1) + {} + {sql}.number_parameters({ids}, values.length() + 1) + \")\"",
-            literal(&format!("UPDATE {table_sql} SET ")),
-            literal(" WHERE \"id\" IN (")
+        let update_statement = self.statement(
+            schema_index,
+            &query::Statement::Update {
+                table: table.sql.clone(),
+                set: Assignments::Splice(0),
+                condition: Some(of_ids(1)),
+                returning: Vec::new(),
+            },
+            &[
+                &format!("{sql}.number_parameters(assignments, 1)"),
+                &format!("{sql}.number_parameters({ids}, values.length() + 1)"),
+            ],
         );
         let update_call = self.run(
             schema_index,
@@ -1423,13 +1690,10 @@ impl Generator<'_> {
             &update_statement,
             "values.append_all(self.parameters)",
         );
-        let all_call = all_call.replace(
-            &select(&columns),
-            &format!("{sql}.number_parameters({}, 1)", select(&columns)),
-        );
-        let count_call = count_call.replace(
-            &count_statement,
-            &format!("{sql}.number_parameters({count_statement}, 1)"),
+        let excluded = self.statement_condition(
+            schema_index,
+            &Condition::Not(Box::new(Condition::Holds(Value::Splice(0)))),
+            &["condition"],
         );
         let language_method = if table.translated.is_empty() {
             String::new()
@@ -1443,7 +1707,7 @@ impl Generator<'_> {
             .to_string();
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#(\"NOT (\" + condition + \")\", values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String) -> {query} {{\n        self.with(order = order)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
@@ -1472,21 +1736,57 @@ impl Generator<'_> {
         let ahead_class = self.name(&format!("{}.{name}#Ahead", near.class));
         let sql = self.sql();
         let error = format!("{sql}.SqlError");
-        let link_sql = quote(&link.sql);
-        let near_column = quote(&side.near_column);
-        let far_column = quote(&side.far_column);
-        let far_sql = quote(&far.sql);
+        let near_column = side.near_column.clone();
+        let far_column = side.far_column.clone();
+        let linked = |near: Value| {
+            Condition::compare(query::column(None, &near_column), Comparison::Equal, near)
+        };
 
         // The related rows as a query of their table, in the order they
         // were linked.
-        let condition = literal(&format!(
-            "\"id\" IN (SELECT {far_column} FROM {link_sql} WHERE {near_column} = ?)"
-        ));
-        let order = literal(&format!(
-            "(SELECT MIN(\"k\".\"id\") FROM {link_sql} AS \"k\" WHERE \"k\".{far_column} = {far_sql}.\"id\" AND \"k\".{near_column} = "
-        ));
+        let condition = self.statement_condition(
+            schema_index,
+            &Condition::InSelect {
+                value: query::column(None, "id"),
+                select: Box::new(
+                    Select::new(
+                        vec![query::column(None, &far_column)],
+                        Source::table(&link.sql),
+                    )
+                    .filter(linked(Value::Parameter)),
+                ),
+            },
+            &[],
+        );
+        let first_link = Select::new(
+            vec![Value::Minimum(Box::new(query::column(Some("k"), "id")))],
+            Source::aliased(&link.sql, "k"),
+        )
+        .filter(
+            Condition::compare(
+                query::column(Some("k"), &far_column),
+                Comparison::Equal,
+                query::column(Some(&far.sql), "id"),
+            )
+            .and(Condition::compare(
+                query::column(Some("k"), &near_column),
+                Comparison::Equal,
+                Value::Splice(0),
+            )),
+        );
+        let texts: Vec<String> = self.backends[schema_index]
+            .iter()
+            .map(|backend| {
+                backend.order(&[OrderKey {
+                    value: Value::Select(Box::new(first_link.clone())),
+                    descending: false,
+                    nullable: false,
+                }])
+            })
+            .collect();
+        let order = self.pick(schema_index, &texts, &["\"{self.id}\""]);
         let query = format!(
-            "{far_class}.query#().filter#({condition}, [{sql}.encode_int(self.id)]).order_by#({order} + \"{{self.id}})\")"
+            "{far_class}.query#().filter#({condition}, [{sql}.encode_int(self.id)]).order_by#({order})"
         );
         let mut methods = String::new();
         let _ = writeln!(
@@ -1508,17 +1808,38 @@ impl Generator<'_> {
 
         let mut classes = String::new();
         // Every linked row of several rows at once, for a loop.
-        let far_columns: Vec<String> = far
+        let mut selected: Vec<Value> = far
             .columns
             .iter()
-            .map(|column| format!("\"f\".{}", quote(&column.name)))
+            .map(|column| query::column(Some("f"), &column.name))
             .collect();
-        let statement = format!(
-            "{} + {sql}.parameter_list(ids.length()) + \") ORDER BY \\\"k\\\".\\\"id\\\"\"",
-            literal(&format!(
-                "SELECT {}, \"k\".{near_column} FROM {link_sql} AS \"k\" JOIN {far_sql} AS \"f\" ON \"f\".\"id\" = \"k\".{far_column} WHERE \"k\".{near_column} IN (",
-                far_columns.join(", ")
-            ))
+        selected.push(query::column(Some("k"), &near_column));
+        let ahead = Select {
+            joins: vec![Join {
+                keep: false,
+                source: Source::aliased(&far.sql, "f"),
+                on: Condition::compare(
+                    query::column(Some("f"), "id"),
+                    Comparison::Equal,
+                    query::column(Some("k"), &far_column),
+                ),
+            }],
+            order: vec![OrderKey {
+                value: query::column(Some("k"), "id"),
+                descending: false,
+                nullable: false,
+            }],
+            ..Select::new(selected, Source::aliased(&link.sql, "k"))
+        }
+        .filter(Condition::In {
+            value: query::column(Some("k"), &near_column),
+            values: vec![Value::Splice(0)],
+            negated: false,
+        });
+        let statement = self.statement(
+            schema_index,
+            &query::Statement::Select(ahead),
+            &[&format!("{sql}.parameter_list(ids.length())")],
         );
         let reads = schema.reach(&[
             (link.sql.clone(), Operation::Read),
@@ -1571,57 +1892,100 @@ impl Generator<'_> {
         parameters.extend(required);
         parameters.extend(defaulted);
         let mut names = vec![near_column.clone(), far_column.clone()];
+        let near = near_column.clone();
+        let far_name = far_column.clone();
         let mut values = vec![
             format!("{sql}.encode_int(self.owner#)"),
             format!("{sql}.encode_int(row.id)"),
         ];
         for column in &extras {
-            names.push(quote(&column.name));
+            names.push(column.name.clone());
             values.push(format!(
                 "{sql}.{}({})",
                 encoder(column.kind, column.optional),
                 column_text(&link_class, column, &column.name)
             ));
         }
-        let places: Vec<String> = (1..=names.len()).map(|index| format!("${index}")).collect();
-        let add_statement = if relation.through {
-            format!(
-                "INSERT INTO {link_sql} ({}) SELECT {} WHERE NOT EXISTS (SELECT 1 FROM {link_sql} WHERE {near_column} = $1 AND {far_column} = $2)",
-                names.join(", "),
-                places.join(", ")
-            )
-        } else {
-            format!(
-                "INSERT INTO {link_sql} ({}) VALUES ({}) ON CONFLICT DO NOTHING",
-                names.join(", "),
-                places.join(", ")
+        let places: Vec<Value> = (1..=names.len()).map(Value::Numbered).collect();
+        let linked_to = |near_value: Value, far_value: Value| {
+            Condition::compare(query::column(None, &near), Comparison::Equal, near_value).and(
+                Condition::compare(query::column(None, &far_name), Comparison::Equal, far_value),
             )
         };
+        let add_statement = if relation.through {
+            // Without a unique key on the pair: inserted when missing.
+            let existing = Select::new(vec![Value::Integer(1)], Source::table(&link.sql))
+                .filter(linked_to(Value::Numbered(1), Value::Numbered(2)));
+            query::Statement::Insert {
+                table: link.sql.clone(),
+                columns: names.clone(),
+                rows: Rows::Select(Box::new(Select {
+                    columns: places,
+                    condition: Some(Condition::Exists {
+                        select: Box::new(existing),
+                        negated: true,
+                    }),
+                    ..Select::default()
+                })),
+                conflict: None,
+                returning: Vec::new(),
+            }
+        } else {
+            query::Statement::Insert {
+                table: link.sql.clone(),
+                columns: names.clone(),
+                rows: Rows::Values(places),
+                conflict: Some(Conflict::Ignore),
+                returning: Vec::new(),
+            }
+        };
+        let add_statement = self.statement(schema_index, &add_statement, &[]);
         let add_call = self.run(
             schema_index,
             &insert,
-            &literal(&add_statement),
+            &add_statement,
             &format!("[{}]", values.join(", ")),
+        );
+        let deleting = |condition: Condition| query::Statement::Delete {
+            table: link.sql.clone(),
+            condition: Some(condition),
+        };
+        let remove_statement = self.statement(
+            schema_index,
+            &deleting(linked_to(Value::Numbered(1), Value::Numbered(2))),
+            &[],
         );
         let remove_call = self.run(
             schema_index,
             &delete,
-            &literal(&format!(
-                "DELETE FROM {link_sql} WHERE {near_column} = $1 AND {far_column} = $2"
-            )),
+            &remove_statement,
             &format!("[{sql}.encode_int(self.owner#), {sql}.encode_int(row.id)]"),
         );
+        let of_owner = Condition::compare(
+            query::column(None, &near),
+            Comparison::Equal,
+            Value::Numbered(1),
+        );
+        let clear_statement = self.statement(schema_index, &deleting(of_owner.clone()), &[]);
         let clear_call = self.run(
             schema_index,
             &delete,
-            &literal(&format!("DELETE FROM {link_sql} WHERE {near_column} = $1")),
+            &clear_statement,
             &format!("[{sql}.encode_int(self.owner#)]"),
         );
-        let keep_statement = format!(
-            "{} + (if ids.is_empty() {{ \"\" }} else {{ {} + {sql}.parameters_from(2, ids.length()) + \")\" }})",
-            literal(&format!("DELETE FROM {link_sql} WHERE {near_column} = $1")),
-            literal(&format!(" AND {far_column} NOT IN ("))
+        let keeping = of_owner.clone().and(Condition::In {
+            value: query::column(None, &far_name),
+            values: vec![Value::Splice(0)],
+            negated: true,
+        });
+        let keep_some = self.statement(
+            schema_index,
+            &deleting(keeping),
+            &[&format!("{sql}.parameters_from(2, ids.length())")],
         );
+        let keep_none = clear_statement.clone();
+        let keep_statement =
+            format!("(if ids.is_empty() {{ {keep_none} }} else {{ {keep_some} }})");
         let keep_call = self.run(
             schema_index,
             &delete,
@@ -1748,7 +2112,7 @@ fn patch_expression(expression: &mut Expression, patches: &HashMap<String, Expre
 // ----- Rewriting the calls -----------------------------------------------------------
 
 /// What a condition does with the last step of a path through references.
-type LastStep<'f, 'g, 'a> = dyn FnMut(&mut Rewriter<'g, 'a>, TableId, &Identifier, &mut Vec<Expression>) -> Option<String>
+type LastStep<'f, 'g, 'a> = dyn FnMut(&mut Rewriter<'g, 'a>, TableId, &Identifier, &mut Vec<Expression>) -> Option<Condition>
     + 'f;
 
 /// Where a table is: its schema and its index there.
@@ -1767,7 +2131,7 @@ struct Rewriter<'g, 'a> {
     functions: HashMap<String, TableId>,
     errors: Vec<Diagnostic>,
     /// The alias a condition's columns are written with, inside a query
-    /// joining the rows of relations (`"j1"`).
+    /// joining the rows of relations (`j1`).
     qualifier: Option<String>,
     /// The relations a condition reads, joined (see [`Joins`]).
     joins: Option<Joins>,
@@ -1784,7 +2148,7 @@ struct Joins {
     /// The relation names followed from the row, and the alias of the rows
     /// they reach.
     aliases: Vec<(Vec<String>, String)>,
-    text: String,
+    joins: Vec<Join>,
 }
 
 fn name_expression(name: &str, span: Span) -> Expression {
@@ -1868,13 +2232,6 @@ struct ColumnPath {
     /// For a translated column read in a language, `Post.title.in(lang)`:
     /// the language.
     language: Option<Expression>,
-}
-
-/// A piece of the text of an `order_by`: SQL, or the language of a
-/// translated column as a quoted SQL literal, chosen when the query runs.
-enum Piece {
-    Text(String),
-    Language(Expression),
 }
 
 impl<'g, 'a> Rewriter<'g, 'a> {
@@ -2146,6 +2503,15 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.scopes.pop();
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                self.scopes.push(HashMap::new());
+                for binding in bindings.iter_mut() {
+                    self.expression(&mut binding.value);
+                    self.bind(&binding.name.name, None);
+                }
+                self.block(body);
+                self.scopes.pop();
+            }
             ExpressionKind::Return(Some(value)) => self.expression(value),
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
@@ -2553,10 +2919,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         }
         let mut parameters = Vec::new();
         let condition = values[0].clone();
-        let Some(text) = self.joined_condition(&condition, table, &mut parameters) else {
+        let Some(condition) = self.joined_condition(&condition, table, &mut parameters) else {
             return true;
         };
         let span = expression.span;
+        let text = self.rendered(table.schema, span, |backend| backend.condition(&condition));
         let mut receiver = receiver;
         if receiver_is_table {
             receiver = name_expression(&self.table_info(table).class, receiver.span);
@@ -2564,7 +2931,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let rewritten = call(
             field(receiver, &format!("{method}#"), span),
             vec![
-                string_expression(&text, span),
+                text,
                 Expression {
                     kind: ExpressionKind::List(parameters),
                     span,
@@ -2583,21 +2950,82 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         expression: &Expression,
         table: TableId,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         if !self.reads_relation(expression) {
             return self.condition(expression, table, parameters);
         }
         self.joins = Some(Joins::default());
-        let saved = self.qualifier.replace("\"j0\"".to_string());
+        let saved = self.qualifier.replace("j0".to_string());
         let inner = self.condition(expression, table, parameters);
         self.qualifier = saved;
         let joins = self.joins.take().expect("set above");
-        Some(format!(
-            "\"id\" IN (SELECT \"j0\".\"id\" FROM {} AS \"j0\"{} WHERE {})",
-            quote(&self.table_info(table).sql),
-            joins.text,
-            inner?
-        ))
+        let select = Select {
+            joins: joins.joins,
+            ..Select::new(
+                vec![query::column(Some("j0"), "id")],
+                Source::aliased(&self.table_info(table).sql, "j0"),
+            )
+        }
+        .filter(inner?);
+        Some(Condition::InSelect {
+            value: query::column(None, "id"),
+            select: Box::new(select),
+        })
+    }
+
+    /// A string expression giving the text `render` gives for the
+    /// backends of `schema`'s database: picked by its driver when they
+    /// differ.
+    fn rendered(
+        &self,
+        schema: usize,
+        span: Span,
+        render: impl Fn(&dyn Backend) -> String,
+    ) -> Expression {
+        let texts: Vec<String> = self.generator.backends[schema]
+            .iter()
+            .map(|backend| render(*backend))
+            .collect();
+        if texts.iter().all(|text| *text == texts[0]) {
+            return string_expression(&texts[0], span);
+        }
+        let texts = texts
+            .iter()
+            .map(|text| string_expression(text, span))
+            .collect();
+        self.picked(schema, span, texts)
+    }
+
+    /// The one of `texts` (string expressions, one per backend of
+    /// `schema`'s database) for the database's driver.
+    fn picked(&self, schema: usize, span: Span, texts: Vec<Expression>) -> Expression {
+        if texts.len() == 1 {
+            return texts.into_iter().next().expect("one");
+        }
+        let backends = &self.generator.backends[schema];
+        let list = |items: Vec<Expression>| Expression {
+            kind: ExpressionKind::List(items),
+            span,
+        };
+        let database = &self.generator.schemas[schema].name;
+        call(
+            name_expression("sql.pick", span),
+            vec![
+                call(
+                    field(name_expression(database, span), "driver#", span),
+                    Vec::new(),
+                    span,
+                ),
+                list(
+                    backends
+                        .iter()
+                        .map(|backend| string_expression(backend.driver(), span))
+                        .collect(),
+                ),
+                list(texts),
+            ],
+            span,
+        )
     }
 
     /// A Destrier condition as SQL, adding its values to `parameters`.
@@ -2606,13 +3034,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         expression: &Expression,
         table: TableId,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         if !self.mentions_column(expression) {
             // A plain Bool value of the program.
             let mut value = expression.clone();
             self.expression(&mut value);
             parameters.push(encode(value, Kind::Bool, false));
-            return Some("?".to_string());
+            return Some(Condition::Holds(Value::Parameter));
         }
         match &expression.kind {
             ExpressionKind::Binary {
@@ -2620,21 +3048,20 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 left,
                 right,
             } => {
-                let left = self.condition(left, table, parameters)?;
-                let right = self.condition(right, table, parameters)?;
-                let word = if *operator == BinaryOperator::And {
-                    "AND"
+                let left = Box::new(self.condition(left, table, parameters)?);
+                let right = Box::new(self.condition(right, table, parameters)?);
+                Some(if *operator == BinaryOperator::And {
+                    Condition::And(left, right)
                 } else {
-                    "OR"
-                };
-                Some(format!("({left} {word} {right})"))
+                    Condition::Or(left, right)
+                })
             }
             ExpressionKind::Unary {
                 operator: UnaryOperator::Not,
                 operand,
             } => {
                 let inner = self.condition(operand, table, parameters)?;
-                Some(format!("NOT ({inner})"))
+                Some(Condition::Not(Box::new(inner)))
             }
             ExpressionKind::Binary {
                 operator,
@@ -2674,11 +3101,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         {
                             let first = self.direct_column(&first)?;
                             let second = self.direct_column(&second)?;
-                            return Some(format!(
-                                "{} {} {}",
+                            return Some(Condition::compare(
                                 self.qualified(&first),
-                                sql_operator(*operator),
-                                self.qualified(&second)
+                                comparison(*operator),
+                                self.qualified(&second),
                             ));
                         }
                         _ => {
@@ -2784,7 +3210,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             );
                             return None;
                         }
-                        Some(format!("{name} = TRUE"))
+                        Some(Condition::IsTrue(name))
                     },
                     parameters,
                 )
@@ -2793,7 +3219,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         }
     }
 
-    fn unsupported(&mut self, expression: &Expression) -> Option<String> {
+    fn unsupported(&mut self, expression: &Expression) -> Option<Condition> {
         self.errors.push(
             Diagnostic::error("the compiler cannot turn this condition into SQL", expression.span)
                 .with_label("not a comparison of a column")
@@ -2852,7 +3278,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         step: &Identifier,
         language: Option<&Expression>,
         parameters: &mut Vec<Expression>,
-    ) -> Option<(&'a schema::TableColumn, String)> {
+    ) -> Option<(&'a schema::TableColumn, Value)> {
         let info = self.table_info(table);
         let translated = info
             .translated
@@ -2863,9 +3289,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 let mut value = language.clone();
                 self.expression(&mut value);
                 parameters.push(encode(value, Kind::String, false));
-                let outer = self.qualifier.clone().unwrap_or_else(|| quote(&info.sql));
-                let text = self.translated_text(table, column, &outer, "?");
-                Some((column, text))
+                let outer = self.qualifier.clone().unwrap_or_else(|| info.sql.clone());
+                let value = self.translated_value(table, column, &outer, Value::Parameter);
+                Some((column, value))
             }
             (Some(column), None) => {
                 self.errors.push(
@@ -2900,31 +3326,40 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     }
 
     /// The value of the translated `column` of `table`'s row `outer` (a
-    /// quoted table name or alias) in `language` (SQL text: `?`, or a
-    /// literal), else in the database's default language.
-    fn translated_text(
+    /// table name or alias) in `language`, else in the database's default
+    /// language.
+    fn translated_value(
         &self,
         table: TableId,
         column: &schema::TableColumn,
         outer: &str,
-        language: &str,
-    ) -> String {
+        language: Value,
+    ) -> Value {
         let info = self.table_info(table);
         let schema = &self.schemas()[table.schema];
         let translation = &schema.tables[info.translation.expect("translated columns")].sql;
         let default = schema.languages.first().cloned().unwrap_or_default();
-        let value = |language: &str| {
-            format!(
-                "(SELECT \"t\".{} FROM {} AS \"t\" WHERE \"t\".\"row_id\" = {outer}.\"id\" AND \"t\".\"language\" = {language})",
-                quote(&column.name),
-                quote(translation)
-            )
+        let value = |language: Value| {
+            Value::Select(Box::new(
+                Select::new(
+                    vec![query::column(Some("t"), &column.name)],
+                    Source::aliased(translation, "t"),
+                )
+                .filter(
+                    Condition::compare(
+                        query::column(Some("t"), "row_id"),
+                        Comparison::Equal,
+                        query::column(Some(outer), "id"),
+                    )
+                    .and(Condition::compare(
+                        query::column(Some("t"), "language"),
+                        Comparison::Equal,
+                        language,
+                    )),
+                ),
+            ))
         };
-        format!(
-            "COALESCE({}, {})",
-            value(language),
-            value(&format!("'{default}'"))
-        )
+        Value::Coalesce(vec![value(language), value(Value::Text(default))])
     }
 
     /// Follows the references of a path with subqueries, then builds the
@@ -2936,7 +3371,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         steps: &[Identifier],
         last: &mut LastStep<'_, 'g, 'a>,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         if steps.len() == 1 {
             return last(self, *root, &steps[0], parameters);
         }
@@ -2952,14 +3387,23 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             let inner = self.path_predicate(&target, &steps[1..], last, parameters);
             self.qualifier = saved;
             let schema = &self.schemas()[root.schema];
-            return Some(format!(
-                "{outer} IN (SELECT {} FROM {} WHERE {} IN (SELECT \"id\" FROM {} WHERE {}))",
-                quote(&side.near_column),
-                quote(&schema.tables[side.link].sql),
-                quote(&side.far_column),
-                quote(&schema.tables[side.far].sql),
-                inner?
-            ));
+            let far = Select::new(
+                vec![query::column(None, "id")],
+                Source::table(&schema.tables[side.far].sql),
+            )
+            .filter(inner?);
+            let link = Select::new(
+                vec![query::column(None, &side.near_column)],
+                Source::table(&schema.tables[side.link].sql),
+            )
+            .filter(Condition::InSelect {
+                value: query::column(None, &side.far_column),
+                select: Box::new(far),
+            });
+            return Some(Condition::InSelect {
+                value: outer,
+                select: Box::new(link),
+            });
         }
         let Some((column, reference)) = info.reference(&steps[0].name) else {
             self.errors.push(
@@ -2982,20 +3426,21 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let saved = self.qualifier.take();
         let inner = self.path_predicate(&target, &steps[1..], last, parameters);
         self.qualifier = saved;
-        let target_sql = quote(&self.table_info(target).sql);
-        Some(format!(
-            "{outer} IN (SELECT \"id\" FROM {target_sql} WHERE {})",
-            inner?
-        ))
+        let select = Select::new(
+            vec![query::column(None, "id")],
+            Source::table(&self.table_info(target).sql),
+        )
+        .filter(inner?);
+        Some(Condition::InSelect {
+            value: outer,
+            select: Box::new(select),
+        })
     }
 
     /// A column's name in a condition, with the alias of its rows when the
     /// condition joins relations.
-    fn qualified(&self, column: &str) -> String {
-        match &self.qualifier {
-            Some(alias) => format!("{alias}.{}", quote(column)),
-            None => quote(column),
-        }
+    fn qualified(&self, column: &str) -> Value {
+        query::column(self.qualifier.as_deref(), column)
     }
 
     /// Whether a condition reads a relation of its table's rows.
@@ -3033,12 +3478,12 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         whole: Option<(BinaryOperator, &Expression)>,
         last: &mut LastStep<'_, 'g, 'a>,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         if self.joins.is_none() {
             return self.path_predicate(&path.root, &path.steps, last, parameters);
         }
         let mut table = path.root;
-        let mut alias = "\"j0\"".to_string();
+        let mut alias = "j0".to_string();
         let mut index = 0;
         while index < path.steps.len() {
             let Some(side) =
@@ -3055,17 +3500,27 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 Some((_, found)) => found.clone(),
                 None => {
                     let number = joins.aliases.len() + 1;
-                    let link = format!("\"k{number}\"");
-                    let next = format!("\"j{number}\"");
+                    let link = format!("k{number}");
+                    let next = format!("j{number}");
                     let schema = &self.generator.schemas[table.schema];
-                    let _ = write!(
-                        joins.text,
-                        " LEFT JOIN {} AS {link} ON {link}.{} = {alias}.\"id\" LEFT JOIN {} AS {next} ON {next}.\"id\" = {link}.{}",
-                        quote(&schema.tables[side.link].sql),
-                        quote(&side.near_column),
-                        quote(&schema.tables[side.far].sql),
-                        quote(&side.far_column)
-                    );
+                    joins.joins.push(Join {
+                        keep: true,
+                        source: Source::aliased(&schema.tables[side.link].sql, &link),
+                        on: Condition::compare(
+                            query::column(Some(&link), &side.near_column),
+                            Comparison::Equal,
+                            query::column(Some(&alias), "id"),
+                        ),
+                    });
+                    joins.joins.push(Join {
+                        keep: true,
+                        source: Source::aliased(&schema.tables[side.far].sql, &next),
+                        on: Condition::compare(
+                            query::column(Some(&next), "id"),
+                            Comparison::Equal,
+                            query::column(Some(&link), &side.far_column),
+                        ),
+                    });
                     joins.aliases.push((prefix, next.clone()));
                     next
                 }
@@ -3093,19 +3548,22 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 );
                 return None;
             };
-            let id = format!("{alias}.\"id\"");
+            let id = query::column(Some(&alias), "id");
             if matches!(value.kind, ExpressionKind::None) {
-                return Some(if operator == BinaryOperator::Equal {
-                    format!("{id} IS NULL")
-                } else {
-                    format!("{id} IS NOT NULL")
+                return Some(Condition::IsNull {
+                    value: id,
+                    negated: operator != BinaryOperator::Equal,
                 });
             }
             let mut value = value.clone();
             self.expression(&mut value);
             let span = value.span;
             parameters.push(encode(field(value, "id", span), Kind::Int, false));
-            return Some(format!("{id} {} ?", sql_operator(operator)));
+            return Some(Condition::compare(
+                id,
+                comparison(operator),
+                Value::Parameter,
+            ));
         }
         let saved = self.qualifier.replace(alias);
         let result = self.path_predicate(&table, &path.steps[index..], last, parameters);
@@ -3121,7 +3579,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         operator: BinaryOperator,
         value: &Expression,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         let info = self.table_info(table);
         let is_none = matches!(value.kind, ExpressionKind::None);
         // A reference compares the rows' ids.
@@ -3140,8 +3598,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         };
         if is_none {
             return match operator {
-                BinaryOperator::Equal => Some(format!("{name} IS NULL")),
-                BinaryOperator::NotEqual => Some(format!("{name} IS NOT NULL")),
+                BinaryOperator::Equal | BinaryOperator::NotEqual => Some(Condition::IsNull {
+                    value: name,
+                    negated: operator == BinaryOperator::NotEqual,
+                }),
                 _ => {
                     self.errors.push(
                         Diagnostic::error("only `==` and `!=` compare with none", value.span)
@@ -3152,7 +3612,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             };
         }
         parameters.push(encode_column(value, &info.class, column, kind, false));
-        Some(format!("{name} {} ?", sql_operator(operator)))
+        Some(Condition::compare(
+            name,
+            comparison(operator),
+            Value::Parameter,
+        ))
     }
 
     /// `values.contains(User.age)`: the values as one list, which the query
@@ -3163,7 +3627,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         step: &Identifier,
         list: &Expression,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         let column = self.column_of(table, step)?;
         if column.enumeration.is_some() {
             self.errors.push(
@@ -3185,7 +3649,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             vec![encoded],
             span,
         ));
-        Some(format!("COALESCE({name} IN (?), FALSE)"))
+        Some(Condition::InList {
+            value: name,
+            list: Value::Parameter,
+        })
     }
 
     fn method_predicate(
@@ -3196,7 +3663,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         method: &str,
         argument: Option<&Expression>,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Condition> {
         let (column, name) = self.column_text(table, step, language, parameters)?;
         if column.kind != Kind::String {
             self.errors.push(
@@ -3212,12 +3679,21 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             "starts_with" => ("", "%"),
             "ends_with" => ("%", ""),
             "contains" => ("%", "%"),
-            "is_empty" => return Some(format!("{name} = ''")),
+            "icontains" => ("%", "%"),
+            "istarts_with" => ("", "%"),
+            "iends_with" => ("%", ""),
+            "is_empty" => {
+                return Some(Condition::compare(
+                    name,
+                    Comparison::Equal,
+                    Value::Text(String::new()),
+                ));
+            }
             _ => {
                 self.errors.push(
                     Diagnostic::error(format!("the compiler cannot turn `{method}` into SQL"), step.span)
                         .with_label("in this condition")
-                        .with_help("conditions may use `starts_with`, `ends_with`, `contains` and `is_empty` on String columns"),
+                        .with_help("conditions may use `starts_with`, `ends_with`, `contains`, their `i` forms ignoring case (`istarts_with`, `iends_with`, `icontains`) and `is_empty` on String columns"),
                 );
                 return None;
             }
@@ -3255,7 +3731,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             };
         }
         parameters.push(encode(pattern, Kind::String, false));
-        Some(format!("{name} LIKE ? ESCAPE '\\'"))
+        // Ignoring case as each backend does it (on SQLite, the runtime's
+        // `lower`, which knows accented letters).
+        Some(Condition::Like {
+            value: name,
+            pattern: Value::Parameter,
+            ignore_case: method.starts_with('i'),
+        })
     }
 
     // ----- Ordering and updates ------------------------------------------
@@ -3269,7 +3751,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             return false;
         };
         let receiver = (**object).clone();
-        let mut keys = Vec::new();
+        let mut keys: Vec<OrderKey> = Vec::new();
+        // The languages of translated columns, put in when the query runs:
+        // splice `n` is `languages[n]`.
+        let mut languages: Vec<Expression> = Vec::new();
         let mut root: Option<TableId> = None;
         for argument in arguments {
             let (column, descending) = match &argument.value.kind {
@@ -3327,40 +3812,33 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     .translated
                     .iter()
                     .any(|column| column.name == path.steps[0].name);
-            let outer = quote(&info.sql);
+            let outer = info.sql.clone();
             let mut count = 0;
             let direct = if path.steps.len() == 1 && !translated {
                 match self.direct_column(&path) {
-                    Some(name) => Some(vec![Piece::Text(quote(&name))]),
+                    Some(name) => Some(query::column(None, &name)),
                     None => return true,
                 }
             } else {
                 None
             };
-            let Some(mut key) = direct.or_else(|| {
+            let Some(value) = direct.or_else(|| {
                 self.order_through(
                     path.root,
                     &outer,
                     &path.steps,
                     path.language.as_ref(),
                     &mut count,
+                    &mut languages,
                 )
             }) else {
                 return true;
             };
-            if !keys.is_empty() {
-                keys.push(Piece::Text(", ".to_string()));
-            }
-            key.push(Piece::Text(
-                match (descending, nullable) {
-                    (false, false) => "",
-                    (true, false) => " DESC",
-                    (false, true) => " NULLS FIRST",
-                    (true, true) => " DESC NULLS LAST",
-                }
-                .to_string(),
-            ));
-            keys.extend(key);
+            keys.push(OrderKey {
+                value,
+                descending,
+                nullable,
+            });
         }
         let Some(table) = root else {
             return false;
@@ -3390,59 +3868,52 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         // The text, with the languages of translated columns put in when
         // the query runs.
         let schema = &self.schemas()[table.schema];
-        let mut text: Option<Expression> = None;
-        let mut pending = String::new();
-        let join = |text: &mut Option<Expression>, piece: Expression| {
-            *text = Some(match text.take() {
-                None => piece,
-                Some(left) => Expression {
-                    kind: ExpressionKind::Binary {
-                        operator: BinaryOperator::Add,
-                        left: Box::new(left),
-                        right: Box::new(piece),
-                    },
-                    span,
-                },
-            });
-        };
-        for piece in keys {
-            match piece {
-                Piece::Text(piece) => pending.push_str(&piece),
-                Piece::Language(mut language) => {
-                    self.expression(&mut language);
-                    if !pending.is_empty() {
-                        join(&mut text, string_expression(&pending, span));
-                        pending.clear();
-                    }
-                    let known = Expression {
-                        kind: ExpressionKind::List(
-                            schema
-                                .languages
-                                .iter()
-                                .map(|code| string_expression(code, span))
-                                .collect(),
-                        ),
-                        span,
-                    };
-                    join(
-                        &mut text,
-                        call(
-                            name_expression("sql.language_literal", span),
-                            vec![language, known],
-                            span,
-                        ),
-                    );
-                }
-            }
-        }
-        if !pending.is_empty() || text.is_none() {
-            join(&mut text, string_expression(&pending, span));
-        }
-        *expression = call(
-            field(receiver, "order_by#", span),
-            vec![text.expect("joined")],
+        let known = Expression {
+            kind: ExpressionKind::List(
+                schema
+                    .languages
+                    .iter()
+                    .map(|code| string_expression(code, span))
+                    .collect(),
+            ),
             span,
-        );
+        };
+        let literals: Vec<Expression> = languages
+            .into_iter()
+            .map(|mut language| {
+                self.expression(&mut language);
+                call(
+                    name_expression("sql.language_literal", span),
+                    vec![language, known.clone()],
+                    span,
+                )
+            })
+            .collect();
+        let text = if literals.is_empty() {
+            self.rendered(table.schema, span, |backend| backend.order(&keys))
+        } else {
+            // Each backend's text, joined with the languages.
+            let mut texts = Vec::new();
+            for backend in self.generator.backends[table.schema].clone() {
+                let (pieces, splices) = query::split_splices(&backend.order(&keys));
+                let mut text = string_expression(&pieces[0], span);
+                for (splice, piece) in splices.iter().zip(&pieces[1..]) {
+                    for part in [literals[*splice].clone(), string_expression(piece, span)] {
+                        text = Expression {
+                            kind: ExpressionKind::Binary {
+                                operator: BinaryOperator::Add,
+                                left: Box::new(text),
+                                right: Box::new(part),
+                            },
+                            span,
+                        };
+                    }
+                }
+                texts.push(text);
+            }
+            self.picked(table.schema, span, texts)
+        };
+        *expression = call(field(receiver, "order_by#", span), vec![text], span);
         true
     }
 
@@ -3457,7 +3928,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         steps: &[Identifier],
         language: Option<&Expression>,
         count: &mut usize,
-    ) -> Option<Vec<Piece>> {
+        languages: &mut Vec<Expression>,
+    ) -> Option<Value> {
         let info = self.table_info(table);
         if steps.len() == 1 {
             // A translated column in a language: its SQL around the
@@ -3470,13 +3942,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             {
                 let mut ignored = Vec::new();
                 let (column, _) = self.column_text(table, &steps[0], language, &mut ignored)?;
-                let text = self.translated_text(table, column, outer, "\u{1}");
-                let (before, after) = text.split_once('\u{1}').expect("one language");
-                return Some(vec![
-                    Piece::Text(before.to_string()),
-                    Piece::Language(language.expect("checked").clone()),
-                    Piece::Text(after.to_string()),
-                ]);
+                languages.push(language.expect("checked").clone());
+                let splice = Value::Splice(languages.len() - 1);
+                return Some(self.translated_value(table, column, outer, splice));
             }
             let path = ColumnPath {
                 root: table,
@@ -3485,7 +3953,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             };
             return self
                 .direct_column(&path)
-                .map(|name| vec![Piece::Text(format!("{outer}.{}", quote(&name)))]);
+                .map(|name| query::column(Some(outer), &name));
         }
         let Some((column, reference)) = info.reference(&steps[0].name) else {
             self.errors.push(
@@ -3505,15 +3973,15 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             table: reference.table,
         };
         *count += 1;
-        let alias = quote(&format!("o{count}"));
-        let link = format!("{outer}.{}", quote(&column.name));
-        let target_sql = quote(&self.table_info(target).sql);
-        let mut inner = self.order_through(target, &alias, &steps[1..], language, count)?;
-        inner.insert(0, Piece::Text("(SELECT ".to_string()));
-        inner.push(Piece::Text(format!(
-            " FROM {target_sql} AS {alias} WHERE {alias}.\"id\" = {link})"
-        )));
-        Some(inner)
+        let alias = format!("o{count}");
+        let link = query::column(Some(outer), &column.name);
+        let target_sql = self.table_info(target).sql.clone();
+        let inner = self.order_through(target, &alias, &steps[1..], language, count, languages)?;
+        Some(Value::Select(Box::new(
+            Select::new(vec![inner], Source::aliased(&target_sql, &alias)).filter(
+                Condition::compare(query::column(Some(&alias), "id"), Comparison::Equal, link),
+            ),
+        )))
     }
 
     /// `query.update(name = "Ann", active = false)`.
@@ -3623,11 +4091,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 let Some(sql) = self.update_value(&value, table, kind, &mut parameters) else {
                     return true;
                 };
-                assignments.push(format!("{} = {sql}", quote(&column.name)));
+                assignments.push((column.name.clone(), sql));
                 values.extend(parameters);
                 continue;
             }
-            assignments.push(format!("{} = ?", quote(&column.name)));
+            assignments.push((column.name.clone(), Value::Parameter));
             values.push(encode_column(
                 value,
                 &info.class,
@@ -3645,10 +4113,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             ),
             _ => receiver,
         };
+        let assignments = self.rendered(table.schema, span, |backend| {
+            backend.assignments(&assignments)
+        });
         *expression = call(
             field(receiver, "update#", span),
             vec![
-                string_expression(&assignments.join(", "), span),
+                assignments,
                 Expression {
                     kind: ExpressionKind::List(values),
                     span,
@@ -3670,12 +4141,12 @@ impl Rewriter<'_, '_> {
         table: TableId,
         kind: Kind,
         parameters: &mut Vec<Expression>,
-    ) -> Option<String> {
+    ) -> Option<Value> {
         if !self.mentions_column(expression) {
             let mut value = expression.clone();
             self.expression(&mut value);
             parameters.push(encode(value, kind, false));
-            return Some("?".to_string());
+            return Some(Value::Parameter);
         }
         let error = |message: String, label: &str, span: Span| {
             Diagnostic::error(message, span).with_label(label.to_string())
@@ -3727,7 +4198,7 @@ impl Rewriter<'_, '_> {
                 ));
                 return None;
             }
-            return Some(quote(&column.name));
+            return Some(query::column(None, &column.name));
         }
         match &expression.kind {
             ExpressionKind::Binary {
@@ -3736,11 +4207,11 @@ impl Rewriter<'_, '_> {
                 right,
             } => {
                 let symbol = match (operator, kind) {
-                    (BinaryOperator::Add, Kind::String) => "||",
-                    (BinaryOperator::Add, Kind::Int | Kind::Float) => "+",
-                    (BinaryOperator::Subtract, Kind::Int | Kind::Float) => "-",
-                    (BinaryOperator::Multiply, Kind::Int | Kind::Float) => "*",
-                    (BinaryOperator::Divide, Kind::Float) => "/",
+                    (BinaryOperator::Add, Kind::String) => Arithmetic::Concatenate,
+                    (BinaryOperator::Add, Kind::Int | Kind::Float) => Arithmetic::Add,
+                    (BinaryOperator::Subtract, Kind::Int | Kind::Float) => Arithmetic::Subtract,
+                    (BinaryOperator::Multiply, Kind::Int | Kind::Float) => Arithmetic::Multiply,
+                    (BinaryOperator::Divide, Kind::Float) => Arithmetic::Divide,
                     _ => {
                         self.errors.push(
                             error(
@@ -3759,14 +4230,18 @@ impl Rewriter<'_, '_> {
                 };
                 let left = self.update_value(left, table, kind, parameters)?;
                 let right = self.update_value(right, table, kind, parameters)?;
-                Some(format!("({left} {symbol} {right})"))
+                Some(Value::Operation {
+                    left: Box::new(left),
+                    operator: symbol,
+                    right: Box::new(right),
+                })
             }
             ExpressionKind::Unary {
                 operator: UnaryOperator::Negate,
                 operand,
             } if matches!(kind, Kind::Int | Kind::Float) => {
                 let operand = self.update_value(operand, table, kind, parameters)?;
-                Some(format!("(-{operand})"))
+                Some(Value::Negate(Box::new(operand)))
             }
             _ => {
                 self.errors.push(
@@ -3783,15 +4258,14 @@ impl Rewriter<'_, '_> {
     }
 }
 
-fn sql_operator(operator: BinaryOperator) -> &'static str {
+fn comparison(operator: BinaryOperator) -> Comparison {
     match operator {
-        BinaryOperator::Equal => "=",
-        BinaryOperator::NotEqual => "<>",
-        BinaryOperator::Less => "<",
-        BinaryOperator::LessOrEqual => "<=",
-        BinaryOperator::Greater => ">",
-        BinaryOperator::GreaterOrEqual => ">=",
-        _ => "=",
+        BinaryOperator::NotEqual => Comparison::NotEqual,
+        BinaryOperator::Less => Comparison::Less,
+        BinaryOperator::LessOrEqual => Comparison::LessOrEqual,
+        BinaryOperator::Greater => Comparison::Greater,
+        BinaryOperator::GreaterOrEqual => Comparison::GreaterOrEqual,
+        _ => Comparison::Equal,
     }
 }
 

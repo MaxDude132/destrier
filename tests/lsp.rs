@@ -423,6 +423,65 @@ migration Shop {
 ";
 
 #[test]
+fn tables_in_files_of_their_own() {
+    let database = "from sql import sqlite\nfrom .users import User\nfrom .orders import Order\n\n\
+                    database Shop on sqlite(\":memory:\") {\n    table User\n    table Order\n}\n";
+    let users = "table User {\n    name: String\n}\n";
+    let orders = "from .users import User\n\ntable Order {\n    user: User\n    total: Float\n}\n";
+    let main = "from shop.orders import Order\n\nprint(Order.filter(Order.total > 2.0).count()!)\n";
+    let root = project(
+        "table-files",
+        &[
+            ("main.dst", main),
+            ("shop/database.dst", database),
+            ("shop/users.dst", users),
+            ("shop/orders.dst", orders),
+        ],
+    );
+    let mut client = Client::start(&root);
+    let users_uri = path_to_uri(&root.join("shop/users.dst"));
+    let database_uri = path_to_uri(&root.join("shop/database.dst"));
+    let main_uri = path_to_uri(&root.join("main.dst"));
+
+    // A table's file is checked with the database that lists it.
+    client.open(&users_uri, users);
+    assert_eq!(client.diagnostics_for(&users_uri), Vec::<Value>::new());
+    client.change(&users_uri, "table User {\n    name: Strin\n}\n");
+    let diagnostics = client.diagnostics_for(&users_uri);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["range"]["start"]["line"], 1);
+    client.change(&users_uri, users);
+    assert_eq!(client.diagnostics_for(&users_uri), Vec::<Value>::new());
+    let symbols = client.request(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": users_uri } }),
+    );
+    assert_eq!(symbols[0]["name"], "User");
+
+    // `table User` in the database goes to the table.
+    client.open(&database_uri, database);
+    assert_eq!(client.diagnostics_for(&database_uri), Vec::<Value>::new());
+    let definition = client.request("textDocument/definition", position(5, 10, &database_uri));
+    assert_eq!(definition["uri"], users_uri);
+    assert_eq!(
+        definition["range"]["start"],
+        json!({ "line": 0, "character": 6 })
+    );
+    assert_eq!(
+        hover_text(&mut client, 5, 10, &database_uri),
+        "```destrier\ntable User\n```"
+    );
+
+    // A script importing a table only.
+    client.open(&main_uri, main);
+    assert_eq!(client.diagnostics_for(&main_uri), Vec::<Value>::new());
+    assert_eq!(
+        hover_text(&mut client, 2, 8, &main_uri),
+        "```destrier\ntable Order\n```"
+    );
+}
+
+#[test]
 fn migration_files() {
     let shop = SHOP.replace(
         "age: Int = 0\n",
@@ -537,4 +596,37 @@ fun double(text: String) -> Int ! String {
         }),
     );
     assert_eq!(none, json!([]));
+}
+
+const RESOURCES: &str = "\
+class Connection {
+    name: String
+
+    fun close() -> Unit {
+        print(\"closed\")
+    }
+}
+
+with connection = Connection(\"main\") {
+    print(connection.name)
+}
+";
+
+#[test]
+fn resources_of_with() {
+    let root = project("resources", &[("main.dst", RESOURCES)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, RESOURCES);
+    client.diagnostics_for(&main);
+    // Hover on the use of the resource.
+    assert_eq!(
+        hover_text(&mut client, 9, 10, &main),
+        "```destrier\nconnection: Connection\n```"
+    );
+    // Its definition is the name after `with`.
+    assert_eq!(
+        definition_start(&mut client, 9, 10, &main),
+        json!({ "line": 8, "character": 5 })
+    );
 }

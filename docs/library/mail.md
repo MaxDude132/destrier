@@ -78,6 +78,31 @@ print(notify(Mailer("smtp.example.com"), "new@example.com"))
 
 A line break in the subject, an address or a header is a failure too, before anything is sent: text from a form cannot add headers or recipients.
 
+## Sessions: many messages over one connection
+
+`send` connects, signs in, sends and says goodbye for every message. To send many, a session keeps one connection: `mailer.connect()` connects and signs in (and fails at once when it cannot), and the session's `send` sends over that connection. Open it in a [`with` block](../tutorial.md#resources-with), which ends the connection when the block ends:
+
+```destrier check
+from mail import Mailer, Message, MailError
+
+fun announce(mailer: Mailer, addresses: List<String>) -> Unit ! MailError {
+    with session = mailer.connect()! {
+        for address in addresses {
+            session.send(Message(
+                sender = "site@example.com",
+                to = [address],
+                subject = "News",
+                text = "We moved.",
+            ))!
+        }
+    }
+}
+
+announce(Mailer("smtp.example.com"), ["ann@example.com", "bob@example.com"])!
+```
+
+A message the server refuses leaves the session usable for the next one. A connection the server dropped is made again once. Inside an atomic block, a session's message still goes over a connection of its own, held until the block succeeds (below).
+
 ## Order
 
 Mail is an effect with a target of its own: sends keep the order they are written in, and run alongside everything else (prints, files, requests, databases). Two sends in a row go out one after the other; a send and a database write below it do not wait for each other.

@@ -25,9 +25,70 @@ pub(super) type Ownership = Vec<Vec<bool>>;
 /// exits: `if user is none { return 0 }`.
 pub(super) struct ExitNarrowing {
     pub span: Span,
+    pub names: Vec<NarrowedName>,
+}
+
+/// A name known to be there (`none`) or not to have failed (`failure`).
+#[derive(Clone)]
+pub(super) struct NarrowedName {
     pub name: String,
     pub none: bool,
     pub failure: bool,
+}
+
+/// What a condition tells of names when it is `outcome`, as the checker
+/// reads it: `x is none` false gives `x` there, `x is Failure(_)` false
+/// gives `x` without its failure, `!` swaps, `||` false and `&&` true give
+/// what both sides give. Paths of fields are narrowed where they are read.
+pub(super) fn condition_names(
+    condition: &Expression,
+    outcome: bool,
+    names: &mut Vec<NarrowedName>,
+) {
+    match &condition.kind {
+        ExpressionKind::Is { value, pattern } if !outcome => {
+            let ExpressionKind::Name(name) = &value.kind else {
+                return;
+            };
+            let (none, failure) = match &pattern.kind {
+                PatternKind::None => (true, false),
+                PatternKind::Failure(_) => (false, true),
+                _ => return,
+            };
+            match names.iter_mut().find(|known| known.name == *name) {
+                Some(known) => {
+                    known.none |= none;
+                    known.failure |= failure;
+                }
+                None => names.push(NarrowedName {
+                    name: name.clone(),
+                    none,
+                    failure,
+                }),
+            }
+        }
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            operand,
+        } => condition_names(operand, !outcome, names),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left,
+            right,
+        } if !outcome => {
+            condition_names(left, false, names);
+            condition_names(right, false, names);
+        }
+        ExpressionKind::Binary {
+            operator: BinaryOperator::And,
+            left,
+            right,
+        } if outcome => {
+            condition_names(left, true, names);
+            condition_names(right, true, names);
+        }
+        _ => {}
+    }
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -214,11 +275,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if expression.span != narrowing.span {
             return Ok(());
         }
-        let Some(local) = self.lookup(&narrowing.name).cloned() else {
-            return Ok(());
-        };
-        let narrowed = self.strip(local.value, &local.ty, narrowing.none, narrowing.failure)?;
-        self.bind(&narrowing.name, narrowed.value, narrowed.ty, false);
+        self.narrow_names(&narrowing.names)
+    }
+
+    /// Binds each name again with the narrowed type.
+    pub(super) fn narrow_names(&mut self, names: &[NarrowedName]) -> Result<()> {
+        for narrowed in names {
+            let Some(local) = self.lookup(&narrowed.name).cloned() else {
+                continue;
+            };
+            let value = self.strip(local.value, &local.ty, narrowed.none, narrowed.failure)?;
+            self.bind(&narrowed.name, value.value, value.ty, false);
+        }
         Ok(())
     }
 
@@ -720,6 +788,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.lower_block(block, used)
             }
             ExpressionKind::Atomic(block) => self.lower_atomic(block, used),
+            ExpressionKind::With { bindings, body } => self.lower_with(bindings, body, used, span),
             ExpressionKind::Partial { function, captured } => {
                 self.lower_partial(function, captured, None, span)
             }
@@ -1797,6 +1866,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// script, the message of the failure it passes up. In the function of a
     /// node, the value goes to the block's frame and the node returns 1.
     pub(super) fn leave_with_exit_value(&mut self, value: BasicValueEnum<'ctx>) -> Result<()> {
+        // The resources of the `with` blocks being left are closed first, the
+        // innermost first. Those opened inside the outermost atomic block
+        // are closed before it may run again; the others just before leaving.
+        let in_atomic = if self.state().atomic_retry.is_some() {
+            self.close_resources(|depth| depth > 0)?
+        } else {
+            0
+        };
         // A failure that comes from a transaction conflicting with another
         // runs the outermost atomic block again (the runtime decides, and
         // then cancels the open blocks itself).
@@ -1832,6 +1909,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.build_unconditional_branch(start)?;
             self.builder.position_at_end(leave);
         }
+        self.close_resources(move |depth| depth == 0 || in_atomic == 0)?;
         // Leaving cancels the atomic blocks still open. The script's exit
         // ends the program, which throws their staged effects away anyway.
         if !matches!(self.state().returns, Returns::Script) {
@@ -1856,6 +1934,142 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         Ok(())
+    }
+
+    /// Runs the `close()` of the open `with` resources whose atomic depth
+    /// `which` picks, innermost first, on an early exit: a failure of
+    /// `close()` is dropped there, the exit's own value wins. Gives how many
+    /// were closed.
+    fn close_resources(&mut self, which: impl Fn(usize) -> bool) -> Result<usize> {
+        let closing = std::mem::take(&mut self.state().closing);
+        let mut closed = 0;
+        let result = (|| {
+            for (close, depth) in closing.iter().rev() {
+                if !which(*depth) {
+                    continue;
+                }
+                let value = self.lower(close)?;
+                self.discard(value)?;
+                closed += 1;
+            }
+            Ok(())
+        })();
+        self.state().closing = closing;
+        result.map(|_| closed)
+    }
+
+    /// `with name = value, ... { body }`: binds each resource, runs the block
+    /// (on the pool like any block: it returns once all its statements are
+    /// done), then calls `close()` on each, the last first. An early exit
+    /// from inside closes them on the way out (`leave_with_exit_value`).
+    /// When a `close()` can fail, the value is `T ! E`: the block's own
+    /// failure first, else the first failure of the closes.
+    fn lower_with(
+        &mut self,
+        bindings: &[WithBinding],
+        body: &Block,
+        used: bool,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        self.push_scope();
+        let open = self.state().closing.len();
+        let mut opened = 0;
+        for binding in bindings {
+            let value = self.lower(&binding.value)?;
+            if value.ty == CType::Never {
+                break;
+            }
+            self.bind(&binding.name.name, value.value, value.ty, true);
+            let depth = self.state().atomic_depth;
+            self.state().closing.push((binding.close.clone(), depth));
+            opened += 1;
+        }
+        if opened < bindings.len() {
+            // A resource never came: what was opened was closed on the way out.
+            self.state().closing.truncate(open);
+            self.pop_scope()?;
+            return Ok(Value {
+                value: self.unit_value(),
+                ty: CType::Never,
+            });
+        }
+        // The resources are closed after the block's last call.
+        self.state().tail = false;
+        let value = self.lower_block(body, used);
+        self.state().closing.truncate(open);
+        let value = value?;
+        if value.ty == CType::Never {
+            self.pop_scope()?;
+            return Ok(value);
+        }
+        let mut closes = Vec::new();
+        for binding in bindings.iter().rev() {
+            closes.push(self.lower(&binding.close)?);
+        }
+        self.pop_scope()?;
+        let failing: Vec<CType> = closes
+            .iter()
+            .filter_map(|close| match &close.ty {
+                CType::Fallible(_, error) => Some((**error).clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(first_error) = failing.first().cloned() else {
+            for close in closes {
+                self.discard(close)?;
+            }
+            return Ok(value);
+        };
+        // The type of the whole: the block's value, failing with the block's
+        // failure type when it has one, else with the first close's.
+        let result_type = match &value.ty {
+            CType::Fallible(..) => value.ty.clone(),
+            other => CType::fallible(other.clone(), first_error),
+        };
+        let CType::Fallible(_, error_type) = result_type.clone() else {
+            unreachable!("made fallible above")
+        };
+        let slot = self.entry_alloca(&result_type)?;
+        let converted = self.convert(value, &result_type, span)?;
+        self.builder.build_store(slot, converted)?;
+        let llvm_type = self.llvm_type(&result_type);
+        for close in closes {
+            let CType::Fallible(_, close_error) = close.ty.clone() else {
+                self.discard(close)?;
+                continue;
+            };
+            let closed = self.is_present(close.value, &close.ty)?;
+            let failed = self.append_block("with.close_failed");
+            let replace = self.append_block("with.first_failure");
+            let keep = self.append_block("with.later_failure");
+            let next = self.append_block("with.closed");
+            self.builder
+                .build_conditional_branch(closed, next, failed)?;
+            self.builder.position_at_end(failed);
+            let error = Value {
+                value: self.extract(close.value, 2)?,
+                ty: (*close_error).clone(),
+            };
+            let so_far = self.builder.build_load(llvm_type, slot, "with.result")?;
+            let still_good = self.is_present(so_far, &result_type)?;
+            self.builder
+                .build_conditional_branch(still_good, replace, keep)?;
+            self.builder.position_at_end(replace);
+            self.release(so_far, &result_type)?;
+            let carried = self.convert(error.clone(), &error_type, span)?;
+            let failure = self.failure(carried, &result_type)?;
+            self.builder.build_store(slot, failure)?;
+            self.builder.build_unconditional_branch(next)?;
+            self.builder.position_at_end(keep);
+            self.release(error.value, &error.ty)?;
+            self.builder.build_unconditional_branch(next)?;
+            self.builder.position_at_end(next);
+        }
+        let result = self.builder.build_load(llvm_type, slot, "with.result")?;
+        Ok(Value {
+            value: result,
+            ty: result_type,
+        })
     }
 
     /// `atomic { ... }`: the runtime stages file writes and holds printed
@@ -1978,8 +2192,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Err(lazy_exit(span));
         }
         // A node's function returns a status, so the call cannot be a tail
-        // call there.
-        self.state().tail = !in_node;
+        // call there; nor where resources of `with` are closed on the way
+        // out.
+        self.state().tail = !in_node && self.state().closing.is_empty();
         let result = match value {
             Some(value) => self.lower(value)?,
             None => Value {
@@ -2134,9 +2349,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             self.exit_narrowing = Some(super::lower::ExitNarrowing {
                 span,
-                name: name.clone(),
-                none,
-                failure,
+                names: vec![NarrowedName {
+                    name: name.clone(),
+                    none,
+                    failure,
+                }],
             });
         }
         branches.push(Branch {
@@ -2248,12 +2465,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.push_scope();
         let then_start = self.append_block("if.then");
         let else_start = self.append_block("if.else");
-        let mut narrowing = None;
+        let mut when_true = Vec::new();
+        condition_names(condition, true, &mut when_true);
+        let mut when_false = Vec::new();
+        condition_names(condition, false, &mut when_false);
         let start_ownership;
         if let ExpressionKind::Is { value, pattern } = &condition.kind {
             // `if value is Pattern { }`: the pattern's bindings are visible in
             // the body.
-            let (subject, name) = self.subject(value)?;
+            let (subject, _) = self.subject(value)?;
             let mut bindings = Vec::new();
             self.test_pattern(
                 subject.value,
@@ -2270,13 +2490,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             for (binding, value) in bindings {
                 self.bind(&binding, value.value, value.ty, false);
             }
-            if let Some(name) = name {
-                narrowing = match &pattern.kind {
-                    PatternKind::None if subject.ty.can_be_none() => Some((name, true, false)),
-                    PatternKind::Failure(_) if subject.ty.can_fail() => Some((name, false, true)),
-                    _ => None,
-                };
-            }
         } else {
             match self.condition(condition)? {
                 Some(test) => {
@@ -2292,6 +2505,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.push_scope();
         }
 
+        self.narrow_names(&when_true)?;
         self.state().tail = tail && else_branch.is_some();
         self.enter_branch(then_block.span)?;
         let then_value = self.lower_block(then_block, used)?;
@@ -2314,7 +2528,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.enter_branch(branch.span)?;
                 }
                 self.state().tail = tail;
-                self.lower_expression(branch, used)?
+                self.push_scope();
+                self.narrow_names(&when_false)?;
+                let value = self.lower_expression(branch, used)?;
+                self.pop_scope()?;
+                value
             }
             None => Value {
                 value: self.unit_value(),
@@ -2336,13 +2554,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Unit,
                 };
             }
-            if let Some((name, none, failure)) = narrowing {
+            if !when_false.is_empty() {
                 self.pop_scope()?;
                 self.exit_narrowing = Some(ExitNarrowing {
                     span,
-                    name,
-                    none,
-                    failure,
+                    names: when_false,
                 });
                 return Ok(result);
             }
@@ -2799,6 +3015,12 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         }
         ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
             collect_names_in_block(block, names)
+        }
+        ExpressionKind::With { bindings, body } => {
+            for binding in bindings {
+                collect_names(&binding.value, names);
+            }
+            collect_names_in_block(body, names);
         }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {

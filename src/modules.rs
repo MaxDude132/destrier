@@ -37,9 +37,10 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 12] = [
+const LIBRARY: [(&str, &str); 14] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
+    ("files", include_str!("../library/files.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
@@ -49,15 +50,27 @@ const LIBRARY: [(&str, &str); 12] = [
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
     ("sql", include_str!("../library/sql.dst")),
+    ("storage", include_str!("../library/storage.dst")),
     ("time", include_str!("../library/time.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("browser", &["browser_next", "browser_fetch"], true),
-    ("http", &["http_read", "http_write"], true),
+    (
+        "http",
+        &[
+            "http_read",
+            "http_write",
+            "http_open",
+            "http_close",
+            "client_read",
+            "client_write",
+        ],
+        true,
+    ),
     ("sql", &["sql_run"], true),
     (
         "server",
@@ -83,9 +96,11 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
         true,
     ),
     ("files", &FILE_FUNCTIONS, false),
+    ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),
     ("security", &["security_run"], true),
+    ("storage", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
@@ -111,7 +126,7 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 7] = [
+pub const FILE_FUNCTIONS: [&str; 8] = [
     "read_file",
     "write_file",
     "append_file",
@@ -119,6 +134,7 @@ pub const FILE_FUNCTIONS: [&str; 7] = [
     "file_exists",
     "list_folder",
     "create_folder",
+    "delete_folder",
 ];
 
 /// The functions of the built-in `system` module: the program's
@@ -127,7 +143,7 @@ pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
 
 /// Library modules made only of functions the compiler provides, with no
 /// Destrier source.
-const VIRTUAL_MODULES: [&str; 2] = ["files", "system"];
+const VIRTUAL_MODULES: [&str; 1] = ["system"];
 
 /// The built-in function a name in the merged program stands for, by its
 /// short name: `print`, `read_line` and `panic` are always there; the file
@@ -152,32 +168,20 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
 fn make_apps(program: &mut Program) {
     let mut imported = Vec::new();
     for item in &program.items {
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "server"
-        {
-            for name in &import.names {
-                if name.name == "Server" || name.name == "Router" {
-                    imported.push(name.name.clone());
-                }
-            }
+        let Item::Import(import) = item else { continue };
+        if import.level != 0 || import.path.len() != 1 {
+            continue;
         }
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "browser"
-            && import.names.iter().any(|name| name.name == "Page")
-        {
-            imported.push("Page".to_string());
-        }
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "admin"
-            && import.names.iter().any(|name| name.name == "Admin")
-        {
-            imported.push("Admin".to_string());
+        let module = import.path[0].name.as_str();
+        for name in &import.names {
+            let kind = match (module, name.name.as_str()) {
+                ("server", "Server") => AppKind::Server,
+                ("server", "Router") => AppKind::Router,
+                ("browser", "Page") => AppKind::Page,
+                ("admin", "Admin") => AppKind::Admin,
+                _ => continue,
+            };
+            imported.push((name.bound().0.to_string(), kind));
         }
     }
     if imported.is_empty() {
@@ -199,14 +203,12 @@ fn make_apps(program: &mut Program) {
         let ExpressionKind::Name(called) = &callee.kind else {
             continue;
         };
-        if !imported.contains(called) {
+        let Some(kind) = imported
+            .iter()
+            .find(|(bound, _)| bound == called)
+            .map(|(_, kind)| *kind)
+        else {
             continue;
-        }
-        let kind = match called.as_str() {
-            "Server" => AppKind::Server,
-            "Page" => AppKind::Page,
-            "Admin" => AppKind::Admin,
-            _ => AppKind::Router,
         };
         *item = Item::App(App {
             name: name.clone(),
@@ -277,117 +279,120 @@ pub fn load_with(
     // database declared along the way.
     let mut migration_files: Vec<MigrationModule> = Vec::new();
     let mut next = 0;
-    while next < modules.len() {
-        let databases: Vec<Identifier> = modules[next]
-            .program
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Database(database) => Some(database.name.clone()),
-                _ => None,
-            })
-            .collect();
-        for database in databases {
-            let folder = migration_folder(&root, path, &modules[next].name, &database.name);
-            let prefix = match modules[next].name.rsplit_once('.') {
-                Some((parent, _)) => format!("{parent}.migrations.{}", database.name),
-                None if modules[next].name.is_empty() => format!("migrations.{}", database.name),
-                None => format!("migrations.{}", database.name),
-            };
-            let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(&folder)
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|file| {
-                    file.extension()
-                        .is_some_and(|extension| extension == EXTENSION)
-                })
-                .filter_map(|file| {
-                    let stem = file.file_stem()?.to_string_lossy().into_owned();
-                    (!stem.contains('.')).then_some((stem, file))
+    loop {
+        while next < modules.len() {
+            let databases: Vec<Identifier> = modules[next]
+                .program
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Database(database) => Some(database.name.clone()),
+                    _ => None,
                 })
                 .collect();
-            found.sort();
-            let mut files = Vec::new();
-            for (stem, file) in found {
-                let shown = file.display().to_string();
-                let text = match read(&file) {
-                    Ok(text) => text,
-                    Err(error) => {
-                        diagnostics.push(
-                            Diagnostic::error(
-                                format!("cannot read the migration `{shown}`: {error}"),
-                                database.span,
-                            )
-                            .with_label("a migration of this database"),
-                        );
+            for database in databases {
+                let folder = migration_folder(&root, path, &modules[next].name, &database.name);
+                let prefix = match modules[next].name.rsplit_once('.') {
+                    Some((parent, _)) => format!("{parent}.migrations.{}", database.name),
+                    None if modules[next].name.is_empty() => {
+                        format!("migrations.{}", database.name)
+                    }
+                    None => format!("migrations.{}", database.name),
+                };
+                let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(&folder)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|file| {
+                        file.extension()
+                            .is_some_and(|extension| extension == EXTENSION)
+                    })
+                    .filter_map(|file| {
+                        let stem = file.file_stem()?.to_string_lossy().into_owned();
+                        (!stem.contains('.')).then_some((stem, file))
+                    })
+                    .collect();
+                found.sort();
+                let mut files = Vec::new();
+                for (stem, file) in found {
+                    let shown = file.display().to_string();
+                    let text = match read(&file) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!("cannot read the migration `{shown}`: {error}"),
+                                    database.span,
+                                )
+                                .with_label("a migration of this database"),
+                            );
+                            continue;
+                        }
+                    };
+                    let base = sources.end() + 1;
+                    let (program, mut problems) = parser::parse_program_at(&text, base);
+                    diagnostics.append(&mut problems);
+                    sources.files.push(SourceFile::new(shown, text).at(base));
+                    let name = format!("{prefix}.{stem}");
+                    index_of.insert(name.clone(), modules.len());
+                    files.push((stem, modules.len()));
+                    modules.push(Module::new(name, program));
+                }
+                migration_files.push(MigrationModule {
+                    module: next,
+                    database: database.name.clone(),
+                    folder,
+                    files,
+                });
+            }
+            let imports: Vec<Import> = modules[next]
+                .program
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Import(import) => Some(import.clone()),
+                    _ => None,
+                })
+                .collect();
+            for import in imports {
+                let name = match module_name(&modules[next].name, &import) {
+                    Ok(name) => name,
+                    Err(diagnostic) => {
+                        diagnostics.push(diagnostic);
                         continue;
                     }
                 };
-                let base = sources.end() + 1;
-                let (program, mut problems) = parser::parse_program_at(&text, base);
-                diagnostics.append(&mut problems);
-                sources.files.push(SourceFile::new(shown, text).at(base));
-                let name = format!("{prefix}.{stem}");
-                index_of.insert(name.clone(), modules.len());
-                files.push((stem, modules.len()));
-                modules.push(Module::new(name, program));
-            }
-            migration_files.push(MigrationModule {
-                module: next,
-                database: database.name.clone(),
-                folder,
-                files,
-            });
-        }
-        let imports: Vec<Import> = modules[next]
-            .program
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Import(import) => Some(import.clone()),
-                _ => None,
-            })
-            .collect();
-        for import in imports {
-            let name = match module_name(&modules[next].name, &import) {
-                Ok(name) => name,
-                Err(diagnostic) => {
-                    diagnostics.push(diagnostic);
+                if index_of.contains_key(&name) {
                     continue;
                 }
-            };
-            if index_of.contains_key(&name) {
-                continue;
-            }
-            let file = module_file(&root, &name);
-            let shown = file.display().to_string();
-            if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
-                diagnostics.push(
+                let file = module_file(&root, &name);
+                let shown = file.display().to_string();
+                if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
+                    diagnostics.push(
                     Diagnostic::error("the entry script cannot be imported", path_span(&import))
                         .with_label("this is the script being run")
                         .with_help(
                             "move what other files need into a file of its own, and import it from both",
                         ),
                 );
-                continue;
-            }
-            let library = if import.level == 0 {
-                library_module(&name)
-            } else {
-                None
-            };
-            let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
-                Some("")
-            } else {
-                library
-            };
-            let found = match (read(&file), library) {
-                (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok((text.to_string(), format!("<library>/{name}.{EXTENSION}")))
+                    continue;
                 }
-                (Ok(_), Some(_)) => {
-                    diagnostics.push(
+                let library = if import.level == 0 {
+                    library_module(&name)
+                } else {
+                    None
+                };
+                let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
+                    Some("")
+                } else {
+                    library
+                };
+                let found = match (read(&file), library) {
+                    (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok((text.to_string(), format!("<library>/{name}.{EXTENSION}")))
+                    }
+                    (Ok(_), Some(_)) => {
+                        diagnostics.push(
                         Diagnostic::error(
                             format!("`{name}` is both a library module and a file of this project"),
                             path_span(&import),
@@ -397,63 +402,82 @@ pub fn load_with(
                             "rename `{shown}` so that `from {name} import ...` means the library module"
                         )),
                     );
-                    index_of.insert(name, usize::MAX);
-                    continue;
-                }
-                (other, _) => other.map(|text| (text, shown.clone())),
-            };
-            let (text, shown) = match found {
-                Ok(found) => found,
-                Err(error) => {
-                    let mut diagnostic = Diagnostic::error(
-                        format!("cannot find the module `{name}`"),
-                        path_span(&import),
-                    )
-                    .with_label("no such file");
-                    diagnostic = if error.kind() == std::io::ErrorKind::NotFound {
-                        diagnostic.with_help(format!("looked for `{shown}`"))
-                    } else {
-                        diagnostic.with_help(format!("cannot read `{shown}`: {error}"))
-                    };
-                    diagnostics.push(diagnostic);
-                    // Remember it, so that the error is reported once.
-                    index_of.insert(name, usize::MAX);
-                    continue;
-                }
-            };
-            // Leave a gap of one position, so that every file, even an
-            // empty one, starts at a position of its own.
-            let base = sources.end() + 1;
-            let (program, mut found) = parser::parse_program_at(&text, base);
-            diagnostics.append(&mut found);
-            sources.files.push(SourceFile::new(shown, text).at(base));
-            index_of.insert(name.clone(), modules.len());
-            let mut module = Module::new(name, program);
-            if import.level == 0
-                && sources
-                    .files
-                    .last()
-                    .is_some_and(|file| file.name.starts_with("<library>"))
-            {
-                // Declared by the compiler, not in Destrier.
-                for (owner, functions, private) in COMPILER_FUNCTIONS {
-                    if owner != module.name {
+                        index_of.insert(name, usize::MAX);
                         continue;
                     }
-                    for function in functions {
-                        module.declared.insert(function.to_string(), Span::at(base));
-                        if private {
-                            module.private.insert(function.to_string());
+                    (other, _) => other.map(|text| (text, shown.clone())),
+                };
+                let (text, shown) = match found {
+                    Ok(found) => found,
+                    Err(error) => {
+                        let mut diagnostic = Diagnostic::error(
+                            format!("cannot find the module `{name}`"),
+                            path_span(&import),
+                        )
+                        .with_label("no such file");
+                        diagnostic = if error.kind() == std::io::ErrorKind::NotFound {
+                            diagnostic.with_help(format!("looked for `{shown}`"))
+                        } else {
+                            diagnostic.with_help(format!("cannot read `{shown}`: {error}"))
+                        };
+                        diagnostics.push(diagnostic);
+                        // Remember it, so that the error is reported once.
+                        index_of.insert(name, usize::MAX);
+                        continue;
+                    }
+                };
+                // Leave a gap of one position, so that every file, even an
+                // empty one, starts at a position of its own.
+                let base = sources.end() + 1;
+                let (program, mut found) = parser::parse_program_at(&text, base);
+                diagnostics.append(&mut found);
+                sources.files.push(SourceFile::new(shown, text).at(base));
+                index_of.insert(name.clone(), modules.len());
+                let mut module = Module::new(name, program);
+                if import.level == 0
+                    && sources
+                        .files
+                        .last()
+                        .is_some_and(|file| file.name.starts_with("<library>"))
+                {
+                    // Declared by the compiler, not in Destrier.
+                    for (owner, functions, private) in COMPILER_FUNCTIONS {
+                        if owner != module.name {
+                            continue;
+                        }
+                        for function in functions {
+                            module.declared.insert(function.to_string(), Span::at(base));
+                            if private {
+                                module.private.insert(function.to_string());
+                            }
                         }
                     }
                 }
+                modules.push(module);
             }
-            modules.push(module);
+            next += 1;
         }
-        next += 1;
-    }
-    if !diagnostics.is_empty() {
-        return Err((diagnostics, sources));
+        if !diagnostics.is_empty() {
+            return Err((diagnostics, sources));
+        }
+        // A table declared in a file of its own belongs to the database that
+        // lists it: when no file loaded lists it, the file that does is loaded
+        // too, as if imported.
+        let (_, _, unlisted) = find_listings(&modules, &index_of);
+        let owners = database_files(&root, &entry_path, &modules, &unlisted, &index_of, read);
+        if owners.is_empty() {
+            break;
+        }
+        for (name, file, text) in owners {
+            let base = sources.end() + 1;
+            let (program, mut found) = parser::parse_program_at(&text, base);
+            diagnostics.append(&mut found);
+            sources
+                .files
+                .push(SourceFile::new(file.display().to_string(), text).at(base));
+            index_of.insert(name.clone(), modules.len());
+            modules.push(Module::new(name, program));
+        }
     }
 
     // Imported files only declare things.
@@ -472,12 +496,37 @@ pub fn load_with(
         }
     }
 
+    // Each `table User` line of a database names a table declared at the
+    // top level of a file.
+    let (listings, mut problems, unlisted) = find_listings(&modules, &index_of);
+    diagnostics.append(&mut problems);
+    for (module, item) in unlisted {
+        let Item::Table(table) = &modules[module].program.items[item] else {
+            unreachable!("found as a table");
+        };
+        diagnostics.push(
+            Diagnostic::error(
+                format!("the table `{}` is in no database", table.name.name),
+                table.name.span,
+            )
+            .with_label("not listed")
+            .with_help(format!(
+                "import it in the file declaring its database, and list it there as `table {}`",
+                table.name.name
+            )),
+        );
+    }
+    if !diagnostics.is_empty() {
+        return Err((diagnostics, sources));
+    }
+
     // Replay the migrations: each file's `migration` item is taken out, and
     // a file with a `data` block gets the database as it is at that point,
     // and the block as a function.
     let mut migrations = Vec::new();
     for found in &migration_files {
-        match replay_migrations(&mut modules, found) {
+        let declared = assembled(&modules, &listings, found.module, &found.database);
+        match replay_migrations(&mut modules, found, declared) {
             Ok(replayed) => migrations.push(replayed),
             Err(mut problems) => diagnostics.append(&mut problems),
         }
@@ -553,11 +602,12 @@ pub fn load_with(
                     );
                     continue;
                 }
-                if let Some(&earlier) = module.declared.get(&name.name) {
+                let (bound, bound_span) = name.bound();
+                if let Some(&earlier) = module.declared.get(bound) {
                     diagnostics.push(
                         Diagnostic::error(
-                            format!("`{}` is already declared in this file", name.name),
-                            name.span,
+                            format!("`{bound}` is already declared in this file"),
+                            bound_span,
                         )
                         .with_label("imported here")
                         .with_related(earlier, "declared here"),
@@ -565,27 +615,49 @@ pub fn load_with(
                     continue;
                 }
                 let full = target.full_name(&name.name);
-                if let Some(&earlier) = imported.get(&name.name) {
-                    if names.get(&name.name) != Some(&full) {
+                if let Some(&earlier) = imported.get(bound) {
+                    if names.get(bound) != Some(&full) {
                         diagnostics.push(
-                            Diagnostic::error(
-                                format!("`{}` is imported twice", name.name),
-                                name.span,
-                            )
-                            .with_label("imported again here")
-                            .with_related(earlier, "first imported here"),
+                            Diagnostic::error(format!("`{bound}` is imported twice"), bound_span)
+                                .with_label("imported again here")
+                                .with_related(earlier, "first imported here"),
                         );
                     }
                     continue;
                 }
-                imported.insert(name.name.clone(), name.span);
-                names.insert(name.name.clone(), full);
+                imported.insert(bound.to_string(), bound_span);
+                names.insert(bound.to_string(), full);
             }
         }
         renames.push(names);
     }
     if !diagnostics.is_empty() {
         return Err((diagnostics, sources));
+    }
+    // A migration's `data` block sees the tables as they were, declared in
+    // its own file; the other names its columns use (an enum) are those of
+    // the file declaring the database and of the files declaring its tables.
+    for found in &migration_files {
+        let mut scopes = vec![found.module];
+        scopes.extend(
+            listings
+                .iter()
+                .filter(|listing| {
+                    listing.module == found.module && listing.database == found.database
+                })
+                .map(|listing| listing.table.0),
+        );
+        for (_, migration) in &found.files {
+            for &scope in &scopes {
+                let visible: Vec<(String, String)> = renames[scope]
+                    .iter()
+                    .map(|(name, full)| (name.clone(), full.clone()))
+                    .collect();
+                for (name, full) in visible {
+                    renames[*migration].entry(name).or_insert(full);
+                }
+            }
+        }
     }
 
     // The full names the migrations' declarations get.
@@ -620,6 +692,7 @@ pub fn load_with(
         }
         private.extend(module.program.private);
     }
+    let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
     let base = sources.end() + 1;
     let (built_in, errors) = parser::parse_program_at(BUILT_IN, base);
@@ -634,6 +707,8 @@ pub fn load_with(
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),
+        admin_accounts: Vec::new(),
+        listed_tables,
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
@@ -660,6 +735,7 @@ impl Module {
                 Item::Class(class) => &class.name,
                 Item::Enum(enumeration) => &enumeration.name,
                 Item::TypeDeclaration(declaration) => &declaration.name,
+                Item::Table(table) => &table.name,
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
@@ -755,6 +831,308 @@ fn module_name(importer: &str, import: &Import) -> Result<String, Diagnostic> {
 }
 
 /// `root/geometry/shapes.dst` for `geometry.shapes`.
+/// A `table User` line of a database, and the top-level table it names.
+struct Listing {
+    /// The module declaring the database, and the database's name.
+    module: usize,
+    database: String,
+    /// The table: its module, and its index among that module's items.
+    table: (usize, usize),
+}
+
+/// The index of the top-level `table name { ... }` among a file's items.
+fn top_table(module: &Module, name: &str) -> Option<usize> {
+    module
+        .program
+        .items
+        .iter()
+        .position(|item| matches!(item, Item::Table(table) if table.name.name == name))
+}
+
+/// The table a `table User` line of a database in `module` names: declared
+/// at the top level of the same file, or imported.
+fn listed_table(
+    modules: &[Module],
+    index_of: &HashMap<String, usize>,
+    module: usize,
+    name: &Identifier,
+) -> Result<(usize, usize), Diagnostic> {
+    if let Some(item) = top_table(&modules[module], &name.name) {
+        return Ok((module, item));
+    }
+    let not_a_table = |declared: bool| {
+        Diagnostic::error(
+            format!("there is no table `{}` to list", name.name),
+            name.span,
+        )
+        .with_label(if declared {
+            "declared, but not as a table outside a database"
+        } else {
+            "not declared or imported in this file"
+        })
+        .with_help(format!(
+            "declare it at the top level of a file as `table {} {{ ... }}`, and import it here",
+            name.name
+        ))
+    };
+    for item in &modules[module].program.items {
+        let Item::Import(import) = item else { continue };
+        for imported in &import.names {
+            if imported.bound().0 != name.name {
+                continue;
+            }
+            if let Some(alias) = &imported.alias {
+                return Err(Diagnostic::error(
+                    "a database lists a table by its own name",
+                    alias.span,
+                )
+                .with_label("imported under another name")
+                .with_help(format!("import it as `{}`", imported.name)));
+            }
+            let target = module_name(&modules[module].name, import)
+                .ok()
+                .and_then(|target| index_of.get(&target).copied())
+                .filter(|&target| target < modules.len());
+            let Some(target) = target else {
+                return Err(not_a_table(true));
+            };
+            return match top_table(&modules[target], &imported.name) {
+                Some(item) => Ok((target, item)),
+                None => Err(not_a_table(true)),
+            };
+        }
+    }
+    Err(not_a_table(
+        modules[module].declared.contains_key(&name.name),
+    ))
+}
+
+/// Every `table User` line of every database, with the table it names; the
+/// problems found; and the top-level tables no database lists.
+fn find_listings(
+    modules: &[Module],
+    index_of: &HashMap<String, usize>,
+) -> (Vec<Listing>, Vec<Diagnostic>, Vec<(usize, usize)>) {
+    let mut listings = Vec::new();
+    let mut problems = Vec::new();
+    let mut claimed: HashMap<(usize, usize), Span> = HashMap::new();
+    for (module, file) in modules.iter().enumerate() {
+        for item in &file.program.items {
+            let Item::Database(database) = item else {
+                continue;
+            };
+            for member in &database.members {
+                let DatabaseMember::Listed(name) = member else {
+                    continue;
+                };
+                match listed_table(modules, index_of, module, name) {
+                    Ok(table) => {
+                        if let Some(&earlier) = claimed.get(&table) {
+                            problems.push(
+                                Diagnostic::error(
+                                    format!("the table `{}` is listed twice", name.name),
+                                    name.span,
+                                )
+                                .with_label("listed again here")
+                                .with_related(earlier, "first listed here")
+                                .with_help("a table belongs to one database"),
+                            );
+                            continue;
+                        }
+                        claimed.insert(table, name.span);
+                        listings.push(Listing {
+                            module,
+                            database: database.name.name.clone(),
+                            table,
+                        });
+                    }
+                    Err(problem) => problems.push(problem),
+                }
+            }
+        }
+    }
+    let mut unlisted = Vec::new();
+    for (module, file) in modules.iter().enumerate() {
+        for (index, item) in file.program.items.iter().enumerate() {
+            if matches!(item, Item::Table(_)) && !claimed.contains_key(&(module, index)) {
+                unlisted.push((module, index));
+            }
+        }
+    }
+    (listings, problems, unlisted)
+}
+
+/// A database as its file declares it, with each `table User` line
+/// replaced by the table it names, as written in its own file: what its
+/// migrations are made from and replayed against.
+fn assembled(modules: &[Module], listings: &[Listing], module: usize, name: &str) -> Database {
+    let mut database = modules[module]
+        .program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Database(database) if database.name.name == name => Some(database.clone()),
+            _ => None,
+        })
+        .expect("found while loading");
+    let mut found = listings
+        .iter()
+        .filter(|listing| listing.module == module && listing.database == name);
+    for member in &mut database.members {
+        if matches!(member, DatabaseMember::Listed(_)) {
+            let listing = found.next().expect("every line was found");
+            let (table_module, item) = listing.table;
+            let Item::Table(table) = &modules[table_module].program.items[item] else {
+                unreachable!("found as a table");
+            };
+            *member = DatabaseMember::Table(table.clone());
+        }
+    }
+    database
+}
+
+/// The files of the project, not loaded yet, that declare a database
+/// listing one of the `unlisted` tables, by module name, with their text.
+fn database_files(
+    root: &Path,
+    entry: &Path,
+    modules: &[Module],
+    unlisted: &[(usize, usize)],
+    index_of: &HashMap<String, usize>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Vec<(String, PathBuf, String)> {
+    if unlisted.is_empty() {
+        return Vec::new();
+    }
+    let wanted: Vec<(&str, &str)> = unlisted
+        .iter()
+        .filter_map(
+            |&(module, item)| match &modules[module].program.items[item] {
+                Item::Table(table) => {
+                    Some((modules[module].name.as_str(), table.name.name.as_str()))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    let mut files = Vec::new();
+    project_files(root, 0, &mut files);
+    files.sort();
+    let mut owners = Vec::new();
+    for file in files {
+        if std::fs::canonicalize(&file).is_ok_and(|file| file == entry) {
+            continue;
+        }
+        let Ok(relative) = file
+            .with_extension("")
+            .strip_prefix(root)
+            .map(Path::to_path_buf)
+        else {
+            continue;
+        };
+        let name = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(".");
+        if name.is_empty() || index_of.contains_key(&name) {
+            continue;
+        }
+        let Ok(text) = read(&file) else { continue };
+        if !text.contains("database") || !wanted.iter().any(|(_, table)| text.contains(table)) {
+            continue;
+        }
+        let (program, _) = parser::parse_program_at(&text, 0);
+        let lists = program.items.iter().any(|item| {
+            let Item::Database(database) = item else {
+                return false;
+            };
+            database.members.iter().any(|member| {
+                let DatabaseMember::Listed(listed) = member else {
+                    return false;
+                };
+                program.items.iter().any(|item| {
+                    let Item::Import(import) = item else {
+                        return false;
+                    };
+                    let Ok(target) = module_name(&name, import) else {
+                        return false;
+                    };
+                    import.names.iter().any(|imported| {
+                        imported.name == listed.name
+                            && wanted
+                                .iter()
+                                .any(|(module, table)| *module == target && *table == listed.name)
+                    })
+                })
+            })
+        });
+        if lists {
+            owners.push((name, file, text));
+        }
+    }
+    owners
+}
+
+/// The Destrier files below `folder`, leaving out migrations, hidden
+/// folders and build output.
+fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !name.starts_with('.')
+                && !matches!(name.as_str(), "migrations" | "target" | "node_modules")
+            {
+                project_files(&path, depth + 1, files);
+            }
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == EXTENSION)
+        {
+            files.push(path);
+        }
+    }
+}
+
+/// Moves each top-level table of the merged program into its database, in
+/// place of the `table User` line listing it (names are full by now).
+/// Gives those lines' names, for the language server.
+fn move_listed_tables(items: &mut Vec<Item>) -> Vec<Identifier> {
+    let mut tables: HashMap<String, Table> = HashMap::new();
+    items.retain(|item| match item {
+        Item::Table(table) => {
+            tables.insert(table.name.name.clone(), table.clone());
+            false
+        }
+        _ => true,
+    });
+    let mut listed = Vec::new();
+    if tables.is_empty() {
+        return listed;
+    }
+    for item in items {
+        let Item::Database(database) = item else {
+            continue;
+        };
+        for member in &mut database.members {
+            if let DatabaseMember::Listed(name) = member
+                && let Some(table) = tables.remove(&name.name)
+            {
+                listed.push(name.clone());
+                *member = DatabaseMember::Table(table);
+            }
+        }
+    }
+    listed
+}
+
 /// The migrations of a database found while loading.
 struct MigrationModule {
     /// The module declaring the database.
@@ -784,19 +1162,9 @@ fn migration_folder(root: &Path, entry: &str, module: &str, database: &str) -> P
 fn replay_migrations(
     modules: &mut [Module],
     found: &MigrationModule,
+    declared: Database,
 ) -> Result<crate::sql::migrate::DatabaseMigrations, Vec<Diagnostic>> {
     use crate::sql::migrate;
-    let declared = modules[found.module]
-        .program
-        .items
-        .iter()
-        .find_map(|item| match item {
-            Item::Database(database) if database.name.name == found.database => {
-                Some(database.clone())
-            }
-            _ => None,
-        })
-        .expect("found while loading");
     let mut state = migrate::empty_state(&declared);
     let mut files = Vec::new();
     let mut first = None;
@@ -895,8 +1263,7 @@ fn replay_migrations(
         });
         files.push(migrate::MigrationFile {
             name: name.clone(),
-            sqlite: replayed.sqlite,
-            postgres: replayed.postgres,
+            statements: replayed.statements,
             data,
             module: String::new(),
         });
@@ -1009,6 +1376,21 @@ pub fn replace_expressions(
 }
 
 impl Renamer {
+    /// A table's name, and the types, defaults and link tables of its
+    /// columns.
+    fn table(&mut self, table: &mut Table) {
+        self.rename(&mut table.name);
+        for column in &mut table.columns {
+            self.type_expression(&mut column.field.type_expression);
+            if let Some(default) = &mut column.field.default {
+                self.expression(default);
+            }
+            if let Some(through) = &mut column.through {
+                self.rename(through);
+            }
+        }
+    }
+
     /// The full name of `name` (`area`, or `Shape.Circle`), when its first
     /// part is a top-level name of the file.
     fn full(&self, name: &str) -> Option<String> {
@@ -1118,19 +1500,17 @@ impl Renamer {
                 self.expression(&mut database.location);
                 for member in &mut database.members {
                     match member {
-                        DatabaseMember::Table(table) => {
-                            self.rename(&mut table.name);
-                            for column in &mut table.columns {
-                                self.type_expression(&mut column.field.type_expression);
-                                if let Some(default) = &mut column.field.default {
-                                    self.expression(default);
-                                }
-                            }
-                        }
+                        DatabaseMember::Table(table) => self.table(table),
+                        DatabaseMember::Listed(name) => self.rename(name),
                         DatabaseMember::Trigger(trigger) => self.rename(&mut trigger.table),
                         DatabaseMember::View(_) => {}
                     }
                 }
+                self.locals = saved;
+            }
+            Item::Table(table) => {
+                let saved = std::mem::take(&mut self.locals);
+                self.table(table);
                 self.locals = saved;
             }
             Item::Annotated(annotated) => {
@@ -1446,6 +1826,16 @@ impl Renamer {
                 });
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                self.scoped(|renamer| {
+                    for binding in bindings.iter_mut() {
+                        renamer.expression(&mut binding.value);
+                        renamer.bind(&binding.name.name);
+                        renamer.expression(&mut binding.close);
+                    }
+                    renamer.block_statements(body);
+                });
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

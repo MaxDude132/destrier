@@ -21,6 +21,12 @@ pub struct Program {
     /// `@app.route("/blog/{slug}")`), once the apps are expanded: a server
     /// that builds the page in serves it at these paths.
     pub page_paths: Vec<String>,
+    /// The full names of the accounts tables (`AdminUser`) an admin added
+    /// to its database, once the admin is expanded.
+    pub admin_accounts: Vec<String>,
+    /// The `table User` lines of databases, by the table's full name, once
+    /// the loader has moved the tables they name into their databases.
+    pub listed_tables: Vec<Identifier>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +47,10 @@ pub enum Item {
     /// `database Shop on sqlite("app.db") { table User { ... } ... }`. The
     /// `sql` pass turns it into classes and functions before checking.
     Database(Database),
+    /// `table User { ... }` at the top level of a file: a table declared
+    /// outside its database, which lists it as `table User`. The module
+    /// loader moves it into that database.
+    Table(Table),
     /// `migration Shop { steps }`: one step of a database's schema history,
     /// the only item of a file in `migrations/Shop/`. The module loader
     /// replays these and removes them before checking.
@@ -115,6 +125,10 @@ pub struct Database {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DatabaseMember {
     Table(Table),
+    /// `table User`, with no body: a table declared at the top level of a
+    /// file (this one or an imported one). The module loader replaces it
+    /// with that table.
+    Listed(Identifier),
     View(View),
     Trigger(Trigger),
 }
@@ -263,7 +277,8 @@ impl StepKind {
 
 /// `from path.to.module import a, b`: brings the declarations `a` and `b`
 /// of the file `path/to/module.dst` in as plain names. `from .module` is
-/// relative to the importing file.
+/// relative to the importing file. `import a as c` binds `a` under the
+/// name `c`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Import {
     /// The dots before the path: 0 looks from the entry script's folder, 1
@@ -273,8 +288,28 @@ pub struct Import {
     /// The parts of the module path: `geometry`, `shapes`.
     pub path: Vec<Identifier>,
     /// The imported names, in order.
-    pub names: Vec<Identifier>,
+    pub names: Vec<ImportName>,
     pub span: Span,
+}
+
+/// One name of an [`Import`]: `fill`, or `fill as fill_text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportName {
+    /// The name the module declares.
+    pub name: String,
+    pub span: Span,
+    /// The name it is bound to in the importing file, when written with `as`.
+    pub alias: Option<Identifier>,
+}
+
+impl ImportName {
+    /// The name the importing file uses, and where it is written.
+    pub fn bound(&self) -> (&str, Span) {
+        match &self.alias {
+            Some(alias) => (&alias.name, alias.span),
+            None => (&self.name, self.span),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -594,6 +629,13 @@ pub enum ExpressionKind {
     /// `atomic { ... }`: the effects inside happen all together or not at
     /// all.
     Atomic(Block),
+    /// `with name = value, other = value { ... }`: the values are bound for
+    /// the block and closed (their `close()` called) once it is done, in the
+    /// reverse order, also when the block leaves early.
+    With {
+        bindings: Vec<WithBinding>,
+        body: Block,
+    },
     /// A local function used as a value, after it was lifted to the top
     /// level: the lifted function with the values it captured filled in
     /// first. Never written by hand; made by the lifting pass.
@@ -606,6 +648,16 @@ pub enum ExpressionKind {
     /// `...arguments` as a call argument: passes every value of an argument
     /// pack. The annotation pass replaces it with the values.
     Spread(Box<Expression>),
+}
+
+/// One resource of a `with`: `name = value`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WithBinding {
+    pub name: Identifier,
+    pub value: Expression,
+    /// `name.close()`, made by the parser (its spans are not in the source)
+    /// so that every phase checks, orders and runs it as an ordinary call.
+    pub close: Expression,
 }
 
 impl Block {
@@ -697,6 +749,9 @@ impl Expression {
                 iterable.mentions_self() || body.mentions_self()
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block.mentions_self(),
+            ExpressionKind::With { bindings, body } => {
+                bindings.iter().any(|binding| binding.value.mentions_self()) || body.mentions_self()
+            }
             ExpressionKind::Partial { captured, .. } => any(captured),
             ExpressionKind::Return(value) => {
                 value.as_ref().is_some_and(|value| value.mentions_self())

@@ -78,6 +78,12 @@ pub struct TableSpec {
     pub actions: Vec<String>,
     /// `title` for `view_title`.
     pub views: Vec<String>,
+    /// `posts` for `column_posts`: list columns the server computes.
+    pub computed: Vec<String>,
+    /// Their labels, from `labels`, when not their name's words.
+    pub computed_labels: HashMap<String, String>,
+    /// The fields changed from the list itself (`editable`).
+    pub editable: Vec<String>,
     /// Its many-to-many relations (`technologies: List<Technology>`),
     /// edited as lists of the related rows.
     pub many: Vec<ManySpec>,
@@ -118,6 +124,9 @@ pub struct ColumnSpec {
     pub hidden: bool,
     /// The column's default value, as declared.
     pub default: Option<Expression>,
+    /// The field a slug column is filled from in the form (`slugs`), or
+    /// empty.
+    pub slug_from: String,
 }
 
 /// A method of an admin class.
@@ -140,6 +149,10 @@ impl ColumnSpec {
             || self.kind == "translated" && self.type_text.trim_end_matches('?') == "String"
     }
 }
+
+/// The function a built program with an admin runs for
+/// `./app admin user add <name>` (`destrier_admin_command` in the runtime).
+pub const ADD_ACCOUNT: &str = "admin#add_account";
 
 /// Reads the admin of a loaded program (before the `web` and `sql`
 /// passes): none when it has no `Admin(...)`. Takes nothing out of the
@@ -374,6 +387,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             .members
             .push(DatabaseMember::Table(accounts_table(&accounts, app.span)));
     }
+    program.admin_accounts.push(accounts.clone());
 
     // The server that names it.
     let mut server = None;
@@ -535,6 +549,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             read_only: true,
             hidden: false,
             default: None,
+            slug_from: String::new(),
         }];
         for column in table.columns.iter().filter(|column| column.name != "id") {
             let reference = column
@@ -598,6 +613,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 read_only,
                 hidden: false,
                 default: column.default.clone(),
+                slug_from: String::new(),
             });
         }
         // `Translated<T>` columns: a value per language.
@@ -620,6 +636,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 read_only: false,
                 hidden: false,
                 default: None,
+                slug_from: String::new(),
             });
         }
         let short = table.short.clone();
@@ -637,6 +654,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             methods: HashMap::new(),
             actions: Vec::new(),
             views: Vec::new(),
+            computed: Vec::new(),
+            computed_labels: HashMap::new(),
+            editable: Vec::new(),
             many: schema
                 .relations
                 .iter()
@@ -750,28 +770,48 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
             fields.iter().find(|field| **field == with_id).cloned()
         }
     };
-    let names_in =
-        |value: &Expression, setting: &str, problems: &mut Vec<Diagnostic>| -> Vec<String> {
-            let ExpressionKind::List(items) = &value.kind else {
-                problems.push(
-                    Diagnostic::error(format!("`{setting}` is a list of column names"), value.span)
-                        .with_label("not a plain list")
-                        .with_help("the admin's settings are read when the program is built"),
-                );
-                return Vec::new();
-            };
-            let mut found = Vec::new();
-            for item in items {
-                match super::generate::string_literal(item) {
+    // `column_posts(row) -> String`: a list column the server computes.
+    let computed: Vec<String> = class
+        .methods
+        .iter()
+        .filter_map(|method| method.name.name.strip_prefix("column_"))
+        .map(str::to_string)
+        .collect();
+    let mut editable_span = None;
+    let names_in = |value: &Expression,
+                    setting: &str,
+                    problems: &mut Vec<Diagnostic>|
+     -> Vec<String> {
+        let ExpressionKind::List(items) = &value.kind else {
+            problems.push(
+                Diagnostic::error(format!("`{setting}` is a list of column names"), value.span)
+                    .with_label("not a plain list")
+                    .with_help("the admin's settings are read when the program is built"),
+            );
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for item in items {
+            match super::generate::string_literal(item) {
                     Some(name) => match field_of(&name) {
                         Some(field) => found.push(field),
+                        None if setting == "columns" && computed.contains(&name) => {
+                            found.push(name)
+                        }
                         None => problems.push(
                             Diagnostic::error(
                                 format!("`{}` has no column `{name}`", spec.short),
                                 item.span,
                             )
                             .with_label("not a column")
-                            .with_help(format!("its columns are {}", fields.join(", "))),
+                            .with_help(if setting == "columns" {
+                                format!(
+                                    "its columns are {}; a `column_{name}(row) -> String` method adds one computed on the server",
+                                    fields.join(", ")
+                                )
+                            } else {
+                                format!("its columns are {}", fields.join(", "))
+                            }),
                         ),
                     },
                     None => problems.push(
@@ -779,9 +819,9 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                             .with_label("not a plain string"),
                     ),
                 }
-            }
-            found
-        };
+        }
+        found
+    };
     for field in &class.fields {
         let name = field.name.name.as_str();
         let Some(value) = &field.default else {
@@ -799,6 +839,11 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
         };
         match name {
             "columns" => spec.list = names_in(value, name, problems),
+            // `editable: List<String> = ["featured"]`: changed in the list.
+            "editable" => {
+                spec.editable = names_in(value, name, problems);
+                editable_span = Some(value.span);
+            }
             "search" => {
                 spec.search = names_in(value, name, problems);
                 for field in &spec.search {
@@ -862,6 +907,10 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
             },
             "labels" | "widgets" => {
                 for (key, text, span) in pairs(value, name, problems) {
+                    if name == "labels" && field_of(&key).is_none() && computed.contains(&key) {
+                        spec.computed_labels.insert(key, text);
+                        continue;
+                    }
                     let Some(field) = field_of(&key) else {
                         problems.push(
                             Diagnostic::error(format!("`{}` has no column `{key}`", spec.short), span)
@@ -894,13 +943,64 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                     }
                 }
             }
+            // `slugs: Map<String, String> = Map("slug" -> "title")`: the form
+            // fills `slug` from `title` until the slug is edited by hand.
+            "slugs" => {
+                for (key, text, span) in pairs(value, name, problems) {
+                    let (Some(slug), Some(source)) = (field_of(&key), field_of(&text)) else {
+                        problems.push(
+                            Diagnostic::error(format!("`{}` has no column `{}`", spec.short, if field_of(&key).is_none() { &key } else { &text }), span)
+                                .with_label("not a column"),
+                        );
+                        continue;
+                    };
+                    let text_column = |field: &str| {
+                        spec.columns.iter().any(|column| column.field == field && column.is_text())
+                    };
+                    if !text_column(&slug) || !text_column(&source) {
+                        problems.push(
+                            Diagnostic::error("a slug is filled from text into text", span)
+                                .with_label("both columns hold `String`s"),
+                        );
+                        continue;
+                    }
+                    if let Some(column) = spec.columns.iter_mut().find(|column| column.field == slug) {
+                        column.slug_from = source;
+                    }
+                }
+            }
             _ => problems.push(
                 Diagnostic::error(format!("an admin class has no setting `{name}`"), field.name.span)
                     .with_label("unknown setting")
                     .with_help(
-                        "the settings are label, columns, search, filters, order, read_only, hidden, labels and widgets",
+                        "the settings are label, columns, search, filters, order, read_only, hidden, labels, widgets, slugs and editable",
                     ),
             ),
+        }
+    }
+    if let Some(span) = editable_span {
+        for field in &spec.editable {
+            let column = spec.columns.iter().find(|column| column.field == *field);
+            let problem = if !spec.list.contains(field) {
+                Some("an editable column is one of `columns`")
+            } else if column.is_some_and(|column| column.read_only || field == "id") {
+                Some("a read-only column cannot be edited")
+            } else if column.is_some_and(|column| {
+                !matches!(
+                    column.kind,
+                    "bool" | "int" | "float" | "string" | "enum" | "date"
+                ) || !matches!(column.widget.as_str(), "text" | "email" | "url" | "color")
+            }) {
+                Some("the list edits Bool, Int, Float, String, enum and Date columns")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                problems.push(
+                    Diagnostic::error(format!("`{field}` cannot be edited in the list"), span)
+                        .with_label(problem),
+                );
+            }
         }
     }
     for method in &class.methods {
@@ -916,10 +1016,29 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
         );
         let known = matches!(
             name.as_str(),
-            "label" | "validate" | "can_view" | "can_edit" | "can_delete" | "view_panel"
+            "label"
+                | "validate"
+                | "can_view"
+                | "can_add"
+                | "can_edit"
+                | "can_delete"
+                | "view_panel"
         );
         if let Some(action) = name.strip_prefix("action_") {
             spec.actions.push(action.to_string());
+        } else if let Some(column) = name.strip_prefix("column_") {
+            if field_of(column).is_some() {
+                problems.push(
+                    Diagnostic::error(
+                        format!("`{}` already has a column `{column}`", spec.short),
+                        method.name.span,
+                    )
+                    .with_label("a computed column needs a name of its own")
+                    .with_help("`view_<column>` changes how a column of the table is shown"),
+                );
+                continue;
+            }
+            spec.computed.push(column.to_string());
         } else if let Some(field) = name.strip_prefix("view_")
             && name != "view_panel"
         {
@@ -1008,6 +1127,32 @@ fn pairs(
         }
     }
     found
+}
+
+/// The database the program's admin shows (`Blog` in `Admin(Blog)`), as
+/// named in the program, before the admin is expanded.
+pub fn admin_database(program: &Program) -> Option<String> {
+    program.items.iter().find_map(|item| match item {
+        Item::App(app) if app.kind == AppKind::Admin => match &app.arguments.first()?.value.kind {
+            ExpressionKind::Name(name) => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Adds the admin's accounts table to a database declared as written
+/// (short names), unless it has one: what `dst migrations make` diffs.
+pub fn add_accounts(database: &mut Database) {
+    let taken = database.members.iter().any(
+        |member| matches!(member, DatabaseMember::Table(table) if table.name.name == ACCOUNTS),
+    );
+    if !taken {
+        database.members.push(DatabaseMember::Table(accounts_table(
+            ACCOUNTS,
+            database.name.span,
+        )));
+    }
 }
 
 /// The accounts table: `table AdminUser { name: String unique  password:
@@ -1165,6 +1310,19 @@ impl Writer<'_> {
         let administrator = self.n("admin.Administrator");
         let accounts = self.accounts();
         let mut out = String::new();
+        // `./app admin user add <name>`: the built program's runtime calls
+        // this instead of the script, with the name and password in its
+        // environment.
+        {
+            let environment = self.n("system.environment");
+            let hash = self.n("security.hash_password");
+            let now = self.n("time.now");
+            let panic = self.n("panic");
+            let _ = write!(
+                out,
+                "fun {ADD_ACCOUNT}() -> () {{\n    name = {environment}(\"DESTRIER_ADMIN_NAME\") ?? \"\"\n    password = {environment}(\"DESTRIER_ADMIN_PASSWORD\") ?? \"\"\n    made = {accounts}.create(name = name, password = {hash}(password), joined = {now}())\n    match made {{\n        Failure(error) => {panic}(\"cannot add the admin account: {{error.message}}\")\n        added => print(\"added the admin account `{{added.name}}`\")\n    }}\n}}\n\n"
+            );
+        }
         let _ = write!(
             out,
             r#"class admin#Session {{
@@ -1308,8 +1466,8 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         // What the API gives and takes.
         let _ = write!(
             out,
-            "class {p}#Row {{\n    row: {class}\n    label: String\n    labels: Map<String, String>\n    can_edit: Bool\n    can_delete: Bool\n    many: Map<String, List<admin#Choice>> = Map()\n}}\n\n\
-             class {p}#Page {{\n    rows: List<{p}#Row>\n    total: Int\n    page: Int\n    pages: Int\n}}\n\n"
+            "class {p}#Row {{\n    row: {class}\n    label: String\n    labels: Map<String, String>\n    can_edit: Bool\n    can_delete: Bool\n    many: Map<String, List<admin#Choice>> = Map()\n    computed: Map<String, String> = Map()\n}}\n\n\
+             class {p}#Page {{\n    rows: List<{p}#Row>\n    total: Int\n    page: Int\n    pages: Int\n    can_add: Bool\n}}\n\n"
         );
         let _ = writeln!(out, "class {p}#Input {{");
         // Fields without defaults first, as a class needs.
@@ -1367,6 +1525,14 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
                 "fun {p}#{permission}(who: {administrator}, row: {class}) -> Bool {{\n    {call}\n}}\n\n"
             );
         }
+        // New rows: `can_add(by)`, for the table rather than a row.
+        let call = self
+            .hook(table, "can_add", "who")
+            .unwrap_or_else(|| "true".to_string());
+        let _ = write!(
+            out,
+            "fun {p}#can_add(who: {administrator}) -> Bool {{\n    {call}\n}}\n\n"
+        );
 
         // A row as the page gets it: with the labels of what it refers to.
         let _ = write!(
@@ -1402,9 +1568,26 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             }
             count += 1;
         }
+        // The columns its `column_...` methods compute.
+        let _ = writeln!(out, "    computed#0: Map<String, String> = Map()");
+        for (index, name) in table.computed.iter().enumerate() {
+            let method = format!("column_{name}");
+            let fallible = table
+                .methods
+                .get(&method)
+                .is_some_and(|found| found.fallible);
+            let call = self.hook(table, &method, "row").unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "    computed#{next} = computed#{index}.with(\"{name}\", {call}{bang})",
+                next = index + 1,
+                bang = if fallible { "!" } else { "" },
+            );
+        }
         let _ = write!(
             out,
-            "    {p}#Row(row, {p}#label(row), labels#{count}, {p}#can_edit(who, row), {p}#can_delete(who, row))\n}}\n\n"
+            "    {p}#Row(row, {p}#label(row), labels#{count}, {p}#can_edit(who, row), {p}#can_delete(who, row), computed = computed#{})\n}}\n\n",
+            table.computed.len()
         );
 
         // One row, for its panel: with its many-to-many relations' rows.
@@ -1464,7 +1647,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(search)"))
+                .map(|field| format!("{class}.{field}.icontains(search)"))
                 .collect();
             let _ = writeln!(
                 body,
@@ -1553,7 +1736,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         // Sorting.
         let mut sortable: Vec<String> = vec!["id".to_string()];
         for field in &table.list {
-            if !sortable.contains(field) {
+            if !sortable.contains(field) && !table.computed.contains(field) {
                 sortable.push(field.clone());
             }
         }
@@ -1597,7 +1780,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .collect();
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{filter_arguments}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)!\n{body}    total = sorted#.count()!\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = sorted#.skip((at - 1) * {per_page}).limit({per_page}).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.filter(visible).map(shown).all_or_failure()!\n    {p}#Page(rows, total, at, (total + {per_page} - 1) / {per_page})\n}}\n\n"
+            "@{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{filter_arguments}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)!\n{body}    total = sorted#.count()!\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = sorted#.skip((at - 1) * {per_page}).limit({per_page}).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.filter(visible).map(shown).all_or_failure()!\n    {p}#Page(rows, total, at, (total + {per_page} - 1) / {per_page}, {p}#can_add(who))\n}}\n\n"
         );
         let _ = parameters;
 
@@ -1606,7 +1789,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(q)"))
+                .map(|field| format!("{class}.{field}.icontains(q)"))
                 .collect();
             let _ = write!(
                 out,
@@ -1623,7 +1806,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(search)"))
+                .map(|field| format!("{class}.{field}.icontains(search)"))
                 .collect();
             format!(
                 "if search.is_empty() {{ {class}.query#() }} else {{ {class}.filter({}) }}",
@@ -1686,7 +1869,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .collect();
         let _ = write!(
             out,
-            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#link(who, made, input)!\n    {p}#detailed(who, made)!\n}}\n\n",
+            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    if !{p}#can_add(who) {{\n        fail admin#Problem(\"you may not add rows here\", \"\", 403)\n    }}\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#link(who, made, input)!\n    {p}#detailed(who, made)!\n}}\n\n",
             all = all_fields.join(", "),
             created = created_fields.join(", "),
         );
@@ -1753,7 +1936,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let plain = format!("{class}.{}", column.field);
             let named = format!("{plain}.in(\"{language}\")");
             for (from, to) in [
-                (format!("{plain}.contains("), format!("{named}.contains(")),
+                (format!("{plain}.icontains("), format!("{named}.icontains(")),
                 (
                     format!("{plain}.descending()"),
                     format!("{named}.descending()"),

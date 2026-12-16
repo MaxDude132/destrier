@@ -1,0 +1,7 @@
+from modules.library.tools import visible as shown
+from modules.library.other import visible as shown
+
+fun used() -> Int {
+    1
+}
+from modules.library.tools import visible as used

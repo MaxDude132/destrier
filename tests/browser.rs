@@ -803,7 +803,7 @@ fn a_page_sets_its_head() {
     assert_eq!(
         shown[3],
         "title: Renamed head: <meta name=\"description\" content=\"changed\"></meta>\
-         <meta property=\"og:image\" content=\"/a.png\"></meta>",
+         <meta property=\"og:image\" content=\"/a.png\"></meta> lang: nb",
         "{shown:?}"
     );
 }
@@ -1330,4 +1330,470 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     assert!(status.contains("404"), "{status}");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Starts a built server in `work` and gives it with its port.
+fn start_server(work: &Path, program: &str) -> (std::process::Child, u16) {
+    let mut child = Command::new(work.join(program))
+        .current_dir(work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    (child, port)
+}
+
+#[test]
+fn a_server_route_at_the_root_comes_before_its_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("root-route");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, h1, text
+
+enum Msg {
+    Nothing
+}
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    Step(shown)
+}
+
+Page("page", view, update).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+from http import Response
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/")
+fun root() -> Response {
+    Response(302, "Found", Map("location" -> "/en"), "")
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    // The server's route answers `/`, whatever the request accepts.
+    let (status, head, _) = get(port, "/");
+    assert!(status.contains("302"), "{status}");
+    assert!(head.contains("location: /en"), "{head}");
+    let (status, _) = get_html(port, "/");
+    assert!(status.contains("302"), "{status}");
+    // The page still answers the paths no route takes, and its files load.
+    // `/` is the server's, so the page is not rendered there ahead; it is
+    // rendered for the request instead.
+    let (status, body) = get_html(port, "/index.html");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<h1>page</h1>"));
+    let (status, _, body) = get(port, "/app.wasm");
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(&body[..4], b"\0asm");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A page with routes for `/{lang}` that answers unknown URLs with a 404.
+const LANGUAGE_PAGE: &str = r#"from browser import Page, Html, Step, Location, h1, text, status
+
+enum Msg {
+    Opened { at: Location }
+}
+
+app = Page("", missing, update, opened = Msg.Opened)
+
+@app.route("/{lang}")
+fun home(shown: String, lang: String) -> Html<Msg> {
+    h1([], [text("Home in {lang}")])
+}
+
+fun missing(shown: String) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => if at.route.is_empty() {
+            Step(shown, [status(404)])
+        } else {
+            Step(shown)
+        }
+    }
+}
+
+app.start()
+"#;
+
+#[test]
+fn a_server_route_at_the_root_is_not_rendered_by_its_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("root-route-404");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(work.join("web/app.dst"), LANGUAGE_PAGE).unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+from http import Response
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/")
+fun root() -> Response {
+    Response(302, "Found", Map("location" -> "/en"), "")
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    // Without `paths = []`: `/` is the server's, and no route of the page
+    // matches it, so it is not built (its 404 would fail the build).
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (status, _) = get_html(port, "/");
+    assert!(status.contains("302"), "{status}");
+    let (status, body) = get_html(port, "/fr");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("Home in fr"));
+    let (status, body) = get_html(port, "/fr/nowhere");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("Not found"));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn slash_is_built_only_when_the_page_shows_it() {
+    if !tools() {
+        return;
+    }
+    // No route matches `/`: it is not built, and the site still has the
+    // page without content at its root.
+    let work = work("slash-unrouted");
+    std::fs::write(work.join("app.dst"), LANGUAGE_PAGE).unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    assert!(
+        index.contains("app.wasm") && !index.contains("Not found"),
+        "{index}"
+    );
+    // Asked for by name, it is built, and its 404 is still refused.
+    std::fs::write(
+        work.join("app.dst"),
+        LANGUAGE_PAGE.replace(
+            "opened = Msg.Opened)",
+            "opened = Msg.Opened, paths = [\"/\"])",
+        ),
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        !built.status.success() && said.contains("the page at `/` answers with status 404"),
+        "{said}"
+    );
+    // A route at `/` builds it, as a page without routes does.
+    std::fs::write(
+        work.join("app.dst"),
+        LANGUAGE_PAGE.replace(
+            "@app.route(\"/{lang}\")",
+            "@app.route(\"/\")\nfun root(shown: String) -> Html<Msg> {\n    h1([], [text(\"Root\")])\n}\n\n@app.route(\"/{lang}\")",
+        ),
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    assert!(index.contains("<h1>Root</h1>"), "{index}");
+}
+
+#[test]
+fn a_render_runs_a_steps_commands_before_its_fetches_answers() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-order");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, language
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+app = Page("loading", view, update, opened = Msg.Opened)
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => Step(shown, [fetch("/api/name", Msg.Loaded), title("Loading")])
+        Msg.Loaded { reply } => Step(reply.body, [title(reply.body), language("fr")])
+    }
+}
+
+app.start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/api/name")
+fun name() -> String {
+    "Ada"
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (status, body) = get_html(port, "/");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains("200"), "{status}");
+    // The title the fetch's answer sets wins over the one written after
+    // the fetch in the same step, as in the browser.
+    assert!(page.contains("<title>Ada</title>"), "{page}");
+    assert!(page.contains("<h1>Ada</h1>"), "{page}");
+    // `language(...)` sets `<html lang>` in the render too (issue #98).
+    assert!(page.contains("<html lang=\"fr\">"), "{page}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A GET asking for HTML with more header lines (each ending in `\r\n`):
+/// the whole head and the body.
+fn get_html_with(port: u16, path: &str, headers: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\naccept: text/html\r\n{headers}connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_render_fetches_in_the_visitors_language() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-language");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, p, text, fetch
+
+enum Msg {
+    Loaded { reply: Fetched }
+}
+
+fun view(shown: String) -> Html<Msg> {
+    p([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { reply } => Step(reply.body)
+    }
+}
+
+Page("...", view, update, run = [fetch("/api/hello", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server, Language, languages
+
+app = Server(frontend = "web/app.dst", middleware = [languages(supported = ["en", "fr"])])
+
+@app.get("/api/hello")
+fun hello(lang: Language) -> String {
+    if lang == "fr" { "Bonjour" } else { "Hello" }
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (head, body) = get_html_with(port, "/", "accept-language: fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    assert!(head.contains("vary: accept-language, cookie"), "{head}");
+    let (_, body) = get_html_with(port, "/", "cookie: session=abc; language=fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    let (_, body) = get_html_with(port, "/", "");
+    assert!(body.contains("<p>Hello</p>"), "{body}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Builds `file` in `folder` with the cache in `cache` (and the build's
+/// times shown); what it printed.
+fn build_cached(folder: &Path, file: &str, cache: &Path) -> String {
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["build", file])
+        .current_dir(folder)
+        .env("DESTRIER_CACHE", cache)
+        .env("DESTRIER_BUILD_TIMES", "1")
+        .output()
+        .expect("dst runs");
+    let printed = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(built.status.success(), "{printed}");
+    printed
+}
+
+/// The cached files whose names start with `kind`.
+fn cached(cache: &Path, kind: &str) -> usize {
+    std::fs::read_dir(cache)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(kind))
+        .count()
+}
+
+#[test]
+fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
+    if !tools() {
+        return;
+    }
+    let work = work("rebuilt");
+    copy(&root().join("examples/notes"), &work);
+    let program = std::fs::read_to_string(work.join("notes.dst"))
+        .unwrap()
+        .replace("app.serve(port = 8000)!", "app.serve(port = 0)!");
+    std::fs::write(work.join("notes.dst"), &program).unwrap();
+    let cache = work.join("cache");
+    let first = build_cached(&work, "notes.dst", &cache);
+    assert!(first.contains("program: object file"), "{first}");
+    assert_eq!(cached(&cache, "program-"), 2, "the object and its parts");
+    // Nothing changed: nothing is compiled, but the runtime's link.
+    let again = build_cached(&work, "notes.dst", &cache);
+    assert!(again.contains("program: object from the cache"), "{again}");
+    assert!(!again.contains("LLVM"), "{again}");
+    // The page changed: the server is not compiled again, and serves the
+    // new page.
+    let page = std::fs::read_to_string(work.join("web/app.dst")).unwrap();
+    assert!(page.contains("\"Notes ("), "{page}");
+    std::fs::write(
+        work.join("web/app.dst"),
+        page.replace("\"Notes (", "\"Saved notes ("),
+    )
+    .unwrap();
+    let page_changed = build_cached(&work, "notes.dst", &cache);
+    assert!(
+        page_changed.contains("program: object from the cache"),
+        "{page_changed}"
+    );
+    assert_eq!(cached(&cache, "program-"), 2);
+    assert_eq!(
+        cached(&cache, "page-"),
+        4,
+        "two WebAssembly and two renderers"
+    );
+    let mut child = Command::new(work.join("notes"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let (status, _, body) = get(port, "/");
+    let served = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains("200"), "{status}");
+    assert!(served.contains("<h1>Saved notes (0)</h1>"), "{served}");
+    let (_, _, wasm) = get(port, "/app.wasm");
+    assert_eq!(&wasm[..4], b"\0asm");
+    let _ = child.kill();
+    let _ = child.wait();
+    // The server changed: it is compiled again.
+    std::fs::write(
+        work.join("notes.dst"),
+        program.replace("\"a note needs some text\"", "\"write something\""),
+    )
+    .unwrap();
+    let server_changed = build_cached(&work, "notes.dst", &cache);
+    assert!(
+        server_changed.contains("program: object file"),
+        "{server_changed}"
+    );
+    assert_eq!(cached(&cache, "program-"), 4);
 }

@@ -175,8 +175,8 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"wrong 401 {"message":"wrong name or password","field":"","code":401}"#,
         "signed 204",
         r#"me 200 {"id":1,"name":"max"}"#,
-        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}],"total":3,"page":1,"pages":2}"#,
-        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{}}],"total":3,"page":2,"pages":2}"#,
+        r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":3,"page":1,"pages":2,"can_add":true}"#,
+        r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":3,"page":2,"pages":2,"can_add":true}"#,
         r#"search 200 {"rows":[{"row":{"id":2,"#,
         r#"published 200 {"rows":[{"row":{"id":2,"#,
         r#"status 200 {"rows":[{"row":{"id":3,"#,
@@ -186,7 +186,7 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"missing 404 {"message":"no Post 99","field":"","code":404}"#,
         r#"invalid 422 {"message":"a title is needed","field":"title","code":422}"#,
         r#"unreadable 422 "#,
-        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"created 201 {"row":{"id":4,"title":"New","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":1},"label":"«New»","labels":{"author_id":"Ann","editor_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"changed 200 {"row":{"id":1,"title":"Changed","body":"","published":true,"#,
         r#"refused 403 {"message":"you may not delete this","field":"","code":403}"#,
         r#"deleted 200 {"deleted":1}"#,
@@ -219,6 +219,111 @@ fn the_api_lists_searches_filters_and_changes_rows() {
     // The admin's routes are not in the API's documents.
     let docs = lines.iter().find(|line| line.starts_with("docs ")).unwrap();
     assert!(!docs.contains("/admin"), "{docs}");
+}
+
+/// Searching ignores the case of letters, accented ones too, on SQLite and
+/// on Postgres (issue #116: Postgres's `LIKE` does not, SQLite's does for
+/// ASCII only). The jump box and a reference's choices search the same way.
+const SEARCH: &str = r#"atomic {
+    ann = Author.create(name = "Ann")!
+    Post.create(title = "Django", author_id = ann.id)!
+    Post.create(title = "École", author_id = ann.id)!
+    Post.create(title = "ÉLAN 50%", author_id = ann.id)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+fun total(headers: Map<String, String>, path: String) -> String {
+    body = app.test(Request.get(path).with(headers = headers)).body
+    parts = body.split("\"total\":")
+    (parts.get(1) ?? body).split(",").first() ?? body
+}
+fun hits(headers: Map<String, String>, path: String) -> Int {
+    app.test(Request.get(path).with(headers = headers)).body.split("\"id\":").length() - 1
+}
+// `app.test` takes the query as written, not percent-encoded.
+for search in ["djan", "Djan", "DJANGO", "éco", "ÉCO", "élan", "0%", "5_", "x"] {
+    print("{search} {total(headers, "/admin/api/post?search={search}")}")
+}
+print("jump {hits(headers, "/admin/api/search?q=DJ")}")
+print("choices {hits(headers, "/admin/api/author/choices?search=aN")}")
+"#;
+
+#[test]
+fn search_ignores_case() {
+    let expected =
+        "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
+    let work = work("search-case");
+    let mut runs = vec![("sqlite", blog(":memory:", SEARCH))];
+    if let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") {
+        // An empty database first.
+        std::fs::write(
+            work.join("reset.dst"),
+            format!(
+                "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+                 Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
+            ),
+        )
+        .unwrap();
+        let reset = dst(&work, &["run", "reset.dst"]);
+        assert!(reset.status.success(), "{}", text(&reset));
+        let source = blog(":memory:", SEARCH)
+            .replace("sqlite(\":memory:\")", &format!("postgres({url:?})"))
+            .replace("from sql import sqlite,", "from sql import postgres,");
+        runs.push(("postgres", source));
+    } else {
+        eprintln!("skipped Postgres: set DESTRIER_POSTGRES_URL to test it");
+    }
+    for (name, source) in runs {
+        std::fs::write(work.join("blog.dst"), source).unwrap();
+        let ran = dst(&work, &["run", "blog.dst"]);
+        let output = text(&ran);
+        assert!(ran.status.success(), "{name}: {output}");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            expected,
+            "{name}: {output}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The blog's tables in a file of their own, listed by the database: the
+/// admin works the same.
+#[test]
+fn tables_declared_in_another_file() {
+    let work = work("table-files");
+    let single = blog(":memory:", API);
+    let start = single.find("database Blog").unwrap();
+    let enumeration = "enum Status {\n    Draft\n    Live\n}\n";
+    let end = single.find(enumeration).unwrap() + enumeration.len();
+    let tables = format!(
+        "from time import Date\n\n{}\n",
+        single[start..end]
+            .replace("database Blog on sqlite(\":memory:\") {\n", "")
+            .replace("\n    }\n}\n", "\n    }\n")
+            .lines()
+            .map(|line| line.strip_prefix("    ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let split = format!(
+        "{}from tables import Author, Post, Status\n\n\
+         database Blog on sqlite(\":memory:\") {{\n    table Author\n    table Post\n}}\n{}",
+        &single[..start],
+        &single[end..]
+    );
+    std::fs::write(work.join("tables.dst"), &tables).unwrap();
+    std::fs::write(work.join("split.dst"), split).unwrap();
+    std::fs::write(work.join("single.dst"), &single).unwrap();
+    let ran = dst(&work, &["run", "split.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{tables}\n{output}");
+    let expected = text(&dst(&work, &["run", "single.dst"]));
+    assert_eq!(output, expected);
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -261,6 +366,31 @@ fn mistakes_in_the_settings_are_reported() {
         (
             blog(":memory:", "").replace("fun view_title(", "fun view_colour("),
             "`Post` has no column `colour` to view",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"editable: List<String> = ["body"]"#,
+            ),
+            "`body` cannot be edited in the list",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"editable: List<String> = ["author"]"#,
+            ),
+            "`author_id` cannot be edited in the list",
+        ),
+        (
+            blog(":memory:", "").replace("fun label(post: Post)", "fun column_title(post: Post) -> String {\n        \"\"\n    }\n\n    fun label(post: Post)"),
+            "`Post` already has a column `title`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"labels: Map<String, String> = Map("day" -> "Published on")"#,
+                r#"slugs: Map<String, String> = Map("title" -> "published")"#,
+            ),
+            "a slug is filled from text into text",
         ),
         (
             blog(":memory:", "").replace("    table Author {", "    table AdminUser {\n        name: String\n    }\n    table Author {"),
@@ -558,12 +688,12 @@ fn many_to_many_fields_are_lists_of_rows() {
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
-        r#"201 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":1,"label":"Rust"},{"id":2,"label":"Go"}]}}"#,
-        r#"200 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        r#"201 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":1,"label":"Rust"},{"id":2,"label":"Go"}]},"computed":{}}"#,
+        r#"200 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]},"computed":{}}"#,
         // Left out, the links stay.
-        r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]},"computed":{}}"#,
         // Lists leave them out: one query for them per row would be slow.
-        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines, expected, "{output}");
@@ -612,10 +742,10 @@ fn translated_columns_take_a_value_per_language() {
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
-        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
-        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{}}"#,
+        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
+        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"400 {"message":"a post needs its title in en","field":"","code":400}"#,
-        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
         r#"[{"id":2,"label":"news"}]"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
@@ -656,3 +786,373 @@ print("{missing.status} {missing.body}")
 print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).body)
 print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).body)
 "#;
+
+/// A schema in its own file, an admin program and a seed script without
+/// the admin, as in issues #96 and #97.
+fn schema_and_programs(work: &Path, migrated: bool) {
+    let migrate = if migrated {
+        "    migrate on open\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        work.join("schema.dst"),
+        format!(
+            "from sql import sqlite\n\ndatabase Blog on sqlite(\"blog.db\") {{\n{migrate}    table Post {{\n        title: String\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("app.dst"),
+        r#"from server import Server, sessions
+from http import Request
+from admin import Admin
+from schema import Blog, Post
+
+admin = Admin(Blog)
+app = Server(admin = admin, middleware = [sessions("change this secret, 32 characters or more")])
+
+@app.get("/count")
+fun count() -> String {
+    match Post.count() {
+        Failure(error) => error.to_string()
+        found => "{found}"
+    }
+}
+
+print(app.test(Request.get("/count")).body)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("seed.dst"),
+        "from schema import Post\n\nPost.create(\"Hello\")!\nprint(Post.count()!)\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn migrations_make_the_admins_accounts_table() {
+    let work = work("migrations");
+    schema_and_programs(&work, true);
+    let made = dst(&work, &["migrations", "make", "app.dst"]);
+    assert!(made.status.success(), "{}", text(&made));
+    let first = std::fs::read_to_string(work.join("migrations/Blog/0001_initial.dst")).unwrap();
+    assert!(first.contains("AdminUser"), "{first}");
+    let checked = dst(&work, &["check", "app.dst"]);
+    assert!(checked.status.success(), "{}", text(&checked));
+    let again = dst(&work, &["migrations", "make", "app.dst"]);
+    assert!(text(&again).contains("no changes"), "{}", text(&again));
+    // A program without the admin accepts the migrations, and the database
+    // it creates has the accounts table, which the admin then finds.
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "1", "{}", text(&seeded));
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), "1", "{}", text(&served));
+}
+
+#[test]
+fn a_database_made_without_the_admin_gets_its_accounts_table() {
+    let work = work("seeded");
+    schema_and_programs(&work, false);
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "1", "{}", text(&seeded));
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), "1", "{}", text(&served));
+    // And the seed script still accepts the database, now with the table.
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "2", "{}", text(&seeded));
+}
+
+#[test]
+fn tables_may_refuse_new_rows_compute_columns_and_edit_in_the_list() {
+    let work = work("shop");
+    std::fs::write(work.join("shop.dst"), SHOP).unwrap();
+    let ran = dst(&work, &["run", "shop.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = [
+        r#"categories 200 {"rows":[{"row":{"id":1,"name":"Tea","slug":"tea"},"label":"Tea","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{"items":"2"}}],"total":1,"page":1,"pages":1,"can_add":false}"#,
+        r#"refused 403 {"message":"you may not add rows here","field":"","code":403}"#,
+        r#"items 200 {"rows":[{"row":{"id":1,"name":"Green","price":4,"featured":false,"category_id":1},"#,
+        r#"cheaper 200 {"row":{"id":1,"name":"Green","price":3,"featured":true,"category_id":1},"#,
+        r#"free 422 {"message":"a price is more than 0","field":"price","code":422}"#,
+    ];
+    let lines: Vec<&str> = output.lines().collect();
+    for wanted in expected {
+        assert!(
+            lines.iter().any(|line| line.starts_with(wanted)),
+            "no line starting with {wanted}\n---\n{output}"
+        );
+    }
+    // The page knows which columns are computed and which are edited
+    // in the list, and which column is filled from which as a slug.
+    let checked = dst(&work, &["check", "shop.dst"]);
+    assert!(checked.status.success(), "{}", text(&checked));
+}
+
+const SHOP: &str = r#"from sql import sqlite, SqlError
+from server import Server, sessions, Invalid
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin, Administrator
+
+database Shop on sqlite(":memory:") {
+    table Category {
+        name: String
+        slug: String = ""
+    }
+    table Item {
+        name: String
+        price: Int
+        featured: Bool = false
+        category: Category
+    }
+}
+
+admin = Admin(Shop)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Category)
+class CategoryAdmin {
+    columns: List<String> = ["name", "slug", "items"]
+    slugs: Map<String, String> = Map("slug" -> "name")
+    labels: Map<String, String> = Map("items" -> "Items in it")
+
+    fun label(category: Category) -> String {
+        category.name
+    }
+
+    fun column_items(category: Category) -> String ! SqlError {
+        "{Item.filter(Item.category_id == category.id).count()!}"
+    }
+
+    fun can_add(by: Administrator) -> Bool {
+        false
+    }
+}
+
+@admin.table(Item)
+class ItemAdmin {
+    columns: List<String> = ["name", "price", "featured"]
+    editable: List<String> = ["price", "featured"]
+
+    fun validate(item: Item) -> Item ! Invalid {
+        if item.price <= 0 {
+            fail Invalid("a price is more than 0", field = "price")
+        }
+        item
+    }
+}
+
+atomic {
+    tea = Category.create(name = "Tea", slug = "tea")!
+    Item.create(name = "Green", price = 4, category_id = tea.id)!
+    Item.create(name = "Black", price = 5, category_id = tea.id)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+
+fun line(name: String, answer: http.Response) -> () {
+    print("{name} {answer.status} {answer.body}")
+}
+
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+line("categories", app.test(Request.get("/admin/api/category").with(headers = headers)))
+line("refused", app.test(Request.post("/admin/api/category", "\{\"name\": \"Coffee\"}").with(headers = headers)))
+line("items", app.test(Request.get("/admin/api/item?sort=id").with(headers = headers)))
+line("cheaper", app.test(Request("PUT", "/admin/api/item/1", headers, "\{\"name\": \"Green\", \"price\": 3, \"featured\": true, \"category_id\": 1}")))
+line("free", app.test(Request("PUT", "/admin/api/item/2", headers, "\{\"name\": \"Black\", \"price\": 0, \"featured\": false, \"category_id\": 1}")))
+"#;
+
+/// The page's side of `can_add`, `slugs`, `column_...` and `editable`.
+#[test]
+fn the_page_edits_in_the_list_and_fills_slugs() {
+    let work = work("page-list");
+    let program = r#"from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update
+from browser import Html, Fetched, Command, location_of, html_text
+from json import Json
+
+fun no_cell(table: String, field: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun no_panel(table: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun commands(run: List<Command<Message>>) -> String {
+    fun shown(command: Command<Message>) -> String {
+        match command {
+            Command.Fetch { method, url, body, headers, done } => "{method} {url} {body}"
+            _ => "other"
+        }
+    }
+    run.map(shown).join(" | ")
+}
+
+items = Table("item", "Items", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("name", "Name", "string", false, false, "text", false, false),
+    Column("slug", "Slug", "string", false, true, "text", false, false, slug_from = "name"),
+    Column("featured", "Featured", "bool", false, true, "text", false, false),
+    Column("sold", "Sold", "computed", true, true, "text", true, true),
+], ["name", "featured", "sold"], [], true, [], editable = ["featured"])
+first = admin_state(Schema("Shop", [items]), Views(no_cell, no_panel))
+opened = admin_update(first, Message.Opened(location_of("/admin?table=item")))
+me = admin_update(opened.state, Message.Me(Fetched(200, "\{\"id\": 1, \"name\": \"max\"}")))
+rows = "\{\"rows\": [\{\"row\": \{\"id\": 3, \"name\": \"Green tea\", \"slug\": \"green-tea\", \"featured\": false}, \"label\": \"Green tea\", \"labels\": \{}, \"can_edit\": true, \"can_delete\": true, \"computed\": \{\"sold\": \"12 sold\"}}], \"total\": 1, \"page\": 1, \"pages\": 1, \"can_add\": false}"
+listed = admin_update(me.state, Message.Listed(Fetched(200, rows), "/admin/api/item?search=&sort=&page=1"))
+html = html_text(admin_view(listed.state))
+print("computed {html.contains("12 sold")} checkbox {html.contains("checkbox")} new {html.contains(">New<")}")
+ticked = admin_update(listed.state, Message.ListEdit(3, "featured", "true"))
+print(commands(ticked.run))
+new = admin_update(listed.state, Message.New)
+named = admin_update(new.state, Message.Edit("name", "Thé Vert"))
+print("slug {named.state.panel ? named.state.panel.values.get("slug") ?? "" : ""}")
+own = admin_update(named.state, Message.Edit("slug", "mine"))
+renamed = admin_update(own.state, Message.Edit("name", "Thé noir"))
+print("kept {renamed.state.panel ? renamed.state.panel.values.get("slug") ?? "" : ""}")
+"#;
+    std::fs::write(work.join("page.dst"), program).unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = "\
+computed true checkbox true new false
+PUT /admin/api/item/3 {\"name\":\"Green tea\",\"slug\":\"green-tea\",\"featured\":true}
+slug the-vert
+kept mine
+";
+    assert_eq!(output, expected);
+}
+
+/// `slugs` between plain and translated columns (issue #112): a plain slug
+/// follows the default language of a translated column, a translated slug
+/// follows the same language, and a plain column fills a translated slug's
+/// default language.
+#[test]
+fn the_page_fills_slugs_from_translated_columns() {
+    let work = work("page-translated-slugs");
+    let program = r#"from admin import Schema, Table, Column, Views, Message, admin_state, admin_update
+from browser import Html, location_of
+from json import Json
+
+fun no_cell(table: String, field: String, row: Json) -> Html<Message>? {
+    none
+}
+
+fun no_panel(table: String, row: Json) -> Html<Message>? {
+    none
+}
+
+languages = ["en", "fr"]
+categories = Table("category", "Categories", [
+    Column("id", "Id", "int", false, true, "text", true, false),
+    Column("slug", "Slug", "string", false, false, "text", false, false, slug_from = "name"),
+    Column("name", "Name", "translated", false, false, "text", false, false, variants = languages),
+    Column("path", "Path", "translated", false, false, "text", false, false, variants = languages, slug_from = "name"),
+    Column("code", "Code", "string", false, false, "text", false, false),
+    Column("handle", "Handle", "translated", false, false, "text", false, false, variants = languages, slug_from = "code"),
+], ["slug"], [], true, [])
+first = admin_state(Schema("Blog", [categories]), Views(no_cell, no_panel))
+opened = admin_update(first, Message.Opened(location_of("/admin?table=category")))
+new = admin_update(opened.state, Message.New)
+
+fun shown(state: admin.State) -> String {
+    values = state.panel ? state.panel.values : Map()
+    fun value(key: String) -> String {
+        "{key}={values.get(key) ?? ""}"
+    }
+    ["slug", "path:en", "path:fr", "handle:en", "handle:fr"].map(value).join(" ")
+}
+
+english = admin_update(new.state, Message.Edit("name:en", "Été à Tromsø"))
+print("en {shown(english.state)}")
+french = admin_update(english.state, Message.Edit("name:fr", "Hiver à Oslo"))
+print("fr {shown(french.state)}")
+coded = admin_update(french.state, Message.Edit("code", "Nord 2026"))
+print("code {shown(coded.state)}")
+own = admin_update(coded.state, Message.Edit("slug", "mine"))
+again = admin_update(own.state, Message.Edit("name:en", "Automne"))
+print("kept {shown(again.state)}")
+"#;
+    std::fs::write(work.join("page.dst"), program).unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    let expected = "\
+en slug=ete-a-tromso path:en=ete-a-tromso path:fr= handle:en= handle:fr=
+fr slug=ete-a-tromso path:en=ete-a-tromso path:fr=hiver-a-oslo handle:en= handle:fr=
+code slug=ete-a-tromso path:en=ete-a-tromso path:fr=hiver-a-oslo handle:en=nord-2026 handle:fr=
+kept slug=mine path:en=automne path:fr=hiver-a-oslo handle:en=nord-2026 handle:fr=
+";
+    assert_eq!(output, expected);
+}
+
+/// `./app admin user add <name>`: the built program adds accounts itself,
+/// without `dst` or the source.
+#[test]
+fn the_built_program_adds_accounts() {
+    let work = work("built-accounts");
+    let program = r#"from sql import sqlite
+from server import Server, sessions
+from admin import Admin
+
+database Blog on sqlite("blog.db") {
+    table Author {
+        name: String
+    }
+}
+
+admin = Admin(Blog)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+print("accounts: {AdminUser.count()!}")
+"#;
+    std::fs::write(work.join("blog.dst"), program).unwrap();
+    let built = dst(&work, &["build", "blog.dst"]);
+    assert!(built.status.success(), "{}", text(&built));
+    let run = |arguments: &[&str], password: Option<&str>, input: &[u8]| {
+        let mut command = Command::new(work.join("blog"));
+        command
+            .args(arguments)
+            .current_dir(&work)
+            .env_remove("DESTRIER_ADMIN_PASSWORD")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(password) = password {
+            command.env("DESTRIER_ADMIN_PASSWORD", password);
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let added = run(&["admin", "user", "add", "max"], Some("a long secret"), b"");
+    assert!(added.status.success(), "{}", text(&added));
+    assert!(
+        text(&added).contains("added the admin account `max`"),
+        "{}",
+        text(&added)
+    );
+    let piped = run(
+        &["admin", "user", "add", "ana"],
+        None,
+        b"another password\n",
+    );
+    assert!(piped.status.success(), "{}", text(&piped));
+    let short = run(&["admin", "user", "add", "bo"], None, b"short\n");
+    assert!(!short.status.success());
+    assert!(
+        text(&short).contains("at least 8 characters"),
+        "{}",
+        text(&short)
+    );
+    let wrong = run(&["admin", "user"], None, b"");
+    assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong));
+    let normal = run(&[], None, b"");
+    assert_eq!(text(&normal).trim(), "accounts: 2", "{}", text(&normal));
+}

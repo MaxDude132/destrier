@@ -1,0 +1,3 @@
+table Lonely {
+    name: String
+}

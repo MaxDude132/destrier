@@ -1,0 +1,4 @@
+text = "a\r\nb"
+print(text.length())
+print(text.replace("\r\n", "\n").split("\n"))
+print("one\rtwo".contains("\r"))

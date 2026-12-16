@@ -43,6 +43,35 @@ impl Printer {
         self.depth -= 1;
     }
 
+    fn table(&mut self, table: &Table) {
+        self.line(format!("Table {}", table.name.name));
+        self.nested(|printer| {
+            for column in &table.columns {
+                let mut line = format!(
+                    "Column {}: {}",
+                    column.field.name.name,
+                    type_text(&column.field.type_expression)
+                );
+                if column.unique {
+                    line.push_str(" unique");
+                }
+                if let Some((action, _)) = column.on_delete {
+                    line.push_str(&format!(" on delete {}", action.word()));
+                }
+                if let Some(through) = &column.through {
+                    line.push_str(&format!(" through {}", through.name));
+                }
+                if let Some(back) = &column.back {
+                    line.push_str(&format!(" back {}", back.name));
+                }
+                printer.line(line);
+                if let Some(default) = &column.field.default {
+                    printer.nested(|printer| printer.labelled("Default", default));
+                }
+            }
+        });
+    }
+
     fn item(&mut self, item: &Item) {
         match item {
             Item::Function(function) => self.function(function),
@@ -102,7 +131,14 @@ impl Printer {
             Item::Statement(statement) => self.statement(statement),
             Item::Import(import) => {
                 let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
-                let names: Vec<&str> = import.names.iter().map(|name| name.name.as_str()).collect();
+                let names: Vec<String> = import
+                    .names
+                    .iter()
+                    .map(|name| match &name.alias {
+                        Some(alias) => format!("{} as {}", name.name, alias.name),
+                        None => name.name.clone(),
+                    })
+                    .collect();
                 self.line(format!(
                     "Import {} from {}{}",
                     names.join(", "),
@@ -127,6 +163,7 @@ impl Printer {
                     }
                 });
             }
+            Item::Table(table) => self.table(table),
             Item::Database(database) => {
                 self.line(format!("Database {}", database.name.name));
                 self.nested(|printer| {
@@ -139,35 +176,9 @@ impl Printer {
                     }
                     for member in &database.members {
                         match member {
-                            DatabaseMember::Table(table) => {
-                                printer.line(format!("Table {}", table.name.name));
-                                printer.nested(|printer| {
-                                    for column in &table.columns {
-                                        let mut line = format!(
-                                            "Column {}: {}",
-                                            column.field.name.name,
-                                            type_text(&column.field.type_expression)
-                                        );
-                                        if column.unique {
-                                            line.push_str(" unique");
-                                        }
-                                        if let Some((action, _)) = column.on_delete {
-                                            line.push_str(&format!(" on delete {}", action.word()));
-                                        }
-                                        if let Some(through) = &column.through {
-                                            line.push_str(&format!(" through {}", through.name));
-                                        }
-                                        if let Some(back) = &column.back {
-                                            line.push_str(&format!(" back {}", back.name));
-                                        }
-                                        printer.line(line);
-                                        if let Some(default) = &column.field.default {
-                                            printer.nested(|printer| {
-                                                printer.labelled("Default", default)
-                                            });
-                                        }
-                                    }
-                                });
+                            DatabaseMember::Table(table) => printer.table(table),
+                            DatabaseMember::Listed(name) => {
+                                printer.line(format!("Listed table {}", name.name))
                             }
                             DatabaseMember::View(view) => {
                                 printer.line(format!("View {}", view.name.name));
@@ -494,6 +505,16 @@ impl Printer {
             }
             ExpressionKind::Block(block) => self.block("Block", block),
             ExpressionKind::Atomic(block) => self.block("Atomic", block),
+            ExpressionKind::With { bindings, body } => {
+                self.line("With");
+                self.nested(|printer| {
+                    for binding in bindings {
+                        printer
+                            .labelled(&format!("Resource {}", binding.name.name), &binding.value);
+                    }
+                    printer.block("Body", body);
+                });
+            }
             ExpressionKind::Partial { function, captured } => {
                 self.line(format!("Partial {function}"));
                 self.nested(|printer| {

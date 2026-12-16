@@ -118,6 +118,22 @@ print(match post("https://example.com/notes", "hello") {
 })
 ```
 
+## `Client`: one connection for many requests
+
+The functions above open a connection for each request and close it after. A `Client` keeps its connections open from one request to the next, so a program talking to one server many times does not connect, nor shake hands for TLS, every time. Open it in a [`with` block](../tutorial.md#resources-with), which closes its connections when the block ends:
+
+```destrier check
+from http import Client
+
+with api = Client.open("https://api.example.com", headers = Map("Accept" -> "application/json")) {
+    users = api.get("/users")!
+    api.post("/users", "\{\"name\": \"Ann\"}")!
+    print(users.body)
+}
+```
+
+`Client.open(base, headers, timeout)` takes, all optional: `base`, put before every URL that starts with `/` (a whole URL is used as it is); `headers` sent with every request (a request's own header of the same name wins); and the `timeout` of each request (30 seconds). The client has `get`, `head`, `post`, `put`, `patch`, `delete`, each with optional `headers`, and `send(request)`. Its requests are ordered like those of the functions (below); requests that run at the same time each use a connection of their own, kept for the requests after them.
+
 ## Effects
 
 Each URL, exactly as written and query included, is a target:

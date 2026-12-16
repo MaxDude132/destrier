@@ -298,6 +298,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
 
     // The other commands work on the whole program: the entry script and
     // the files it imports.
+    let started = std::time::Instant::now();
     let (mut program, mut source) = match modules::load(path, text) {
         Ok(loaded) => (loaded.program, loaded.sources),
         Err((diagnostics, sources)) => {
@@ -371,14 +372,35 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
         eprint!("{}", render_all(&diagnostics, &source));
         return ExitCode::FAILURE;
     }
+    driver::timed("program: loaded and checked", started);
     lift::lift(&mut program, &mut checked);
-    if destrier::sql::uses_databases(&checked) {
+    driver::timed("program: lifted", started);
+    // What the program is made from, for the cache: its files as checked.
+    // `migrate` and `admin-account` change it, and are not kept.
+    let key = matches!(command, "build" | "run").then(|| {
+        let mut parts: Vec<&[u8]> = vec![b"program"];
+        let bases: Vec<[u8; 8]> = source
+            .files
+            .iter()
+            .map(|file| (file.base as u64).to_le_bytes())
+            .collect();
+        for (file, base) in source.files.iter().zip(&bases) {
+            parts.push(file.name.as_bytes());
+            parts.push(base);
+            parts.push(file.text.as_bytes());
+        }
+        driver::cache_key(&parts)
+    });
+    // A program kept in the cache was checked when it was built.
+    let kept = key.is_some_and(driver::program_cached);
+    if !kept && destrier::sql::uses_databases(&checked) {
         let problems = destrier::sql::atomic_problems(&graph::build(&program, &checked));
         if !problems.is_empty() {
             eprint!("{}", render_all(&problems, &source));
             return ExitCode::FAILURE;
         }
     }
+    driver::timed("program: atomic blocks checked", started);
     let report = |error: BuildError| {
         match error {
             BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], &source)),
@@ -434,18 +456,16 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let stem = std::path::Path::new(path)
                 .file_stem()
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            let files = match embedded(&source) {
+            let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
+            let (files, compiled) =
+                pages_beside_program(&embedded, &program, &checked, &source, key);
+            let files = match files {
                 Ok(files) => files,
                 Err(code) => return code,
             };
-            let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
-            match driver::build_with(
-                &program,
-                &checked,
-                Some(&source),
-                std::path::Path::new(&output),
-                &files,
-            ) {
+            match compiled.and_then(|compiled| {
+                driver::link_program(&compiled, std::path::Path::new(&output), &files)
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => report(error),
             }
@@ -457,16 +477,20 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Err(error) => return report(error),
             };
             let executable = work.path.join("program");
-            let files = if command == "admin-account" {
-                Vec::new()
+            let (files, compiled) = if command == "admin-account" {
+                (
+                    Ok(Vec::new()),
+                    driver::compile_program(&program, &checked, Some(&source), key),
+                )
             } else {
-                match embedded(&source) {
-                    Ok(files) => files,
-                    Err(code) => return code,
-                }
+                pages_beside_program(&embedded, &program, &checked, &source, key)
+            };
+            let files = match files {
+                Ok(files) => files,
+                Err(code) => return code,
             };
             if let Err(error) =
-                driver::build_with(&program, &checked, Some(&source), &executable, &files)
+                compiled.and_then(|compiled| driver::link_program(&compiled, &executable, &files))
             {
                 return report(error);
             }
@@ -492,6 +516,36 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             }
         }
     }
+}
+
+/// The files a server serves from memory, `(served path, bytes)`, or how
+/// building them failed (reported already).
+type PageFiles = Result<Vec<(String, Vec<u8>)>, ExitCode>;
+
+/// Builds a server's pages (`embedded`: its frontend and admin) on a thread
+/// of their own while the program itself compiles: neither waits for the
+/// other, and only linking needs both.
+fn pages_beside_program(
+    embedded: &(dyn Fn(&SourceMap) -> PageFiles + Sync),
+    program: &destrier::syntax::Program,
+    checked: &destrier::checker::Checked,
+    source: &SourceMap,
+    key: Option<u64>,
+) -> (PageFiles, Result<driver::ProgramObject, BuildError>) {
+    std::thread::scope(|scope| {
+        let pages = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let files = embedded(source);
+            driver::timed("pages (frontend and admin)", started);
+            files
+        });
+        let compiled = driver::compile_program(program, checked, Some(source), key);
+        let files = pages.join().unwrap_or_else(|_| {
+            eprintln!("error: building the pages stopped unexpectedly");
+            Err(ExitCode::FAILURE)
+        });
+        (files, compiled)
+    })
 }
 
 /// `tokens` and `parse` look at the one file given, without its imports.
@@ -701,13 +755,22 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let program = match modules::load(&path, text) {
+    let mut program = match modules::load(&path, text) {
         Ok(loaded) => loaded.program,
         Err((diagnostics, sources)) => {
             eprint!("{}", render_all(&diagnostics, &sources));
             return ExitCode::FAILURE;
         }
     };
+    // The admin adds its accounts table to the database it shows, which the
+    // migrations then make like any table.
+    if let Some(admin) = destrier::web::admin::admin_database(&program) {
+        for migrations in &mut program.migrations {
+            if migrations.database == admin {
+                destrier::web::admin::add_accounts(&mut migrations.declared);
+            }
+        }
+    }
     if program.migrations.is_empty() {
         println!("`{path}` declares no database");
         return ExitCode::SUCCESS;

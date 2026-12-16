@@ -401,6 +401,7 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::For { .. }
         | ExpressionKind::Block(_)
         | ExpressionKind::Atomic(_)
+        | ExpressionKind::With { .. }
         | ExpressionKind::Return(_)
         | ExpressionKind::Fail(_) => level::STATEMENT,
         ExpressionKind::Spread(_) => level::UNARY,
@@ -630,13 +631,21 @@ impl Formatter<'_> {
                         path.join(".")
                     )),
                     nest(join(
-                        import.names.iter().map(|name| text(&name.name)).collect(),
+                        import
+                            .names
+                            .iter()
+                            .map(|name| match &name.alias {
+                                Some(alias) => text(format!("{} as {}", name.name, alias.name)),
+                                None => text(&name.name),
+                            })
+                            .collect(),
                         vec![text(","), Doc::Line],
                     )),
                 ]))
             }
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
             Item::Database(database) => self.database(database),
+            Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
             Item::Annotated(annotated) => {
                 let mut parts = Vec::new();
@@ -720,6 +729,7 @@ impl Formatter<'_> {
     fn database_member(&self, member: &DatabaseMember) -> Doc {
         match member {
             DatabaseMember::Table(table) => self.table(table),
+            DatabaseMember::Listed(name) => text(format!("table {}", name.name)),
             DatabaseMember::View(view) => self.view(view),
             DatabaseMember::Trigger(trigger) => self.trigger(trigger),
         }
@@ -1338,10 +1348,12 @@ impl Formatter<'_> {
                 when_absent,
                 ..
             } => group(concat(vec![
+                // The test stays on the subject's line: a line may start with
+                // `:` but not with `?` or `!`, which would end the statement.
                 self.expression_at(subject, level::OR),
+                text(format!(" {}", test.symbol())),
                 nest(concat(vec![
                     Doc::Line,
-                    text(format!("{} ", test.symbol())),
                     self.expression_at(when_present, level::OR),
                     Doc::Line,
                     text(": "),
@@ -1404,6 +1416,19 @@ impl Formatter<'_> {
             ]),
             ExpressionKind::Block(block) => self.block(block),
             ExpressionKind::Atomic(block) => concat(vec![text("atomic "), self.block(block)]),
+            ExpressionKind::With { bindings, body } => {
+                let mut parts = vec![text("with ")];
+                for (index, binding) in bindings.iter().enumerate() {
+                    if index > 0 {
+                        parts.push(text(", "));
+                    }
+                    parts.push(text(format!("{} = ", binding.name.name)));
+                    parts.push(self.head(&binding.value));
+                }
+                parts.push(text(" "));
+                parts.push(self.block(body));
+                concat(parts)
+            }
             ExpressionKind::Return(value) => match value {
                 Some(value) => concat(vec![text("return "), self.expression(value)]),
                 None => text("return"),
@@ -1652,6 +1677,7 @@ impl Formatter<'_> {
                             '\n' if spans_lines => escaped.push('\n'),
                             '\n' => escaped.push_str("\\n"),
                             '\t' => escaped.push_str("\\t"),
+                            '\r' => escaped.push_str("\\r"),
                             '"' => escaped.push_str("\\\""),
                             '\\' => escaped.push_str("\\\\"),
                             '{' => escaped.push_str("\\{"),
@@ -1772,6 +1798,7 @@ fn item_span(item: &Item) -> Span {
         Item::Statement(statement) => statement_span(statement),
         Item::Import(import) => import.span,
         Item::Database(database) => database.span,
+        Item::Table(table) => table.span,
         Item::Migration(migration) => migration.span,
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
@@ -1789,6 +1816,7 @@ fn statement_span(statement: &Statement) -> Span {
 fn member_span(member: &DatabaseMember) -> Span {
     match member {
         DatabaseMember::Table(table) => table.span,
+        DatabaseMember::Listed(name) => name.span,
         DatabaseMember::View(view) => view.span,
         DatabaseMember::Trigger(trigger) => trigger.span,
     }
