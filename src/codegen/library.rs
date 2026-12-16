@@ -131,10 +131,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let string = receiver.value;
         let strings = CType::List(Rc::new(CType::String));
         let value = match name {
-            "contains" | "icontains" | "starts_with" | "ends_with" | "index_of" => {
+            "contains" | "icontains" | "starts_with" | "istarts_with" | "ends_with"
+            | "iends_with" | "index_of" => {
                 let parameter = match name {
-                    "starts_with" => "prefix",
-                    "ends_with" => "suffix",
+                    "starts_with" | "istarts_with" => "prefix",
+                    "ends_with" | "iends_with" => "suffix",
                     _ => "part",
                 };
                 let Some(values) =

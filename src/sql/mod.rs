@@ -3274,12 +3274,14 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             "ends_with" => ("%", ""),
             "contains" => ("%", "%"),
             "icontains" => ("%", "%"),
+            "istarts_with" => ("", "%"),
+            "iends_with" => ("%", ""),
             "is_empty" => return Some(format!("{name} = ''")),
             _ => {
                 self.errors.push(
                     Diagnostic::error(format!("the compiler cannot turn `{method}` into SQL"), step.span)
                         .with_label("in this condition")
-                        .with_help("conditions may use `starts_with`, `ends_with`, `contains`, `icontains` and `is_empty` on String columns"),
+                        .with_help("conditions may use `starts_with`, `ends_with`, `contains`, their `i` forms ignoring case (`istarts_with`, `iends_with`, `icontains`) and `is_empty` on String columns"),
                 );
                 return None;
             }
@@ -3317,7 +3319,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             };
         }
         parameters.push(encode(pattern, Kind::String, false));
-        if method == "icontains" {
+        if method.starts_with('i') {
             // Both sides in lowercase, by the database (on SQLite, the
             // runtime's `lower`, which knows accented letters).
             return Some(format!("lower({name}) LIKE lower(?) ESCAPE '\\'"));

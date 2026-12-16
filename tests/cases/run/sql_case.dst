@@ -27,12 +27,21 @@ fun run() -> Unit ! SqlError {
     print(Technology.filter(Technology.name.contains("Djan")).count()!)
     print(Technology.filter(Technology.name.starts_with("d")).count()!)
     print(Technology.filter(Technology.name.ends_with("GO")).count()!)
+    print(Technology.filter(Technology.name.istarts_with("dj")).count()!)
+    print(Technology.filter(Technology.name.istarts_with("éC")).count()!)
+    print(Technology.filter(Technology.name.iends_with("GO")).count()!)
+    print(Technology.filter(Technology.name.iends_with("0%")).count()!)
+    print(Technology.filter(Technology.name.iends_with("dj")).count()!)
     // The same in memory.
     print("Django".icontains("dJAN"))
     print("ÉLAN".icontains("éla"))
     print("Django".icontains(""))
     print("Django".icontains("x"))
     print("Django".contains("djan"))
+    print("École".istarts_with("éC"))
+    print("École".iends_with("OLE"))
+    print("École".iends_with("É"))
+    print("".iends_with(""))
 }
 
 run()!
