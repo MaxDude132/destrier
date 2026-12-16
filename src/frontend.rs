@@ -268,6 +268,7 @@ fn build_from(
     alone: bool,
     owned: &[String],
 ) -> Result<Built, String> {
+    let started = std::time::Instant::now();
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
     let loaded = modules::load(path, text)
@@ -300,6 +301,7 @@ fn build_from(
         return Err(render_all(&diagnostics, &sources));
     }
     let head = head.map_err(|problems| render_all(&problems, &sources))?;
+    driver::timed("page: loaded and checked", started);
     lift::lift(&mut program, &mut checked);
     let name = stem(Path::new(path));
     let shown = |error: BuildError| match error {
@@ -322,10 +324,32 @@ fn build_from(
             && std::fs::copy(&found, &wasm).is_ok()
             && driver::write_page_files(folder, &name, reload, &head, routes).is_ok()
     });
-    if !from_cache {
-        driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
-        driver::keep_in_cache(&wasm, &cached_wasm);
-    }
+    // The native renderer (none for `dst dev`, which rebuilds on each save)
+    // is built on a thread of its own while the WebAssembly is.
+    let work = driver::WorkDirectory::new().map_err(shown)?;
+    let renderer = work.path.join("renderer");
+    let cached_renderer = format!("page-{key:016x}.renderer");
+    let renderer_wanted = reload.is_none()
+        && !driver::cached_file(&cached_renderer)
+            .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
+    std::thread::scope(|scope| -> Result<(), String> {
+        let native = renderer_wanted.then(|| scope.spawn(|| native_renderer(path, &renderer)));
+        let web = if from_cache {
+            Ok(())
+        } else {
+            driver::build_web(&program, &checked, folder, &name, reload, &head)
+                .map_err(shown)
+                .map(|()| driver::keep_in_cache(&wasm, &cached_wasm))
+        };
+        driver::timed("page: WebAssembly", started);
+        if let Some(native) = native {
+            native
+                .join()
+                .unwrap_or_else(|_| Err("error: building the page's renderer stopped\n".into()))?;
+            driver::keep_in_cache(&renderer, &cached_renderer);
+        }
+        web
+    })?;
     // `dst dev` rebuilds on each save: it skips the native build.
     if reload.is_some() {
         return Ok(Built {
@@ -338,16 +362,9 @@ fn build_from(
             notes: Vec::new(),
         });
     }
-    let work = driver::WorkDirectory::new().map_err(shown)?;
-    let renderer = work.path.join("renderer");
-    let cached_renderer = format!("page-{key:016x}.renderer");
-    let renderer_cached = driver::cached_file(&cached_renderer)
-        .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
-    if !renderer_cached {
-        driver::build(&program, &checked, Some(&sources), &renderer).map_err(shown)?;
-        driver::keep_in_cache(&renderer, &cached_renderer);
-    }
+    driver::timed("page: native renderer", started);
     let ready = render_paths(&renderer, given, alone, owned)?;
+    driver::timed("page: rendered", started);
     let notes = Vec::new();
     for page in &ready {
         if page.status >= 400 {
@@ -403,6 +420,27 @@ fn build_from(
         head,
         paths: program.page_paths.clone(),
         notes,
+    })
+}
+
+/// Builds the page at `path` natively, as its renderer, into `output`. It
+/// loads and checks the page again (a few milliseconds), so that it can run
+/// beside the WebAssembly build, which has the checked page.
+fn native_renderer(path: &str, output: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
+    let loaded = modules::load(path, text)
+        .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
+    let mut program = loaded.program;
+    let mut sources = loaded.sources;
+    let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
+    if !diagnostics.is_empty() {
+        return Err(render_all(&diagnostics, &sources));
+    }
+    lift::lift(&mut program, &mut checked);
+    driver::build(&program, &checked, Some(&sources), output).map_err(|error| match error {
+        BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
+        BuildError::Tool(message) => format!("error: {message}\n"),
     })
 }
 

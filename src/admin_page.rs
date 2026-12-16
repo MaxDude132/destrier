@@ -54,7 +54,9 @@ pub fn embedded_files(
         BuildError::Tool(message) => format!("error: {message}\n"),
         BuildError::Program(_) => "error: cannot build the admin\n".to_string(),
     })?;
+    let started = std::time::Instant::now();
     let page_head = build(&spec, program, sources, &work.path, reload, false)?;
+    driver::timed("admin page", started);
     let mut files = Vec::new();
     for (served, file) in [
         ("/admin/destrier.js".to_string(), "destrier.js".to_string()),
