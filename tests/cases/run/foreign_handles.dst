@@ -1,0 +1,40 @@
+// A C library compiled with the program, owning memory through a handle.
+foreign "./native/counter.c" {
+    handle Counter = "counter_free"
+    fun counter(start: Int64) -> Counter = "counter_new"
+    fun add(counter: Counter, amount: Int64) -> Int64 = "counter_add"
+    fun released() -> Int32 = "counters_released"
+    fun maybe_counter() -> Counter? = "counter_none"
+    fun no_counter() -> Counter = "counter_none"
+}
+
+// Released after its last use, when the function ends.
+fun count_to(target: Int) -> Int ! ForeignError {
+    counter = counter(0)!
+    add(counter, target)!
+}
+
+print(count_to(15)!)
+print("released: {released()!}")
+
+// Closed by `with` at the end of the block.
+with counter = counter(100)! {
+    print(add(counter, 1)!)
+}
+print("released: {released()!}")
+
+// Used after `close()`: the call fails instead of reaching freed memory.
+closed = counter(7)!
+closed.close()
+match add(closed, 1) {
+    Failure(error) => print("failed: {error}")
+    value => print(value)
+}
+print("released: {released()!}")
+
+// A null pointer: none with `?`, a failure without.
+print(maybe_counter()! ? "a counter" : "no counter")
+match no_counter() {
+    Failure(error) => print("failed: {error}")
+    _ => print("a counter")
+}

@@ -21,6 +21,7 @@ pub mod escape;
 pub mod expect;
 pub mod failures;
 pub mod fix;
+pub mod foreign;
 pub mod format;
 pub mod frontend;
 pub mod graph;

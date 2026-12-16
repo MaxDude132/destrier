@@ -1,0 +1,35 @@
+fun cosine
+  effects: none
+  2: pure fun cosine(x: Float) -> Float = "cos"
+
+fun seed
+  effects: C library "c"
+  5: fun seed(value: UInt32) = "srand"
+     effects: C library "c"
+
+fun next
+  effects: C library "c"
+  6: fun next() -> Int32 = "rand"
+     effects: C library "c"
+
+top level
+  effects: console, C library "c"
+  8: seed(1)!
+     effects: C library "c"
+     may leave early
+  9: first = next()!
+     effects: C library "c"
+     after: 8 (C library "c")
+     may leave early
+  10: angle = cosine(0.5)!
+      may leave early
+  11: second = next()!
+      effects: C library "c"
+      after: 9 (C library "c")
+      may leave early
+  12: print(first + second)
+      effects: console
+      after: 9 (first), 11 (second)
+  13: print(angle)
+      effects: console
+      after: 10 (angle), 12 (console)

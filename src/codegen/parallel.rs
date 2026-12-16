@@ -1286,6 +1286,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
         }
         ExpressionKind::List(items) => items.iter().for_each(|item| visit(item, f)),
         ExpressionKind::Partial { captured, .. } => captured.iter().for_each(|item| visit(item, f)),
+        ExpressionKind::Foreign(call) => call.arguments.iter().for_each(|item| visit(item, f)),
         ExpressionKind::Unary { operand, .. } => visit(operand, f),
         ExpressionKind::Binary { left, right, .. } => {
             visit(left, f);
