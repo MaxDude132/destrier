@@ -1,6 +1,6 @@
 //! The regex engine of the runtime (`runtime/regex.c`), linked into `dst`
 //! so that a pattern written as a literal in `Regex(...)` is checked when
-//! the program is compiled, by the same parser that runs it (spec item 143).
+//! the program is compiled, by the same parser that runs it (spec item 147).
 
 use std::ffi::{CStr, c_char, c_void};
 

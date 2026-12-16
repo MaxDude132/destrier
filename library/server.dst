@@ -14,10 +14,10 @@
 // headers, cookies, dependencies) and turns what it gives into a response.
 // What it writes calls the classes and functions below.
 
-from http import Request, Response
+from http import Request, Response, Body
 from json import to_json, JsonError
 from time import Duration, now
-from files import read_file, write_file, create_folder
+from files import read_bytes, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
@@ -137,7 +137,7 @@ class Upload {
     // Copies the file to `path`. Its bytes are copied as they are, so any
     // file works, not only text.
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)!)!
+        write_file(path, read_bytes(self.path)!)!
     }
 
     // The client's file name, cut to what is safe in a path: no folders,
@@ -185,7 +185,7 @@ class Image {
     }
 
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)!)!
+        write_file(path, read_bytes(self.path)!)!
     }
 
     fun safe_name() -> String {
@@ -498,7 +498,7 @@ class App {
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
         parts = if multipart {
-            server_state("multipart", field(media_type) + field(request.body))
+            server_state("multipart", field(media_type) + field_bytes(request.body))
         } else {
             ""
         }
@@ -509,7 +509,7 @@ class App {
         )
         response = self.handle(Context(0, given, path, Map(), query_of(query)))
         // Over the network, the runtime leaves out the body of a HEAD answer.
-        if request.method.uppercase() == "HEAD" { response.with(body = "") } else { response }
+        if request.method.uppercase() == "HEAD" { response.with(body = "".to_bytes()) } else { response }
     }
 
     // The request through the middleware, then the route.
@@ -553,10 +553,10 @@ class App {
         path = context.path
         method = context.request.method.uppercase()
         if self.settings.docs && path == "/openapi.json" {
-            return Response(200, "OK", Map("content-type" -> "application/json"), self.openapi)
+            return Response.of(200, "OK", Map("content-type" -> "application/json"), self.openapi)
         }
         if self.settings.docs && path == "/docs" {
-            return Response(
+            return Response.of(
                 200,
                 "OK",
                 Map("content-type" -> "text/html; charset=utf-8"),
@@ -659,11 +659,11 @@ class App {
         )
         fun opened(request: Request) -> Response {
             step = socket.handle(event.with(context = inner.with(request = request)))
-            Response(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
+            Response.of(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
         }
         response = self.layered(0, given, opened)
         if response.headers.contains_key("x-destrier-socket") {
-            response.body
+            bytes_text(response.body)
         } else {
             encode_step(SocketStep("", [], [], [], [], true, refusal = encode_response(response)))
         }
@@ -741,7 +741,7 @@ fun invalid(problems: List<Problem>) -> Failed {
         to_json(shown)
     }
     body = "\{\"detail\":[{problems.map(item).join(",")}]}"
-    Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+    Failed(Response.of(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
 }
 
 // A handler's `Invalid` as the 422 answer; `places` says where each of its
@@ -766,15 +766,15 @@ fun failure(status: Int, body: String) -> Failed {
 }
 
 fun json_response(status: Int, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> "application/json"), body)
+    Response.of(status, reason_for(status), Map("content-type" -> "application/json"), body)
 }
 
 fun text_response(status: Int, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
+    Response.of(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
 }
 
-fun typed_response(status: Int, media_type: String, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> media_type), body)
+fun typed_response(status: Int, media_type: String, body: Body) -> Response {
+    Response.of(status, reason_for(status), Map("content-type" -> media_type), body)
 }
 
 // A streamed answer: each text the generator gives is sent as it comes.
@@ -804,12 +804,12 @@ fun stream(
     if context.connection == 0 {
         typed_response(status, media_type, body)
     } else {
-        Response(status, reason_for(status), Map("x-destrier-streamed" -> "1"), "")
+        Response.of(status, reason_for(status), Map("x-destrier-streamed" -> "1"), "")
     }
 }
 
 fun empty_response(status: Int) -> Response {
-    Response(status, reason_for(status), Map(), "")
+    Response.of(status, reason_for(status), Map(), "")
 }
 
 // ----- Reading parameters ---------------------------------------------------
@@ -931,6 +931,23 @@ fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
     texts_of(context, name).map(one).all_or_failure()
 }
 
+// The body as text, to read as JSON: "" when it is not UTF-8, which
+// `text_problem` reports.
+fun body_text(context: Context) -> String {
+    match context.request.body.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}
+
+// `value`, or a problem when the body it was read from is not UTF-8 text.
+fun text_problem<T>(context: Context, value: T ! Problem) -> T ! Problem {
+    match context.request.body.to_text() {
+        Failure(error) => fail Problem("body", "", "the body is {error}")
+        _ => value
+    }
+}
+
 // A JSON body that could not be read, as a problem.
 fun body_problem<T>(value: T ! JsonError) -> T ! Problem {
     match value {
@@ -1038,7 +1055,7 @@ fun sessions(
             headers = response.headers.without("x-destrier-sign-in").without("x-destrier-sign-in-token")
             answered = if wants_token && response.status == 204 {
                 body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
-                Response(200, "OK", headers.with("content-type", "application/json"), body)
+                Response.of(200, "OK", headers.with("content-type", "application/json"), body)
             } else {
                 response.with(headers = headers)
             }
@@ -1107,7 +1124,7 @@ fun cors(
         preflight = request.method.uppercase() == "OPTIONS" &&
             request.headers.contains_key("access-control-request-method")
         if preflight {
-            answer = Response(
+            answer = Response.of(
                 204,
                 "No Content",
                 Map(
@@ -1327,7 +1344,7 @@ fun form_json(context: Context, kinds: String) -> String {
     texts = multipart? {
         part_texts(fields(multipart), "text")
     } else {
-        pairs_of(fields(server_state("form", field(request.body))))
+        pairs_of(fields(server_state("form", field_bytes(request.body))))
     }
     no_files: Map<String, List<String>> = Map()
     files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
@@ -1559,14 +1576,14 @@ private fun store_upload(
     name = "{random_token(18)}.{extension}"
     inside = parts.append(name).join("/")
     bucket? {
-        match bucket.put(inside, read_file(from)!, content_type = media_type) {
+        match bucket.put(inside, read_bytes(from)!, content_type = media_type) {
             Failure(error) => fail FileError(inside, error.message)
             _ => return inside
         }
     }
     target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
     create_folder(target_folder)!
-    write_file("{media}/{inside}", read_file(from)!)!
+    write_file("{media}/{inside}", read_bytes(from)!)!
     inside
 }
 
@@ -1613,7 +1630,7 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
                 found.body,
             )
         } else {
-            Response(304, "Not Modified", Map("etag" -> etag), "")
+            Response.of(304, "Not Modified", Map("etag" -> etag), "")
         }
     }
 }
@@ -1732,7 +1749,7 @@ private fun sign_answer(redirect: String) -> Response {
     if redirect.is_empty() {
         empty_response(204)
     } else {
-        Response(303, "See Other", Map("location" -> redirect), "")
+        Response.of(303, "See Other", Map("location" -> redirect), "")
     }
 }
 
@@ -1878,7 +1895,12 @@ private fun header_map(items: List<String>) -> Map<String, String> {
 
 // A field: its length in characters, `:`, then the text.
 private fun field(text: String) -> String {
-    "{text.length()}:{text}"
+    "{text.to_bytes().length()}:{text}"
+}
+
+// A field holding any bytes: a body.
+private fun field_bytes(bytes: Bytes) -> String {
+    "{bytes.length()}:" + bytes_text(bytes)
 }
 
 // The fields of a text made of fields (read by the runtime, in one pass).
@@ -1896,7 +1918,7 @@ private fun context_of(given: List<String>) -> Context {
     path = given.get(3) ?? "/"
     query = pairs_of(fields(given.get(4) ?? ""))
     headers = header_map(fields(given.get(5) ?? ""))
-    body = given.get(6) ?? ""
+    body = (given.get(6) ?? "").to_bytes()
     client = given.get(7) ?? ""
     scheme = given.get(8) ?? "http"
     attributes = Map("scheme" -> scheme, "query" -> given.get(4) ?? "")
@@ -1945,7 +1967,7 @@ private fun encode_response(response: Response) -> String {
         field("{response.status}"),
         field(response.reason),
         field(response.headers.entries().map(line).join("")),
-        field(response.body),
+        field_bytes(response.body),
     ].join("")
 }
 
@@ -1959,7 +1981,7 @@ private fun socket_path(socket: Socket) -> String {
 
 // A JSON answer with a `detail` message.
 private fun problem(status: Int, reason: String, message: String) -> Response {
-    Response(
+    Response.of(
         status,
         reason,
         Map("content-type" -> "application/json"),

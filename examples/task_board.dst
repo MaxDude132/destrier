@@ -225,7 +225,7 @@ fun announce(what: String, task: TaskView) {
 @app.middleware
 fun cors(request: Request, next: (Request) -> Response) -> Response {
     response = if request.method.uppercase() == "OPTIONS" {
-        Response(204, "No Content", Map(), "")
+        Response.of(204, "No Content", Map(), "")
     } else {
         next(request)
     }
@@ -440,8 +440,11 @@ fun call(request: Request, token: String? = none) -> () {
     signed = token? { request.with_header("authorization", "Bearer {token}") } else { request }
     response = app.test(signed)
     print("{request.method} {request.url} -> {response.status}")
-    if !response.body.is_empty() {
-        print("    {response.body}")
+    match response.text() {
+        Failure(error) => print("    (a body that is {error})")
+        text => if !text.is_empty() {
+            print("    {text}")
+        }
     }
 }
 
@@ -499,7 +502,7 @@ fun session() -> () {
     call(Request.put("/tasks/1", "\{}"), token = "ana-token")
     call(Request.get("/nowhere"))
     documented = app.test(Request.get("/openapi.json")).body
-    take_documented = documented.contains("/tasks/\{id}/take")
+    take_documented = documented.contains("/tasks/\{id}/take".to_bytes())
     print("openapi.json: {documented.length() > 1000}, lists /tasks/\{id}/take: {take_documented}")
     print("-- a websocket, method by method")
     ana = match Member.get(Member.token == "ana-token") {

@@ -276,7 +276,7 @@ enum Resolution {
 }
 
 /// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
+const BUILT_IN_FUNCTIONS: [&str; 4] = ["print", "eprint", "read_line", "panic"];
 const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
@@ -506,7 +506,7 @@ struct Checker {
 
 impl Checker {
     /// Reports a pattern written as a literal in `Regex(...)` that is not
-    /// a valid one, with the parser the program uses (spec item 143).
+    /// a valid one, with the parser the program uses (spec item 147).
     fn check_regex_literal(&mut self, arguments: &[Argument]) {
         let pattern = arguments
             .iter()
@@ -1792,6 +1792,7 @@ impl Checker {
             "Float" => return Type::Float,
             "Bool" => return Type::Bool,
             "String" => return Type::String,
+            "Bytes" => return Type::Bytes,
             "Unit" => return Type::Unit,
             "List" => {
                 let element = self.resolve_type(&arguments[0], declarations);
@@ -3706,7 +3707,7 @@ impl Checker {
     /// Whether `==` compares two values of a field's type.
     fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit => true,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes | Type::Unit => true,
             Type::Optional(inner) => self.field_comparable(inner, enums),
             _ => {
                 let equals = self
@@ -3775,7 +3776,9 @@ impl Checker {
                 }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
                 if same
-                    && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
+                    && (numeric
+                        || (operator == BinaryOperator::Add
+                            && matches!(left_type, Type::String | Type::Bytes)))
                 {
                     // Dividing an `Int` gives a failure when the divisor is
                     // zero, unless it is a literal other than zero.
@@ -3804,6 +3807,10 @@ impl Checker {
                 if both_numbers {
                     diagnostic = diagnostic.with_help(
                         "numbers are never converted implicitly: use `.to_float()` or `.to_int()`",
+                    );
+                } else if left_type == Type::Bytes || right_type == Type::Bytes {
+                    diagnostic = diagnostic.with_help(
+                        "bytes join only bytes: turn text into bytes with `.to_bytes()`",
                     );
                 } else if left_type == Type::String || right_type == Type::String {
                     diagnostic = diagnostic.with_help(
@@ -3835,7 +3842,12 @@ impl Checker {
                 let basic = same
                     && matches!(
                         left_type,
-                        Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
+                        Type::Int
+                            | Type::Float
+                            | Type::Bool
+                            | Type::String
+                            | Type::Bytes
+                            | Type::Unit
                     );
                 // Lists, maps and sets compare item by item when their items
                 // (a map's values) do; an empty literal compares with any.
@@ -4473,6 +4485,9 @@ impl Checker {
             Type::List(_) | Type::Set(_) | Type::Map(..) => diagnostic.with_help(
                 "a list, map or set prints when every item has a `fun to_string() -> String` method",
             ),
+            Type::Bytes => diagnostic.with_help(
+                "show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)",
+            ),
             _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
@@ -4516,6 +4531,19 @@ impl Checker {
             self.display(expected).as_str(),
             "storage.Media" | "storage.Media?"
         );
+        // Bodies became bytes (spec item 146): text is turned into bytes
+        // with `.to_bytes()`, which `dst fix` writes.
+        if matches!(actual, Type::String) && matches!(expected, Type::Bytes) {
+            diagnostic = diagnostic
+                .with_help("turn text into bytes with `.to_bytes()`; `dst fix` writes it")
+                .with_fix(Span::at(span.start), "(")
+                .with_fix(Span::at(span.end), ").to_bytes()");
+        }
+        if matches!(actual, Type::Bytes) && matches!(expected, Type::String) {
+            diagnostic = diagnostic.with_help(
+                "read bytes as text with `.to_text()` (or a body's `.text()`), which fails with a `TextError` when they are not UTF-8",
+            );
+        }
         if media && matches!(actual, Type::String) {
             diagnostic = diagnostic
                 .with_help(
@@ -4856,6 +4884,31 @@ impl Checker {
             if self.unknown_enum_member(object, field) {
                 self.skip_arguments(arguments);
                 return Type::Error;
+            }
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.declarations.contains_key(name)
+            {
+                let Some(signature) = crate::types::bytes_static(&field.name) else {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`Bytes` has no static method `{}`", field.name),
+                            field.span,
+                        )
+                        .with_label("not found")
+                        .with_help("make bytes with `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list` or `text.to_bytes()`"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Type::Error;
+                };
+                return self.call_signature(
+                    &signature,
+                    arguments,
+                    span,
+                    &format!("`Bytes.{}`", field.name),
+                );
             }
             // `Class.static_method(...)`
             if let Some(class) = self.class_named(object) {
@@ -5503,9 +5556,9 @@ impl Checker {
             return Some(self.store_call(name, short, arguments, span));
         }
         let (parameters, return_type) = self.built_in_signature(short)?;
-        if short == "print" {
+        if short == "print" || short == "eprint" {
             // Check printability with the dedicated message.
-            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
+            let matched = self.match_arguments(&parameters, arguments, span, &format!("`{short}`"));
             if let Some(Some((ty, value_span))) = matched.first() {
                 let (ty, value_span) = (ty.clone(), *value_span);
                 self.require_printable(&ty, value_span, "printed");
@@ -5528,7 +5581,8 @@ impl Checker {
         let fallible =
             |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
         let path = || ("path".to_string(), Type::String);
-        let contents = || ("contents".to_string(), Type::String);
+        // Text or bytes: anything with `to_bytes()`.
+        let contents = || ("contents".to_string(), Type::body());
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "delete_file" | "create_folder" | "delete_folder" => {
@@ -5581,6 +5635,9 @@ impl Checker {
                     Type::String,
                 )
             }
+            "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
+            // The server's own fields hold any bytes (a request's body).
+            "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
@@ -5654,23 +5711,29 @@ impl Checker {
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), Type::Bytes),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(Type::Bytes),
                 )
             }
+            // Bytes over the network; text from a page.
             "http_read" | "http_write" | "browser_fetch" => {
                 let text = |name: &str| (name.to_string(), Type::String);
+                let body = if short == "browser_fetch" {
+                    Type::String
+                } else {
+                    Type::Bytes
+                };
                 (
                     vec![
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), body.clone()),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(body),
                 )
             }
             "now" => {
@@ -5681,11 +5744,13 @@ impl Checker {
                 (Vec::new(), instant)
             }
             "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
-            "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
+            "print" | "eprint" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),
             "read_file" => (vec![path()], fallible(Type::String)),
+            "read_bytes" => (vec![path()], fallible(Type::Bytes)),
             "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
+            "exit" => (vec![("code".to_string(), Type::Int)], Type::Never),
             _ => return None,
         };
         Some((parameters, return_type))
@@ -6101,6 +6166,7 @@ impl Checker {
                 | Type::Float
                 | Type::Bool
                 | Type::String
+                | Type::Bytes
                 | Type::Unit
                 | Type::Error
                 | Type::Never

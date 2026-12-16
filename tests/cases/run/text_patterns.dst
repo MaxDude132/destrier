@@ -1,4 +1,4 @@
-// The regex module (spec item 143).
+// The regex module (spec item 147).
 from regex import Regex, Match
 
 fun text_of(found: Match) -> String {

@@ -4,13 +4,13 @@ from http import Client, get
 base = read_line() ?? panic("no base URL")
 
 numbers = with api = Client.open(base) {
-    first = api.post("/count", "1")!.body
-    second = api.post("/count", "2")!.body
-    third = api.post("/count", "3")!.body
+    first = api.post("/count", "1")!.text()!
+    second = api.post("/count", "2")!.text()!
+    third = api.post("/count", "3")!.text()!
     [first, second, third]
 }
 print("one connection: {numbers.all(same_as_first)}")
-print("closed: {get("{base}/closed")!.body}")
+print("closed: {get("{base}/closed")!.text()!}")
 
 fun same_as_first(number: String) -> Bool {
     number == "1"

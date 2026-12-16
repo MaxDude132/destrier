@@ -16,7 +16,9 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | `delete(url)` | `Response ! HttpError` |
 | `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
 
-Destrier has no default parameter values, so the four plain functions send no headers and use a 30 second timeout. Use `send` with a `Request` for anything else.
+The plain functions take optional `headers` and a `timeout` (30 seconds by default). Use `send` with a `Request` for anything else.
+
+A `body` is text or bytes: any value with a `to_bytes()` method fits (the module's `Body` shape), so `post(url, "hello")` and `post(url, read_bytes("photo.jpg")!)` both work. What comes back is bytes: a response's `body` is [`Bytes`](text-lists-numbers.md#bytes), and its `text()` reads them as text.
 
 ```destrier network
 from http import get
@@ -34,7 +36,7 @@ class Package {
 page = get("https://pypi.org/pypi/requests/json")!
 print(page.status)
 print(page.header("Content-Type") ?? "unknown")
-package = parse<Package>(page.body)!
+package = parse<Package>(page.text()!)!
 print(package.info.name)
 ```
 
@@ -71,7 +73,7 @@ A `Request` describes a request for `send`. Start from one of its functions, the
 | `with_header(name, value)` | `Request` | Adds or replaces one header |
 | `with(timeout = ..., ...)` | `Request` | A copy with any fields changed, as for every class |
 
-Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: String` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)), 30 seconds unless given: `Request("OPTIONS", url, Map(), "")` is a whole request.
+Its fields are `method: String` (sent in capitals), `url: String`, `headers: Map<String, String>`, `body: Bytes` and `timeout: Duration` (from the [`time` module](random-and-time.md#time)), 30 seconds unless given: `Request("OPTIONS", url, Map(), "".to_bytes())` is a whole request. The functions above take text or bytes for `body`; the class's own field holds bytes. On a server, `text()` gives a request's body as text (`String ! TextError`).
 
 ```destrier check
 from http import send, Request
@@ -87,15 +89,28 @@ print("{saved.status} {saved.reason}")
 
 ## `Response`
 
-`Response { status: Int, reason: String, headers: Map<String, String>, body: String }`.
+`Response { status: Int, reason: String, headers: Map<String, String>, body: Bytes }`.
 
+- `text()` gives the body as text: `String ! TextError`, a failure when the bytes are not UTF-8 (a picture, a zip). Use `body` itself for those: `write_file("logo.png", response.body)!`.
 - `header(name)` gives a header's value (`String?`), finding it by its name in any case.
 - Header names in `headers` are lowercase. A header sent twice has its values joined with `", "`.
-- Bodies are text, both ways. Redirects are followed, and compressed answers are decompressed.
+- Bodies are bytes, both ways, kept as they are. Redirects are followed, and compressed answers are decompressed.
+- `Response.of(status, reason, headers, body)` makes a response from text or bytes, for a server's handlers and middleware: `Response.of(404, "Not Found", Map(), "no such page")`. `Response(...)` itself takes `Bytes`.
+
+```destrier check
+from http import get
+from files import write_file
+
+logo = get("https://example.com/logo.png")!
+write_file("logo.png", logo.body)!
+print("{logo.body.length()} bytes, starting {logo.body.slice(0, 8).to_hex()}")
+```
+
+Before spec item 146, bodies were `String`: `dst fix` adds `.to_bytes()` where text is given to a `Response(...)` or `Request(...)`, and code that read `response.body` as text now reads `response.text()!`.
 
 ## `HttpError`
 
-`HttpError { url: String, status: Int?, message: String, body: String? }`, whose `to_string()` gives `url: message`.
+`HttpError { url: String, status: Int?, message: String, body: Bytes? }`, whose `to_string()` gives `url: message`.
 
 - When the server answered with a status of 400 or more, `status` and `body` hold its answer and `message` is the status line, like `404 Not Found`, or `status 404` when the server sends no reason phrase (HTTP/2 never does).
 - When no answer came (no connection, a bad URL, a timeout), `status` and `body` are `none` and `message` says what went wrong.
@@ -103,18 +118,18 @@ print("{saved.status} {saved.reason}")
 ```destrier check
 from http import post, HttpError
 
-fun explain(error: HttpError) -> String {
+fun explain(error: HttpError) -> String ! TextError {
     status = error.status
     status? {
-        "the server said {status}: {error.body ?? ""}"
+        "the server said {status}: {(error.body ?? "".to_bytes()).to_text()!}"
     } else {
         "no answer: {error.message}"
     }
 }
 
 print(match post("https://example.com/notes", "hello") {
-    Failure(error) => explain(error)
-    response => "saved: {response.body}"
+    Failure(error) => explain(error)!
+    response => "saved: {response.text()!}"
 })
 ```
 
@@ -128,7 +143,7 @@ from http import Client
 with api = Client.open("https://api.example.com", headers = Map("Accept" -> "application/json")) {
     users = api.get("/users")!
     api.post("/users", "\{\"name\": \"Ann\"}")!
-    print(users.body)
+    print(users.text()!)
 }
 ```
 

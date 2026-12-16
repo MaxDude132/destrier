@@ -1,5 +1,7 @@
-// Hashes of text: SHA-2, SHA-3, and MD5 and SHA-1 for the checksums older
-// formats still use. Each gives the digest in lowercase hexadecimal.
+// Hashes of text or bytes: SHA-2, SHA-3, and MD5 and SHA-1 for the
+// checksums older formats still use. Each gives the digest in lowercase
+// hexadecimal. Text is hashed as its UTF-8 bytes; anything with a
+// `to_bytes` method (`String`, `Bytes`) can be given.
 //
 //     from hashing import sha256
 //
@@ -10,80 +12,88 @@
 // SHA-1 are broken for security (two texts with one hash can be made): use
 // them only to match what another system computes.
 
-// The SHA-256 of `text` (its UTF-8 bytes): 64 hexadecimal digits.
-fun sha256(text: String) -> String {
-    digest("sha256", text)
+// What can be hashed: text (its UTF-8 bytes), bytes, or any value with a
+// `to_bytes` method.
+type Data = {
+    fun to_bytes() -> Bytes
 }
 
-// The SHA-224 of `text`: 56 hexadecimal digits.
-fun sha224(text: String) -> String {
-    digest("sha224", text)
+// The SHA-256 of `data` (text as its UTF-8 bytes): 64 hexadecimal digits.
+fun sha256(data: Data) -> String {
+    digest("sha256", data)
 }
 
-// The SHA-384 of `text`: 96 hexadecimal digits.
-fun sha384(text: String) -> String {
-    digest("sha384", text)
+// The SHA-224 of `data`: 56 hexadecimal digits.
+fun sha224(data: Data) -> String {
+    digest("sha224", data)
 }
 
-// The SHA-512 of `text`: 128 hexadecimal digits.
-fun sha512(text: String) -> String {
-    digest("sha512", text)
+// The SHA-384 of `data`: 96 hexadecimal digits.
+fun sha384(data: Data) -> String {
+    digest("sha384", data)
 }
 
-// The SHA3-256 of `text`: 64 hexadecimal digits.
-fun sha3_256(text: String) -> String {
-    digest("sha3-256", text)
+// The SHA-512 of `data`: 128 hexadecimal digits.
+fun sha512(data: Data) -> String {
+    digest("sha512", data)
 }
 
-// The SHA3-512 of `text`: 128 hexadecimal digits.
-fun sha3_512(text: String) -> String {
-    digest("sha3-512", text)
+// The SHA3-256 of `data`: 64 hexadecimal digits.
+fun sha3_256(data: Data) -> String {
+    digest("sha3-256", data)
 }
 
-// The SHA-1 of `text`: 40 hexadecimal digits. Broken for security.
-fun sha1(text: String) -> String {
-    digest("sha1", text)
+// The SHA3-512 of `data`: 128 hexadecimal digits.
+fun sha3_512(data: Data) -> String {
+    digest("sha3-512", data)
 }
 
-// The MD5 of `text`: 32 hexadecimal digits. Broken for security.
-fun md5(text: String) -> String {
-    digest("md5", text)
+// The SHA-1 of `data`: 40 hexadecimal digits. Broken for security.
+fun sha1(data: Data) -> String {
+    digest("sha1", data)
 }
 
-// The HMAC-SHA256 of `text` with `secret`, in hexadecimal: what webhooks
+// The MD5 of `data`: 32 hexadecimal digits. Broken for security.
+fun md5(data: Data) -> String {
+    digest("md5", data)
+}
+
+// The HMAC-SHA256 of `data` with `secret`, in hexadecimal: what webhooks
 // (GitHub's `X-Hub-Signature-256`, Stripe's, Slack's) send to prove who
 // sent them. Compare it with `security.same_text`, never `==`.
 // `security.sign` gives the same signature in base64url.
-fun hmac_sha256(text: String, secret: String) -> String {
-    keyed("sha256", text, secret)
+fun hmac_sha256(data: Data, secret: String) -> String {
+    keyed("sha256", data, secret)
 }
 
-// The HMAC-SHA512 of `text` with `secret`, in hexadecimal.
-fun hmac_sha512(text: String, secret: String) -> String {
-    keyed("sha512", text, secret)
+// The HMAC-SHA512 of `data` with `secret`, in hexadecimal.
+fun hmac_sha512(data: Data, secret: String) -> String {
+    keyed("sha512", data, secret)
 }
 
-// The HMAC-SHA1 of `text` with `secret`, in hexadecimal, for services that
+// The HMAC-SHA1 of `data` with `secret`, in hexadecimal, for services that
 // still sign with it (Twilio, older webhooks).
-fun hmac_sha1(text: String, secret: String) -> String {
-    keyed("sha1", text, secret)
+fun hmac_sha1(data: Data, secret: String) -> String {
+    keyed("sha1", data, secret)
 }
 
 // ----- What the module uses --------------------------------------------------
 
-private fun digest(algorithm: String, text: String) -> String {
-    run("digest", [algorithm, text])
+private fun digest(algorithm: String, data: Data) -> String {
+    run("digest", [algorithm], data.to_bytes())
 }
 
-private fun keyed(algorithm: String, text: String, secret: String) -> String {
-    run("hmac", [algorithm, secret, text])
+private fun keyed(algorithm: String, data: Data, secret: String) -> String {
+    run("hmac", [algorithm, secret], data.to_bytes())
 }
 
-private fun run(operation: String, arguments: List<String>) -> String {
+// The fields go first, each with its length; the data follows them whole
+// (not as a field), since bytes need not be UTF-8.
+private fun run(operation: String, arguments: List<String>, data: Bytes) -> String {
     fun field(text: String) -> String {
         "{text.length()}:{text}"
     }
-    answer = security_run(operation, arguments.map(field).join(""))
+    answer = security_run(operation, arguments.map(field).join("") + bytes_text(data))
     // `2:ok` then the hexadecimal digits as one field.
     if !answer.starts_with("2:ok") {
         panic("hashing: {answer}")

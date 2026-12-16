@@ -1,4 +1,4 @@
-// Raw strings keep their text as written (spec item 143).
+// Raw strings keep their text as written (spec item 147).
 pattern = r"(\d{4})-\w+"
 path = r"C:\new\{draft}"
 quoted = r#"say "hi""#

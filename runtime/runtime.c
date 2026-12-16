@@ -301,16 +301,45 @@ static char *copy_text(const char *text) {
     return copy;
 }
 
+// `exit(code)` travels like a panic, so that the statements written before
+// it still run and the first of several statements leaving at once wins
+// (spec item 43). Its message is this mark followed by the code.
+#define EXIT_MARK "\x1b" "exit "
+
+static bool is_exit(const char *message) {
+    return message != NULL && strncmp(message, EXIT_MARK, strlen(EXIT_MARK)) == 0;
+}
+
+// Stops the program with the code an `exit` message carries. Open atomic
+// groups are dropped: their held output is never written, staged files are
+// removed at exit, and their transactions end with the connections.
+static _Noreturn void finish_exit(const char *message) {
+    int code = atoi(message + strlen(EXIT_MARK));
+    fflush(stdout);
+    fflush(stderr);
+    print_statistics();
+    exit(code);
+}
+
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
 #ifdef DESTRIER_WEB
     // The page's script throws, unwinding to the event that ran this.
     fflush(stdout);
+    if (is_exit(message)) {
+        char stopped[64];
+        snprintf(stopped, sizeof stopped, "the page called exit(%s)",
+                 message + strlen(EXIT_MARK));
+        destrier_web_panic(stopped, (int32_t)strlen(stopped));
+    }
     destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
         panic_message = message;
         siglongjmp(boundary->jump, 1);
+    }
+    if (is_exit(message)) {
+        finish_exit(message);
     }
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
@@ -324,6 +353,23 @@ _Noreturn void destrier_panic_text(const char *message) {
 
 _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
+}
+
+String *destrier_int_to_string(int64_t word);
+
+// `exit(code)`: stops the program with `code`, from 0 to 255.
+_Noreturn void destrier_exit(int64_t word) {
+    // A small Int is tagged: its value shifted left, with the low bit set.
+    if ((word & 1) == 0 || (word >> 1) < 0 || (word >> 1) > 255) {
+        String *text = destrier_int_to_string(word);
+        size_t length = (size_t)text->length + 64;
+        char *message = allocate_bytes(length);
+        snprintf(message, length, "exit code %s is not between 0 and 255", text->bytes);
+        raise_panic(message);
+    }
+    char message[32];
+    snprintf(message, sizeof message, EXIT_MARK "%d", (int)(word >> 1));
+    raise_panic(copy_text(message));
 }
 
 String *destrier_string_new(const char *bytes, int64_t length);
@@ -1989,6 +2035,35 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
+// Holds a printed line: a byte for the stream ('o' for `print`, 'e' for
+// `eprint`), its length, then the text and its line break, so that the
+// group writes both streams in the order they were printed.
+static void hold_line(Group *group, char stream, const String *string) {
+    size_t length = (size_t)string->length + 1;
+    hold_text(group, &stream, 1);
+    hold_text(group, (const char *)&length, sizeof length);
+    hold_text(group, string->bytes, (size_t)string->length);
+    hold_text(group, "\n", 1);
+}
+
+// Writes out the lines `hold_line` held.
+static void write_held(const char *held, size_t held_length) {
+    size_t at = 0;
+    while (at < held_length) {
+        char stream = held[at];
+        size_t length;
+        memcpy(&length, held + at + 1, sizeof length);
+        at += 1 + sizeof length;
+        if (stream == 'e') {
+            fflush(stdout);
+            fwrite(held + at, 1, length, stderr);
+        } else {
+            fwrite(held + at, 1, length, stdout);
+        }
+        at += length;
+    }
+}
+
 void destrier_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
@@ -2235,7 +2310,7 @@ static void atomic_put_in_place(Group *group) {
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
-        fwrite(group->printed, 1, group->printed_length, stdout);
+        write_held(group->printed, group->printed_length);
     }
     store_group_done(group, parent);
     server_group_done(group, parent, true);
@@ -2291,12 +2366,23 @@ static bool in_atomic_group(void) {
 
 void destrier_print(String *string) {
     if (current_group != NULL) {
-        hold_text(current_group, string->bytes, (size_t)string->length);
-        hold_text(current_group, "\n", 1);
+        hold_line(current_group, 'o', string);
         return;
     }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
+}
+
+// `eprint`: a line on the error output. What `print` wrote before it is
+// written out first, so that a terminal shows both in the written order.
+void destrier_eprint(String *string) {
+    if (current_group != NULL) {
+        hold_line(current_group, 'e', string);
+        return;
+    }
+    fflush(stdout);
+    fwrite(string->bytes, 1, (size_t)string->length, stderr);
+    fputc('\n', stderr);
 }
 
 // A line without its line break, or NULL at the end of input.
@@ -2334,7 +2420,8 @@ String *destrier_read_line(void) {
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *destrier_read_file(String *path, String **error) {
+// The whole file, as it is; NULL with `*error` set when it cannot be read.
+String *destrier_read_bytes(String *path, String **error) {
     // Inside an atomic group, a file the group wrote reads as written.
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -2378,6 +2465,26 @@ String *destrier_read_file(String *path, String **error) {
     }
     String *contents = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
+    return contents;
+}
+
+int64_t destrier_bytes_text_error(String *bytes);
+
+// The whole file, as text: fails when it is not UTF-8.
+String *destrier_read_file(String *path, String **error) {
+    String *contents = destrier_read_bytes(path, error);
+    if (contents == NULL) {
+        return NULL;
+    }
+    int64_t position = destrier_bytes_text_error(contents);
+    if (position >= 0) {
+        destrier_release(contents);
+        char message[96];
+        snprintf(message, sizeof message,
+                 "not UTF-8 text at byte %lld (read it with read_bytes)", (long long)position);
+        *error = string_from_c(message);
+        return NULL;
+    }
     return contents;
 }
 
@@ -2482,7 +2589,7 @@ String *destrier_append_file(String *path, String *contents) {
         return string_from_c(CLAIM_CONFLICT);
     }
     String *error = NULL;
-    String *old = destrier_read_file(path, &error);
+    String *old = destrier_read_bytes(path, &error);
     if (old == NULL) {
         bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
                        memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
@@ -3476,6 +3583,276 @@ String *destrier_string_slice(String *string, int64_t start, int64_t end) {
         return string_retained(string);
     }
     return destrier_string_new(string->bytes + first, last - first);
+}
+
+// ----- Library: bytes --------------------------------------------------------
+
+// `Bytes` values are `String` objects whose bytes need not be UTF-8: the
+// same layout, counting, equality and joining. Positions count bytes.
+
+static int64_t clamp_position(int64_t position, int64_t length) {
+    return position < 0 ? 0 : position > length ? length : position;
+}
+
+// The byte at `index` (0 to 255), or -1 past either end.
+int64_t destrier_bytes_get(String *bytes, int64_t index) {
+    if (index < 0 || index >= bytes->length) {
+        return -1;
+    }
+    return (unsigned char)bytes->bytes[index];
+}
+
+// Bytes from `start` up to (not including) `end`, both clamped.
+String *destrier_bytes_slice(String *bytes, int64_t start, int64_t end) {
+    start = clamp_position(start, bytes->length);
+    end = clamp_position(end, bytes->length);
+    if (end <= start) {
+        return destrier_string_new("", 0);
+    }
+    if (start == 0 && end == bytes->length) {
+        return string_retained(bytes);
+    }
+    return destrier_string_new(bytes->bytes + start, end - start);
+}
+
+// The byte position of the first occurrence, or -1.
+int64_t destrier_bytes_index_of(String *bytes, String *part) {
+    return find_bytes(bytes, part, 0);
+}
+
+// Each byte as an `Int`.
+List *destrier_bytes_to_list(String *bytes, const TypeInfo *info) {
+    List *list = destrier_list_new(info, bytes->length);
+    int64_t *items = (int64_t *)list->data;
+    for (int64_t index = 0; index < bytes->length; index++) {
+        items[index] = small_word((unsigned char)bytes->bytes[index]);
+    }
+    return list;
+}
+
+// A list of `Int`s as bytes, or NULL when one is not 0 to 255.
+String *destrier_bytes_from_list(List *list) {
+    const int64_t *items = (const int64_t *)list->data;
+    char *buffer = allocate_bytes((size_t)list->length + 1);
+    for (int64_t index = 0; index < list->length; index++) {
+        int64_t word = items[index];
+        if (!is_small(word) || small_value(word) < 0 || small_value(word) > 255) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)small_value(word);
+    }
+    String *made = destrier_string_new(buffer, list->length);
+    free(buffer);
+    return made;
+}
+
+// The length of the UTF-8 sequence starting at `at`, or 0 when it is not
+// one (overlong forms, surrogates and code points past U+10FFFF included).
+static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t length) {
+    unsigned char first = bytes[at];
+    if (first < 0x80) {
+        return 1;
+    }
+    int64_t size;
+    unsigned char low = 0x80, high = 0xBF;
+    if (first >= 0xC2 && first <= 0xDF) {
+        size = 2;
+    } else if (first >= 0xE0 && first <= 0xEF) {
+        size = 3;
+        if (first == 0xE0) {
+            low = 0xA0;
+        } else if (first == 0xED) {
+            high = 0x9F;
+        }
+    } else if (first >= 0xF0 && first <= 0xF4) {
+        size = 4;
+        if (first == 0xF0) {
+            low = 0x90;
+        } else if (first == 0xF4) {
+            high = 0x8F;
+        }
+    } else {
+        return 0;
+    }
+    if (at + size > length || bytes[at + 1] < low || bytes[at + 1] > high) {
+        return 0;
+    }
+    for (int64_t next = 2; next < size; next++) {
+        if ((bytes[at + next] & 0xC0) != 0x80) {
+            return 0;
+        }
+    }
+    return size;
+}
+
+// The position of the first byte that starts no UTF-8 character, or -1
+// when the bytes are all UTF-8 text.
+int64_t destrier_bytes_text_error(String *bytes) {
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    for (int64_t at = 0; at < bytes->length;) {
+        int64_t size = utf8_sequence(data, at, bytes->length);
+        if (size == 0) {
+            return at;
+        }
+        at += size;
+    }
+    return -1;
+}
+
+// Two lowercase hexadecimal digits per byte.
+String *destrier_bytes_to_hex(String *bytes) {
+    static const char digits[] = "0123456789abcdef";
+    char *buffer = allocate_bytes((size_t)bytes->length * 2 + 1);
+    for (int64_t index = 0; index < bytes->length; index++) {
+        unsigned char byte = (unsigned char)bytes->bytes[index];
+        buffer[2 * index] = digits[byte >> 4];
+        buffer[2 * index + 1] = digits[byte & 15];
+    }
+    String *text = destrier_string_new(buffer, bytes->length * 2);
+    free(buffer);
+    return text;
+}
+
+static int hex_digit(char digit) {
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+    return -1;
+}
+
+// Hexadecimal text (either case, two digits per byte) as bytes, or NULL.
+String *destrier_bytes_from_hex(String *text) {
+    if (text->length % 2 != 0) {
+        return NULL;
+    }
+    int64_t length = text->length / 2;
+    char *buffer = allocate_bytes((size_t)length + 1);
+    for (int64_t index = 0; index < length; index++) {
+        int high = hex_digit(text->bytes[2 * index]);
+        int low = hex_digit(text->bytes[2 * index + 1]);
+        if (high < 0 || low < 0) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)(high << 4 | low);
+    }
+    String *bytes = destrier_string_new(buffer, length);
+    free(buffer);
+    return bytes;
+}
+
+// Base64 (RFC 4648), padded; `url` picks the URL-safe alphabet, unpadded.
+String *destrier_bytes_to_base64(String *bytes, int64_t url) {
+    const char *alphabet =
+        url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    char *buffer = allocate_bytes((size_t)(bytes->length + 2) / 3 * 4 + 1);
+    int64_t written = 0;
+    for (int64_t at = 0; at < bytes->length; at += 3) {
+        int64_t left = bytes->length - at;
+        uint32_t group = (uint32_t)data[at] << 16;
+        if (left > 1) {
+            group |= (uint32_t)data[at + 1] << 8;
+        }
+        if (left > 2) {
+            group |= data[at + 2];
+        }
+        buffer[written++] = alphabet[group >> 18 & 63];
+        buffer[written++] = alphabet[group >> 12 & 63];
+        if (left > 1) {
+            buffer[written++] = alphabet[group >> 6 & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+        if (left > 2) {
+            buffer[written++] = alphabet[group & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+    }
+    String *text = destrier_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+static int base64_digit(char digit) {
+    if (digit >= 'A' && digit <= 'Z') {
+        return digit - 'A';
+    }
+    if (digit >= 'a' && digit <= 'z') {
+        return digit - 'a' + 26;
+    }
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0' + 52;
+    }
+    if (digit == '+' || digit == '-') {
+        return 62;
+    }
+    if (digit == '/' || digit == '_') {
+        return 63;
+    }
+    return -1;
+}
+
+// Base64 in either alphabet, padded or not, as bytes, or NULL. Line breaks
+// (as in MIME and PEM) are skipped.
+String *destrier_bytes_from_base64(String *text) {
+    char *buffer = allocate_bytes((size_t)text->length / 4 * 3 + 3);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int count = 0;
+    int64_t at = 0;
+    for (; at < text->length; at++) {
+        char digit = text->bytes[at];
+        if (digit == '\r' || digit == '\n') {
+            continue;
+        }
+        if (digit == '=') {
+            break;
+        }
+        int value = base64_digit(digit);
+        if (value < 0) {
+            free(buffer);
+            return NULL;
+        }
+        group = group << 6 | (uint32_t)value;
+        if (++count == 4) {
+            buffer[written++] = (char)(group >> 16);
+            buffer[written++] = (char)(group >> 8);
+            buffer[written++] = (char)group;
+            group = 0;
+            count = 0;
+        }
+    }
+    // Only padding may follow the digits.
+    for (; at < text->length; at++) {
+        char rest = text->bytes[at];
+        if (rest != '=' && rest != '\r' && rest != '\n') {
+            free(buffer);
+            return NULL;
+        }
+    }
+    if (count == 1) {
+        free(buffer);
+        return NULL;
+    }
+    if (count == 2) {
+        buffer[written++] = (char)(group >> 4);
+    } else if (count == 3) {
+        buffer[written++] = (char)(group >> 10);
+        buffer[written++] = (char)(group >> 2);
+    }
+    String *bytes = destrier_string_new(buffer, written);
+    free(buffer);
+    return bytes;
 }
 
 // ----- Library: numbers ------------------------------------------------------
@@ -8286,6 +8663,572 @@ String *destrier_environment(String *name) {
     return value == NULL ? NULL : string_from_c(value);
 }
 
+// ----- Running other programs (`system.run`) ---------------------------------------
+
+// A growing buffer of bytes, NUL-terminated.
+typedef struct ProcessText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} ProcessText;
+
+static void process_add(ProcessText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            out_of_memory();
+        }
+        text->capacity = capacity;
+    }
+    if (length > 0) {
+        memcpy(text->bytes + text->length, bytes, length);
+    }
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+// The length of the well-formed UTF-8 sequence at `at`, or 0.
+static size_t process_utf8_sequence(const unsigned char *at, size_t room) {
+    size_t length;
+    uint32_t code;
+    if (at[0] >= 0xC2 && at[0] <= 0xDF) {
+        length = 2;
+        code = at[0] & 0x1F;
+    } else if (at[0] >= 0xE0 && at[0] <= 0xEF) {
+        length = 3;
+        code = at[0] & 0x0F;
+    } else if (at[0] >= 0xF0 && at[0] <= 0xF4) {
+        length = 4;
+        code = at[0] & 0x07;
+    } else {
+        return 0;
+    }
+    if (room < length) {
+        return 0;
+    }
+    for (size_t index = 1; index < length; index++) {
+        if ((at[index] & 0xC0) != 0x80) {
+            return 0;
+        }
+        code = (code << 6) | (at[index] & 0x3F);
+    }
+    if ((length == 3 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) ||
+        (length == 4 && (code < 0x10000 || code > 0x10FFFF))) {
+        return 0;
+    }
+    return length;
+}
+
+// Adds a field: its length in characters, `:`, then the text, each byte
+// that is not part of well-formed UTF-8 replaced by U+FFFD.
+static void process_field(ProcessText *text, const char *bytes, size_t length) {
+    const unsigned char *at = (const unsigned char *)bytes;
+    ProcessText clean = {0};
+    process_add(&clean, "", 0);
+    size_t characters = 0;
+    size_t index = 0;
+    while (index < length) {
+        size_t sequence = at[index] < 0x80 ? 1 : process_utf8_sequence(at + index, length - index);
+        if (sequence == 0) {
+            process_add(&clean, "\xEF\xBF\xBD", 3);
+            index++;
+        } else {
+            process_add(&clean, bytes + index, sequence);
+            index += sequence;
+        }
+        characters++;
+    }
+    char size[32];
+    int written = snprintf(size, sizeof size, "%zu:", characters);
+    process_add(text, size, (size_t)written);
+    process_add(text, clean.bytes, clean.length);
+    free(clean.bytes);
+}
+
+static void process_field_c(ProcessText *text, const char *bytes) {
+    process_field(text, bytes, strlen(bytes));
+}
+
+// The fields of `bytes` (as `process_field` writes them), each copied.
+static size_t process_fields(const char *bytes, size_t length, char ***fields) {
+    size_t count = 0;
+    size_t room = 8;
+    *fields = allocate_bytes(room * sizeof(char *));
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        if (count == room) {
+            room *= 2;
+            *fields = realloc(*fields, room * sizeof(char *));
+            if (*fields == NULL) {
+                out_of_memory();
+            }
+        }
+        size_t size = (size_t)(stop - start);
+        char *field = allocate_bytes(size + 1);
+        memcpy(field, start, size);
+        field[size] = '\0';
+        (*fields)[count++] = field;
+        at = stop;
+    }
+    return count;
+}
+
+#ifdef DESTRIER_WEB
+// A page cannot run programs: no answers, which `system.dst` reads as
+// failures to start.
+String *destrier_process_run(String *request) {
+    (void)request;
+    return destrier_string_new("", 0);
+}
+#else
+#include <poll.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+extern char **environ;
+
+// Where `program` is, searched in `path` (a PATH value) when its name has
+// no slash; NULL when no executable file has that name.
+static char *process_find(const char *program, const char *path) {
+    if (program[0] == '\0') {
+        return NULL;
+    }
+    if (strchr(program, '/') != NULL) {
+        return copy_text(program);
+    }
+    if (path == NULL) {
+        path = "/usr/local/bin:/usr/bin:/bin";
+    }
+    size_t program_length = strlen(program);
+    const char *at = path;
+    for (;;) {
+        const char *stop = strchr(at, ':');
+        size_t length = stop == NULL ? strlen(at) : (size_t)(stop - at);
+        char *candidate = allocate_bytes(length + program_length + 3);
+        if (length == 0) {
+            memcpy(candidate, ".", 1);
+            length = 1;
+        } else {
+            memcpy(candidate, at, length);
+        }
+        candidate[length] = '/';
+        memcpy(candidate + length + 1, program, program_length + 1);
+        struct stat info;
+        if (stat(candidate, &info) == 0 && S_ISREG(info.st_mode) && access(candidate, X_OK) == 0) {
+            return candidate;
+        }
+        free(candidate);
+        if (stop == NULL) {
+            return NULL;
+        }
+        at = stop + 1;
+    }
+}
+
+static void process_close(int *descriptor) {
+    if (*descriptor >= 0) {
+        close(*descriptor);
+        *descriptor = -1;
+    }
+}
+
+static int64_t process_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// One program of a `process_run` request, from its start to its answer.
+typedef struct ProcessJob {
+    char **fields;
+    size_t count;
+    const char *program;
+    pid_t child;
+    bool running;
+    bool timed_out;
+    int input;
+    int output_pipe;
+    int errors_pipe;
+    const char *input_text;
+    size_t input_length;
+    size_t fed;
+    int64_t limit;
+    int64_t deadline;
+    ProcessText output;
+    ProcessText errors;
+    // The job's answer as fields, once it has one.
+    ProcessText answer;
+} ProcessJob;
+
+static void process_job_answer(ProcessJob *job, const char *status, int code,
+                               const char *message) {
+    ProcessText *answer = &job->answer;
+    answer->length = 0;
+    process_add(answer, "", 0);
+    char number[32];
+    snprintf(number, sizeof number, "%d", code);
+    process_field_c(answer, status);
+    process_field_c(answer, number);
+    process_field(answer, job->output.bytes == NULL ? "" : job->output.bytes, job->output.length);
+    process_field(answer, job->errors.bytes == NULL ? "" : job->errors.bytes, job->errors.length);
+    process_field_c(answer, message);
+}
+
+// Starts a job: on success it is running, with its pipes open; otherwise it
+// has its answer. The request's fields: the program, the folder to run it
+// in ("" for this one), its input, the most milliseconds it may take (""
+// for no limit), how many arguments follow, the arguments, then the names
+// of environment variables to set, then their values.
+static void process_start(ProcessJob *job, const char *request, size_t request_length) {
+    job->input = job->output_pipe = job->errors_pipe = -1;
+    job->count = process_fields(request, request_length, &job->fields);
+    char **fields = job->fields;
+    size_t count = job->count;
+    size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
+    if (count < 5 || 5 + argument_count > count || (count - 5 - argument_count) % 2 != 0) {
+        job->program = "";
+        process_job_answer(job, "start", 0, "malformed request");
+        return;
+    }
+    const char *program = fields[0];
+    const char *folder = fields[1];
+    job->program = program;
+    job->input_text = fields[2];
+    job->input_length = strlen(fields[2]);
+    job->limit = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
+
+    // The environment: this program's, with the variables given replaced
+    // or added.
+    size_t inherited = 0;
+    while (environ[inherited] != NULL) {
+        inherited++;
+    }
+    size_t given = (count - 5 - argument_count) / 2;
+    char **environment = allocate_bytes((inherited + given + 1) * sizeof(char *));
+    size_t environment_count = 0;
+    const char *path = NULL;
+    for (size_t index = 0; index < inherited; index++) {
+        const char *entry = environ[index];
+        const char *equals = strchr(entry, '=');
+        size_t name_length = equals == NULL ? strlen(entry) : (size_t)(equals - entry);
+        bool replaced = false;
+        for (size_t pair = 0; pair < given; pair++) {
+            const char *name = fields[5 + argument_count + pair];
+            if (strlen(name) == name_length && strncmp(name, entry, name_length) == 0) {
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            environment[environment_count++] = copy_text(entry);
+            if (name_length == 4 && strncmp(entry, "PATH", 4) == 0 && equals != NULL) {
+                path = equals + 1;
+            }
+        }
+    }
+    for (size_t pair = 0; pair < given; pair++) {
+        const char *name = fields[5 + argument_count + pair];
+        const char *value = fields[5 + argument_count + given + pair];
+        size_t length = strlen(name) + strlen(value) + 2;
+        char *entry = allocate_bytes(length);
+        snprintf(entry, length, "%s=%s", name, value);
+        environment[environment_count++] = entry;
+        if (strcmp(name, "PATH") == 0) {
+            path = entry + 5;
+        }
+    }
+    environment[environment_count] = NULL;
+
+    char **argv = allocate_bytes((argument_count + 2) * sizeof(char *));
+    argv[0] = (char *)program;
+    for (size_t index = 0; index < argument_count; index++) {
+        argv[index + 1] = fields[5 + index];
+    }
+    argv[argument_count + 1] = NULL;
+
+    char *found = process_find(program, path);
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    int errors_from_child[2] = {-1, -1};
+    int report[2] = {-1, -1};
+    if (found == NULL) {
+        char message[64 + 256];
+        snprintf(message, sizeof message, "%.256s: program not found", program);
+        process_job_answer(job, "start", 0, message);
+        goto free_environment;
+    }
+    if (pipe(to_child) != 0 || pipe(from_child) != 0 || pipe(errors_from_child) != 0 ||
+        pipe(report) != 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot make pipes: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    // Every end closes on `exec`: the child's are copied to 0, 1 and 2
+    // first, and the report pipe closing is how the parent tells that
+    // `exec` worked.
+    int ends[] = {to_child[0], to_child[1], from_child[0], from_child[1],
+                  errors_from_child[0], errors_from_child[1], report[0], report[1]};
+    for (size_t index = 0; index < sizeof ends / sizeof ends[0]; index++) {
+        fcntl(ends[index], F_SETFD, FD_CLOEXEC);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child < 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot start a process: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    if (child == 0) {
+        // Only async-signal-safe calls until `execve`.
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        dup2(to_child[0], 0);
+        dup2(from_child[1], 1);
+        dup2(errors_from_child[1], 2);
+        int failure = 0;
+        if (folder[0] != '\0' && chdir(folder) != 0) {
+            failure = errno;
+            (void)!write(report[1], "d", 1);
+        } else {
+            execve(found, argv, environment);
+            failure = errno;
+            (void)!write(report[1], "e", 1);
+        }
+        (void)!write(report[1], &failure, sizeof failure);
+        _exit(127);
+    }
+    process_close(&report[1]);
+    char what = 0;
+    int failure = 0;
+    ssize_t reported;
+    while ((reported = read(report[0], &what, 1)) < 0 && errno == EINTR) {
+    }
+    if (reported == 1) {
+        while (read(report[0], &failure, sizeof failure) < 0 && errno == EINTR) {
+        }
+        int ignored;
+        while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {
+        }
+        char message[600];
+        if (what == 'd') {
+            snprintf(message, sizeof message, "cannot run %.256s in %.256s: %s", program, folder,
+                     strerror(failure));
+        } else {
+            snprintf(message, sizeof message, "cannot run %.256s: %s", program,
+                     strerror(failure));
+        }
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    job->child = child;
+    job->running = true;
+    job->input = to_child[1];
+    job->output_pipe = from_child[0];
+    job->errors_pipe = errors_from_child[0];
+    to_child[1] = from_child[0] = errors_from_child[0] = -1;
+#ifdef F_SETNOSIGPIPE
+    fcntl(job->input, F_SETNOSIGPIPE, 1);
+#endif
+    fcntl(job->input, F_SETFL, fcntl(job->input, F_GETFL) | O_NONBLOCK);
+    if (job->input_length == 0) {
+        process_close(&job->input);
+    }
+    job->deadline = job->limit < 0 ? -1 : process_now_ms() + job->limit;
+close_pipes:
+    for (int index = 0; index < 2; index++) {
+        process_close(&to_child[index]);
+        process_close(&from_child[index]);
+        process_close(&errors_from_child[index]);
+        process_close(&report[index]);
+    }
+    free(found);
+free_environment:
+    free(argv);
+    for (size_t index = 0; index < environment_count; index++) {
+        free(environment[index]);
+    }
+    free(environment);
+}
+
+// Reads what is ready on one of a job's pipes, closing it at its end.
+static void process_read(int *pipe_end, ProcessText *into) {
+    char buffer[16384];
+    ssize_t got = read(*pipe_end, buffer, sizeof buffer);
+    if (got > 0) {
+        process_add(into, buffer, (size_t)got);
+    } else if (got == 0 || errno != EINTR) {
+        process_close(pipe_end);
+    }
+}
+
+// Runs programs together and waits for all of them. The request has one
+// field per program, each a request as `process_start` takes it; the
+// answer has one field per program, in the same order, each the fields
+// `process_job_answer` writes.
+String *destrier_process_run(String *request) {
+    char **requests;
+    size_t job_count = process_fields(request->bytes, (size_t)request->length, &requests);
+    ProcessJob *jobs = allocate_bytes((job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    memset(jobs, 0, (job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    for (size_t index = 0; index < job_count; index++) {
+        process_start(&jobs[index], requests[index], strlen(requests[index]));
+    }
+
+    // Feed the inputs and read every output at once, so that no pipe fills
+    // up while another is waited on.
+    sigset_t pipe_signal, previous;
+    sigemptyset(&pipe_signal);
+    sigaddset(&pipe_signal, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
+    struct pollfd *watched = allocate_bytes((job_count * 3 + 1) * sizeof(struct pollfd));
+    int **owners = allocate_bytes((job_count * 3 + 1) * sizeof(int *));
+    for (;;) {
+        nfds_t watched_count = 0;
+        int64_t now = process_now_ms();
+        int64_t wait = -1;
+        for (size_t index = 0; index < job_count; index++) {
+            ProcessJob *job = &jobs[index];
+            if (!job->running || (job->output_pipe < 0 && job->errors_pipe < 0)) {
+                continue;
+            }
+            if (job->deadline >= 0) {
+                if (now >= job->deadline) {
+                    // Its pipes are closed at once: a program it started
+                    // may still hold them open.
+                    job->timed_out = true;
+                    kill(job->child, SIGKILL);
+                    process_close(&job->input);
+                    process_close(&job->output_pipe);
+                    process_close(&job->errors_pipe);
+                    continue;
+                }
+                int64_t left = job->deadline - now;
+                if (wait < 0 || left < wait) {
+                    wait = left;
+                }
+            }
+            int *ends[] = {&job->output_pipe, &job->errors_pipe, &job->input};
+            short events[] = {POLLIN, POLLIN, POLLOUT};
+            for (int end = 0; end < 3; end++) {
+                if (*ends[end] >= 0) {
+                    owners[watched_count] = ends[end];
+                    watched[watched_count++] = (struct pollfd){*ends[end], events[end], 0};
+                }
+            }
+        }
+        if (watched_count == 0) {
+            break;
+        }
+        int ready = poll(watched, watched_count, wait > 1000000 ? 1000000 : (int)wait);
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+        for (nfds_t slot = 0; ready > 0 && slot < watched_count; slot++) {
+            if (watched[slot].revents == 0) {
+                continue;
+            }
+            for (size_t index = 0; index < job_count; index++) {
+                ProcessJob *job = &jobs[index];
+                if (owners[slot] == &job->output_pipe) {
+                    process_read(&job->output_pipe, &job->output);
+                } else if (owners[slot] == &job->errors_pipe) {
+                    process_read(&job->errors_pipe, &job->errors);
+                } else if (owners[slot] == &job->input) {
+                    ssize_t put = write(job->input, job->input_text + job->fed,
+                                        job->input_length - job->fed);
+                    if (put > 0) {
+                        job->fed += (size_t)put;
+                    }
+                    // Done, or the program stopped reading: either way, no
+                    // more.
+                    if (job->fed == job->input_length ||
+                        (put < 0 && errno != EAGAIN && errno != EINTR)) {
+                        process_close(&job->input);
+                    }
+                }
+            }
+        }
+    }
+    free(watched);
+    free(owners);
+#ifndef F_SETNOSIGPIPE
+    // Take back a SIGPIPE the writes above raised, before unblocking it.
+    sigset_t pending;
+    sigpending(&pending);
+    if (sigismember(&pending, SIGPIPE)) {
+        int taken;
+        sigwait(&pipe_signal, &taken);
+    }
+#endif
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    for (size_t index = 0; index < job_count; index++) {
+        ProcessJob *job = &jobs[index];
+        if (job->running) {
+            process_close(&job->input);
+            int status = 0;
+            while (waitpid(job->child, &status, 0) < 0 && errno == EINTR) {
+            }
+            char message[320];
+            if (job->timed_out) {
+                snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms",
+                         job->program, job->limit);
+                process_job_answer(job, "timeout", 0, message);
+            } else if (WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                snprintf(message, sizeof message, "%.256s exited with code %d", job->program,
+                         code);
+                process_job_answer(job, code == 0 ? "ok" : "exited", code,
+                                   code == 0 ? "" : message);
+            } else {
+                int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+                snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                         job->program, signal_number);
+                process_job_answer(job, "signal", signal_number, message);
+            }
+        }
+        process_field(&answer, job->answer.bytes, job->answer.length);
+        free(job->answer.bytes);
+        free(job->output.bytes);
+        free(job->errors.bytes);
+        for (size_t field = 0; field < job->count; field++) {
+            free(job->fields[field]);
+        }
+        free(job->fields);
+        free(requests[index]);
+    }
+    free(requests);
+    free(jobs);
+    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return string;
+}
+#endif
+
 // A program with an admin: the script adding an account, run instead of the
 // program for `./app admin user add <name>`.
 static void (*admin_script)(void);
@@ -8374,6 +9317,350 @@ static int admin_command(int32_t argument_count, char **arguments) {
 }
 #endif
 
+
+// ----- Probes: coverage and the debugger -------------------------------------
+//
+// `dst coverage` and `dst debug` compile a probe before each line of code of
+// the program's own files (src/probes.rs). The compiler defines
+// `destrier_probe_count`, the number of lines of code, and for coverage
+// `destrier_coverage_counts`, a counter per line; programs built without
+// probes have neither, hence the weak references.
+
+#ifndef DESTRIER_WEB
+#include <sys/socket.h>
+#include <sys/un.h>
+
+extern const int64_t destrier_probe_count __attribute__((weak));
+extern int64_t destrier_coverage_counts[] __attribute__((weak));
+
+// Writes the counters, one line each, to DESTRIER_COVERAGE_FILE, at exit
+// (a failure, a panic and `exit` included: all leave through `exit`).
+static void write_coverage(void) {
+    const char *path = getenv("DESTRIER_COVERAGE_FILE");
+    if (path == NULL || destrier_coverage_counts == NULL || &destrier_probe_count == NULL) {
+        return;
+    }
+    FILE *file = fopen(path, "w");
+    if (file == NULL) {
+        return;
+    }
+    for (int64_t line = 0; line < destrier_probe_count; line++) {
+        fprintf(file, "%" PRId64 "\n",
+                atomic_load_explicit((_Atomic int64_t *)&destrier_coverage_counts[line],
+                                     memory_order_relaxed));
+    }
+    fclose(file);
+}
+
+// The debugger (`dst debug`) listens on the Unix socket DESTRIER_DEBUG names.
+// It sends lines of commands:
+//   break 3 17 40     the lines (probe numbers) to stop at, replacing the last
+//   run               start (sent once, after the first breakpoints)
+//   continue | next | in | out    go on, after a stop
+//   pause             stop at the next line any thread reaches
+// and the program answers each stop with
+//   stop <reason> <thread>
+//   frame <line>      the stack, innermost first
+//   var <name>\t<type>\t<text>    the bindings of the innermost frame
+//   end
+// Texts escape `\`, tabs and line breaks. One thread stops at a time; the
+// others wait at their next line until it goes on.
+
+typedef struct DebugFrame {
+    uintptr_t address;
+    int64_t line;
+} DebugFrame;
+
+typedef struct DebugStack {
+    DebugFrame *frames;
+    int64_t count;
+    int64_t capacity;
+    int64_t thread;
+} DebugStack;
+
+enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT };
+
+static int debug_socket = -1;
+// Commands are read with `read`, not stdio: `exit` locks every stdio
+// stream to flush it, and the listener blocks reading for good.
+static char debug_buffer[1 << 16];
+static size_t debug_buffered = 0;
+
+// Reads the next line from the debugger into `line` (without its line
+// break). Returns false when the debugger is gone.
+static bool debug_read_line(char *line, size_t size) {
+    for (;;) {
+        char *end = memchr(debug_buffer, '\n', debug_buffered);
+        if (end != NULL) {
+            size_t length = (size_t)(end - debug_buffer);
+            size_t kept = length < size - 1 ? length : size - 1;
+            memcpy(line, debug_buffer, kept);
+            line[kept] = '\0';
+            if (kept > 0 && line[kept - 1] == '\r') {
+                line[kept - 1] = '\0';
+            }
+            debug_buffered -= length + 1;
+            memmove(debug_buffer, end + 1, debug_buffered);
+            return true;
+        }
+        if (debug_buffered == sizeof debug_buffer) {
+            debug_buffered = 0;
+        }
+        ssize_t got = read(debug_socket, debug_buffer + debug_buffered,
+                           sizeof debug_buffer - debug_buffered);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return false;
+        }
+        debug_buffered += (size_t)got;
+    }
+}
+static pthread_mutex_t debug_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool *debug_breakpoints = NULL;
+static int debug_step = DEBUG_RUN;
+static int64_t debug_step_depth = 0;
+static int64_t debug_step_thread = 0;
+static _Atomic bool debug_pause_wanted = false;
+static _Atomic int64_t debug_threads = 0;
+static _Thread_local DebugStack debug_stack;
+// Set while a stop shows its bindings: `to_string` methods run then, and
+// their lines do not stop.
+static _Thread_local bool debug_showing = false;
+
+static void debug_send(const char *text) {
+    size_t length = strlen(text);
+    while (length > 0 && debug_socket >= 0) {
+        ssize_t written = write(debug_socket, text, length);
+        if (written <= 0) {
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+}
+
+// Sets the lines to stop at from a `break` line.
+static void debug_set_breakpoints(const char *command) {
+    for (int64_t line = 0; line < destrier_probe_count; line++) {
+        atomic_store_explicit(&debug_breakpoints[line], false, memory_order_relaxed);
+    }
+    const char *cursor = command + 5;
+    while (*cursor != '\0' && *cursor != '\n') {
+        char *end;
+        long long line = strtoll(cursor, &end, 10);
+        if (end == cursor) {
+            break;
+        }
+        if (line >= 0 && line < destrier_probe_count) {
+            atomic_store_explicit(&debug_breakpoints[line], true, memory_order_relaxed);
+        }
+        cursor = end;
+    }
+}
+
+// The command that lets a stopped thread go on, from the listener.
+static pthread_mutex_t debug_resume_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t debug_resumed = PTHREAD_COND_INITIALIZER;
+static int debug_resume = -1;
+
+// Reads the debugger's commands while the program runs: breakpoints and
+// `pause` take effect at once, the others go to the stopped thread.
+static void *debug_listener(void *argument) {
+    (void)argument;
+    char buffer[1 << 16];
+    while (debug_read_line(buffer, sizeof buffer)) {
+        int resume = -1;
+        if (strcmp(buffer, "pause") == 0) {
+            atomic_store(&debug_pause_wanted, true);
+        } else if (strncmp(buffer, "break", 5) == 0) {
+            debug_set_breakpoints(buffer);
+        } else if (strcmp(buffer, "continue") == 0) {
+            resume = DEBUG_RUN;
+        } else if (strcmp(buffer, "next") == 0) {
+            resume = DEBUG_NEXT;
+        } else if (strcmp(buffer, "in") == 0) {
+            resume = DEBUG_IN;
+        } else if (strcmp(buffer, "out") == 0) {
+            resume = DEBUG_OUT;
+        }
+        if (resume >= 0) {
+            pthread_mutex_lock(&debug_resume_lock);
+            debug_resume = resume;
+            pthread_cond_signal(&debug_resumed);
+            pthread_mutex_unlock(&debug_resume_lock);
+        }
+    }
+    // The debugger is gone: stop the program.
+    fflush(stdout);
+    _exit(0);
+    return NULL;
+}
+
+// Connects to the debugger and waits for `run`. Without DESTRIER_DEBUG, or
+// in a program without probes, does nothing.
+static void start_debugger(void) {
+    const char *path = getenv("DESTRIER_DEBUG");
+    if (path == NULL || &destrier_probe_count == NULL || destrier_coverage_counts != NULL) {
+        return;
+    }
+    int connection = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    strncpy(address.sun_path, path, sizeof address.sun_path - 1);
+    if (connection < 0 || connect(connection, (struct sockaddr *)&address, sizeof address) != 0) {
+        fprintf(stderr, "error: cannot reach the debugger at %s\n", path);
+        exit(1);
+    }
+    debug_socket = connection;
+    debug_breakpoints = calloc((size_t)destrier_probe_count + 1, sizeof(_Atomic bool));
+    char buffer[1 << 16];
+    bool running = false;
+    while (!running && debug_read_line(buffer, sizeof buffer)) {
+        if (strncmp(buffer, "break", 5) == 0) {
+            debug_set_breakpoints(buffer);
+        } else if (strcmp(buffer, "run") == 0) {
+            running = true;
+        } else if (strcmp(buffer, "pause") == 0) {
+            atomic_store(&debug_pause_wanted, true);
+        }
+    }
+    if (!running) {
+        exit(0);
+    }
+    pthread_t listener;
+    pthread_create(&listener, NULL, debug_listener, NULL);
+    pthread_detach(listener);
+}
+
+// Sends `text` with `\`, tabs and line breaks escaped.
+static void debug_send_escaped(const char *text, int64_t length) {
+    char chunk[512];
+    size_t used = 0;
+    for (int64_t index = 0; index < length; index++) {
+        char byte = text[index];
+        const char *escaped = NULL;
+        if (byte == '\\') {
+            escaped = "\\\\";
+        } else if (byte == '\t') {
+            escaped = "\\t";
+        } else if (byte == '\n') {
+            escaped = "\\n";
+        } else if (byte == '\r') {
+            escaped = "\\r";
+        }
+        if (used + 3 > sizeof chunk) {
+            chunk[used] = '\0';
+            debug_send(chunk);
+            used = 0;
+        }
+        if (escaped != NULL) {
+            chunk[used++] = escaped[0];
+            chunk[used++] = escaped[1];
+        } else {
+            chunk[used++] = byte;
+        }
+    }
+    chunk[used] = '\0';
+    debug_send(chunk);
+}
+
+// Before each line of code. `frame` is the address of the calling function's
+// frame: the stack grows down, so a frame above the last one seen means the
+// functions below it have returned. Answers true when the program stops
+// here: the probe then sends the bindings and calls `destrier_debug_wait`,
+// which unlocks.
+bool destrier_debug_probe(int64_t line, void *frame) {
+    if (debug_socket < 0 || debug_showing) {
+        return false;
+    }
+    DebugStack *stack = &debug_stack;
+    if (stack->thread == 0) {
+        stack->thread = atomic_fetch_add(&debug_threads, 1) + 1;
+    }
+    uintptr_t address = (uintptr_t)frame;
+    while (stack->count > 0 && stack->frames[stack->count - 1].address < address) {
+        stack->count--;
+    }
+    if (stack->count > 0 && stack->frames[stack->count - 1].address == address) {
+        stack->frames[stack->count - 1].line = line;
+    } else {
+        if (stack->count == stack->capacity) {
+            stack->capacity = stack->capacity == 0 ? 64 : stack->capacity * 2;
+            stack->frames = realloc(stack->frames, (size_t)stack->capacity * sizeof(DebugFrame));
+        }
+        stack->frames[stack->count++] = (DebugFrame){address, line};
+    }
+    pthread_mutex_lock(&debug_lock);
+    const char *reason = NULL;
+    bool same_thread = debug_step_thread == stack->thread;
+    if (atomic_exchange(&debug_pause_wanted, false)) {
+        reason = "pause";
+    } else if (debug_step == DEBUG_IN) {
+        reason = "step";
+    } else if (debug_step == DEBUG_NEXT && same_thread && stack->count <= debug_step_depth) {
+        reason = "step";
+    } else if (debug_step == DEBUG_OUT && same_thread && stack->count < debug_step_depth) {
+        reason = "step";
+    } else if (line >= 0 && line < destrier_probe_count &&
+               atomic_load_explicit(&debug_breakpoints[line], memory_order_relaxed)) {
+        reason = "breakpoint";
+    }
+    if (reason == NULL) {
+        pthread_mutex_unlock(&debug_lock);
+        return false;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    debug_showing = true;
+    char header[128];
+    snprintf(header, sizeof header, "stop %s %" PRId64 "\n", reason, stack->thread);
+    debug_send(header);
+    for (int64_t index = stack->count - 1; index >= 0; index--) {
+        snprintf(header, sizeof header, "frame %" PRId64 "\n", stack->frames[index].line);
+        debug_send(header);
+    }
+    return true;
+}
+
+// A binding of the frame stopped in. `text` (a String the call takes) is
+// NULL for a value without one, such as a function.
+void destrier_debug_variable(const char *name, const char *type, String *text) {
+    debug_send("var ");
+    debug_send_escaped(name, (int64_t)strlen(name));
+    debug_send("\t");
+    debug_send_escaped(type, (int64_t)strlen(type));
+    debug_send("\t");
+    if (text != NULL) {
+        debug_send_escaped(text->bytes, text->length);
+        destrier_release(text);
+    }
+    debug_send("\n");
+}
+
+// Waits for the debugger to let the stopped thread go on.
+void destrier_debug_wait(void) {
+    debug_send("end\n");
+    DebugStack *stack = &debug_stack;
+    pthread_mutex_lock(&debug_resume_lock);
+    while (debug_resume < 0) {
+        pthread_cond_wait(&debug_resumed, &debug_resume_lock);
+    }
+    debug_step = debug_resume;
+    debug_resume = -1;
+    pthread_mutex_unlock(&debug_resume_lock);
+    debug_step_depth = stack->count;
+    debug_step_thread = stack->thread;
+    debug_showing = false;
+    pthread_mutex_unlock(&debug_lock);
+}
+#endif
+
 int32_t destrier_main(void (*script)(void), int32_t argument_count, char **arguments) {
     program_argument_count = argument_count;
     program_arguments = arguments;
@@ -8389,6 +9676,12 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
 #endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
+#ifndef DESTRIER_WEB
+    if (destrier_coverage_counts != NULL) {
+        atexit(write_coverage);
+    }
+    start_debugger();
+#endif
     prepare_thread_stack();
     catch_stack_overflow();
     pthread_attr_t attributes;

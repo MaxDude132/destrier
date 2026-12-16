@@ -1,4 +1,4 @@
-// The hashing and uuid modules (spec item 143).
+// The hashing and uuid modules (spec item 147).
 from hashing import sha256, sha224, sha384, sha512, sha3_256, sha3_512, sha1, md5, hmac_sha256, hmac_sha512, hmac_sha1
 from uuid import Uuid
 
@@ -16,6 +16,12 @@ fox = "The quick brown fox jumps over the lazy dog"
 print(hmac_sha256(fox, "key"))
 print(hmac_sha512(fox, "key"))
 print(hmac_sha1(fox, "key"))
+// Bytes are hashed as they are, also when they are not UTF-8.
+print(sha256("abc".to_bytes()) == sha256("abc"))
+binary = Bytes.from_list([0, 255, 128, 58]) ?? "".to_bytes()
+print(sha256(binary))
+print(md5(binary))
+print(hmac_sha256(binary, "key"))
 
 random = Uuid.random()
 ordered = Uuid.time_ordered()

@@ -2,7 +2,7 @@
 
 ## Hashes
 
-The `hashing` module gives the hash of a text (of its UTF-8 bytes) in lowercase hexadecimal: SHA-2 (`sha224`, `sha256`, `sha384`, `sha512`), SHA-3 (`sha3_256`, `sha3_512`), and `md5` and `sha1` for the checksums older formats still use (Gravatar addresses, `Content-MD5`, git-style ids). MD5 and SHA-1 are broken for security, since two texts with the same hash can be made: use them only to match what another system computes.
+The `hashing` module gives the hash of a text (of its UTF-8 bytes) or of `Bytes` in lowercase hexadecimal: SHA-2 (`sha224`, `sha256`, `sha384`, `sha512`), SHA-3 (`sha3_256`, `sha3_512`), and `md5` and `sha1` for the checksums older formats still use (Gravatar addresses, `Content-MD5`, git-style ids). MD5 and SHA-1 are broken for security, since two texts with the same hash can be made: use them only to match what another system computes.
 
 ```destrier
 from hashing import sha256, md5
@@ -16,7 +16,7 @@ print(md5("ada@example.org"))
 5bfcf2d8e394674550332640d72db509
 ```
 
-`hmac_sha256(text, secret)`, `hmac_sha512` and `hmac_sha1` sign a text with a secret, as webhooks do to prove who sent them (GitHub's `X-Hub-Signature-256`, Stripe, Slack). Compare a signature you receive with `security.same_text`, which takes as long whatever the texts hold, never with `==`. [`security.sign`](security.md) gives the same HMAC-SHA256 in base64url.
+`hmac_sha256(data, secret)`, `hmac_sha512` and `hmac_sha1` sign a text or bytes with a secret, as webhooks do to prove who sent them (GitHub's `X-Hub-Signature-256`, Stripe, Slack). Compare a signature you receive with `security.same_text`, which takes as long whatever the texts hold, never with `==`. [`security.sign`](security.md) gives the same HMAC-SHA256 in base64url.
 
 ```destrier
 from hashing import hmac_sha256
@@ -34,7 +34,7 @@ true
 
 A hash from this module is not the way to store a password: [`security.hash_password`](security.md) is salted and slow on purpose.
 
-Hashes take text for now; `Bytes` will be accepted too once binary data is part of the language.
+Hashes take text or `Bytes` (anything with a `to_bytes` method), so a file read with `files.read_bytes` or a body can be hashed as it is: `sha256(response.body)`.
 
 ## UUIDs
 
