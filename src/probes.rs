@@ -214,11 +214,6 @@ fn expression_positions(expression: &Expression, found: &mut Found) {
                 expression_positions(item, found);
             }
         }
-        ExpressionKind::Foreign(call) => {
-            for argument in &call.arguments {
-                expression_positions(argument, found);
-            }
-        }
         ExpressionKind::Unary { operand, .. } => expression_positions(operand, found),
         ExpressionKind::Binary { left, right, .. } => {
             expression_positions(left, found);
