@@ -273,6 +273,19 @@ impl Types {
 
     /// The fields and methods of a type, including built-in methods. `None`
     /// for types that have no members, such as optionals.
+    /// `Int ! NegativeExponent`, what `Int.power(exponent)` gives unless the
+    /// exponent is a literal.
+    pub fn int_power_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "NegativeExponent")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::Int), Box::new(Type::Class(id))),
+            None => Type::Int,
+        }
+    }
+
     /// `Int ! FloatError`, what `Float.to_int()` gives.
     pub fn float_to_int_type(&self) -> Type {
         match self
@@ -291,6 +304,8 @@ impl Types {
                 method("to_string", Type::String),
                 method("to_float", Type::Float),
                 method("absolute", Type::Int),
+                // A negative exponent has no `Int`: a `NegativeExponent`.
+                taking("power", &[("exponent", Type::Int)], self.int_power_type()),
                 taking("minimum", &[("other", Type::Int)], Type::Int),
                 taking("maximum", &[("other", Type::Int)], Type::Int),
             ],
