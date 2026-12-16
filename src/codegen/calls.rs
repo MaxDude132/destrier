@@ -1176,8 +1176,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "arguments"
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
-            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-            | "delete_folder" | "zone_data" => {
+            "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
+            | "create_folder" | "delete_folder" | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
@@ -1267,6 +1267,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "read_bytes" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let contents = self
+                    .call_runtime_value("destrier_read_bytes", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(contents, "")?;
+                self.file_result(path, CType::Bytes, contents.into(), failed, slot, span)?
             }
             "list_folder" => {
                 let path = values[0].clone();

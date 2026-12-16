@@ -1958,14 +1958,18 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                short @ ("read_file" | "write_file" | "append_file" | "delete_file"
-                | "file_exists" | "list_folder" | "create_folder" | "delete_folder") => {
+                short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
+                | "delete_file" | "file_exists" | "list_folder" | "create_folder"
+                | "delete_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let file_use = if matches!(short, "read_file" | "file_exists" | "list_folder") {
+                    let file_use = if matches!(
+                        short,
+                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                    ) {
                         FileUse::Read
                     } else {
                         FileUse::Write

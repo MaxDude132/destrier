@@ -5250,6 +5250,7 @@ impl Checker {
             "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),
             "read_file" => (vec![path()], fallible(Type::String)),
+            "read_bytes" => (vec![path()], fallible(Type::Bytes)),
             "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
             _ => return None,

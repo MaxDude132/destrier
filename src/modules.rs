@@ -138,8 +138,9 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 8] = [
+pub const FILE_FUNCTIONS: [&str; 9] = [
     "read_file",
+    "read_bytes",
     "write_file",
     "append_file",
     "delete_file",

@@ -1375,7 +1375,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_bytes_to_list" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_bytes_to_base64" => pointer_return.fn_type(&[pointer, i64_type], false),
-            | "destrier_bytes_to_hex"
+            "destrier_bytes_to_hex"
             | "destrier_bytes_from_hex"
             | "destrier_bytes_from_base64"
             | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
@@ -1443,9 +1443,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_arguments" | "destrier_environment" => {
                 pointer_return.fn_type(&[pointer], false)
             }
-            "destrier_read_file" | "destrier_write_file" | "destrier_append_file" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
+            "destrier_read_file"
+            | "destrier_read_bytes"
+            | "destrier_write_file"
+            | "destrier_append_file" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
             "destrier_delete_file" | "destrier_create_folder" | "destrier_delete_folder" => {
                 pointer_return.fn_type(&[pointer], false)

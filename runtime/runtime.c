@@ -1787,7 +1787,8 @@ String *destrier_read_line(void) {
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *destrier_read_file(String *path, String **error) {
+// The whole file, as it is; NULL with `*error` set when it cannot be read.
+String *destrier_read_bytes(String *path, String **error) {
     // Inside an atomic group, a file the group wrote reads as written.
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -1832,6 +1833,11 @@ String *destrier_read_file(String *path, String **error) {
     String *contents = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
     return contents;
+}
+
+// The whole file, as text.
+String *destrier_read_file(String *path, String **error) {
+    return destrier_read_bytes(path, error);
 }
 
 // NULL on success, or an error message.
@@ -1935,7 +1941,7 @@ String *destrier_append_file(String *path, String *contents) {
         return string_from_c(CLAIM_CONFLICT);
     }
     String *error = NULL;
-    String *old = destrier_read_file(path, &error);
+    String *old = destrier_read_bytes(path, &error);
     if (old == NULL) {
         bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
                        memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
