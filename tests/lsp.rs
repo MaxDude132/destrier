@@ -216,12 +216,12 @@ fn hover_definition_symbols_and_formatting() {
         definition["range"]["start"],
         json!({ "line": 3, "character": 0 })
     );
-    // `radius` is a field of Circle.
+    // A named argument of a constructor: the field of Circle.
     let definition = client.request("textDocument/definition", position(2, 16, &main));
+    assert_eq!(definition["uri"], shapes);
     assert_eq!(
-        definition,
-        Value::Null,
-        "a named argument is not a field use"
+        definition["range"]["start"],
+        json!({ "line": 0, "character": 15 })
     );
 
     // The outline of shapes.dst.
@@ -479,6 +479,30 @@ fn tables_in_files_of_their_own() {
         hover_text(&mut client, 2, 8, &main_uri),
         "```destrier\ntable Order\n```"
     );
+
+    // A column, from the script.
+    let orders_uri = path_to_uri(&root.join("shop/orders.dst"));
+    let found = references(&mut client, &main_uri, 2, 27);
+    assert_eq!(
+        found,
+        [(main_uri.clone(), 2, 25), (orders_uri.clone(), 4, 4)]
+    );
+
+    // Renaming a table from its line in the database: its file, the
+    // imports, the listing, the reference column's type.
+    let edit = rename(&mut client, &database_uri, 5, 10, "Customer");
+    let mut files = vec![
+        (database_uri.clone(), database.to_string()),
+        (users_uri.clone(), users.to_string()),
+        (orders_uri.clone(), orders.to_string()),
+        (main_uri.clone(), main.to_string()),
+    ];
+    apply(&edit, &mut files);
+    for (_, text) in &files[..3] {
+        assert!(!text.contains("User"), "{text}");
+    }
+    assert_eq!(files[3].1, main);
+    assert_eq!(files[2].1, orders.replace("User", "Customer"));
 }
 
 #[test]
@@ -546,6 +570,16 @@ fn migration_files() {
     );
     assert_eq!(symbols[0]["name"], "migration Shop");
     assert_eq!(symbols[0]["children"][1]["name"], "Order");
+
+    // A column's uses leave the migrations alone: they use the table as it
+    // was then, and `dst migrations make` records a rename.
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, &shop);
+    client.diagnostics_for(&main);
+    let found = references(&mut client, &main, 6, 9);
+    assert_eq!(found, [(main.clone(), 6, 8), (main.clone(), 21, 26)]);
+    let found = references(&mut client, &second, 4, 34);
+    assert!(found.iter().all(|(uri, _, _)| *uri != main), "{found:?}");
 }
 
 #[test]
@@ -628,5 +662,440 @@ fn resources_of_with() {
     assert_eq!(
         definition_start(&mut client, 9, 10, &main),
         json!({ "line": 8, "character": 5 })
+    );
+}
+
+/// The labels of a completion answer.
+fn labels(completion: &Value) -> Vec<String> {
+    completion["items"]
+        .as_array()
+        .expect("a completion list")
+        .iter()
+        .map(|item| item["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn complete(client: &mut Client, uri: &str, text: &str, line: u64, character: u64) -> Vec<String> {
+    client.change(uri, text);
+    client.diagnostics_for(uri);
+    labels(&client.request("textDocument/completion", position(line, character, uri)))
+}
+
+fn has(labels: &[String], wanted: &[&str]) -> bool {
+    wanted
+        .iter()
+        .all(|wanted| labels.iter().any(|label| label == wanted))
+}
+
+#[test]
+fn completion() {
+    let root = project(
+        "completion",
+        &[("main.dst", MAIN), ("geometry/shapes.dst", SHAPES)],
+    );
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, MAIN);
+    client.diagnostics_for(&main);
+
+    // The members of a value, as `.` is typed: the line does not parse yet.
+    let typed = MAIN.replace("print(total)", "print(circle.)");
+    let found = complete(&mut client, &main, &typed, 4, 13);
+    assert_eq!(found, ["radius"]);
+    // Half a member: the same list, which the editor filters.
+    let typed = MAIN.replace("print(total)", "print(circle.ra)");
+    assert_eq!(complete(&mut client, &main, &typed, 4, 15), ["radius"]);
+    // Built-in types have their methods.
+    let typed = MAIN.replace("print(total)", "print(total.)");
+    let found = complete(&mut client, &main, &typed, 4, 12);
+    assert!(has(&found, &["to_string", "round", "power"]), "{found:?}");
+    let typed = MAIN.replace("print(total)", "words = \"a b\".");
+    let found = complete(&mut client, &main, &typed, 4, 14);
+    assert!(has(&found, &["split", "length"]), "{found:?}");
+
+    // Names in scope, the file's imports, built-in functions, keywords.
+    let typed = MAIN.replace("print(total)", "print(to)");
+    let found = complete(&mut client, &main, &typed, 4, 8);
+    assert!(
+        has(
+            &found,
+            &["total", "circle", "Circle", "area", "print", "fun", "match"]
+        ),
+        "{found:?}"
+    );
+    // Nearest first, with its type.
+    client.change(&main, &typed);
+    client.diagnostics_for(&main);
+    let completion = client.request("textDocument/completion", position(4, 8, &main));
+    assert_eq!(completion["items"][0]["label"], "total");
+    assert_eq!(completion["items"][0]["detail"], "total: Float");
+    // A binding is not offered before it is made.
+    let found = complete(&mut client, &main, MAIN, 2, 0);
+    assert!(!found.contains(&"total".to_string()), "{found:?}");
+    // Nothing in comments or strings.
+    let typed = MAIN.replace("print(total)", "print(\"to\") // to");
+    assert!(complete(&mut client, &main, &typed, 4, 9).is_empty());
+    assert!(complete(&mut client, &main, &typed, 4, 17).is_empty());
+
+    // Imports: the modules, then the names a module declares.
+    let typed = MAIN.replace("from geometry.shapes", "from geometry.");
+    assert_eq!(complete(&mut client, &main, &typed, 0, 14), ["shapes"]);
+    let typed = MAIN.replace("from geometry.shapes", "from ");
+    let found = complete(&mut client, &main, &typed, 0, 5);
+    assert!(
+        has(&found, &["geometry", "sql", "time", "json"]),
+        "{found:?}"
+    );
+    let typed = MAIN.replace("Circle, area", "Circle, ");
+    assert_eq!(complete(&mut client, &main, &typed, 0, 36), ["area"]);
+    let typed = MAIN.replace(
+        "from geometry.shapes import Circle, area",
+        "from files import ",
+    );
+    let found = complete(&mut client, &main, &typed, 0, 18);
+    assert!(has(&found, &["read_file", "TemporaryFolder"]), "{found:?}");
+}
+
+#[test]
+fn completion_of_tables_and_columns() {
+    let root = project("completion-tables", &[("main.dst", SHOP)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, SHOP);
+    client.diagnostics_for(&main);
+
+    // `User.`: the columns, and what a table can do.
+    let typed = SHOP.replace("User.filter(User.age > 18)", "User.filter(User.)");
+    let found = complete(&mut client, &main, &typed, 20, 26);
+    assert!(
+        has(&found, &["name", "age", "filter", "all", "create"]),
+        "{found:?}"
+    );
+    // A row: its columns, the reference included, and its methods.
+    let typed = SHOP.replace("print(order.user!.name)", "print(order.)");
+    let found = complete(&mut client, &main, &typed, 22, 16);
+    assert!(has(&found, &["user", "total", "id", "save"]), "{found:?}");
+    let typed = SHOP.replace("print(order.user!.name)", "print(order.user!.)");
+    let found = complete(&mut client, &main, &typed, 22, 22);
+    assert!(has(&found, &["name", "age"]), "{found:?}");
+
+    // `table ` in a database: the tables not listed yet.
+    let database = "from sql import sqlite\nfrom .users import User\nfrom .orders import Order\n\n\
+                    database Shop on sqlite(\":memory:\") {\n    table User\n    table \n}\n";
+    let users = "table User {\n    name: String\n}\n";
+    let orders = "from .users import User\n\ntable Order {\n    user: User\n    total: Float\n}\n";
+    let root = project(
+        "completion-table-files",
+        &[
+            ("shop/database.dst", database),
+            ("shop/users.dst", users),
+            ("shop/orders.dst", orders),
+        ],
+    );
+    let mut client = Client::start(&root);
+    let database_uri = path_to_uri(&root.join("shop/database.dst"));
+    client.open(&database_uri, database);
+    client.diagnostics_for(&database_uri);
+    let completion = client.request("textDocument/completion", position(6, 10, &database_uri));
+    assert_eq!(labels(&completion), ["Order"]);
+}
+
+/// Applies a rename's edits to the texts of `files`.
+fn apply(edit: &Value, files: &mut [(String, String)]) {
+    for (uri, text) in files.iter_mut() {
+        let Some(edits) = edit["changes"][uri.as_str()].as_array() else {
+            continue;
+        };
+        let mut edits: Vec<(usize, usize, String)> = edits
+            .iter()
+            .map(|edit| {
+                let point = |key: &str| {
+                    server::offset_of(
+                        text,
+                        (
+                            edit["range"][key]["line"].as_u64().unwrap() as usize,
+                            edit["range"][key]["character"].as_u64().unwrap() as usize,
+                        ),
+                    )
+                };
+                (
+                    point("start"),
+                    point("end"),
+                    edit["newText"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        for (start, end, new_text) in edits {
+            text.replace_range(start..end, &new_text);
+        }
+    }
+}
+
+fn rename(client: &mut Client, uri: &str, line: u64, character: u64, new_name: &str) -> Value {
+    client.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "newName": new_name,
+        }),
+    )
+}
+
+fn references(
+    client: &mut Client,
+    uri: &str,
+    line: u64,
+    character: u64,
+) -> Vec<(String, u64, u64)> {
+    let found = client.request(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "context": { "includeDeclaration": true },
+        }),
+    );
+    found
+        .as_array()
+        .expect("a list of locations")
+        .iter()
+        .map(|location| {
+            (
+                location["uri"].as_str().unwrap().to_string(),
+                location["range"]["start"]["line"].as_u64().unwrap(),
+                location["range"]["start"]["character"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn references_and_rename_across_files() {
+    let other = "from geometry.shapes import area as surface, Circle\n\n\
+                 fun double(circle: Circle) -> Float { 2.0 * surface(circle) }\n";
+    let root = project(
+        "rename",
+        &[
+            ("main.dst", MAIN),
+            ("geometry/shapes.dst", SHAPES),
+            ("geometry/other.dst", other),
+        ],
+    );
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    let shapes = path_to_uri(&root.join("geometry/shapes.dst"));
+    let other_uri = path_to_uri(&root.join("geometry/other.dst"));
+    client.open(&main, MAIN);
+    client.diagnostics_for(&main);
+
+    // `area`: declared in shapes.dst, imported and called in main.dst, and
+    // in other.dst, which main.dst does not import, under another name.
+    let found = references(&mut client, &main, 3, 9);
+    assert_eq!(
+        found,
+        [
+            (other_uri.clone(), 0, 28),
+            (shapes.clone(), 2, 4),
+            (main.clone(), 0, 36),
+            (main.clone(), 3, 8),
+        ]
+    );
+    assert_eq!(found.len(), 4, "{found:?}");
+    // Without the declaration.
+    let without = client.request(
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": main },
+            "position": { "line": 3, "character": 9 },
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    assert_eq!(without.as_array().unwrap().len(), 3);
+
+    // Renaming the class from its use: the declaration, the parameter
+    // types, the imports and the constructor call, in every file.
+    let edit = rename(&mut client, &main, 2, 10, "Round");
+    let mut files = vec![
+        (main.clone(), MAIN.to_string()),
+        (shapes.clone(), SHAPES.to_string()),
+        (other_uri.clone(), other.to_string()),
+    ];
+    apply(&edit, &mut files);
+    assert_eq!(files[0].1, MAIN.replace("Circle", "Round"),);
+    assert_eq!(files[1].1, SHAPES.replace("Circle", "Round"));
+    assert_eq!(files[2].1, other.replace("Circle", "Round"));
+
+    // A field: its declaration, `circle.radius`, the named argument.
+    let edit = rename(&mut client, &shapes, 0, 17, "size");
+    let mut sized = vec![
+        (main.clone(), MAIN.to_string()),
+        (shapes.clone(), SHAPES.to_string()),
+    ];
+    apply(&edit, &mut sized);
+    assert_eq!(sized[0].1, MAIN.replace("radius", "size"));
+    assert_eq!(sized[1].1, SHAPES.replace("radius", "size"));
+
+    // The renamed files check.
+    for index in [1, 2, 0] {
+        let (uri, text) = &files[index];
+        if index == 0 {
+            client.change(uri, text);
+        } else {
+            client.open(uri, text);
+        }
+        assert_eq!(client.diagnostics_for(uri), Vec::<Value>::new(), "{uri}");
+    }
+    client.change(&main, MAIN);
+    client.diagnostics_for(&main);
+    client.change(&shapes, SHAPES);
+    client.diagnostics_for(&shapes);
+    client.change(&other_uri, other);
+    client.diagnostics_for(&other_uri);
+
+    // An `as` name renames only itself, in its file.
+    let edit = rename(&mut client, &other_uri, 2, 50, "measure");
+    let mut renamed = vec![(other_uri.clone(), other.to_string())];
+    apply(&edit, &mut renamed);
+    assert_eq!(renamed[0].1, other.replace("surface", "measure"));
+    assert_eq!(edit["changes"].as_object().unwrap().len(), 1);
+
+    // A parameter: only its function.
+    let edit = rename(&mut client, &shapes, 2, 44, "c");
+    let mut renamed = vec![(shapes.clone(), SHAPES.to_string())];
+    apply(&edit, &mut renamed);
+    assert_eq!(
+        renamed[0].1,
+        SHAPES
+            .replace("circle: Circle", "c: Circle")
+            .replace("circle.", "c.")
+    );
+
+    // What can be renamed: the name under the cursor.
+    let prepared = client.request("textDocument/prepareRename", position(3, 9, &main));
+    assert_eq!(prepared["placeholder"], "area");
+    assert_eq!(
+        prepared["range"]["start"],
+        json!({ "line": 3, "character": 8 })
+    );
+    // Not a built-in function, and not to a keyword.
+    let prepared = client.request("textDocument/prepareRename", position(4, 2, &main));
+    assert_eq!(prepared, Value::Null);
+    let id = 900;
+    client
+        .connection
+        .sender
+        .send(Message::Request(server::request(
+            id,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": main },
+                "position": { "line": 3, "character": 9 },
+                "newName": "match",
+            }),
+        )))
+        .unwrap();
+    loop {
+        if let Message::Response(response) = client.receive() {
+            let error = response.error.expect("refused");
+            assert!(error.message.contains("keyword"), "{}", error.message);
+            break;
+        }
+    }
+}
+
+const STORE: &str = "\
+from sql import sqlite
+
+database Store on sqlite(\":memory:\") {
+    table Customer {
+        name: String
+    }
+    table Purchase {
+        customer: Customer on delete cascade
+        total: Float = 0.0
+    }
+}
+
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float }
+}
+
+fun area(shape: Shape) -> Float {
+    match shape {
+        Shape.Circle { radius } => 3.0 * radius * radius
+        Shape.Square { side } => side * side
+    }
+}
+
+ann = Customer.create(name = \"Ann\")!
+Purchase.create(customer_id = ann.id, total = 2.0)!
+for purchase in Purchase.filter(Purchase.total > 1.0).all()! {
+    print(purchase.customer!.name)
+    print(purchase.customer_id)
+}
+print(area(Shape.Circle(radius = 1.0)))
+";
+
+#[test]
+fn rename_columns_tables_and_variants() {
+    let root = project("rename-tables", &[("main.dst", STORE)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, STORE);
+    assert_eq!(client.diagnostics_for(&main), Vec::<Value>::new());
+
+    let check = |client: &mut Client, edit: &Value, expected: &str| {
+        let mut files = vec![(main.clone(), STORE.to_string())];
+        apply(edit, &mut files);
+        assert_eq!(files[0].1, expected);
+        client.change(&main, &files[0].1);
+        assert_eq!(client.diagnostics_for(&main), Vec::<Value>::new());
+        client.change(&main, STORE);
+        client.diagnostics_for(&main);
+    };
+
+    // A reference column: its uses, the named argument, and `customer_id`.
+    let edit = rename(&mut client, &main, 27, 21, "buyer");
+    check(&mut client, &edit, &STORE.replace("customer", "buyer"));
+    // From `customer_id`, the same.
+    let found = references(&mut client, &main, 28, 21);
+    assert_eq!(found.len(), 4, "{found:?}");
+
+    // A column used in a filter.
+    let edit = rename(&mut client, &main, 26, 45, "amount");
+    check(&mut client, &edit, &STORE.replace("total", "amount"));
+
+    // A table.
+    let edit = rename(&mut client, &main, 24, 8, "Client");
+    check(&mut client, &edit, &STORE.replace("Customer", "Client"));
+
+    // An enum and a variant, written `Shape.Circle`.
+    let edit = rename(&mut client, &main, 12, 6, "Form");
+    check(&mut client, &edit, &STORE.replace("Shape", "Form"));
+    let edit = rename(&mut client, &main, 30, 18, "Round");
+    check(&mut client, &edit, &STORE.replace("Circle", "Round"));
+
+    // A field bound by a shorthand pattern keeps its local's name.
+    let edit = rename(&mut client, &main, 13, 15, "size");
+    check(
+        &mut client,
+        &edit,
+        &STORE
+            .replace("Circle { radius: Float }", "Circle { size: Float }")
+            .replace("Shape.Circle { radius }", "Shape.Circle { size: radius }")
+            .replace("Circle(radius = 1.0)", "Circle(size = 1.0)"),
+    );
+    // And the local keeps the field's.
+    let edit = rename(&mut client, &main, 19, 41, "r");
+    check(
+        &mut client,
+        &edit,
+        &STORE.replace(
+            "Shape.Circle { radius } => 3.0 * radius * radius",
+            "Shape.Circle { radius: r } => 3.0 * r * r",
+        ),
     );
 }
