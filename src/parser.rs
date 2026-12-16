@@ -364,6 +364,7 @@ impl Parser {
             page_paths: Vec::new(),
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
+            imported_names: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
