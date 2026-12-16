@@ -1185,11 +1185,13 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 made = app.test(Request.post("/admin/api/order", "\{\"key\": \"0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F\", \"parent\": null}").with(headers = headers))
-print("made {made.status} {made.body}")
+made_body = made.text()!
+print("made {made.status} {made_body}")
 bad = app.test(Request.post("/admin/api/order", "\{\"key\": \"nope\"}").with(headers = headers))
 print("bad {bad.status}")
 listed = app.test(Request.get("/admin/api/order").with(headers = headers))
-print("listed {listed.body.contains("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f")}")
+listed_body = listed.text()!
+print("listed {listed_body.contains("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f")}")
 "#;
     std::fs::write(work.join("shop.dst"), source).unwrap();
     let ran = dst(&work, &["run", "shop.dst"]);
