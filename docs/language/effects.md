@@ -27,6 +27,7 @@ Inside each block, the compiler builds a dependency graph:
 - **Targets.** An effect waits for the previous effect in source order on the same target. Reads of one file, URL or table may overlap; a write waits for every earlier read and write, and a read waits for the last write before it.
 - **Unknown targets.** When a target is only known at run time (a path held in a parameter, a function passed as an argument), the later statement gets a *maybe* edge. For paths held in names, the runtime compares them as soon as both are known and drops the edge when they differ. Bind a path to a name rather than building it inside the call (`path = "{folder}/a.txt"`, then `write_file(path, text)`) to get this.
 - **Branches.** An `if`, `match` or presence block is one statement for the graph of its block. A target that only some branches act on holds later statements back only when the branch that runs acts on it: `if verbose { print("...") }` delays the next `print` only when it prints.
+- **Guards.** A statement with effects waits for every earlier statement of its block that holds a `return` or `fail`, such as a guard clause `if found { return () }`, whatever target it acts on. `dst graph` shows these edges as `guard`.
 
 Everything else runs as soon as it can. The result, when nothing fails:
 
@@ -87,8 +88,38 @@ When a statement leaves the function (`!` on a failure, `?` on `none`, `return`,
 
 - Effects written **before** it always happen, so a `print` above a failing line always appears.
 - Effects written **after** it that have not started are cancelled.
-- Effects written after it on **other** targets may already have run: they did not wait for the line that failed. A failure stops later work but cannot undo what already happened elsewhere. When several effects must happen together or not at all, use an [`atomic` block](../tutorial.md#atomic-blocks).
+- Effects written after a `return` or `fail` never run once the function left there: a statement with effects waits for every earlier statement that holds one (see the example below).
+- Effects written after a `!` or `?` on **other** targets may already have run: they did not wait for the line that failed. A failure stops later work but cannot undo what already happened elsewhere. When several effects must happen together or not at all, use an [`atomic` block](../tutorial.md#atomic-blocks).
 - When several statements leave at the same time, the one written first wins.
+
+A guard clause works as written, even when what follows it acts on another target than its condition. Here the `print` waits for the `if`, though it needs nothing from it, so a slug already added prints nothing:
+
+```destrier
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        slug: String unique
+    }
+}
+
+fun add(slug: String) -> Unit ! SqlError {
+    if Item.filter(Item.slug == slug).exists()! {
+        return ()
+    }
+    print("adding {slug}")
+    Item.create(slug)!
+}
+
+add("a")!
+add("a")!
+print("{Item.count()!} item")
+```
+
+```text output
+adding a
+1 item
+```
 
 One exception keeps recursion safe: a statement that may call a recursive function never starts before an earlier statement of its block that may leave the function, so a base case written as an early `return` always stops the recursion.
 

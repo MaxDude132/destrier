@@ -1,0 +1,40 @@
+fun greet
+  effects: console, file "/tmp/out.txt", file <path> (read)
+  7: if read_file(path)! == "" { …
+     effects: file <path> (read)
+     may leave early
+     then:
+       8: return ()
+          may leave early
+  10: size = path.length()
+  11: print("{size}")
+      effects: console
+      after: 7 (guard), 10 (size)
+  12: write_file("/tmp/out.txt", "{size}")!
+      effects: file "/tmp/out.txt"
+      after: 7 (maybe file "/tmp/out.txt", guard), 10 (size)
+      may leave early
+
+fun check
+  effects: console, file <path> (read)
+  16: match read_file(path) { …
+      effects: file <path> (read)
+      may leave early
+  20: print("readable")
+      effects: console
+      after: 16 (guard)
+
+fun copy
+  effects: console, file "/tmp/copy.txt", file <path> (read)
+  24: text = read_file(path)!
+      effects: file <path> (read)
+      may leave early
+  25: print("copied")
+      effects: console
+  26: write_file("/tmp/copy.txt", text)!
+      effects: file "/tmp/copy.txt"
+      after: 24 (text, maybe file "/tmp/copy.txt")
+      may leave early
+
+top level
+  effects: none

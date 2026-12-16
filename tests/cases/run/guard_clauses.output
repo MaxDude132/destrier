@@ -1,0 +1,13 @@
+round 1
+  item a
+  made 1
+  item b
+  made 2
+count 2
+round 2
+count 2
+round 3
+count 2
+refused: a exists
+  free c
+added c

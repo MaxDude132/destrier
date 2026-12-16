@@ -1,0 +1,27 @@
+// A statement with effects waits for every earlier statement of its block
+// that may `return` or `fail` (`guard`), whatever target it acts on.
+// Pure statements and leaving with `!` or `?` add no such edge.
+from files import read_file, write_file
+
+fun greet(path: String) -> Unit ! FileError {
+    if read_file(path)! == "" {
+        return ()
+    }
+    size = path.length()
+    print("{size}")
+    write_file("/tmp/out.txt", "{size}")!
+}
+
+fun check(path: String) -> Unit ! String {
+    match read_file(path) {
+        Failure(_) => fail "unreadable"
+        _ => ()
+    }
+    print("readable")
+}
+
+fun copy(path: String) -> Unit ! FileError {
+    text = read_file(path)!
+    print("copied")
+    write_file("/tmp/copy.txt", text)!
+}

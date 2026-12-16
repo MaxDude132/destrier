@@ -324,6 +324,11 @@ pub struct Node {
     pub deferred: Targets,
     /// The statement can leave the function: `?`, `!`, `return`, `fail`, `panic`.
     pub may_exit: bool,
+    /// The statement holds a `return` or `fail` written out, as a guard
+    /// clause does: every later statement of the block with effects waits
+    /// for it ([`Reason::Guard`]), so that nothing written after a `return`
+    /// acts when the function returned there.
+    pub guards: bool,
     /// The earlier nodes of the same block this one waits for, in order.
     pub after: Vec<Edge>,
     /// The graphs of the blocks nested in this statement.
@@ -363,7 +368,7 @@ impl Branching {
 pub fn released_by_branch(acted: &Targets, reasons: &[Reason]) -> bool {
     !reasons.is_empty()
         && reasons.iter().all(|reason| match reason {
-            Reason::Data(_) => false,
+            Reason::Data(_) | Reason::Guard => false,
             Reason::Target(target) | Reason::MaybeTarget(target) => acted
                 .iter()
                 .all(|other| conflict(target, other) == Overlap::Different),
@@ -384,6 +389,10 @@ pub enum Reason {
     Target(Target),
     /// This target might be one the earlier node acts on; known at run time.
     MaybeTarget(Target),
+    /// The earlier node may leave the function through a `return` or `fail`
+    /// written in it, and this one has effects: it never acts before the
+    /// earlier node knows whether the function goes on.
+    Guard,
 }
 
 /// What a nested block is.
@@ -755,6 +764,8 @@ struct Local {
 #[derive(Default)]
 struct StatementState {
     may_exit: bool,
+    /// The statement holds a `return` or `fail` (see [`Node::guards`]).
+    guards: bool,
     children: Vec<(Label, BlockGraph)>,
     /// The span of the expression that is the whole statement (or the value
     /// of the binding), whose branches are recorded.
@@ -1015,10 +1026,9 @@ impl<'a> Analyzer<'a> {
             });
             let (binds, result) = self.statement(statement, last && used);
             let state = self.statements.pop().expect("statement state");
-            if state.may_exit
-                && let Some(parent) = self.statements.last_mut()
-            {
-                parent.may_exit = true;
+            if let Some(parent) = self.statements.last_mut() {
+                parent.may_exit |= state.may_exit;
+                parent.guards |= state.guards;
             }
 
             let mut after: BTreeMap<usize, Vec<Reason>> = BTreeMap::new();
@@ -1065,6 +1075,17 @@ impl<'a> Analyzer<'a> {
                                 break;
                             }
                         }
+                    }
+                }
+            }
+
+            // A statement with effects waits for every earlier statement that
+            // may `return` or `fail` (issue #143): what is written after a
+            // guard clause never acts once the function has left there.
+            if !result.effects.is_empty() {
+                for (earlier, node) in nodes.iter().enumerate() {
+                    if node.guards {
+                        after.entry(earlier).or_default().push(Reason::Guard);
                     }
                 }
             }
@@ -1141,6 +1162,7 @@ impl<'a> Analyzer<'a> {
                 binds,
                 effects: result.effects,
                 may_exit: state.may_exit,
+                guards: state.guards,
                 after: after
                     .into_iter()
                     .map(|(node, reasons)| Edge { node, reasons })
@@ -1191,6 +1213,14 @@ impl<'a> Analyzer<'a> {
     fn mark_exit(&mut self) {
         if let Some(state) = self.statements.last_mut() {
             state.may_exit = true;
+        }
+    }
+
+    /// Marks a `return` or `fail` written in the current statement.
+    fn mark_guard(&mut self) {
+        self.mark_exit();
+        if let Some(state) = self.statements.last_mut() {
+            state.guards = true;
         }
     }
 
@@ -1546,14 +1576,14 @@ impl<'a> Analyzer<'a> {
                         None => result.value,
                     });
                 }
-                self.mark_exit();
+                self.mark_guard();
             }
             ExpressionKind::Spread(inner) => {
                 value.effects = self.expression(inner, true).effects;
             }
             ExpressionKind::Fail(error) => {
                 value.effects = self.expression(error, true).effects;
-                self.mark_exit();
+                self.mark_guard();
             }
         }
         value
@@ -3279,6 +3309,7 @@ impl Printer<'_> {
             Reason::Data(name) => name.clone(),
             Reason::Target(target) => self.target(target),
             Reason::MaybeTarget(target) => format!("maybe {}", self.target(target)),
+            Reason::Guard => "guard".to_string(),
         }
     }
 

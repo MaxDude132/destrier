@@ -10,7 +10,7 @@ fun check
           may leave early
   8: print("ok")
      effects: console
-     after: 4 (maybe console)
+     after: 4 (maybe console, guard)
   9: age
 
 fun countdown
