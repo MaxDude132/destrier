@@ -1,0 +1,8 @@
+error: a test takes no parameters
+ --> check/test_parameters.dst:2:5
+  |
+2 | fun takes(value: Int) {
+  |     ^^^^^ has parameters
+  = help: `dst test` calls each `@test` function with no arguments
+
+1 error found in check/test_parameters.dst

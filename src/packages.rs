@@ -1,4 +1,4 @@
-//! Packages: libraries shared between projects (spec item 144).
+//! Packages: libraries shared between projects (spec item 151).
 //!
 //! A project lists the packages it uses in `destrier.toml`, beside its entry
 //! script (or in a folder above it):
@@ -129,6 +129,7 @@ pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
         ("storage", "Folder") => &[Effect::Files],
         ("storage", "Bucket") => &[Effect::Network],
         ("system", _) => &[Effect::Environment],
+        ("log", _) => &[Effect::Console],
         ("browser", "fetch" | "upload") => &[Effect::Network],
         ("browser", "save" | "load" | "remove") => &[Effect::Files],
         _ => &[],
@@ -138,7 +139,7 @@ pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
 /// The effects of a built-in function used without an import.
 pub fn built_in_effects(name: &str) -> &'static [Effect] {
     match name {
-        "print" | "read_line" => &[Effect::Console],
+        "print" | "eprint" | "read_line" => &[Effect::Console],
         _ => &[],
     }
 }
@@ -1186,8 +1187,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
 /// module or a file or folder of the project.
 fn clash(requirement: &Requirement, root: &Path) -> Option<Diagnostic> {
     let name = &requirement.name;
-    let what = if crate::modules::library_module(name).is_some() || crate::modules::is_virtual(name)
-    {
+    let what = if crate::modules::library_module(name).is_some() {
         "a library module".to_string()
     } else if root
         .join(format!("{name}.{}", crate::modules::EXTENSION))
@@ -1214,7 +1214,6 @@ fn unique_prefix(name: &str, used: &BTreeSet<String>, root: &Path) -> String {
     let taken = |candidate: &str| {
         used.contains(candidate)
             || crate::modules::library_module(candidate).is_some()
-            || crate::modules::is_virtual(candidate)
             || root
                 .join(format!("{candidate}.{}", crate::modules::EXTENSION))
                 .exists()

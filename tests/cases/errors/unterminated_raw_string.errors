@@ -1,0 +1,8 @@
+error: unterminated raw string
+ --> errors/unterminated_raw_string.dst:1:8
+  |
+1 | text = r#"never closed"
+  |        ^^^ this raw string is never closed
+  = help: close it with `"#`
+
+1 error found in errors/unterminated_raw_string.dst

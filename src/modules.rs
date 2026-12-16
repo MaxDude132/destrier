@@ -29,39 +29,45 @@ use std::path::{Path, PathBuf};
 /// plain names, like the entry script's.
 pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n\
 class Pointer {\n    address: Int\n\n    fun equals(other: Pointer) -> Bool {\n        self.address == other.address\n    }\n}\n\
-class ForeignError {\n    function: String\n    message: String\n    code: Int\n\n    fun to_string() -> String {\n        \"{self.function}: {self.message}\"\n    }\n}\n";
+class ForeignError {\n    function: String\n    message: String\n    code: Int\n\n    fun to_string() -> String {\n        \"{self.function}: {self.message}\"\n    }\n}\n\
+class TextError {\n    position: Int\n\n    fun to_string() -> String {\n        \"not UTF-8 text at byte {self.position}\"\n    }\n}\n";
 
 /// The name shown for the file of built-in declarations.
 pub const BUILT_IN_FILE: &str = "<built-in>";
 
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
-pub const BUILT_IN_NAMES: [&str; 3] = ["Pair", "Pointer", "ForeignError"];
+pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextError"];
 
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 15] = [
+const LIBRARY: [(&str, &str); 20] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
+    ("hashing", include_str!("../library/hashing.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
+    ("log", include_str!("../library/log.dst")),
     ("mail", include_str!("../library/mail.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("random", include_str!("../library/random.dst")),
+    ("regex", include_str!("../library/regex.dst")),
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
+    ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("uuid", include_str!("../library/uuid.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 22] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
@@ -85,6 +91,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
             "server_stream",
             "server_fields",
             "server_state",
+            "bytes_text",
         ],
         true,
     ),
@@ -103,11 +110,16 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
     ("files", &FILE_FUNCTIONS, false),
     ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
+    ("system", &["process_run"], true),
     ("random", &["system_seed"], true),
+    ("regex", &["regex_run", "regex_error", "regex_names"], true),
     ("security", &["security_run"], true),
-    ("storage", &["security_run"], true),
+    ("storage", &["security_run", "bytes_text"], true),
     ("oauth", &["security_run"], true),
+    ("hashing", &["security_run", "bytes_text"], true),
+    ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
+    ("log", &["log_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
@@ -115,7 +127,6 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
 /// The names of the library modules, for completion in imports.
 pub fn library_names() -> Vec<&'static str> {
     let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
-    names.extend(VIRTUAL_MODULES);
     names.sort_unstable();
     names
 }
@@ -150,8 +161,9 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 8] = [
+pub const FILE_FUNCTIONS: [&str; 9] = [
     "read_file",
+    "read_bytes",
     "write_file",
     "append_file",
     "delete_file",
@@ -163,19 +175,10 @@ pub const FILE_FUNCTIONS: [&str; 8] = [
 
 /// The functions of the built-in `system` module: the program's
 /// command-line arguments and its environment variables.
-pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
-
-/// Library modules made only of functions the compiler provides, with no
-/// Destrier source.
-const VIRTUAL_MODULES: [&str; 1] = ["system"];
-
-/// Whether `name` is a library module made only of compiler functions.
-pub fn is_virtual(name: &str) -> bool {
-    VIRTUAL_MODULES.contains(&name)
-}
+pub const SYSTEM_FUNCTIONS: [&str; 3] = ["arguments", "environment", "exit"];
 
 /// The built-in function a name in the merged program stands for, by its
-/// short name: `print`, `read_line` and `panic` are always there; the file
+/// short name: `print`, `eprint`, `read_line` and `panic` are always there; the file
 /// functions come from `files`.
 pub fn built_in_function(name: &str) -> Option<&'static str> {
     if let Some((module, short)) = name.rsplit_once('.') {
@@ -185,9 +188,16 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
             .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
-    ["print", "read_line", "panic"]
-        .into_iter()
-        .find(|function| *function == name)
+    [
+        "print",
+        "eprint",
+        "read_line",
+        "panic",
+        "expect",
+        crate::expect::COMPARED,
+    ]
+    .into_iter()
+    .find(|function| *function == name)
 }
 
 /// The hidden field of a handle's class, holding the runtime's object for
@@ -528,6 +538,34 @@ pub fn load_with(
     root: &Path,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(path, text, root, read, false)
+}
+
+/// Loads the test program `dst test` writes (spec item 148): `text`
+/// imports the `@test` functions of the project's files, private ones
+/// included, and calls the one its argument names. The statements of the
+/// files it imports, which may be scripts of their own, are left out.
+pub fn load_tests(
+    path: &str,
+    text: String,
+    root: &Path,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(
+        path,
+        text,
+        root,
+        &|file| std::fs::read_to_string(file),
+        true,
+    )
+}
+
+fn load_options(
+    path: &str,
+    text: String,
+    root: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    testing: bool,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
     let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let entry_name = entry_module_name(&root, Path::new(path));
@@ -651,11 +689,6 @@ pub fn load_with(
                 } else {
                     None
                 };
-                let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
-                    Some("")
-                } else {
-                    library
-                };
                 let found = match (read(&file), library) {
                     (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {
                         Ok((text.to_string(), format!("<library>/{name}.{EXTENSION}")))
@@ -757,7 +790,16 @@ pub fn load_with(
         }
     }
 
-    // Imported files only declare things.
+    // Imported files only declare things. The test program leaves out
+    // the statements of the scripts it imports.
+    if testing {
+        for module in &mut modules[1..] {
+            module
+                .program
+                .items
+                .retain(|item| !matches!(item, Item::Statement(_)));
+        }
+    }
     for module in &modules[1..] {
         for item in &module.program.items {
             if let Item::Statement(statement) = item {
@@ -816,7 +858,7 @@ pub fn load_with(
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
     let mut imported_names = Vec::new();
-    for module in &modules {
+    for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
             .declared
             .keys()
@@ -893,7 +935,7 @@ pub fn load_with(
                     diagnostics.push(diagnostic);
                     continue;
                 };
-                if target.private.contains(&name.name) {
+                if target.private.contains(&name.name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
                             format!("`{}` is private to `{}`", name.name, target.name),
@@ -1239,7 +1281,7 @@ fn module_name(importer: &str, import: &Import, packages: &Packages) -> Result<S
         return Ok(packages.full_name(package, &path[1..]));
     }
     let joined = path.join(".");
-    if unit != 0 && (library_module(&joined).is_some() || is_virtual(&joined)) {
+    if unit != 0 && library_module(&joined).is_some() {
         // A package's files reach the library by its plain names too.
         return Ok(joined);
     }
@@ -1494,7 +1536,7 @@ fn database_files(
 
 /// The Destrier files below `folder`, leaving out migrations, hidden
 /// folders and build output.
-fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+pub fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     if depth > 8 {
         return;
     }

@@ -2,6 +2,8 @@
 
 `from server import Server, Router, Header, Cookie, Query, Form, Upload, Image, megabytes, kilobytes, depends, Invalid, Reply, Tls, publish, ServerError`
 
+`from server import Every, Daily, Weekly, Monthly, FailedJob`
+
 `from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, client_address`
 
 The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `dst`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
@@ -39,9 +41,9 @@ fun add(item: Item) -> Item {
     item
 }
 
-print(app.test(Request.get("/items/1")).body)
+print(app.test(Request.get("/items/1")).text()!)
 print(app.test(Request.get("/items/7")).status)
-print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).body)
+print(app.test(Request.post("/items", "\{\"name\": \"desk\", \"price\": -3.0}")).text()!)
 ```
 
 ```text output
@@ -68,6 +70,9 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `image_pixels` | `Int` | `40000000` | The most pixels of an `Image` a form takes (see [Limits](#limits)) |
 | `media` | `storage.Media?` | `Folder("media")` | Where `upload.store(...)` saves files, served at `/media/`: a `Folder(path)` or an S3-compatible `Bucket` (see [Storing files](#storing-files) and [Files in a bucket](#files-in-a-bucket)); `none` keeps no files |
 | `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
+| `logger` | `log.Logger?` | `Logger(name = "server")` | Writes a line per request, and one when a handler panics (see [Logging](log.md#the-servers-lines)); `none` writes none |
+| `jobs` | a database | none (memory) | The database [background jobs](#background-jobs) wait in, so that they survive restarts and processes share them (see [Jobs kept in a database](#jobs-kept-in-a-database)) |
+| `job_workers` | `Int` | `4` | How many jobs run at the same time while serving |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
 
@@ -89,7 +94,7 @@ Each parameter of a handler is read from the request, by its name and its type:
 | Parameter | Read from |
 | --- | --- |
 | named in the path (`id` in `/users/{id}`) | the path |
-| `Int`, `Float`, `String`, `Bool`, or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
+| `Int`, `Float`, `String`, `Bool`, a [`Uuid`](hashes-and-ids.md#uuids), or a `List` of them | the query: `?page=2`, `?tag=a&tag=b` |
 | a class | the body, as JSON (decoded like `parse<T>`) |
 | `Header<T>` | the header of that name, with `_` as `-`: `user_agent: Header<String>` reads `user-agent` |
 | `Cookie<T>` | the cookie of that name |
@@ -118,8 +123,8 @@ fun search(words: String, page: Int = 1, exact: Bool? = none) -> String {
     "{words} on page {page}"
 }
 
-print(app.test(Request.get("/search?words=lamp&page=2")).body)
-print(app.test(Request.get("/search?page=two")).body)
+print(app.test(Request.get("/search?words=lamp&page=2")).text()!)
+print(app.test(Request.get("/search?page=two")).text()!)
 ```
 
 ```text output
@@ -145,7 +150,7 @@ fun items(page: Int = 1) -> String ! Invalid {
     "page {page}"
 }
 
-print(app.test(Request.get("/items?page=0")).body)
+print(app.test(Request.get("/items?page=0")).text()!)
 ```
 
 ```text output
@@ -167,7 +172,7 @@ What the handler gives becomes the answer:
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
-A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
+A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and writes the panic through the server's `logger` (on standard error when it has none); the server goes on.
 
 ## Dependencies
 
@@ -196,7 +201,7 @@ fun me(user: String = depends(current_user)) -> String {
     "signed in as {user}"
 }
 
-print(app.test(Request.get("/me").with_header("token", "secret")).body)
+print(app.test(Request.get("/me").with_header("token", "secret")).text()!)
 print(app.test(Request.get("/me").with_header("token", "guess")).status)
 ```
 
@@ -255,12 +260,12 @@ fun signup(form: Form<Signup>) -> String {
     "{form.email}, {form.age}, {form.newsletter}, {form.topics}"
 }
 
-fun post(body: String) -> String {
-    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).body
+fun post(body: String) -> String ! TextError {
+    app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).text()!
 }
 
-print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines"))
-print(post("email=bo%40example.com&age=old"))
+print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines")!)
+print(post("email=bo%40example.com&age=old")!)
 ```
 
 ```text output
@@ -302,7 +307,7 @@ not really a picture
 --edge--
 "
 answer = app.test(Request.post("/notes", body).with_header("content-type", "multipart/form-data; boundary=edge"))
-print(answer.body)
+print(answer.text()!)
 ```
 
 ```text output
@@ -328,18 +333,18 @@ fun add(form: Form<Post>) -> String {
     "{form.photo.kind}, {form.photo.width} × {form.photo.height}"
 }
 
-fun post(file: String) -> String {
+fun post(file: String) -> String ! TextError {
     body = "--edge
 content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
 
 {file}
 --edge--
 "
-    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body
+    app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!
 }
 
-print(post("GIF89a \t \t"))
-print(post("<svg onload=\"alert(1)\"></svg>"))
+print(post("GIF89a \t \t")!)
+print(post("<svg onload=\"alert(1)\"></svg>")!)
 ```
 
 ```text output
@@ -395,7 +400,7 @@ content-disposition: form-data; name=\"portrait\"; filename=\"me.gif\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/apply", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -432,7 +437,7 @@ content-disposition: form-data; name=\"photo\"; filename=\"../../etc/cron.d/x\"
 GIF89a \t \t
 --edge--
 "
-print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).body)
+print(app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!)
 ```
 
 ```text output
@@ -533,7 +538,7 @@ signed = app.test(Request.post("/login", form).with_header("content-type", "appl
 print(signed.status)
 set_cookie = signed.headers.get("set-cookie") ?? ""
 session = set_cookie.slice(0, set_cookie.index_of(";") ?? 0)
-print(app.test(Request.get("/me").with_header("cookie", session)).body)
+print(app.test(Request.get("/me").with_header("cookie", session)).text()!)
 print(app.test(Request.get("/me")).status)
 ```
 
@@ -630,7 +635,7 @@ fun stats(user: String = depends(admin)) -> String {
     "stats for {user}"
 }
 
-print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).body)
+print(app.test(Request.get("/stats").with_header("authorization", "Basic YWRtaW46b3BlbiBzZXNhbWU=")).text()!)
 answer = app.test(Request.get("/stats"))
 print("{answer.status} {answer.headers.get("www-authenticate") ?? ""}")
 ```
@@ -732,7 +737,7 @@ from users import users
 
 app = Server(routers = [users])
 
-print(app.test(Request.get("/users/3")).body)
+print(app.test(Request.get("/users/3")).text()!)
 ```
 
 ```text output
@@ -756,7 +761,7 @@ fun count(to: Int = 3) -> Generator<String> {
     for number in 1..=to { "{number}\n" }
 }
 
-print(app.test(Request.get("/count")).body)
+print(app.test(Request.get("/count")).text()!)
 ```
 
 ```text output
@@ -837,13 +842,160 @@ app.serve(port = 8000)!
 
 An HTTP handler publishes to a topic with `app.publish(topic, text)` (or `publish(topic, text)`); since handlers are atomic, the message goes out only once the handler succeeded.
 
+## Background jobs
+
+A handler answers as soon as it can; work that may take a while, or that should happen even when it fails at first (sending a mail, resizing a picture, calling another service), goes in a job. A job is a function annotated with `@app.job`. A handler queues it with `job.later(...)`, giving the function's arguments, and the job runs after the handler, on the server's job runners:
+
+```destrier
+from server import Server
+from http import Request
+from time import Duration
+
+app = Server()
+
+class Bounced {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+@app.job(retries = 2)
+fun welcome(who: String, greeting: String = "Hello") -> () ! Bounced {
+    if who.is_empty() { fail Bounced("no address") }
+    print("{greeting}, {who}")
+}
+
+@app.post("/members")
+fun join(who: String) -> String {
+    welcome.later(who)
+    welcome.after(Duration.of_days(7), who, greeting = "Still with us")
+    "joined"
+}
+
+print(app.test(Request.post("/members?who=Ana", "")).text()!)
+print(app.run_jobs())
+```
+
+```text output
+joined
+Hello, Ana
+1
+```
+
+- **Queuing.** `job.later(arguments)` queues the job to run as soon as a runner is free; `job.after(delay, arguments)` once a `time.Duration` has passed. The arguments are those of the function, named or not, with its defaults. They are kept as JSON until the job runs, so each must be a type `json.to_json` writes: basic types, lists, maps, classes and enums of those, `Date` and `Instant`.
+- **Only when the handler succeeds.** Handlers are atomic, so a job queued by a handler that then fails is never queued, like its database changes and its publishes. A job queued outside any atomic block is queued at once.
+- **Each run is atomic.** A job runs in an atomic block, like a handler: when it fails or panics, its database changes, files and prints are undone. `@app.job(atomic = false)` turns this off.
+- **Failures.** A job failing with `T ! E` runs again later: 10 seconds after its first run, then a minute, then 10 minutes, then every hour, `retries` times (3 unless the annotation says otherwise; `retries = 0` never runs it again). Each failure is printed on standard error with the failure's `to_string()` (or its class's name). After its last run, a job is **kept as failed**: `app.failed_jobs()` lists them, with their arguments and last failure.
+- **Order.** Jobs due at the same time start in the order they were queued, but several run at the same time (`job_workers`, 4 unless `Server(job_workers = ...)` says otherwise). Like requests, jobs that write the same file take turns.
+
+`app.run_jobs()` runs the jobs that are due now, one after the other, until none is, and gives how many ran: for tests, and for programs that do not serve. `app.serve(...)` runs them by itself, from when it starts until it stops; when it stops, it lets the jobs that are running finish, for a while.
+
+### Jobs kept in a database
+
+Unless the server says otherwise, jobs wait in its memory: a job not yet run when the server stops (a restart, a new version deployed) is lost, and each process runs only the jobs it queued. `Server(jobs = Shop)` keeps them in a database of the program instead, in two tables the server adds to it, `ServerJob` and `ServerSchedule` (`dst migrations make` writes them like the program's own):
+
+```destrier
+from server import Server
+from http import Request
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Member {
+        name: String
+    }
+}
+
+app = Server(jobs = Shop)
+
+class Broken {
+    message: String
+
+    fun status() -> Int {
+        500
+    }
+}
+
+fun broken(error: SqlError) -> Broken {
+    Broken(error.to_string())
+}
+
+@app.job
+fun welcome(who: String) {
+    print("welcome {who}")
+}
+
+@app.post("/members")
+fun join(who: String) -> String ! Broken {
+    Member.create(who).map_failure(broken)!
+    welcome.later(who).map_failure(broken)!
+    "joined"
+}
+
+print(app.test(Request.post("/members?who=Ana", "")).text()!)
+print(app.run_jobs())
+```
+
+```text output
+joined
+welcome Ana
+1
+```
+
+- A job is queued in the same transaction as the handler's own changes to the database: it is there exactly when they are. Queuing can fail like any statement, so `later` and `after` give `() ! SqlError` with a jobs database.
+- Jobs survive restarts, and every process using the database shares them: each job is taken by one process, which runs it. A process that stops while running a job (a crash, a machine lost) leaves it taken; after 10 minutes another process takes it and runs it again. So a job may run more than once, but never zero times: write jobs whose second run does no harm.
+- A failed job is a row of `ServerJob` with `failed` true and its last failure in `error`; set `failed` back to false (in the admin, or with an `update`) to give it another run.
+- Since an atomic block may use only one database, a handler that queues jobs may change no other database.
+
+## Schedules
+
+A function annotated with `@app.schedule(when)` runs again and again while the server serves. It takes no parameters. `when` says when it runs, as a value:
+
+| Schedule | Runs |
+| --- | --- |
+| `Every(days = 0, hours = 0, minutes = 0, seconds = 0)` | At each multiple of the period counted from 1970-01-01 00:00 UTC: `Every(minutes = 15)` at :00, :15, :30 and :45, whenever the server started |
+| `Daily(hour = 0, minute = 0, zone = "UTC")` | Each day at that time |
+| `Weekly(day, hour = 0, minute = 0, zone = "UTC")` | Each week on a `time.Weekday` |
+| `Monthly(day = 1, hour = 0, minute = 0, zone = "UTC")` | Each month on that day; on its last day for months too short (`day = 31` in April) |
+
+```destrier check
+from server import Server, Every, Daily, Weekly
+from time import Weekday
+
+app = Server()
+
+@app.schedule(Every(minutes = 5))
+fun sweep() {
+    print("removing expired sessions")
+}
+
+@app.schedule(Daily(hour = 3, zone = "Europe/Paris"))
+fun backup() {
+    print("backing up")
+}
+
+@app.schedule(Weekly(Weekday.Monday, hour = 9))
+fun digest() {
+    print("sending the weekly digest")
+}
+
+app.serve(port = 8000)!
+```
+
+- Zones are names of the system's zone database (`Europe/Paris`), read when a schedule works out its next run; a time skipped when the clocks go forward runs an hour later, and a time that happens twice runs once. An unknown zone, or an hour that does not exist, stops `app.serve` at once with a `ServerError`.
+- Any class with `fun next(after: Instant) -> Instant ! TimeError` is a schedule too: it gives the first time after `after` it runs.
+- Each run is atomic, like a job's (`@app.schedule(Every(hours = 1), atomic = false)` turns it off). A run that fails is printed on standard error and is not run again: the next one comes at the next time.
+- A run missed while the server was stopped is not made up for: the next one is at the next time after it starts.
+- With `Server(jobs = Shop)`, the processes that share the database share the schedules: each run happens in one of them only.
+
 ## Serving
 
-`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens and one line per request on standard error:
+`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens on standard error, and its `logger` writes one line per request (on standard output, unless the logger says otherwise; see [Logging](log.md#the-servers-lines)):
 
 ```text
 server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
-server: 127.0.0.1 GET /items/1 200 0.2 ms
+2026-12-16T18:15:00.123Z INFO    server: GET /items/1 status=200 milliseconds=0.2 client=127.0.0.1
 ```
 
 `host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.

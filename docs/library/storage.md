@@ -34,8 +34,8 @@ A server's `media` setting is a `storage.Media`: any value with the methods `loc
 
 | Method | Gives | What it does |
 | --- | --- | --- |
-| `put(key, body, content_type = "application/octet-stream")` | `() ! StorageError` | Stores `body`, any bytes, under `key`, replacing what was there |
-| `get(key)` | `StoredFile ! StorageError` | The file under `key`: its `body`, `content_type` and `etag` |
+| `put(key, body, content_type = "application/octet-stream")` | `() ! StorageError` | Stores `body`, text or bytes, under `key`, replacing what was there |
+| `get(key)` | `StoredFile ! StorageError` | The file under `key`: its `body` (`Bytes`; `text()` reads it as text), `content_type` and `etag` |
 | `get_if_changed(key, etag)` | `StoredFile? ! StorageError` | The same, or `none` when the file's tag is still `etag` (for answering 304) |
 | `delete(key)` | `() ! StorageError` | Removes the file; removing a key that holds nothing is not a failure |
 | `signed_url(key, expires_in = 15 minutes)` | `String` | A URL anyone can open to read the file until it expires (7 days at most), without the keys: a presigned URL |
@@ -49,7 +49,7 @@ from time import Duration
 bucket = Bucket.from_environment() ?? panic("no bucket configured")
 bucket.put("notes/hello.txt", "Hello", content_type = "text/plain")!
 note = bucket.get("notes/hello.txt")!
-print("{note.body} ({note.content_type})")
+print("{note.text()!} ({note.content_type})")
 print(bucket.signed_url("notes/hello.txt", expires_in = Duration.of_hours(1)))
 bucket.delete("notes/hello.txt")!
 ```

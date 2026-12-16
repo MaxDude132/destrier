@@ -88,12 +88,12 @@ feeds = { git = "github.com/someone/feeds", version = "0.3.1", allow = ["network
 
 | Effect | Lets the package use |
 | --- | --- |
-| `console` | `print`, `read_line` |
+| `console` | `print`, `eprint`, `read_line`, the `log` module |
 | `files` | the `files` module, `read_translations` of `i18n`, `Folder` of `storage`, and a page's `save`, `load`, `remove` |
 | `network` | `get`, `post`, `put`, `delete`, `send` and `Client` of `http`, `Server`, `Admin`, `Bucket`, a page's `fetch` and `upload` |
 | `database` | `connect`, `sqlite`, `postgres` of `sql`, and `Admin` |
 | `mail` | `Mailer` and `MailSession` of `mail` |
-| `environment` | `arguments` and `environment` of `system` |
+| `environment` | the `system` module: `arguments`, `environment`, `run`, `run_all`, `exit` |
 | `foreign` | [`foreign` blocks](../language/foreign.md): C code, which can do anything, so allow it only to a package you trust as much as your own code |
 
 The check is on what a package's files name: a package handed a connection, a mailer or a function by your code may use it, since you gave it. A package's own packages get no more than it has: when `feeds` lets its `http_tools` use the network, `http_tools` may only do so if your project allows `feeds` the network too.

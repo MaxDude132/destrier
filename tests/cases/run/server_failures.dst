@@ -52,19 +52,19 @@ fun add(note: Note) -> Note {
     note
 }
 
-fun see(response: Response) {
-    print("{response.status} {response.body}")
+fun see(response: Response) -> Unit ! TextError {
+    print("{response.status} {response.text()!}")
 }
 
-see(app.test(Request.get("/notes/1").with_header("token", "secret")))
-see(app.test(Request.get("/notes/2").with_header("token", "secret")))
-see(app.test(Request.get("/notes/1")))
-see(app.test(Request.post("/notes", "\{\"text\": \"milk\"}")))
-see(app.test(Request.post("/notes", "\{\"text\": \"eggs\", \"pinned\": true, \"color\": null}")))
-see(app.test(Request.patch("/notes", "\{}")))
+see(app.test(Request.get("/notes/1").with_header("token", "secret")))!
+see(app.test(Request.get("/notes/2").with_header("token", "secret")))!
+see(app.test(Request.get("/notes/1")))!
+see(app.test(Request.post("/notes", "\{\"text\": \"milk\"}")))!
+see(app.test(Request.post("/notes", "\{\"text\": \"eggs\", \"pinned\": true, \"color\": null}")))!
+see(app.test(Request.patch("/notes", "\{}")))!
 error: ApiError = NotFound("gone")
 print(to_json(error))
-document = app.test(Request.get("/openapi.json")).body
+document = app.test(Request.get("/openapi.json")).text()!
 print(document.contains("\"name\":\"token\""))
 print(document.contains("\"401\":\{\"content\""))
 // The shape `ApiError` is listed as the classes that fit it.
