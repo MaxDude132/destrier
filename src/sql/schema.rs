@@ -4,7 +4,7 @@
 //! tables a statement may reach through triggers, cascades and views.
 
 use super::analyze::{self, Catalog, Column, Kind, Operation, Relation};
-use super::backend::{BACKENDS, Postgres};
+use super::backend::BACKENDS;
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::syntax::*;
@@ -1250,19 +1250,44 @@ impl Schema {
 
     /// The statements that create the database, in the form the runtime
     /// takes: sections separated by \x1e, statements by \x1f. First each
-    /// backend's statements, in the order of [`BACKENDS`], then the query
-    /// that describes an existing Postgres database and the description
-    /// this schema gives (see [`Postgres::catalog_check`]).
+    /// backend's statements, in the order of [`BACKENDS`], then for each
+    /// backend the query that describes an existing database and the
+    /// description this schema gives (empty for SQLite, which compares the
+    /// text of its tables). See [`sections`] for the sections after these.
     pub fn creation(&self) -> Result<String, String> {
         let order = self.creation_order()?;
         let mut sections: Vec<String> = BACKENDS
             .iter()
             .map(|backend| backend.creation(self, &order).join("\x1f"))
             .collect();
-        let (check, expected) = Postgres.catalog_check(self);
-        sections.push(check);
-        sections.push(expected);
+        for backend in BACKENDS {
+            let (check, expected) = backend.catalog_check(self).unwrap_or_default();
+            sections.push(check);
+            sections.push(expected);
+        }
         Ok(sections.join("\x1e"))
+    }
+}
+
+/// The places of the sections of a schema's text (as the runtime reads
+/// them, `schema_section` in runtime/sql.c, which has the same numbers).
+pub mod sections {
+    use super::BACKENDS;
+
+    /// The query describing a database of the backend at `index`.
+    pub fn check(index: usize) -> usize {
+        BACKENDS.len() + 2 * index
+    }
+
+    /// The database's name and migrations, when it has migrations.
+    pub fn history() -> usize {
+        3 * BACKENDS.len()
+    }
+
+    /// The statements that add the admin's accounts table, for the backend
+    /// at `index`.
+    pub fn added(index: usize) -> usize {
+        3 * BACKENDS.len() + 1 + index
     }
 }
 

@@ -1,4 +1,5 @@
-// SQL databases: SQLite and Postgres, both built into the runtime.
+// SQL databases: SQLite, Postgres, MySQL and MariaDB, all built into the
+// runtime.
 //
 // A database is declared with its schema and where it lives:
 //
@@ -17,7 +18,8 @@
 // Enum columns are stored as text through their JSON form.
 from json import parse, to_json
 // Date and Instant columns are stored as text in SQLite, as DATE and
-// TIMESTAMPTZ in Postgres.
+// TIMESTAMPTZ in Postgres, as DATE and DATETIME(6) (in UTC) in MySQL and
+// MariaDB.
 from time import Date, DateTime, Instant, TimeError, Zone
 
 // Why a statement failed: the database's name and the database's message.
@@ -30,7 +32,8 @@ class SqlError {
     }
 }
 
-// Where a database lives: made by `sqlite`, `postgres` or `connect`.
+// Where a database lives: made by `sqlite`, `postgres`, `mysql`, `mariadb`
+// or `connect`.
 class Location {
     driver: String
     address: String
@@ -48,17 +51,35 @@ fun postgres(url: String) -> Location {
     Location("postgres", url)
 }
 
-// A database of either kind, by a URL whose start chooses it, so one program
+// A MySQL database (8.0 or later), by its URL:
+// `mysql://user:password@host:3306/name?ssl-mode=REQUIRED`.
+fun mysql(url: String) -> Location {
+    Location("mysql", url)
+}
+
+// A MariaDB database (10.6 or later), by its URL:
+// `mariadb://user:password@host:3306/name?ssl-mode=REQUIRED`.
+fun mariadb(url: String) -> Location {
+    Location("mariadb", url)
+}
+
+// A database of any kind, by a URL whose start chooses it, so one program
 // can use SQLite in one place and Postgres in another:
 //
 //     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
 //
-// `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or
-// `postgres://...` (also `postgresql://...`). Any other URL fails every
-// statement with a `SqlError`.
+// `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
+// `postgres://...` (also `postgresql://...`), `mysql://...` or
+// `mariadb://...`. Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
+    }
+    if url.starts_with("mysql://") {
+        return Location("mysql", url)
+    }
+    if url.starts_with("mariadb://") {
+        return Location("mariadb", url)
     }
     if url.starts_with("sqlite:") {
         path = url.slice(7, url.length())

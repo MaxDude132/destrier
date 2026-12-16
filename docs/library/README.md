@@ -19,7 +19,7 @@ Destrier's standard library comes in two parts.
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
 - [Buckets](storage.md): the `storage` module (files in S3-compatible buckets such as AWS S3, Cloudflare R2, Railway buckets and MinIO: put, get, delete and signed URLs; a server keeps its uploads there with `Server(media = bucket)`, or in a `Folder`).
-- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
+- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite, Postgres, MySQL and MariaDB: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English, French and Norwegian, and in any language a program brings; with the server's `languages()` middleware, each request's language).
 

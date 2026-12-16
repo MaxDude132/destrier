@@ -22,9 +22,19 @@ jobs:
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret';"
           sudo -u postgres createdb -O destrier destrier_test
+      # The runner's MySQL 8 (user root, password root), and MariaDB in a
+      # container beside it.
+      - name: Start MySQL and MariaDB for the sql tests
+        run: |
+          sudo systemctl start mysql.service
+          mysql -uroot -proot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
+          docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
+          for try in $(seq 1 30); do docker exec mariadb mariadb -uroot -proot -e "GRANT ALL ON *.* TO 'destrier'@'%'" && break; sleep 2; done
       - run: cargo test
         env:
           DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
+          DESTRIER_MYSQL_URL: mysql://destrier:secret@127.0.0.1:3306/destrier_test
+          DESTRIER_MARIADB_URL: mariadb://destrier:secret@127.0.0.1:3307/destrier_test
           # The runner's default `clang` is a newer one without the
           # WebAssembly runtime library; clang-18 has it (installed above).
           DESTRIER_WEB_CC: clang-18
