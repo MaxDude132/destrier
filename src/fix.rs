@@ -31,7 +31,13 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
             break;
         }
         applied += count;
+        let wrote_folder = fixes
+            .iter()
+            .any(|(_, replacement)| replacement == "Folder(");
         text = apply(&text, fixes);
+        if wrote_folder {
+            text = import_folder(&text);
+        }
     }
     // Some fixes write a `match` on one column: a file that was in the
     // Destrier style is put back in it.
@@ -167,6 +173,42 @@ fn tidy(text: &str, mut fixes: Vec<(Span, String)>) -> Vec<(Span, String)> {
         *replacement = out;
     }
     fixes
+}
+
+/// `text` importing `Folder` from `storage`, for the fix of a server's
+/// `media = "..."` (spec item 135): added to a `from storage import` line
+/// when there is one, or as a line of its own after the other imports.
+fn import_folder(text: &str) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let is_import =
+        |line: &str| line.trim_start().starts_with("from ") && line.contains(" import ");
+    if let Some(index) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("from storage import "))
+    {
+        let line = lines[index];
+        let names = &line[line.find(" import ").map_or(0, |at| at + 8)..];
+        if names.split(',').any(|name| name.trim() == "Folder") {
+            return text.to_string();
+        }
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let mut out: String = lines[..index].concat();
+        out.push_str(&format!("{body}, Folder{ending}"));
+        out.push_str(&lines[index + 1..].concat());
+        return out;
+    }
+    let after = lines
+        .iter()
+        .rposition(|line| is_import(line))
+        .map_or(0, |index| index + 1);
+    let mut out: String = lines[..after].concat();
+    if after > 0 && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("from storage import Folder\n");
+    out.push_str(&lines[after..].concat());
+    out
 }
 
 /// `text` with each span replaced; the spans are sorted and do not overlap.

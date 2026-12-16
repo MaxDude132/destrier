@@ -66,7 +66,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `body_limit` | `Int` | `33554432` (32 MB) | The largest request body taken, in bytes: a larger one gets a 413 |
 | `upload_limit` | `Int` | `10485760` (10 MB) | The largest file a form takes, in bytes: a larger one is a 422 for its field (see [Limits](#limits)) |
 | `image_pixels` | `Int` | `40000000` | The most pixels of an `Image` a form takes (see [Limits](#limits)) |
-| `media` | `String` | `"media"` | The folder `upload.store(...)` saves into, served at `/media/`; `""` turns it off (see [Storing files](#storing-files)) |
+| `media` | `storage.Media?` | `Folder("media")` | Where `upload.store(...)` saves files, served at `/media/`: a `Folder(path)` or an S3-compatible `Bucket` (see [Storing files](#storing-files) and [Files in a bucket](#files-in-a-bucket)); `none` keeps no files |
 | `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
@@ -404,13 +404,14 @@ print(app.test(Request.post("/apply", body).with_header("content-type", "multipa
 
 ### Storing files
 
-`upload.store(folder)` keeps a file in the server's media folder: in `folder` inside it, under a new random name with the extension of its kind, never the client's name (`photos/k3Zq...Xw.png`). It gives that path, to keep in the database, and the server serves the file at `/media/` and that path. The media folder is the setting `media`, `"media"` by default, relative to the folder the server runs in; `media = ""` turns it off. A `folder` that leaves the media folder (`..`, an absolute path) is a `FileError`.
+`upload.store(folder)` keeps a file in the server's media folder: in `folder` inside it, under a new random name with the extension of its kind, never the client's name (`photos/k3Zq...Xw.png`). It gives that path, to keep in the database, and the server serves the file at `/media/` and that path. The media folder is the setting `media`, `Folder("media")` by default (`Folder` comes from the [`storage` module](storage.md)), relative to the folder the server runs in; `media = none` turns it off. A `folder` that leaves the media folder (`..`, an absolute path) is a `FileError`.
 
 ```destrier
 from server import Server, Form, Image
 from http import Request
+from storage import Folder
 
-app = Server(media = "uploads")
+app = Server(media = Folder("uploads"))
 
 class Post {
     photo: Image
@@ -441,6 +442,40 @@ stored
 Files are stored as they were sent, metadata (a photo's GPS position, say) included. Served files have `x-content-type-options: nosniff`, so a browser takes a file for what its extension says, and an SVG file (one that `only(["svg"])` let through) is served with a content security policy that runs no script in it. `upload.safe_name()` gives the client's file name cut to letters, digits, `.`, `-` and `_`, with no folders and no leading dot, to show or to offer as a download name.
 
 In the API docs, an `Image` field is a binary string with the media type `image/*`.
+
+### Files in a bucket
+
+A platform that starts each deploy on a fresh disk (Railway, Fly.io, Cloud Run, Kubernetes without a volume) loses the media folder at the next deploy, and two instances of a server cannot share one. Given a `Bucket` instead of a `Folder`, `media` keeps the files in an S3-compatible bucket (AWS S3, Cloudflare R2, Railway buckets, MinIO; see [Buckets](storage.md)):
+
+```destrier check
+from server import Server, Form, Image
+from storage import Bucket, Folder
+
+app = Server(media = Bucket.from_environment() ?? Folder("media"))
+
+class Post {
+    photo: Image
+}
+
+@app.post("/posts")
+fun add(form: Form<Post>) -> String {
+    match form.photo.store("photos") {
+        Failure(error) => panic("could not store the photo: {error.message}")
+        stored => stored
+    }
+}
+```
+
+With a bucket, nothing else changes:
+
+- `upload.store(folder)` puts the file in the bucket under the same path it would have in the folder (`photos/k3Zq...Xw.png`, after the bucket's `folder` if it has one), with its media type, and gives that path. A request the bucket refuses is a `FileError` with its message.
+- `/media/<path>` answers the file from the bucket, through the server: with its type, its `etag`, `x-content-type-options: nosniff`, and a 304 when the browser's `If-None-Match` is still its tag. Missing files are 404s; a bucket that cannot be read gives a 502. Buckets can stay private (Railway's always are), and links stay on the site.
+- The [admin](admin.md)'s file and picture columns store through `store`, so they go to the bucket too.
+- The paths kept in the database are the same, so a site moves from a folder to a bucket by copying the folder's files into the bucket (`aws s3 sync media/ s3://<bucket>/ --endpoint-url ...`, `rclone copy`, `mc mirror`).
+
+`Bucket.from_environment()` gives `none` where `ENDPOINT` is not set, so with `?? Folder("media")` the same program keeps files in the media folder on a laptop and in the bucket where the platform sets the bucket's variables. On Railway, add the bucket's `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `REGION` to the service's variables as references.
+
+Files answered from a bucket go through the server's memory whole; for files of hundreds of megabytes, store them with a [`Bucket`](storage.md) and link to a `signed_url` instead.
 
 ## Signing in
 

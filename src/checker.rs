@@ -4237,6 +4237,21 @@ impl Checker {
         for help in self.mismatch_help(actual, expected) {
             diagnostic = diagnostic.with_help(help);
         }
+        // A server's `media` was a folder's path until it took a folder or
+        // a bucket (spec item 135): `dst fix` writes `Folder(...)` around
+        // it (and the import, see fix.rs).
+        let media = matches!(
+            self.display(expected).as_str(),
+            "storage.Media" | "storage.Media?"
+        );
+        if media && matches!(actual, Type::String) {
+            diagnostic = diagnostic
+                .with_help(
+                    "a server's `media` is a `Folder(...)` or a `Bucket` from the `storage` module: `media = Folder(\"uploads\")`; `dst fix` writes it",
+                )
+                .with_fix(Span::at(span.start), "Folder(")
+                .with_fix(Span::at(span.end), ")");
+        }
         self.error(diagnostic);
     }
 
