@@ -1,4 +1,4 @@
-// Starts `dst lsp` for .dst files.
+// Starts `dst lsp` for .dst files, and `dst debug` for debug sessions.
 const vscode = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
 
@@ -20,6 +20,15 @@ function activate(context) {
         );
     });
     context.subscriptions.push({ dispose: () => client && client.stop() });
+    // The debugger: `dst debug` speaks the Debug Adapter Protocol.
+    context.subscriptions.push(
+        vscode.debug.registerDebugAdapterDescriptorFactory("destrier", {
+            createDebugAdapterDescriptor() {
+                const dst = vscode.workspace.getConfiguration("destrier").get("path") || "dst";
+                return new vscode.DebugAdapterExecutable(dst, ["debug"]);
+            },
+        }),
+    );
 }
 
 function deactivate() {

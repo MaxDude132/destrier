@@ -1,4 +1,4 @@
-//! Tests of the `log` library module (spec-questions item 143): levels,
+//! Tests of the `log` library module (spec-questions item 144): levels,
 //! fields, text and JSON lines, the three outputs, the environment's
 //! defaults, lines held by atomic blocks, and the server's request lines.
 
