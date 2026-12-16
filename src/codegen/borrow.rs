@@ -335,6 +335,10 @@ pub(super) fn visit_expression<'a>(
         ExpressionKind::Partial { captured, .. } => captured
             .iter()
             .for_each(|item| visit_expression(item, visit)),
+        ExpressionKind::Foreign(call) => call
+            .arguments
+            .iter()
+            .for_each(|item| visit_expression(item, visit)),
         ExpressionKind::Unary { operand, .. } => visit_expression(operand, visit),
         ExpressionKind::Binary { left, right, .. } => {
             visit_expression(left, visit);

@@ -1,0 +1,6 @@
+foreign "c" {
+    fun length(text: Text) -> Size = "strlen"
+    fun absolute(value: Int32?) -> Int32 = "abs"
+    fun broken(value: Int32) -> Int32 = "not-a-name"
+    handle Int32 = "free"
+}
