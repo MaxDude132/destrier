@@ -1,0 +1,94 @@
+// Hashes of text: SHA-2, SHA-3, and MD5 and SHA-1 for the checksums older
+// formats still use. Each gives the digest in lowercase hexadecimal.
+//
+//     from hashing import sha256
+//
+//     print(sha256("hello"))   // 2cf24dba5fb0a30e26e83b2ac5b9e29e...
+//
+// A hash of a password is not a hash from this module: use
+// `security.hash_password`, which is slow on purpose and salted. MD5 and
+// SHA-1 are broken for security (two texts with one hash can be made): use
+// them only to match what another system computes.
+
+// The SHA-256 of `text` (its UTF-8 bytes): 64 hexadecimal digits.
+fun sha256(text: String) -> String {
+    digest("sha256", text)
+}
+
+// The SHA-224 of `text`: 56 hexadecimal digits.
+fun sha224(text: String) -> String {
+    digest("sha224", text)
+}
+
+// The SHA-384 of `text`: 96 hexadecimal digits.
+fun sha384(text: String) -> String {
+    digest("sha384", text)
+}
+
+// The SHA-512 of `text`: 128 hexadecimal digits.
+fun sha512(text: String) -> String {
+    digest("sha512", text)
+}
+
+// The SHA3-256 of `text`: 64 hexadecimal digits.
+fun sha3_256(text: String) -> String {
+    digest("sha3-256", text)
+}
+
+// The SHA3-512 of `text`: 128 hexadecimal digits.
+fun sha3_512(text: String) -> String {
+    digest("sha3-512", text)
+}
+
+// The SHA-1 of `text`: 40 hexadecimal digits. Broken for security.
+fun sha1(text: String) -> String {
+    digest("sha1", text)
+}
+
+// The MD5 of `text`: 32 hexadecimal digits. Broken for security.
+fun md5(text: String) -> String {
+    digest("md5", text)
+}
+
+// The HMAC-SHA256 of `text` with `secret`, in hexadecimal: what webhooks
+// (GitHub's `X-Hub-Signature-256`, Stripe's, Slack's) send to prove who
+// sent them. Compare it with `security.same_text`, never `==`.
+// `security.sign` gives the same signature in base64url.
+fun hmac_sha256(text: String, secret: String) -> String {
+    keyed("sha256", text, secret)
+}
+
+// The HMAC-SHA512 of `text` with `secret`, in hexadecimal.
+fun hmac_sha512(text: String, secret: String) -> String {
+    keyed("sha512", text, secret)
+}
+
+// The HMAC-SHA1 of `text` with `secret`, in hexadecimal, for services that
+// still sign with it (Twilio, older webhooks).
+fun hmac_sha1(text: String, secret: String) -> String {
+    keyed("sha1", text, secret)
+}
+
+// ----- What the module uses --------------------------------------------------
+
+private fun digest(algorithm: String, text: String) -> String {
+    run("digest", [algorithm, text])
+}
+
+private fun keyed(algorithm: String, text: String, secret: String) -> String {
+    run("hmac", [algorithm, secret, text])
+}
+
+private fun run(operation: String, arguments: List<String>) -> String {
+    fun field(text: String) -> String {
+        "{text.length()}:{text}"
+    }
+    answer = security_run(operation, arguments.map(field).join(""))
+    // `2:ok` then the hexadecimal digits as one field.
+    if !answer.starts_with("2:ok") {
+        panic("hashing: {answer}")
+    }
+    rest = answer.slice(4, answer.length())
+    colon = rest.index_of(":") ?? panic("hashing: {answer}")
+    rest.slice(colon + 1, rest.length())
+}

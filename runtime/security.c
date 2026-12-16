@@ -9,6 +9,8 @@
 
 int destrier_random_bytes(unsigned char *out, size_t length);
 void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+size_t destrier_digest(const char *name, const unsigned char *key, size_t key_length, bool keyed,
+                       const unsigned char *input, size_t length, unsigned char out[64]);
 void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
                         size_t length, unsigned char out[32]);
 int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
@@ -387,6 +389,63 @@ String *destrier_security_run(String *operation, String *arguments) {
             security_field(&out, (const char *)bytes, length);
         }
         free(bytes);
+    } else if (strcmp(name, "digest") == 0 || strcmp(name, "hmac") == 0) {
+        // The digest of the last field with the algorithm named by the
+        // first (and, for `hmac`, the secret in the second), in lowercase
+        // hex (spec item 137).
+        bool keyed = name[0] == 'h';
+        char algorithm[16] = {0};
+        memcpy(algorithm, starts[0], lengths[0] < 15 ? lengths[0] : 15);
+        size_t text = keyed ? 2 : 1;
+        unsigned char digest[64];
+        size_t size = destrier_digest(algorithm, (const unsigned char *)starts[1], lengths[1],
+                                      keyed, (const unsigned char *)starts[text], lengths[text],
+                                      digest);
+        if (size == 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "unknown hash");
+        } else {
+            SecurityText hex = {0};
+            security_hex(&hex, digest, size);
+            security_field_c(&out, "ok");
+            security_field(&out, hex.bytes, hex.length);
+            free(hex.bytes);
+        }
+    } else if (strcmp(name, "uuid") == 0) {
+        // A random UUID (version 4), or with version 7 one starting with
+        // the Unix time in milliseconds (RFC 9562), so that they sort by
+        // time.
+        unsigned char bytes[16];
+        bool time_ordered = lengths[0] == 1 && starts[0][0] == '7';
+        if (destrier_random_bytes(bytes, sizeof bytes) != 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "no random bytes");
+        } else {
+            if (time_ordered) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                uint64_t milliseconds =
+                    (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+                for (int index = 0; index < 6; index++) {
+                    bytes[index] = (unsigned char)(milliseconds >> (40 - 8 * index));
+                }
+            }
+            bytes[6] = (unsigned char)((bytes[6] & 0x0F) | (time_ordered ? 0x70 : 0x40));
+            bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80);
+            SecurityText hex = {0};
+            security_hex(&hex, bytes, 16);
+            char text[37];
+            for (int from = 0, to = 0; from < 32; from++) {
+                if (from == 8 || from == 12 || from == 16 || from == 20) {
+                    text[to++] = '-';
+                }
+                text[to++] = hex.bytes[from];
+                text[to] = '\0';
+            }
+            free(hex.bytes);
+            security_field_c(&out, "ok");
+            security_field_c(&out, text);
+        }
     } else if (strcmp(name, "sha256_hex") == 0) {
         // The SHA-256 of the whole argument text's bytes (not a field, so
         // that bytes that are not UTF-8 count as they are), in lowercase hex.
