@@ -123,8 +123,9 @@ impl Printer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.line(format!(
-                    "Type {} = {}",
+                    "Type {}{} = {}",
                     declaration.name.name,
+                    type_parameters_text(&declaration.type_parameters),
                     type_text(&declaration.value)
                 ));
             }

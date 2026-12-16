@@ -106,6 +106,24 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
 
+/// The names of the library modules, for completion in imports.
+pub fn library_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
+    names.extend(VIRTUAL_MODULES);
+    names.sort_unstable();
+    names
+}
+
+/// The functions a library module offers that the compiler provides
+/// itself (`files.read_file`), leaving out those private to the module.
+pub fn compiler_functions(module: &str) -> Vec<&'static str> {
+    COMPILER_FUNCTIONS
+        .iter()
+        .filter(|(owner, _, private)| *owner == module && !private)
+        .flat_map(|(_, functions, _)| functions.iter().copied())
+        .collect()
+}
+
 /// Whether a full name (`json.Json`, `time.Date.of`) belongs to a library
 /// module.
 pub fn is_library_name(name: &str) -> bool {
@@ -156,9 +174,15 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
             .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
-    ["print", "read_line", "panic", "expect", crate::expect::COMPARED]
-        .into_iter()
-        .find(|function| *function == name)
+    [
+        "print",
+        "read_line",
+        "panic",
+        "expect",
+        crate::expect::COMPARED,
+    ]
+    .into_iter()
+    .find(|function| *function == name)
 }
 
 /// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
@@ -278,7 +302,13 @@ pub fn load_tests(
     text: String,
     root: &Path,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
-    load_options(path, text, root, &|file| std::fs::read_to_string(file), true)
+    load_options(
+        path,
+        text,
+        root,
+        &|file| std::fs::read_to_string(file),
+        true,
+    )
 }
 
 fn load_options(
@@ -569,6 +599,7 @@ fn load_options(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
+    let mut imported_names = Vec::new();
     for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
             .declared
@@ -632,6 +663,10 @@ fn load_options(
                         .with_related(declared, "declared `private` here"),
                     );
                     continue;
+                }
+                imported_names.push((name.span, declared));
+                if let Some(alias) = &name.alias {
+                    imported_names.push((alias.span, declared));
                 }
                 let (bound, bound_span) = name.bound();
                 if let Some(&earlier) = module.declared.get(bound) {
@@ -740,6 +775,7 @@ fn load_options(
         page_paths: Vec::new(),
         admin_accounts: Vec::new(),
         listed_tables,
+        imported_names,
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
@@ -1514,7 +1550,10 @@ impl Renamer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.rename(&mut declaration.name);
-                self.type_expression(&mut declaration.value);
+                let value = &mut declaration.value;
+                self.with_type_parameters(&mut declaration.type_parameters, |renamer| {
+                    renamer.type_expression(value);
+                });
             }
             Item::Statement(statement) => {
                 // Top-level bindings of the entry script are not visible in

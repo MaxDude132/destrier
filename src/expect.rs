@@ -66,9 +66,9 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     if rewriter.count == 0 {
         return (checked, diagnostics);
     }
-    sources.files.push(
-        SourceFile::new(GENERATED_FILE, " ".repeat(rewriter.next - base + 1)).at(base),
-    );
+    sources
+        .files
+        .push(SourceFile::new(GENERATED_FILE, " ".repeat(rewriter.next - base + 1)).at(base));
     crate::equality::check_with(program, sources)
 }
 

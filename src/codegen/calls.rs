@@ -1078,6 +1078,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(value.value, &value.ty)?;
                 self.string_literal("division by zero").into()
             }
+            CType::Class(instance) if self.class_of(instance) == self.negative_exponent => {
+                self.release(value.value, &value.ty)?;
+                self.string_literal("negative exponent").into()
+            }
             CType::Class(instance) if self.class_of(instance) == self.float_error => {
                 // `FloatError.to_string()`.
                 let layout = self.instances[instance].llvm;
@@ -1868,7 +1872,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     || self.class_of(*instance) == self.index_error
                     || self.class_of(*instance) == self.key_error
                     || self.class_of(*instance) == self.division_by_zero
-                    || self.class_of(*instance) == self.float_error =>
+                    || self.class_of(*instance) == self.float_error
+                    || self.class_of(*instance) == self.negative_exponent =>
             {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));

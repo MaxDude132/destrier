@@ -216,7 +216,10 @@ fn gives_each_test_a_fresh_postgres_database() {
         eprintln!("skipped Postgres: set DESTRIER_POSTGRES_URL to test it");
         return;
     };
-    let work = project("postgres", &[("shop.dst", &shop(&format!("postgres(\"{url}\")")))]);
+    let work = project(
+        "postgres",
+        &[("shop.dst", &shop(&format!("postgres(\"{url}\")")))],
+    );
     for _ in 0..2 {
         let output = dst_test(&work, &[]);
         assert_eq!(output.status.code(), Some(0), "{}", shown(&output));

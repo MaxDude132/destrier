@@ -72,7 +72,8 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
     };
     let mut tests = Vec::new();
     let mut skipped = Vec::new();
-    let mut aliases: HashSet<String> = HashSet::from(["arguments".to_string(), "which".to_string()]);
+    let mut aliases: HashSet<String> =
+        HashSet::from(["arguments".to_string(), "which".to_string()]);
     for file in files {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
@@ -201,7 +202,11 @@ pub fn run(executable: &Path, tests: &[Test], jobs: usize, work: &Path) -> bool 
     let noun = if tests.len() == 1 { "test" } else { "tests" };
     let files: HashSet<&str> = tests.iter().map(|test| test.file.as_str()).collect();
     let file_noun = if files.len() == 1 { "file" } else { "files" };
-    println!("running {} {noun} from {} {file_noun}", tests.len(), files.len());
+    println!(
+        "running {} {noun} from {} {file_noun}",
+        tests.len(),
+        files.len()
+    );
     let next = AtomicUsize::new(0);
     let outcomes: Mutex<Vec<Option<Outcome>>> =
         Mutex::new((0..tests.len()).map(|_| None).collect());
@@ -231,7 +236,9 @@ pub fn run(executable: &Path, tests: &[Test], jobs: usize, work: &Path) -> bool 
             });
         }
     });
-    let outcomes = outcomes.into_inner().unwrap_or_else(|error| error.into_inner());
+    let outcomes = outcomes
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
     let mut failed = 0;
     for (test, outcome) in tests.iter().zip(outcomes) {
         let Some(outcome) = outcome else { continue };

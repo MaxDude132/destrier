@@ -68,7 +68,7 @@ expect failed: example.dst:10:1: expect("ab".length() >= 3)
 expect failed: example.dst:11:1: expect(total([]) > 0 && total([1]) > 0)
 ```
 
-Other conditions show only the check as written. `expect` takes a `Bool`; a list or map is compared with a method that gives one (`items.length() == 2`, `prices.get("pen") == 3`).
+Other conditions show only the check as written. `expect` takes a `Bool`. Lists, maps and sets compare with `==` and are shown when their items can be printed: `expect(names.sorted() == ["Ada", "Ben"])`.
 
 ## Running tests
 
