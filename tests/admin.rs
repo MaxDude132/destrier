@@ -1157,7 +1157,7 @@ print("accounts: {AdminUser.count()!}")
     assert_eq!(text(&normal).trim(), "accounts: 2", "{}", text(&normal));
 }
 
-/// A `Uuid` column (spec item 142): the API writes it as text and reads it
+/// A `Uuid` column (spec item 143): the API writes it as text and reads it
 /// with `Uuid.parse`, refusing a text that is not one.
 #[test]
 fn uuid_columns_are_text_in_the_api() {

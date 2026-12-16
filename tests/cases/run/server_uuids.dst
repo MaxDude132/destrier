@@ -1,4 +1,4 @@
-// Uuid in a server (spec item 142): read from the path, the query and JSON
+// Uuid in a server (spec item 143): read from the path, the query and JSON
 // bodies, written in answers, described in the OpenAPI document.
 from server import Server, Query
 from http import Request
