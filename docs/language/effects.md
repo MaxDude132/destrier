@@ -8,12 +8,12 @@ An effect is anything observable outside the computation. Every effect acts on a
 
 | Target | Acted on by |
 | --- | --- |
-| the console | `print`, `read_line` |
+| the console | `print`, `eprint`, `read_line` (standard output and error output are one target, so they stay in written order) |
 | one file | `read_file`, `write_file`, `append_file`, `delete_file`, `file_exists` (a folder is the same target as every file inside it, so `list_folder` and `create_folder` are ordered with them) |
 | one URL | `get`, `post`, `put`, `delete`, `send` of the `http` module (the exact URL, query included) |
 | one database table | every statement of the `sql` module, through the tables it reads or writes (views, triggers and cascades included) |
 | the clock | `now()`, which also waits for every statement above it in its block |
-| everything above and below | `sleep(duration)`, a barrier |
+| everything above and below | `sleep(duration)`, `run(program)` and `exit(code)` of the `system` module: barriers |
 
 `Random.seeded(seed)` is pure: drawing numbers is computing. `Random.from_system()` reads `/dev/urandom` like a file. `arguments()` and `environment(name)` never change during a run, so they act on nothing.
 
@@ -83,7 +83,7 @@ top level
 
 ## Leaving early
 
-When a statement leaves the function (`!` on a failure, `?` on `none`, `return`, `fail`, `panic`):
+When a statement leaves the function (`!` on a failure, `?` on `none`, `return`, `fail`, `panic`, `exit`):
 
 - Effects written **before** it always happen, so a `print` above a failing line always appears.
 - Effects written **after** it that have not started are cancelled.

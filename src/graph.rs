@@ -1857,6 +1857,12 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
+                "process_run" => {
+                    // Another program may act on any file, URL or table: a
+                    // barrier, like `sleep`.
+                    value.effects.insert(Target::Pause);
+                    return value;
+                }
                 "server_run" => {
                     // Serving runs until the program is stopped.
                     value.effects.insert(Target::Pause);

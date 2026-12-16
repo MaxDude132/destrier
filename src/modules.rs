@@ -37,7 +37,7 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 14] = [
+const LIBRARY: [(&str, &str); 15] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -51,13 +51,14 @@ const LIBRARY: [(&str, &str); 14] = [
     ("server", include_str!("../library/server.dst")),
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
+    ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -98,6 +99,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("files", &FILE_FUNCTIONS, false),
     ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
+    ("system", &["process_run"], true),
     ("random", &["system_seed"], true),
     ("security", &["security_run"], true),
     ("storage", &["security_run"], true),
@@ -140,10 +142,6 @@ pub const FILE_FUNCTIONS: [&str; 8] = [
 /// The functions of the built-in `system` module: the program's
 /// command-line arguments and its environment variables.
 pub const SYSTEM_FUNCTIONS: [&str; 3] = ["arguments", "environment", "exit"];
-
-/// Library modules made only of functions the compiler provides, with no
-/// Destrier source.
-const VIRTUAL_MODULES: [&str; 1] = ["system"];
 
 /// The built-in function a name in the merged program stands for, by its
 /// short name: `print`, `eprint`, `read_line` and `panic` are always there; the file
@@ -381,11 +379,6 @@ pub fn load_with(
                     library_module(&name)
                 } else {
                     None
-                };
-                let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
-                    Some("")
-                } else {
-                    library
                 };
                 let found = match (read(&file), library) {
                     (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {

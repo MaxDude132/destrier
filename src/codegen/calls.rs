@@ -1184,6 +1184,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
+            "process_run" => vec!["request".into()],
             "server_state" | "security_run" | "mail_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1426,6 +1427,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.call_runtime_value(runtime, &[operation.value, arguments.value])?;
                 self.release(operation.value, &CType::String)?;
                 self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "process_run" => {
+                let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let result = self.call_runtime_value("destrier_process_run", &[request.value])?;
+                self.release(request.value, &CType::String)?;
                 Value {
                     value: result,
                     ty: CType::String,

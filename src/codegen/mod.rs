@@ -1381,6 +1381,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "destrier_read_line" => pointer_return.fn_type(&[], false),
+            "destrier_process_run" => pointer_return.fn_type(&[pointer], false),
             "destrier_exit" => void.fn_type(&[i64_type], false),
             "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)

@@ -5128,6 +5128,7 @@ impl Checker {
                     Type::String,
                 )
             }
+            "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
