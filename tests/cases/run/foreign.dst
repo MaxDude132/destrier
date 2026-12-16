@@ -1,0 +1,40 @@
+// C functions of the system's libraries.
+foreign "m" {
+    pure fun cosine(x: Float) -> Float = "cos"
+    pure fun floor_single(x: Float32) -> Float32 = "floorf"
+}
+
+foreign "c" {
+    pure fun absolute(value: Int64) -> Int64 = "llabs"
+    pure fun uppercase(character: Int32) -> Int32 = "toupper"
+    pure fun length(text: String) -> Size = "strlen"
+    fun environment(name: String) -> String? = "getenv"
+    fun open_file(path: String, flags: Int32) -> Int32 = "open"
+    fun duplicate(text: String) -> Pointer = "strdup"
+    fun length_at(address: Pointer) -> Size = "strlen"
+    fun free(address: Pointer?)
+}
+
+print(cosine(0.0)!)
+print(floor_single(2.75)!)
+print(absolute(-42)!)
+print(uppercase(97)!)
+print(length("héllo")!)
+print(environment("DESTRIER_SURELY_NOT_SET")! ?? "not set")
+
+// Failures: a number C cannot hold, and `errno`.
+match uppercase(99999999999) {
+    Failure(error) => print(error)
+    value => print(value)
+}
+match open_file("/surely/not/here", 0) {
+    Failure(error) => print("{error.function} failed with errno {error.code > 0}")
+    value => print(value)
+}
+
+// Raw pointers: the program frees what it allocated.
+address = duplicate("raw")!
+print(address.address != 0)
+print(length_at(address)!)
+free(address)!
+free(none)!

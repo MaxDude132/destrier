@@ -82,6 +82,7 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::Database(_)
             | Item::Table(_)
             | Item::Migration(_)
+            | Item::Foreign(_)
             | Item::Annotated(_)
             | Item::App(_)
             | Item::Store(_) => {}
@@ -297,6 +298,11 @@ impl Lifter<'_> {
             | ExpressionKind::TypeApplied { .. }
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &mut call.arguments {
+                    self.expression(argument, outer);
+                }
+            }
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {

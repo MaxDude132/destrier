@@ -133,6 +133,7 @@ pub fn resolve(program: &mut Program) {
             | Item::TypeDeclaration(_)
             | Item::Import(_)
             | Item::Migration(_)
+            | Item::Foreign(_)
             | Item::Store(_) => {}
         }
     }
@@ -304,6 +305,11 @@ impl Resolver {
             | ExpressionKind::Name(_)
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &mut call.arguments {
+                    self.expression(argument);
+                }
+            }
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {
