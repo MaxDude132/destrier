@@ -617,7 +617,8 @@ impl Checker {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {
+                | Item::App(_)
+                | Item::Store(_) => {
                     continue;
                 }
             };
@@ -5351,6 +5352,68 @@ impl Checker {
         }
     }
 
+    /// The runtime functions of stores (written only by the `stores` pass):
+    /// the first argument names the store, whose entry class the others
+    /// take and give.
+    fn store_call(&mut self, name: &str, short: &str, arguments: &[Argument], span: Span) -> Type {
+        let store = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let entry = store.and_then(|store| {
+            match self
+                .declarations
+                .get(&format!("{store}{}", crate::stores::ENTRY))
+            {
+                Some(Declaration::Class(id)) => Some(Type::Class(*id)),
+                _ => None,
+            }
+        });
+        let Some(entry) = entry else {
+            self.error(
+                Diagnostic::error(format!("internal error: `{name}` names no store"), span)
+                    .with_label("here"),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        };
+        let mut parameters = vec![
+            ("store".to_string(), Type::String),
+            ("limit".to_string(), Type::Int),
+            ("key".to_string(), Type::String),
+        ];
+        let return_type = match short {
+            "store_get" => Type::Optional(Box::new(entry)),
+            "store_put" => {
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Unit
+            }
+            "store_swap" => {
+                parameters.push((
+                    "expected".to_string(),
+                    Type::Optional(Box::new(entry.clone())),
+                ));
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Bool
+            }
+            _ => Type::Unit,
+        };
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`{name}`"))
+    }
+
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
         if short == "to_json" {
@@ -5371,6 +5434,9 @@ impl Checker {
                 }
             }
             return Some(Type::String);
+        }
+        if crate::stores::FUNCTIONS.contains(&short) {
+            return Some(self.store_call(name, short, arguments, span));
         }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
@@ -6702,7 +6768,8 @@ impl Checker {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

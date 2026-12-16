@@ -1160,6 +1160,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- Built-in functions ------------------------------------------------
 
+    /// The entry class of the store a store function's first argument
+    /// names (see `crate::stores`).
+    fn store_entry(&mut self, arguments: &[Argument], span: Span) -> Result<CType> {
+        let store = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let wanted = format!("{}{}", store.unwrap_or_default(), crate::stores::ENTRY);
+        let class = self
+            .checked
+            .types
+            .classes
+            .iter()
+            .position(|class| class.name == wanted)
+            .ok_or_else(|| CodegenError::new("internal error: no store entry class", span))?;
+        self.concretize(&Type::Class(class))
+            .ok_or_else(|| CodegenError::new("internal error: a store entry is concrete", span))
+    }
+
     fn built_in_call(
         &mut self,
         name: &str,
@@ -1215,6 +1239,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "http_open" => Vec::new(),
             "http_close" => vec!["client".into()],
+            "store_get" | "store_forget" => vec!["store".into(), "limit".into(), "key".into()],
+            "store_put" => vec![
+                "store".into(),
+                "limit".into(),
+                "key".into(),
+                "value".into(),
+                "nanoseconds".into(),
+            ],
+            "store_swap" => vec![
+                "store".into(),
+                "limit".into(),
+                "key".into(),
+                "expected".into(),
+                "value".into(),
+                "nanoseconds".into(),
+            ],
             "client_read" | "client_write" => vec![
                 "client".into(),
                 "method".into(),
@@ -1583,6 +1623,93 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(cells, "")?;
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
+            }
+            "store_get" => {
+                let [store, limit, key] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let entry = self.store_entry(arguments, span)?;
+                // The runtime hands out another reference, or null.
+                let found = self
+                    .call_runtime_value(
+                        "destrier_store_get",
+                        &[store.value, limit.value, key.value],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let present = self.builder.build_is_not_null(found, "")?;
+                let ty = CType::Optional(Rc::new(entry));
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), found.into()])?,
+                    ty,
+                }
+            }
+            "store_put" | "store_forget" => {
+                let mut values = values.into_iter();
+                let store = values.next().expect("a store");
+                let limit = values.next().expect("a limit");
+                let key = values.next().expect("a key");
+                // The store takes the entry's reference.
+                let (entry, nanoseconds) = match (values.next(), values.next()) {
+                    (Some(entry), Some(nanoseconds)) => (entry.value, nanoseconds.value),
+                    _ => (
+                        self.pointer_type().const_null().into(),
+                        self.small_int(-1).into(),
+                    ),
+                };
+                self.call_runtime(
+                    "destrier_store_put",
+                    &[store.value, limit.value, key.value, entry, nanoseconds],
+                )?;
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                self.release(nanoseconds, &CType::Int)?;
+                unit
+            }
+            "store_swap" => {
+                let [store, limit, key, expected, entry, nanoseconds] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                // Compared by address: the object read before, or null.
+                let expected_pointer = self.extract(expected.value, 1)?;
+                let present = self.extract(expected.value, 0)?.into_int_value();
+                let null = self.pointer_type().const_null();
+                let expected_address =
+                    self.builder
+                        .build_select(present, expected_pointer, null.into(), "")?;
+                let swapped = self.call_runtime_value(
+                    "destrier_store_swap",
+                    &[
+                        store.value,
+                        limit.value,
+                        key.value,
+                        expected_address,
+                        entry.value,
+                        nanoseconds.value,
+                    ],
+                )?;
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                    (nanoseconds, CType::Int),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                self.release(expected.value, &expected.ty)?;
+                Value {
+                    value: swapped,
+                    ty: CType::Bool,
+                }
             }
             "http_open" => {
                 let number = self.call_runtime_value("destrier_http_open", &[])?;

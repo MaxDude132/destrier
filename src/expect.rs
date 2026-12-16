@@ -1,5 +1,5 @@
 //! `expect(condition)`: a check that records a failure and lets the code
-//! go on (spec item 140).
+//! go on (spec item 141).
 //!
 //! `expect` is built in: when its condition is false, the program writes
 //! where the check is and what it says, and ends with code 1 once it is

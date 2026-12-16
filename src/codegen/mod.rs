@@ -1469,6 +1469,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
+            "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_store_put" => {
+                void.fn_type(&[pointer, i64_type, pointer, pointer, i64_type], false)
+            }
+            "destrier_store_swap" => bool_type.fn_type(
+                &[pointer, i64_type, pointer, pointer, pointer, i64_type],
+                false,
+            ),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),

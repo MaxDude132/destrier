@@ -1,0 +1,8 @@
+error: a store's limit is a whole number above zero
+ --> check/store_limit.dst:1:28
+  |
+1 | store Visits: Int (limit = 0)
+  |                            ^ not a positive Int literal
+  = help: write the most keys the store keeps: `limit = 1000`
+
+1 error found in check/store_limit.dst

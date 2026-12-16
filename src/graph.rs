@@ -857,7 +857,8 @@ impl<'a> Analyzer<'a> {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_) => {}
             }
         }
         analyzer
@@ -1768,7 +1769,8 @@ impl<'a> Analyzer<'a> {
                 // Asks the pool whether to run a split statement's parts.
                 return value;
             }
-            match crate::modules::built_in_function(name).unwrap_or("") {
+            let short = crate::modules::built_in_function(name).unwrap_or("");
+            match short {
                 "print" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
@@ -1869,6 +1871,24 @@ impl<'a> Analyzer<'a> {
                 "server_run" => {
                     // Serving runs until the program is stopped.
                     value.effects.insert(Target::Pause);
+                    return value;
+                }
+                "store_get" | "store_put" | "store_swap" | "store_forget" => {
+                    // Each store is a target: reads of it may overlap,
+                    // writes wait for the reads and writes before them.
+                    let store = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let store_use = if short == "store_get" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(format!("#store {store}")),
+                        store_use,
+                    ));
                     return value;
                 }
                 "server_state" => {
@@ -3247,7 +3267,10 @@ impl Printer<'_> {
             }
             Target::Web(url, web_use) => {
                 let web = match url {
-                    FilePath::Literal(url) => format!("url {url:?}"),
+                    FilePath::Literal(url) => match url.strip_prefix("#store ") {
+                        Some(store) => format!("store {store}"),
+                        None => format!("url {url:?}"),
+                    },
                     FilePath::Parameter(index) => format!("url <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("url <{name}>"),
                     FilePath::Computed => "url <computed>".to_string(),
