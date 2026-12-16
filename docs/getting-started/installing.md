@@ -18,7 +18,7 @@ Options go after `sh -s --`:
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --nightly
 
 # one release, somewhere else
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.0 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.1 --dir /usr/local/bin
 ```
 
 Until the first version is tagged, only the nightly build exists, and the script says so: use `--nightly`. A nightly `dst --version` names its commit and date.
