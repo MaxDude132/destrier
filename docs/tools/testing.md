@@ -127,7 +127,7 @@ fun hello(name: String) -> String {
 fun says_hello() {
     answer = app.test(Request.get("/hello/Ada"))
     expect(answer.status == 200)
-    expect(answer.body == "Hello, Ada")
+    expect(answer.body == "Hello, Ada".to_bytes())
 }
 
 @test

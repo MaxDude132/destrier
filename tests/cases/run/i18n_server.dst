@@ -35,21 +35,21 @@ fun home(lang: Language, t: Translation) -> String {
     "{lang}: {t.text("Hello")}, {t.plural("one project", "\{n} projects", 2)}, {t.date(day, style = "long")}"
 }
 
-fun show(request: Request) {
+fun show(request: Request) -> Unit ! TextError {
     response = app.test(request)
     language = response.headers.get("content-language") ?? "-"
     cookie = response.headers.get("set-cookie") ?? "-"
     print(
-        "{response.status} {response.body} | {language} | {response.headers.get("vary") ?? "-"} | {cookie}",
+        "{response.status} {response.text()!} | {language} | {response.headers.get("vary") ?? "-"} | {cookie}",
     )
 }
 
-show(Request.get("/"))
-show(Request.get("/").with_header("Accept-Language", "fr-CA,fr;q=0.9,en;q=0.5"))
-show(Request.get("/").with_header("Accept-Language", "pl, fr;q=0.5"))
-show(Request.get("/").with_header("Accept-Language", "fr").with_header("Cookie", "language=en"))
-show(Request.get("/?lang=fr").with_header("Cookie", "language=en"))
-show(Request.get("/?lang=de").with_header("Accept-Language", "fr"))
+show(Request.get("/"))!
+show(Request.get("/").with_header("Accept-Language", "fr-CA,fr;q=0.9,en;q=0.5"))!
+show(Request.get("/").with_header("Accept-Language", "pl, fr;q=0.5"))!
+show(Request.get("/").with_header("Accept-Language", "fr").with_header("Cookie", "language=en"))!
+show(Request.get("/?lang=fr").with_header("Cookie", "language=en"))!
+show(Request.get("/?lang=de").with_header("Accept-Language", "fr"))!
 
 // A fixed list, with its own default.
 listed = Server(middleware = [languages(["en", "fr"], default = "fr")])
@@ -59,8 +59,8 @@ fun which(lang: Language) -> String {
     lang
 }
 
-print(listed.test(Request.get("/")).body)
-print(listed.test(Request.get("/").with_header("Accept-Language", "en-GB")).body)
+print(listed.test(Request.get("/")).text()!)
+print(listed.test(Request.get("/").with_header("Accept-Language", "en-GB")).text()!)
 
 // Without the middleware, a handler reading the language is a server error.
 bare = Server()
@@ -71,4 +71,4 @@ fun missing(lang: Language) -> String {
 }
 
 answer = bare.test(Request.get("/"))
-print("{answer.status} {answer.body}")
+print("{answer.status} {answer.text()!}")

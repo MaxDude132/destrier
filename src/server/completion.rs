@@ -35,7 +35,7 @@ fn translated(table: &Table) -> bool {
 }
 
 /// The functions every file can call.
-const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
+const BUILT_IN_FUNCTIONS: [&str; 4] = ["print", "eprint", "read_line", "panic"];
 
 // The kinds the protocol gives completion items.
 const METHOD: u32 = 2;

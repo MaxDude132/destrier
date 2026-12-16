@@ -4,6 +4,7 @@
   "scopeName": "source.destrier",
   "patterns": [
     { "include": "#comments" },
+    { "include": "#raw-strings" },
     { "include": "#strings" },
     { "include": "#annotations" },
     { "include": "#declarations" },
@@ -18,6 +19,12 @@
       "patterns": [
         { "name": "comment.line.double-slash.destrier", "match": "//.*$" },
         { "name": "comment.block.destrier", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "raw-strings": {
+      "patterns": [
+        { "name": "string.quoted.raw.destrier", "begin": "\\br(#+)\"", "end": "\"\\1" },
+        { "name": "string.quoted.raw.destrier", "begin": "\\br\"", "end": "\"" }
       ]
     },
     "strings": {

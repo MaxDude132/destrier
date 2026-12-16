@@ -1,4 +1,4 @@
-//! `dst test` (spec item 144): finds the `@test` functions of a project,
+//! `dst test` (spec item 148): finds the `@test` functions of a project,
 //! writes one program that can run any of them, and runs each test in a
 //! process of its own, several at once.
 //!

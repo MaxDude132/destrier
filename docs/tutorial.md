@@ -103,7 +103,7 @@ error: `count` is already bound
 
 The basic types are `Int` (whole numbers of any size: they never overflow), `Float`, `Bool`, `String` and `Unit` (no meaningful value). Comments are `// to the end of the line` and `/* between markers */`.
 
-A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
+A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace. A raw string, `r"..."`, keeps its text exactly as written, with no escapes and no interpolation: `r"C:\new\{draft}"` (`r#"..."#` may also hold `"`). It is the way to write [regular expressions](library/regex.md).
 
 ```destrier
 name = "Ada"

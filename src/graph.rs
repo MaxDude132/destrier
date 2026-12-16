@@ -43,7 +43,8 @@ use std::fmt::Write;
 /// order; effects on different targets may run at the same time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
-    /// Standard input and output: `print` and `read_line`.
+    /// Standard input, output and error output: `print`, `eprint` and
+    /// `read_line`, in one order so that a terminal shows them as written.
     Console,
     /// The system clock: `now`. A clock read comes after every statement
     /// written before it in its block, so that it sees their work done; it
@@ -1784,7 +1785,7 @@ impl<'a> Analyzer<'a> {
             }
             let short = crate::modules::built_in_function(name).unwrap_or("");
             match short {
-                "print" => {
+                "print" | "eprint" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
                         (arguments.first(), argument_values.first())
@@ -1841,7 +1842,10 @@ impl<'a> Analyzer<'a> {
                 | "json_token_position"
                 | "arguments"
                 | "environment"
-                | "server_fields" => {
+                | "server_fields"
+                | "regex_run"
+                | "regex_error"
+                | "regex_names" => {
                     return value;
                 }
                 "sql_run" => {
@@ -1879,6 +1883,12 @@ impl<'a> Analyzer<'a> {
                             value.effects.insert(Target::Any);
                         }
                     }
+                    return value;
+                }
+                "process_run" => {
+                    // Another program may act on any file, URL or table: a
+                    // barrier, like `sleep`.
+                    value.effects.insert(Target::Pause);
                     return value;
                 }
                 "server_run" => {
@@ -2001,19 +2011,30 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                short @ ("read_file" | "write_file" | "append_file" | "delete_file"
-                | "file_exists" | "list_folder" | "create_folder" | "delete_folder") => {
+                short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
+                | "delete_file" | "file_exists" | "list_folder" | "create_folder"
+                | "delete_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let file_use = if matches!(short, "read_file" | "file_exists" | "list_folder") {
+                    let file_use = if matches!(
+                        short,
+                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                    ) {
                         FileUse::Read
                     } else {
                         FileUse::Write
                     };
                     value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "exit" => {
+                    // A barrier, unlike `panic`: nothing written after an
+                    // `exit` starts early, so it never runs ahead of it.
+                    value.effects.insert(Target::Pause);
+                    self.mark_exit();
                     return value;
                 }
                 "panic" => {

@@ -17,16 +17,16 @@ fun numbers(count: Int = 3) -> Generator<String> {
 
 @app.get("/raw")
 fun raw() -> Response {
-    Response(302, "Found", Map("location" -> "/users/1"), "")
+    Response.of(302, "Found", Map("location" -> "/users/1"), "")
 }
 
-fun see(response: Response) {
-    print("{response.status} {response.headers.get("x-seen") ?? "-"} {response.body}")
+fun see(response: Response) -> Unit ! TextError {
+    print("{response.status} {response.headers.get("x-seen") ?? "-"} {response.text()!}")
 }
 
-see(app.test(Request.get("/users/5")))
-see(app.test(Request.delete("/users/5")))
-see(app.test(Request.get("/numbers?count=4")))
-see(app.test(Request.get("/raw")))
-see(app.test(Request.head("/users/5")))
-print(app.test(Request.get("/openapi.json")).body)
+see(app.test(Request.get("/users/5")))!
+see(app.test(Request.delete("/users/5")))!
+see(app.test(Request.get("/numbers?count=4")))!
+see(app.test(Request.get("/raw")))!
+see(app.test(Request.head("/users/5")))!
+print(app.test(Request.get("/openapi.json")).text()!)

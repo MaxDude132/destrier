@@ -34,6 +34,7 @@ pub mod lift;
 pub mod modules;
 pub mod parser;
 pub mod probes;
+pub mod regex;
 pub mod server;
 pub mod source;
 pub mod sql;

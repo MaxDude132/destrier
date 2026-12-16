@@ -196,7 +196,7 @@ fun oauth(
                     problem(refused.status, refused.message)
                 } else {
                     joiner = if failed.contains("?") { "&" } else { "?" }
-                    Response(
+                    Response.of(
                         303,
                         "See Other",
                         Map("location" -> "{failed}{joiner}error={encoded(refused.code)}"),
@@ -280,7 +280,7 @@ private fun start(
     location = "{endpoints.authorize}{joiner}{form(all)}"
     sealed = seal(to_json(pending), secret, expires_in = Duration.of_minutes(10))
     https = request.attributes.get("scheme") ?? "http" == "https"
-    Response(
+    Response.of(
         303,
         "See Other",
         Map("location" -> location, "cache-control" -> "no-store"),
@@ -357,13 +357,13 @@ private fun finish(
     // A refused code comes back as a 400 with a JSON `error`.
     answered = match post(endpoints.token, body, headers = headers) {
         Failure(error) => {
-            refused_body = error.body ?? ""
+            refused_body = text_of(error.body ?? "".to_bytes())
             if error.status ?? 500 >= 500 || refused_body.is_empty() {
                 fail unreachable(provider, error)
             }
             refused_body
         }
-        found => found.body
+        found => text_of(found.body)
     }
     tokens = match parse(answered) {
         Failure(_) => fail Refused(
@@ -460,7 +460,7 @@ private fun github_user(provider: Provider, access: String) -> OAuthUser ! Refus
         Failure(error) => fail unreachable(provider, error)
         found => found
     }
-    user = match parse(answer.body) {
+    user = match parse(text_of(answer.body)) {
         Failure(_) => fail Refused(
             502,
             "provider",
@@ -478,7 +478,7 @@ private fun github_user(provider: Provider, access: String) -> OAuthUser ! Refus
     // The emails need the `user:email` scope; without it, the public one.
     emails = match get("{api}/user/emails", headers = headers) {
         Failure(_) => []
-        found => match parse(found.body) {
+        found => match parse(text_of(found.body)) {
             Failure(_) => []
             list => list.as_array() ?? []
         }
@@ -495,7 +495,7 @@ private fun github_user(provider: Provider, access: String) -> OAuthUser ! Refus
         email_verified = !(chosen is none),
         name = user.get("name").as_text() ?? user.get("login").as_text(),
         picture = user.get("avatar_url").as_text(),
-        claims = answer.body,
+        claims = text_of(answer.body),
     )
 }
 
@@ -511,7 +511,7 @@ private fun endpoints_of(provider: Provider) -> Endpoints ! Refused {
         Failure(error) => fail unreachable(provider, error)
         found => found
     }
-    found = match parse(answer.body) {
+    found = match parse(text_of(answer.body)) {
         Failure(_) => fail Refused(
             502,
             "provider",
@@ -531,7 +531,7 @@ private fun unreachable(provider: Provider, error: HttpError) -> Refused {
         Refused(
             502,
             "provider",
-            "{provider.name} refused the sign-in ({error.status}): {error.body ?? error.message}",
+            "{provider.name} refused the sign-in ({error.status}): {text_of(error.body ?? error.message.to_bytes())}",
         )
     } else {
         Refused(502, "provider", "{provider.name} cannot be reached: {error.message}")
@@ -569,7 +569,7 @@ private fun forget(response: Response, cookie: String, path: String, https: Bool
 
 private fun problem(status: Int, message: String) -> Response {
     reason = if status == 502 { "Bad Gateway" } else { "Bad Request" }
-    Response(
+    Response.of(
         status,
         reason,
         Map("content-type" -> "application/json"),
@@ -614,4 +614,12 @@ private fun parts(text: String) -> List<String> {
     count = text.slice(0, colon).to_int() ?? return []
     value = text.slice(colon + 1, colon + 1 + count)
     [value].append_all(parts(text.slice(colon + 1 + count, text.length())))
+}
+
+// A body as text: "" when it is not UTF-8, which no JSON reads.
+private fun text_of(bytes: Bytes) -> String {
+    match bytes.to_text() {
+        Failure(_) => ""
+        text => text
+    }
 }

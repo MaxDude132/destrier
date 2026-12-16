@@ -1,0 +1,34 @@
+6
+68c3a96c6c6f
+195
+-1
+68c3a9
+6c6f
+héllo
+not UTF-8 text at byte 1 (1)
+aMOpbGxv
+aGk_Pg
+3
+-1
+true
+true
+true
+true
+true
+[104, 195, 169, 108, 108, 111]
+true
+true
+ff00a1
+true
+true
+hi?>
+hi?>
+true
+00ff10
+true
+true
+80: not UTF-8 text at byte 2
+c0af: not UTF-8 text at byte 2
+eda080: not UTF-8 text at byte 2
+f4908080: not UTF-8 text at byte 2
+2

@@ -299,8 +299,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Call { callee, .. } => match &callee.kind {
                 ExpressionKind::Name(name) => {
                     let built_in = crate::modules::built_in_function(name);
-                    let builtin_file = built_in
-                        .is_some_and(|short| !matches!(short, "print" | "panic" | "expect"));
+                    let builtin_file = built_in.is_some_and(|short| {
+                        !matches!(short, "print" | "eprint" | "panic" | "exit" | "expect")
+                    });
                     let program_function = self.function_names.contains_key(name);
                     let class = self.class_names.contains_key(name);
                     let value = !program_function && !class && built_in.is_none();

@@ -22,7 +22,7 @@ fun check(url: String) -> Report {
     start = now()
     outcome = match get(url) {
         Failure(error) => "failed: {error}"
-        response => "{response.status}, {response.body.length()} characters"
+        response => "{response.status}, {response.body.length()} bytes"
     }
     took = now().since(start).whole_milliseconds()
     Report(url, "{outcome} in {took} ms")

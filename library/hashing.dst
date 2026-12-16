@@ -1,0 +1,104 @@
+// Hashes of text or bytes: SHA-2, SHA-3, and MD5 and SHA-1 for the
+// checksums older formats still use. Each gives the digest in lowercase
+// hexadecimal. Text is hashed as its UTF-8 bytes; anything with a
+// `to_bytes` method (`String`, `Bytes`) can be given.
+//
+//     from hashing import sha256
+//
+//     print(sha256("hello"))   // 2cf24dba5fb0a30e26e83b2ac5b9e29e...
+//
+// A hash of a password is not a hash from this module: use
+// `security.hash_password`, which is slow on purpose and salted. MD5 and
+// SHA-1 are broken for security (two texts with one hash can be made): use
+// them only to match what another system computes.
+
+// What can be hashed: text (its UTF-8 bytes), bytes, or any value with a
+// `to_bytes` method.
+type Data = {
+    fun to_bytes() -> Bytes
+}
+
+// The SHA-256 of `data` (text as its UTF-8 bytes): 64 hexadecimal digits.
+fun sha256(data: Data) -> String {
+    digest("sha256", data)
+}
+
+// The SHA-224 of `data`: 56 hexadecimal digits.
+fun sha224(data: Data) -> String {
+    digest("sha224", data)
+}
+
+// The SHA-384 of `data`: 96 hexadecimal digits.
+fun sha384(data: Data) -> String {
+    digest("sha384", data)
+}
+
+// The SHA-512 of `data`: 128 hexadecimal digits.
+fun sha512(data: Data) -> String {
+    digest("sha512", data)
+}
+
+// The SHA3-256 of `data`: 64 hexadecimal digits.
+fun sha3_256(data: Data) -> String {
+    digest("sha3-256", data)
+}
+
+// The SHA3-512 of `data`: 128 hexadecimal digits.
+fun sha3_512(data: Data) -> String {
+    digest("sha3-512", data)
+}
+
+// The SHA-1 of `data`: 40 hexadecimal digits. Broken for security.
+fun sha1(data: Data) -> String {
+    digest("sha1", data)
+}
+
+// The MD5 of `data`: 32 hexadecimal digits. Broken for security.
+fun md5(data: Data) -> String {
+    digest("md5", data)
+}
+
+// The HMAC-SHA256 of `data` with `secret`, in hexadecimal: what webhooks
+// (GitHub's `X-Hub-Signature-256`, Stripe's, Slack's) send to prove who
+// sent them. Compare it with `security.same_text`, never `==`.
+// `security.sign` gives the same signature in base64url.
+fun hmac_sha256(data: Data, secret: String) -> String {
+    keyed("sha256", data, secret)
+}
+
+// The HMAC-SHA512 of `data` with `secret`, in hexadecimal.
+fun hmac_sha512(data: Data, secret: String) -> String {
+    keyed("sha512", data, secret)
+}
+
+// The HMAC-SHA1 of `data` with `secret`, in hexadecimal, for services that
+// still sign with it (Twilio, older webhooks).
+fun hmac_sha1(data: Data, secret: String) -> String {
+    keyed("sha1", data, secret)
+}
+
+// ----- What the module uses --------------------------------------------------
+
+private fun digest(algorithm: String, data: Data) -> String {
+    run("digest", [algorithm], data.to_bytes())
+}
+
+private fun keyed(algorithm: String, data: Data, secret: String) -> String {
+    run("hmac", [algorithm, secret], data.to_bytes())
+}
+
+// The fields go first, each with its length; the data follows them whole
+// (not as a field), since bytes need not be UTF-8.
+private fun run(operation: String, arguments: List<String>, data: Bytes) -> String {
+    fun field(text: String) -> String {
+        "{text.length()}:{text}"
+    }
+    answer = security_run(operation, arguments.map(field).join("") + bytes_text(data))
+    // `2:ok` then the hexadecimal digits as one field.
+    if !answer.starts_with("2:ok") {
+        panic("hashing: {answer}")
+    }
+    rest = answer.slice(4, answer.length())
+    colon = rest.index_of(":") ?? panic("hashing: {answer}")
+    rest.slice(colon + 1, rest.length())
+}

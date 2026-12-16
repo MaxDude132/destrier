@@ -19,6 +19,9 @@ pub enum Type {
     Float,
     Bool,
     String,
+    /// `Bytes`: an immutable sequence of bytes (0 to 255), for data that is
+    /// not text: pictures, archives, hashes.
+    Bytes,
     Unit,
     List(Box<Type>),
     /// A lazy sequence: ranges and `for` expressions. Nothing runs until it
@@ -186,6 +189,16 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
     }
 }
 
+/// The static functions of `Bytes`: `Bytes.from_hex(text)`, ...
+pub fn bytes_static(name: &str) -> Option<Signature> {
+    let bytes = Type::optional(Type::Bytes);
+    Some(match name {
+        "from_hex" | "from_base64" => taking(name, &[("text", Type::String)], bytes),
+        "from_list" => taking(name, &[("items", Type::List(Box::new(Type::Int)))], bytes),
+        _ => return None,
+    })
+}
+
 /// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
 fn padding(name: &str) -> Signature {
     Signature {
@@ -231,6 +244,16 @@ impl Type {
             name: Some("Printable".to_string()),
             fields: Vec::new(),
             methods: vec![method("to_string", Type::String)],
+        }))
+    }
+
+    /// `{ fun to_bytes() -> Bytes }`: what a file or a request body takes,
+    /// `String` and `Bytes` alike.
+    pub fn body() -> Type {
+        Type::Shape(Rc::new(Shape {
+            name: Some("Body".to_string()),
+            fields: Vec::new(),
+            methods: vec![method("to_bytes", Type::Bytes)],
         }))
     }
 }
@@ -298,6 +321,18 @@ impl Types {
         }
     }
 
+    /// `String ! TextError`, what `Bytes.to_text()` gives.
+    pub fn to_text_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "TextError")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::String), Box::new(Type::Class(id))),
+            None => Type::String,
+        }
+    }
+
     pub fn members(&self, ty: &Type) -> Option<Members> {
         let methods = match ty {
             Type::Int => vec![
@@ -324,10 +359,37 @@ impl Types {
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
+            // No `to_string`: bytes are shown on purpose, with `to_hex()`
+            // or `to_text()`, never by interpolation.
+            Type::Bytes => vec![
+                method("length", Type::Int),
+                method("is_empty", Type::Bool),
+                taking("get", &[("index", Type::Int)], Type::optional(Type::Int)),
+                taking(
+                    "slice",
+                    &[("start", Type::Int), ("end", Type::Int)],
+                    Type::Bytes,
+                ),
+                taking("contains", &[("part", Type::Bytes)], Type::Bool),
+                taking("starts_with", &[("prefix", Type::Bytes)], Type::Bool),
+                taking("ends_with", &[("suffix", Type::Bytes)], Type::Bool),
+                taking(
+                    "index_of",
+                    &[("part", Type::Bytes)],
+                    Type::optional(Type::Int),
+                ),
+                method("to_list", Type::List(Box::new(Type::Int))),
+                method("to_text", self.to_text_type()),
+                method("to_hex", Type::String),
+                method("to_base64", Type::String),
+                method("to_base64url", Type::String),
+                method("to_bytes", Type::Bytes),
+            ],
             Type::String => {
                 let strings = Type::List(Box::new(Type::String));
                 vec![
                     method("to_string", Type::String),
+                    method("to_bytes", Type::Bytes),
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     method("to_int", Type::optional(Type::Int)),
@@ -640,6 +702,7 @@ impl Types {
             | (Type::Float, Type::Float)
             | (Type::Bool, Type::Bool)
             | (Type::String, Type::String)
+            | (Type::Bytes, Type::Bytes)
             | (Type::Unit, Type::Unit)
             | (Type::None, Type::None) => true,
             (Type::List(actual), Type::List(expected))
@@ -1434,6 +1497,7 @@ impl Types {
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
+            Type::Bytes => "Bytes".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),

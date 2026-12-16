@@ -1,0 +1,45 @@
+// The hashing and uuid modules (spec item 147).
+from hashing import sha256, sha224, sha384, sha512, sha3_256, sha3_512, sha1, md5, hmac_sha256, hmac_sha512, hmac_sha1
+from uuid import Uuid
+
+print(sha256("abc"))
+print(sha256(""))
+print(sha256("é"))
+print(sha224("abc"))
+print(sha384("abc"))
+print(sha512("abc"))
+print(sha3_256("abc"))
+print(sha3_512("abc"))
+print(sha1("abc"))
+print(md5("abc"))
+fox = "The quick brown fox jumps over the lazy dog"
+print(hmac_sha256(fox, "key"))
+print(hmac_sha512(fox, "key"))
+print(hmac_sha1(fox, "key"))
+// Bytes are hashed as they are, also when they are not UTF-8.
+print(sha256("abc".to_bytes()) == sha256("abc"))
+binary = Bytes.from_list([0, 255, 128, 58]) ?? "".to_bytes()
+print(sha256(binary))
+print(md5(binary))
+print(hmac_sha256(binary, "key"))
+
+random = Uuid.random()
+ordered = Uuid.time_ordered()
+print(random.version())
+print(ordered.version())
+print(random.text.length())
+print(random != Uuid.random())
+print(random == Uuid.parse(random.text.uppercase())!)
+made = ordered.made_at()
+print(made ? "made at a time" : "no time")
+print(random.made_at() is none)
+print(Uuid.parse("0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F")!)
+print(Uuid.nil())
+later = Uuid.time_ordered()
+print([later, Uuid.nil(), ordered].sorted().first() == Uuid.nil())
+names = Map(ordered -> "first", later -> "second")
+print(names.get(Uuid.parse(ordered.text)!) ?? "-")
+match Uuid.parse("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0") {
+    Failure(error) => print(error)
+    found => print(found)
+}
