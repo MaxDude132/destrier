@@ -57,6 +57,7 @@ The probes need no native debugger. Programs built by `dst build` keep a symbol 
 ```sh
 dst coverage app.dst                       # runs app.dst, then prints the summary
 dst coverage --lcov app.lcov app.dst a b   # also writes an LCOV file; a b go to the program
+dst coverage --html coverage app.dst       # also writes an HTML report: coverage/index.html
 ```
 
 `dst coverage` compiles the program with a counter on each line of code, runs it like `dst run` (with the same arguments and input, and the program's own exit code), then prints on standard error, for each of the program's files, the share of its lines of code that ran and the lines that never did:
@@ -68,7 +69,9 @@ total     70.6%  12/17
 
 A range such as `13-14` joins lines of code that follow each other: blank lines and comments between them do not break it. Lines of a function the program never calls are counted, as not run.
 
-`--lcov <file>` writes the counts in the LCOV format, which editors read (VS Code's Coverage Gutters shows lines that ran in green and the others in red), `genhtml` turns into an HTML report (`genhtml app.lcov -o coverage`), and Codecov or Coveralls take in CI. Each line of code gets the number of times it ran.
+`--html <folder>` writes a report to open in a browser: `index.html` lists the files with the share of their lines that ran, and each file has a page with its text, the lines that ran in green with the number of times they ran, the lines that never did in red. The pages need nothing else (no script, no files beside them), so the folder can be kept as a CI artifact.
+
+`--lcov <file>` writes the counts in the LCOV format, which editors read (VS Code's Coverage Gutters shows lines that ran in green and the others in red), and Codecov or Coveralls take in CI. Each line of code gets the number of times it ran.
 
 The counters are written when the program ends, whichever way: at its end, on a failure at the top level, on a panic, or when a web server is stopped with Ctrl-C. A program that crashes on a stack overflow writes none.
 

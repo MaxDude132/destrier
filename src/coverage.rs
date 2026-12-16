@@ -13,6 +13,8 @@ pub struct Coverage {
 
 pub struct FileCoverage {
     pub name: String,
+    /// The file's text, for the HTML report.
+    pub text: String,
     /// `(line, times it ran)`, in line order.
     pub lines: Vec<(usize, u64)>,
 }
@@ -44,6 +46,7 @@ impl Coverage {
                 Some(last) if last.name == *name => last.lines.push((*line, count)),
                 _ => files.push(FileCoverage {
                     name: name.clone(),
+                    text: source.files[*file].text.clone(),
                     lines: vec![(*line, count)],
                 }),
             }
@@ -118,6 +121,92 @@ impl Coverage {
             let _ = writeln!(text, "end_of_record");
         }
         text
+    }
+}
+
+impl Coverage {
+    /// The HTML report: `index.html`, a table of the files, and a page per
+    /// file (`<n>.html`) with its text, each line of code marked as run (with
+    /// its count) or not. `(file name, contents)` pairs, to write into a
+    /// folder. The pages need nothing else: their style is inside.
+    pub fn html(&self) -> Vec<(String, String)> {
+        let mut pages = Vec::new();
+        let (mut all, mut run) = (0, 0);
+        let mut rows = String::new();
+        for (index, file) in self.files.iter().enumerate() {
+            all += file.lines.len();
+            run += file.run();
+            let page = format!("{index}.html");
+            let share = share(file.run(), file.lines.len());
+            let _ = writeln!(
+                rows,
+                "<tr><td><a href=\"{page}\">{}</a></td><td class=\"bar\"><span style=\"width:{share:.1}%\"></span></td><td>{}</td><td>{}/{}</td></tr>",
+                escape(&file.name),
+                percent(file.run(), file.lines.len()),
+                file.run(),
+                file.lines.len()
+            );
+            pages.push((page, file_page(file)));
+        }
+        let index = format!(
+            "{HEAD}<title>Coverage</title></head><body><h1>Coverage</h1>\n<p>{} of {} lines of code ran ({}).</p>\n<table class=\"files\"><tr><th>File</th><th></th><th>Lines run</th><th></th></tr>\n{rows}</table></body></html>\n",
+            run,
+            all,
+            percent(run, all)
+        );
+        pages.insert(0, ("index.html".to_string(), index));
+        pages
+    }
+}
+
+const HEAD: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><style>\
+body{font:14px/1.5 system-ui,sans-serif;margin:2rem;color:#1f2328;background:#fff}\
+a{color:#0969da}table.files{border-collapse:collapse}table.files td,table.files th{padding:.25rem .75rem;text-align:left}\
+td.bar{width:12rem}td.bar span{display:block;height:.6rem;background:#2da44e;border-radius:.3rem}\
+td.bar{background:linear-gradient(#f0f0f0,#f0f0f0) no-repeat center/100% .6rem}\
+pre{font:13px/1.45 ui-monospace,monospace;margin:0}table.code{border-collapse:collapse;width:100%}\
+table.code td{padding:0 .5rem;vertical-align:top;white-space:pre}td.number,td.count{color:#8c959f;text-align:right;user-select:none}\
+tr.run td.text{background:#dafbe1}tr.missed td.text{background:#ffebe9}tr.missed td.count{color:#cf222e}\
+@media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}a{color:#4493f8}\
+tr.run td.text{background:#12261e}tr.missed td.text{background:#2d1214}}</style>";
+
+fn file_page(file: &FileCoverage) -> String {
+    let counts: std::collections::HashMap<usize, u64> = file.lines.iter().copied().collect();
+    let mut rows = String::new();
+    for (index, text) in file.text.lines().enumerate() {
+        let line = index + 1;
+        let (class, count) = match counts.get(&line) {
+            Some(0) => ("missed", "0".to_string()),
+            Some(count) => ("run", format!("{count}×")),
+            None => ("", String::new()),
+        };
+        let _ = writeln!(
+            rows,
+            "<tr class=\"{class}\" id=\"L{line}\"><td class=\"number\">{line}</td><td class=\"count\">{count}</td><td class=\"text\">{}</td></tr>",
+            escape(text)
+        );
+    }
+    format!(
+        "{HEAD}<title>{name}: coverage</title></head><body><p><a href=\"index.html\">All files</a></p><h1>{name}</h1>\n<p>{} of {} lines of code ran ({}).</p>\n<pre><table class=\"code\">\n{rows}</table></pre></body></html>\n",
+        file.run(),
+        file.lines.len(),
+        percent(file.run(), file.lines.len()),
+        name = escape(&file.name),
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn share(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        100.0
+    } else {
+        part as f64 * 100.0 / whole as f64
     }
 }
 

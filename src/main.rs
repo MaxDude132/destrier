@@ -15,7 +15,7 @@ Usage: dst <command> <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
        dst dev [--port 8000] <file.dst>
-       dst coverage [--lcov <file>] <file.dst> [arguments for the program]...
+       dst coverage [--lcov <file>] [--html <folder>] <file.dst> [arguments]...
        dst debug
        dst admin user add <file.dst> <name>
        dst format [--check] <file.dst or folder>...
@@ -39,7 +39,8 @@ Commands:
            and reload it each time one of its files is saved
   run      Compile the file and run it
   coverage Run the file like `run`, then print which of its lines ran;
-           --lcov also writes them as an LCOV file (for editors and CI)
+           --lcov also writes them as an LCOV file (for editors and CI),
+           --html as an HTML report (index.html in the folder)
   debug    Run the debugger for an editor: speaks the Debug Adapter
            Protocol on standard input and output (see docs/tools/debugging.md)
   llvm     Print the LLVM IR generated for the file
@@ -73,17 +74,31 @@ fn main() -> ExitCode {
 
 /// Where `dst coverage --lcov <file>` writes its LCOV report.
 static LCOV_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Where `dst coverage --html <folder>` writes its HTML report.
+static HTML_FOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// `dst coverage [--lcov file] app.dst [arguments]`: runs the program with a
-/// counter on each line of code, then reports the lines that ran.
+/// `dst coverage [--lcov file] [--html folder] app.dst [arguments]`: runs
+/// the program with a counter on each line of code, then reports the lines
+/// that ran.
 fn coverage_command(arguments: &[String]) -> ExitCode {
     let mut rest = arguments.to_vec();
-    if rest.first().is_some_and(|argument| argument == "--lcov") {
-        let Some(file) = rest.get(1).cloned() else {
-            eprintln!("error: `--lcov` needs a file");
+    while let Some(option) = rest
+        .first()
+        .filter(|argument| *argument == "--lcov" || *argument == "--html")
+        .cloned()
+    {
+        let Some(value) = rest.get(1).cloned() else {
+            eprintln!(
+                "error: `{option}` needs a {}",
+                if option == "--lcov" { "file" } else { "folder" }
+            );
             return ExitCode::from(2);
         };
-        let _ = LCOV_FILE.set(file);
+        let _ = if option == "--lcov" {
+            LCOV_FILE.set(value)
+        } else {
+            HTML_FOLDER.set(value)
+        };
         rest.drain(..2);
     }
     if rest.is_empty() {
@@ -130,6 +145,17 @@ fn report_coverage(
         std::fs::write(file, coverage.lcov())
             .map_err(|error| format!("cannot write `{file}`: {error}"))?;
         eprintln!("wrote {file}");
+    }
+    if let Some(folder) = HTML_FOLDER.get() {
+        let folder = std::path::Path::new(folder);
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("cannot create `{}`: {error}", folder.display()))?;
+        for (name, page) in coverage.html() {
+            let path = folder.join(name);
+            std::fs::write(&path, page)
+                .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+        }
+        eprintln!("wrote {}", folder.join("index.html").display());
     }
     Ok(())
 }

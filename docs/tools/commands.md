@@ -10,7 +10,7 @@
 | `dst build file.dst` | Writes the native executable next to the file, named after it (`./file`) |
 | `dst build --target web page.dst` | Compiles a [page](../library/browser.md) to WebAssembly: writes the folder `page-web/` next to the file, with `index.html`, `page.wasm` and `destrier.js`, ready to serve as static files. Needs clang with the WebAssembly target and wasi-libc (see [Building for the browser](../library/browser.md#building-for-the-browser)) |
 | `dst dev [--port 8000] page.dst` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001) |
-| `dst coverage [--lcov file] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format (see [Debugging and coverage](debugging.md#coverage)) |
+| `dst coverage [--lcov file] [--html folder] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format, `--html` as a report to open in a browser (see [Debugging and coverage](debugging.md#coverage)) |
 | `dst debug` | The debugger, for editors: speaks the Debug Adapter Protocol on standard input and output, and builds and runs the file an editor's `launch` names (see [Debugging and coverage](debugging.md)) |
 | `dst --version` | The version; nightly builds add their commit and date |
 

@@ -65,7 +65,9 @@ fn coverage_counts_each_line_of_code() {
     let folder = folder("coverage");
     std::fs::write(folder.join("app.dst"), PROGRAM).unwrap();
     let output = dst()
-        .args(["coverage", "--lcov", "app.lcov", "app.dst"])
+        .args([
+            "coverage", "--lcov", "app.lcov", "--html", "report", "app.dst",
+        ])
         .current_dir(&folder)
         .output()
         .unwrap();
@@ -92,6 +94,21 @@ fn coverage_counts_each_line_of_code() {
     ] {
         assert!(lcov.lines().any(|found| found == line), "{line} in\n{lcov}");
     }
+    // The HTML report: a table of files, and each file's lines marked.
+    let index = std::fs::read_to_string(folder.join("report/index.html")).unwrap();
+    assert!(index.contains("<a href=\"0.html\">app.dst</a>"), "{index}");
+    assert!(
+        index.contains("12 of 17 lines of code ran (70.6%)"),
+        "{index}"
+    );
+    let page = std::fs::read_to_string(folder.join("report/0.html")).unwrap();
+    assert!(page.contains("<tr class=\"run\" id=\"L28\"><td class=\"number\">28</td><td class=\"count\">3×</td><td class=\"text\">    print(classify(item))</td></tr>"), "{page}");
+    assert!(page.contains("<tr class=\"missed\" id=\"L3\">"), "{page}");
+    assert!(
+        page.contains("<td class=\"text\">        return &quot;negative&quot;</td>"),
+        "{page}"
+    );
+    assert!(page.contains("<tr class=\"\" id=\"L1\">"), "{page}");
     let _ = std::fs::remove_dir_all(&folder);
 }
 
