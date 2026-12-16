@@ -661,7 +661,7 @@ print("age {age}")
 error: not a number: abc
 ```
 
-A few built-in operations can fail too. `items[5]` is a `T ! IndexError`, `map[key]` a `V ! KeyError`, and `a / b` and `a % b` on `Int`s a `Int ! DivisionByZero` (unless the divisor is a literal other than zero, as in `n / 2`).
+A few built-in operations can fail too. `items[5]` is a `T ! IndexError`, `map[key]` a `V ! KeyError`, `a / b` and `a % b` on `Int`s a `Int ! DivisionByZero` (unless the divisor is a literal other than zero, as in `n / 2`), and `base.power(n)` an `Int ! NegativeExponent` (unless `n` is a literal, as in `base.power(2)`).
 
 ```destrier
 items = [10, 20, 30]

@@ -1349,6 +1349,73 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// `base.power(exponent)` (both borrowed): the power, or, unless the
+    /// exponent is a literal, a `NegativeExponent` failure keeping the
+    /// exponent when it is below zero.
+    pub(super) fn int_power(
+        &mut self,
+        base: BasicValueEnum<'ctx>,
+        exponent: BasicValueEnum<'ctx>,
+        literal: bool,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        if literal {
+            let value = self.call_runtime_value("destrier_int_power", &[base, exponent])?;
+            return Ok(Value {
+                value,
+                ty: CType::Int,
+            });
+        }
+        let instance = self
+            .default_instance(self.negative_exponent)
+            .expect("NegativeExponent has concrete fields");
+        let ty = CType::fallible(CType::Int, CType::Class(instance));
+        let order = self
+            .call_runtime_value(
+                "destrier_int_compare",
+                &[exponent, self.small_int(0).into()],
+            )?
+            .into_int_value();
+        let negative = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            order,
+            self.context.i64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("power.exponent");
+        let bad = self.append_block("power.negative");
+        self.builder.build_conditional_branch(negative, bad, good)?;
+        self.builder.position_at_end(good);
+        let power = self.call_runtime_value("destrier_int_power", &[base, exponent])?;
+        let good_value = self.success(power, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        // The error keeps the exponent, which is borrowed here.
+        self.count_int(exponent.into_int_value(), false)?;
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: exponent,
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("power.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
     /// `Float.to_int()`: the value rounded toward zero, or a `FloatError`
     /// failure for infinity and NaN.
     pub(super) fn float_to_int(

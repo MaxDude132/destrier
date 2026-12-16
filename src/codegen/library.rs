@@ -43,6 +43,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 value: self.call_runtime_value("destrier_int_absolute", &[receiver.value])?,
                 ty: CType::Int,
             }),
+            (CType::Int, "power") => {
+                let Some(values) =
+                    self.arguments_of(&["exponent"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let literal = arguments.len() == 1
+                    && arguments[0].value.is_nonnegative_integer_literal();
+                let value = self.int_power(receiver.value, values[0].value, literal, span)?;
+                self.discard(values[0].clone())?;
+                Some(value)
+            }
             (CType::Int, "minimum" | "maximum") => {
                 let Some(values) = self.arguments_of(&["other"], &[CType::Int], arguments, span)?
                 else {

@@ -197,13 +197,14 @@ print((1..=100).fold(0, add))
 
 ## `Int`
 
-`Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
+`Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero; in the same way `power(exponent)` gives `Int ! NegativeExponent`, unless the exponent is a literal. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
 
 | Method | Gives |
 | --- | --- |
 | `to_string()` | `String` |
 | `to_float()` | `Float` |
 | `absolute()` | `Int` |
+| `power(exponent)` | `Int ! NegativeExponent`, or `Int` when the exponent is a literal (`2.power(10)`) |
 | `minimum(other)`, `maximum(other)` | `Int` |
 
 ```destrier
@@ -212,6 +213,7 @@ print(big)
 print(big * big)
 print((-7).absolute())
 print(3.maximum(10))
+print(2.power(10))
 print(7 / 2)
 print(-7 % 3)
 print(match (10 / 0) {
@@ -225,6 +227,7 @@ print(match (10 / 0) {
 85070591730234615865843651857942052864
 7
 10
+1024
 3
 -1
 -1
@@ -286,4 +289,5 @@ print(2.5.to_string_with(0))
 | `KeyError` | `key: String` | `key not found: Bob` |
 | `DivisionByZero` | `dividend: Int` | `division by zero` |
 | `FloatError` | `value: Float` | `infinity has no Int value` |
+| `NegativeExponent` | `exponent: Int` | `negative exponent` |
 | `FileError` | `path: String`, `message: String` | `notes.txt: No such file or directory` |

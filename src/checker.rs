@@ -30,7 +30,8 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError`, `IndexError`, `DivisionByZero` and `FloatError`.
+    /// built-in `FileError`, `IndexError`, `KeyError`, `DivisionByZero`,
+    /// `FloatError` and `NegativeExponent`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -276,7 +277,7 @@ enum Resolution {
 
 /// The built-in functions of V1.
 const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
-const BUILT_IN_TYPES: [&str; 14] = [
+const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
     "Bool",
@@ -291,6 +292,7 @@ const BUILT_IN_TYPES: [&str; 14] = [
     "IndexError",
     "DivisionByZero",
     "FloatError",
+    "NegativeExponent",
 ];
 
 struct Local {
@@ -745,6 +747,21 @@ impl Checker {
         });
         self.declarations.insert(
             "FloatError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+        self.types.classes.push(ClassInfo {
+            name: "NegativeExponent".to_string(),
+            fields: vec![("exponent".to_string(), Type::Int)],
+            methods: vec![Signature {
+                defaults: None,
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "NegativeExponent".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
     }
@@ -5500,6 +5517,20 @@ impl Checker {
         span: Span,
     ) -> Option<Type> {
         match (object_type, field.name.as_str()) {
+            // `2.power(10)`: an exponent written as a literal cannot be
+            // negative, so the power cannot fail.
+            (Type::Int, "power")
+                if arguments.len() == 1
+                    && arguments[0].value.is_nonnegative_integer_literal() =>
+            {
+                let signature = Signature {
+                    defaults: None,
+                    name: "power".to_string(),
+                    parameters: vec![("exponent".to_string(), Type::Int)],
+                    return_type: Type::Int,
+                };
+                Some(self.call_signature(&signature, arguments, span, "`power`"))
+            }
             (Type::Fallible(success, error), "map_failure") => {
                 let [argument] = arguments else {
                     self.error(
