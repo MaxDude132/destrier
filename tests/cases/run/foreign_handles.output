@@ -1,0 +1,8 @@
+15
+released: 1
+101
+released: 2
+failed: counter_add: the Counter was used after it was closed
+released: 3
+no counter
+failed: counter_none: the result is a null pointer

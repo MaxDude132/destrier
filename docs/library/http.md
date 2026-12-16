@@ -106,7 +106,7 @@ write_file("logo.png", logo.body)!
 print("{logo.body.length()} bytes, starting {logo.body.slice(0, 8).to_hex()}")
 ```
 
-Before spec item 142, bodies were `String`: `dst fix` adds `.to_bytes()` where text is given to a `Response(...)` or `Request(...)`, and code that read `response.body` as text now reads `response.text()!`.
+Before spec item 143, bodies were `String`: `dst fix` adds `.to_bytes()` where text is given to a `Response(...)` or `Request(...)`, and code that read `response.body` as text now reads `response.text()!`.
 
 ## `HttpError`
 

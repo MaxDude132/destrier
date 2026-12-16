@@ -92,7 +92,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | JSON: both `Json` values and typed classes, exact key names | 2026-12-13 | [item 69](spec-questions.md#item-69) |
 | HTTP: exact URL targets, status 400+ fails, simple and full forms | 2026-12-13 | [item 70](spec-questions.md#item-70) |
 | Library additions from the sample programs; `system` module | 2026-12-14 | [item 73](spec-questions.md#item-73), [item 74](spec-questions.md#item-74) |
-| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 142](spec-questions.md#item-142) |
+| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 143](spec-questions.md#item-143) |
 
 ## Applications
 
@@ -129,6 +129,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Generic shapes (`type Source<T>`); `==` on lists, maps and sets; `for` over a map gives `Pair`s in key order; `Int.power` fails with `NegativeExponent` unless the exponent is a literal; `first<Int>([])`; `Int.to_string` as a function | 2026-12-16 | [item 137](spec-questions.md#item-137) |
 | Classes as map keys, set items and sorted items when they have `equals` and `compare(other) -> Int`; maps order by `compare` | 2026-12-16 | [item 139](spec-questions.md#item-139) |
 | Stores, shared state in memory: `store Visits: Int (limit = 1000)` declared like a database, `get`/`put`/`change`/`forget` by text key with optional expiry; writes held in atomic blocks and handlers (a clash reruns them); optional limit drops the least recently used key | 2026-12-16 | [item 140](spec-questions.md#item-140) |
-| OAuth sign-in: an `oauth([google(), github(), oidc(name, issuer)], secret)` middleware handles state, PKCE and the code exchange, and the app's own callback handler gets `who: OAuthUser` and answers `SignIn`; the app links identities to its users; websockets read `SignedIn` (upgrades go through the middleware) | 2026-12-16 | [item 142](spec-questions.md#item-142) |
+| OAuth sign-in: an `oauth([google(), github(), oidc(name, issuer)], secret)` middleware handles state, PKCE and the code exchange, and the app's own callback handler gets `who: OAuthUser` and answers `SignIn`; the app links identities to its users; websockets read `SignedIn` (upgrades go through the middleware) | 2026-12-16 | [item 141](spec-questions.md#item-141) |
+| Calling C libraries: `foreign "m" { fun cosine(x: Float) -> Float = "cos" }` with sized C types (`Int32`, `Size`, `Float32`, `String`, `Pointer`), `handle Name = "release"` freed after last use or by `with`, every call `T ! ForeignError` (range, NUL, `errno`, null), one target per library with `pure fun`, libraries by name, C file or library file | 2026-12-16 | [item 142](spec-questions.md#item-142) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

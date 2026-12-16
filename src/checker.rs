@@ -616,6 +616,7 @@ impl Checker {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
                 | Item::Store(_) => {
@@ -3240,6 +3241,14 @@ impl Checker {
                 self.context.as_mut().expect("context").atomic_depth -= 1;
                 ty
             }
+            // The body of a foreign function: its arguments are the
+            // function's parameters and its value the function's result.
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    self.expression(argument, true);
+                }
+                self.context().return_type.clone()
+            }
             // A built-in method used as a value, after its wrapper was
             // generated: the wrapper with the value filled in first.
             ExpressionKind::Partial { function, captured } => {
@@ -4484,7 +4493,7 @@ impl Checker {
             self.display(expected).as_str(),
             "storage.Media" | "storage.Media?"
         );
-        // Bodies became bytes (spec item 142): text is turned into bytes
+        // Bodies became bytes (spec item 143): text is turned into bytes
         // with `.to_bytes()`, which `dst fix` writes.
         if matches!(actual, Type::String) && matches!(expected, Type::Bytes) {
             diagnostic = diagnostic
@@ -5144,6 +5153,18 @@ impl Checker {
     /// `Class(field = value, ...)`
     fn construct(&mut self, class: ClassId, arguments: &[Argument], span: Span) -> Type {
         let info = self.types.classes[class].clone();
+        if info
+            .fields
+            .iter()
+            .any(|(name, _)| name == crate::modules::HANDLE_FIELD)
+        {
+            self.error(
+                Diagnostic::error(format!("`{}` is a handle of a C library", info.name), span)
+                    .with_label("it can't be made here")
+                    .with_help("a handle comes from a foreign function that gives it"),
+            );
+            return Type::Class(class);
+        }
         // Fields are passed like function arguments: positional ones in
         // declaration order, then named ones.
         let description = format!("`{}`", info.name);
@@ -6814,6 +6835,7 @@ impl Checker {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
                 | Item::Store(_) => {}
