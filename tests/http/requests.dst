@@ -1,6 +1,5 @@
 // Run by tests/http.rs, which serves the base URL it writes to standard input.
 from http import get, post, put, delete, send, Request
-from security import sha256
 from time import Duration
 
 base = read_line() ?? panic("no base URL")
@@ -53,7 +52,6 @@ print("logged {first.text()!} {second.text()!} {third.text()!}")
 blob = Bytes.from_list([0, 128, 10, 10, 255, 13]) ?? panic("bytes")
 echoed = post("{base}/bytes", blob)!
 print("bytes: {echoed.body.length()} {echoed.body.slice(1, 99) == blob} {echoed.body.to_hex()}")
-print("sha256: {sha256(echoed.body).to_hex().slice(0, 16)}")
 match echoed.text() {
     Failure(error) => print(error)
     text => print(text)

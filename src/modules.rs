@@ -112,7 +112,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),
-    ("security", &["security_run", "bytes_text"], true),
+    ("security", &["security_run"], true),
     ("storage", &["security_run", "bytes_text"], true),
     ("mail", &["mail_run"], true),
     ("time", &["now"], false),

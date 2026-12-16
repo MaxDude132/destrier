@@ -15,5 +15,4 @@ BASE/missing: 404 Not Found (404, no such thing)
 no answer: 0, no body
 logged 1 2 3
 bytes: 7 true ff00800a0aff0d
-sha256: c75e52f72cf55688
 not UTF-8 text at byte 0

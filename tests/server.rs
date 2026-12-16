@@ -360,7 +360,7 @@ fn routes_answer_over_the_network() {
 
 #[test]
 fn bodies_that_are_not_text_go_through_unchanged() {
-    // Since spec item 137 a request's body reaches the program as it was
+    // Since spec item 141 a request's body reaches the program as it was
     // sent (the runtime used to replace bytes that are not UTF-8), and an
     // answer's bytes go out as they are.
     let served = Served::start("bytes", false);

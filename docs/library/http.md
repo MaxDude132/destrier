@@ -100,14 +100,13 @@ print("{saved.status} {saved.reason}")
 ```destrier check
 from http import get
 from files import write_file
-from security import sha256
 
 logo = get("https://example.com/logo.png")!
 write_file("logo.png", logo.body)!
-print("{logo.body.length()} bytes, SHA-256 {sha256(logo.body).to_hex()}")
+print("{logo.body.length()} bytes, starting {logo.body.slice(0, 8).to_hex()}")
 ```
 
-Before spec item 137, bodies were `String`: `dst fix` adds `.to_bytes()` where text is given to a `Response(...)` or `Request(...)`, and code that read `response.body` as text now reads `response.text()!`.
+Before spec item 141, bodies were `String`: `dst fix` adds `.to_bytes()` where text is given to a `Response(...)` or `Request(...)`, and code that read `response.body` as text now reads `response.text()!`.
 
 ## `HttpError`
 

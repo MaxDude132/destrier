@@ -115,24 +115,6 @@ ada true
 
 A JSON Web Token is signed, not encrypted: anyone who holds one can read its claims. Within one app, `seal` keeps them private too.
 
-## Hashes
-
-`sha256(data)` gives the SHA-256 digest of text or bytes, as 32 [`Bytes`](text-lists-numbers.md#bytes): `.to_hex()` writes the usual 64 digits. Use it for checksums and for naming files by their content, not for passwords, which go through `hash_password`, slow on purpose.
-
-```destrier
-from security import sha256
-
-print(sha256("abc").to_hex())
-print(sha256("abc".to_bytes()) == sha256("abc"))
-print(sha256("").length())
-```
-
-```text output
-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-true
-32
-```
-
 ## Signatures
 
 `sign(text, secret)` gives the HMAC-SHA256 signature of a text, in base64url: to check that a text (a webhook's body, a link) comes from who knows the secret. `same_text(first, second)` compares two texts in a time that does not depend on where they differ, which is how signatures and tokens should be compared.
