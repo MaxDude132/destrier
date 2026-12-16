@@ -1,0 +1,11 @@
+from .users import User
+// The orders of the shop.
+table Order {
+  user: User   on delete cascade
+    total: Float = 0.0
+}
+database Shop on sqlite("shop.db") {
+    table User   // declared in users.dst
+    table Order
+  table Note { text: String }
+}

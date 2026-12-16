@@ -1,0 +1,8 @@
+error: the table `Lonely` is in no database
+ --> check/modules/tables/lonely.dst:1:7
+  |
+1 | table Lonely {
+  |       ^^^^^^ not listed
+  = help: import it in the file declaring its database, and list it there as `table Lonely`
+
+1 error found in check/modules/tables/lonely.dst

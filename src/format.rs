@@ -645,6 +645,7 @@ impl Formatter<'_> {
             }
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
             Item::Database(database) => self.database(database),
+            Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
             Item::Annotated(annotated) => {
                 let mut parts = Vec::new();
@@ -728,6 +729,7 @@ impl Formatter<'_> {
     fn database_member(&self, member: &DatabaseMember) -> Doc {
         match member {
             DatabaseMember::Table(table) => self.table(table),
+            DatabaseMember::Listed(name) => text(format!("table {}", name.name)),
             DatabaseMember::View(view) => self.view(view),
             DatabaseMember::Trigger(trigger) => self.trigger(trigger),
         }
@@ -1796,6 +1798,7 @@ fn item_span(item: &Item) -> Span {
         Item::Statement(statement) => statement_span(statement),
         Item::Import(import) => import.span,
         Item::Database(database) => database.span,
+        Item::Table(table) => table.span,
         Item::Migration(migration) => migration.span,
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
@@ -1813,6 +1816,7 @@ fn statement_span(statement: &Statement) -> Span {
 fn member_span(member: &DatabaseMember) -> Span {
     match member {
         DatabaseMember::Table(table) => table.span,
+        DatabaseMember::Listed(name) => name.span,
         DatabaseMember::View(view) => view.span,
         DatabaseMember::Trigger(trigger) => trigger.span,
     }

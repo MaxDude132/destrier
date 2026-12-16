@@ -797,6 +797,7 @@ impl<'a> Analyzer<'a> {
                 | Item::Enum(_)
                 | Item::Import(_)
                 | Item::Database(_)
+                | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}

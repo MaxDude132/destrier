@@ -572,6 +572,7 @@ impl Checker {
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Database(_)
+                | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {
@@ -6308,6 +6309,7 @@ impl Checker {
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Database(_)
+                | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}

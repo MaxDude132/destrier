@@ -190,6 +190,7 @@ pub fn translated_inner(type_expression: &TypeExpression) -> Option<&TypeExpress
 fn member_name(member: &DatabaseMember) -> &Identifier {
     match member {
         DatabaseMember::Table(table) => &table.name,
+        DatabaseMember::Listed(name) => name,
         DatabaseMember::View(view) => &view.name,
         DatabaseMember::Trigger(trigger) => &trigger.name,
     }
@@ -214,7 +215,7 @@ fn rename_references(state: &mut Database, from: &str, to: &str) {
                     trigger.table.name = to.to_string();
                 }
             }
-            DatabaseMember::View(_) => {}
+            DatabaseMember::View(_) | DatabaseMember::Listed(_) => {}
         }
     }
 }

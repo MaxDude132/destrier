@@ -79,6 +79,14 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
         }
         Item::Statement(statement) => visitor.statement(statement),
         Item::TypeDeclaration(declaration) => visitor.type_expression(&mut declaration.value),
+        Item::Table(table) => {
+            for column in &mut table.columns {
+                visitor.type_expression(&mut column.field.type_expression);
+                if let Some(default) = &mut column.field.default {
+                    visitor.expression(default);
+                }
+            }
+        }
         Item::Database(database) => {
             visitor.expression(&mut database.location);
             for member in &mut database.members {
