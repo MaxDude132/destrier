@@ -299,9 +299,11 @@ private fun finish(url: String, answer: String ! FileError) -> Response ! HttpEr
         Failure(error) => fail HttpError(url, none, error.message, none)
         exchanged => exchanged
     }
-    split = text.index_of("\n\n") ?? text.length()
-    head = text.slice(0, split).lines()
-    body = text.slice(split + 2, text.length())
+    // Split by bytes, not characters: a body that is not UTF-8 (a picture)
+    // may start with bytes that a character position would skip.
+    pieces = text.split("\n\n")
+    head = (pieces.first() ?? "").lines()
+    body = pieces.skip(1).join("\n\n")
     status = (head.first() ?? "").to_int() ?? 0
     status_line = head.get(1) ?? ""
     reason = reason_of(status_line)

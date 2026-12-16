@@ -96,3 +96,24 @@ fn fixes_destrier_blocks_in_markdown() {
     assert_eq!(count, 1);
     assert_eq!(fixed, text.replace("parse(text)? * 2", "parse(text)! * 2"));
 }
+
+#[test]
+fn fixes_a_servers_media_folder_text() {
+    // Since spec item 135 `media` takes a `Folder(...)` or a `Bucket`.
+    let path = place("media");
+    let before = "from server import Server\nfrom http import Request\n\napp = Server(media = \"uploads\", title = \"Shop\")\n\nprint(app.test(Request.get(\"/docs\")).status)\n";
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixed,
+        "from server import Server\nfrom http import Request\nfrom storage import Folder\n\napp = Server(media = Folder(\"uploads\"), title = \"Shop\")\n\nprint(app.test(Request.get(\"/docs\")).status)\n"
+    );
+    // An import of the storage module gets `Folder` added to it.
+    let before =
+        "from server import Server\nfrom storage import Bucket\n\napp = Server(media = \"\")\n";
+    let (fixed, _) = fix_destrier(&path, before);
+    assert_eq!(
+        fixed,
+        "from server import Server\nfrom storage import Bucket, Folder\n\napp = Server(media = Folder(\"\"))\n"
+    );
+}

@@ -20,6 +20,7 @@ from time import Duration, now
 from files import read_file, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
+from storage import Bucket, Folder, Media
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -46,9 +47,13 @@ class Server {
     // forty million by default, which stops pictures made to fill the
     // memory of whatever opens them.
     image_pixels: Int = 40000000
-    // The folder where `upload.store(...)` saves files, served at
-    // `/media/`. Relative to the folder the server runs in.
-    media: String = "media"
+    // Where `upload.store(...)` saves files, served at `/media/`: a folder
+    // (`Folder("uploads")`, relative to the folder the server runs in) or
+    // an S3-compatible bucket (`Bucket.from_environment()`), both from the
+    // `storage` module. With a bucket, `/media/<path>` answers files from
+    // it, through the server, and stored paths are the same as with a
+    // folder. `none` keeps no files.
+    media: Media? = Folder("media")
     // A page program built with the server and served at `/`:
     // `frontend = "web/app.dst"`, from this file's folder. Its files
     // (`/index.html`, `/destrier.js`, `/<name>.wasm`) are kept in the program.
@@ -117,13 +122,15 @@ class Upload {
     field: String = ""
     // The server's media folder, where `store` puts it.
     media: String = "media"
+    // The server's bucket, where `store` puts it instead, when it has one.
+    bucket: Bucket? = none
 
-    // Saves the file in the server's media folder, in `folder` inside it,
-    // under a new random name with the extension of its kind
-    // (`photos/Xc2...9a.png`), and gives that path, to keep in the database
-    // and serve at `/media/<path>`.
+    // Saves the file in the server's media folder (or its bucket), in
+    // `folder` inside it, under a new random name with the extension of its
+    // kind (`photos/Xc2...9a.png`), and gives that path, to keep in the
+    // database and serve at `/media/<path>`.
     fun store(folder: String = "") -> String ! FileError {
-        store_upload(self.path, self.media, folder, self.kind)
+        store_upload(self.path, self.media, self.bucket, folder, self.kind, self.media_type)
     }
 
     // Copies the file to `path`. Its bytes are copied as they are, so any
@@ -170,9 +177,10 @@ class Image {
     height: Int = 0
     field: String = ""
     media: String = "media"
+    bucket: Bucket? = none
 
     fun store(folder: String = "") -> String ! FileError {
-        store_upload(self.path, self.media, folder, self.kind)
+        store_upload(self.path, self.media, self.bucket, folder, self.kind, self.media_type)
     }
 
     fun save(path: String) -> () ! FileError {
@@ -384,6 +392,7 @@ class Context {
     upload_limit: Int = 10485760
     image_pixels: Int = 40000000
     media: String = "media"
+    bucket: Bucket? = none
 }
 
 // A route's answer when it cannot run the handler: a 422 for problems
@@ -445,13 +454,11 @@ class App {
         }
         certificate = tls ? tls.certificate : ""
         key = tls ? tls.key : ""
-        // The media folder, unless it is turned off with `media = ""`.
+        // The media folder, when files are kept in one (a bucket's are
+        // answered by `route`).
         no_media: Map<String, String> = Map()
-        media = if self.settings.media.is_empty() {
-            no_media
-        } else {
-            Map("/media" -> self.settings.media)
-        }
+        folder = media_folder(self.settings.media)
+        media = if folder.is_empty() { no_media } else { Map("/media" -> folder) }
         mounts = media.with_all(self.settings.files).entries().map(mount).join("")
         socket_paths = self.sockets.map(socket_path).join("")
         problem = server_run(
@@ -523,7 +530,8 @@ class App {
                 translations = translations,
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
-                media = settings.media,
+                media = media_folder(settings.media),
+                bucket = media_bucket(settings.media),
             ),
             0,
             given,
@@ -564,6 +572,12 @@ class App {
                 Map("content-type" -> "text/html; charset=utf-8"),
                 docs_page(self.settings.title),
             )
+        }
+        bucket = media_bucket(self.settings.media)
+        bucket? {
+            if path.starts_with("/media/") && (method == "GET" || method == "HEAD") {
+                return from_bucket(bucket, path.slice(7, path.length()), context.request)
+            }
         }
         parts = path.split("/")
         fun fits(route: Route) -> Bool {
@@ -1268,7 +1282,13 @@ fun form_json(context: Context, kinds: String) -> String {
         values = texts.get(name) ?? []
         first = values.get(0)
         fun as_json(text: String) -> String {
-            upload_json(text, name, context.media, kind == "image" || kind == "images")
+            upload_json(
+                text,
+                name,
+                context.media,
+                context.bucket,
+                kind == "image" || kind == "images",
+            )
         }
         uploads = (files.get(name) ?? []).map(as_json)
         written = if kind == "string" {
@@ -1328,7 +1348,13 @@ private fun part_texts(items: List<String>, kind: String) -> Map<String, List<St
 // An upload's fields as the runtime gives them (the client's name, media
 // type, size, temporary file, and the kind, media type, width and height its
 // bytes say), as the JSON of `Upload` or `Image`.
-private fun upload_json(text: String, field: String, media: String, image: Bool) -> String {
+private fun upload_json(
+    text: String,
+    field: String,
+    media: String,
+    bucket: Bucket?,
+    image: Bool,
+) -> String {
     parts = fields(text)
     size = (parts.get(2) ?? "0").to_int() ?? 0
     file_name = parts.get(0) ?? ""
@@ -1338,9 +1364,9 @@ private fun upload_json(text: String, field: String, media: String, image: Bool)
     if image {
         width = (parts.get(6) ?? "0").to_int() ?? 0
         height = (parts.get(7) ?? "0").to_int() ?? 0
-        to_json(Image(file_name, media_type, size, path, kind, width, height, field, media))
+        to_json(Image(file_name, media_type, size, path, kind, width, height, field, media, bucket))
     } else {
-        to_json(Upload(file_name, media_type, size, path, kind, field, media))
+        to_json(Upload(file_name, media_type, size, path, kind, field, media, bucket))
     }
 }
 
@@ -1449,13 +1475,15 @@ private fun check_size(size: Int, max_size: Int?, field: String) -> () ! Invalid
     }
 }
 
-// Saves an upload's temporary file as `<media>/<folder>/<random>.<kind>`;
-// gives the path inside the media folder.
+// Saves an upload's temporary file as `<media>/<folder>/<random>.<kind>`,
+// or under that key in the bucket; gives the path inside the media folder.
 private fun store_upload(
     from: String,
     media: String,
+    bucket: Bucket?,
     folder: String,
     kind: String,
+    media_type: String,
 ) -> String ! FileError {
     fun named(part: String) -> Bool {
         !part.is_empty() && part != "."
@@ -1464,7 +1492,8 @@ private fun store_upload(
     fun unsafe(part: String) -> Bool {
         part == ".." || part.contains("\\") || part.contains(":")
     }
-    if media.is_empty() {
+    has_bucket = bucket? { true } else { false }
+    if media.is_empty() && !has_bucket {
         fail FileError(folder, "the server has no media folder")
     }
     if folder.starts_with("/") || parts.any(unsafe) {
@@ -1473,10 +1502,64 @@ private fun store_upload(
     extension = if kind.is_empty() { "bin" } else { kind }
     name = "{random_token(18)}.{extension}"
     inside = parts.append(name).join("/")
+    bucket? {
+        match bucket.put(inside, read_file(from)!, content_type = media_type) {
+            Failure(error) => fail FileError(inside, error.message)
+            _ => return inside
+        }
+    }
     target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
     create_folder(target_folder)!
     write_file("{media}/{inside}", read_file(from)!)!
     inside
+}
+
+// The folder of a server's `media` setting ("" for a bucket or none).
+private fun media_folder(media: Media?) -> String {
+    media? { media.local_folder() } else { "" }
+}
+
+// The bucket of a server's `media` setting.
+private fun media_bucket(media: Media?) -> Bucket? {
+    media? { media.as_bucket() } else { none }
+}
+
+// `/media/<path>` answered from the server's bucket: the file with its type
+// and tag, 304 when the client's `If-None-Match` is still its tag, 404 when
+// there is none, 502 when the bucket cannot be read.
+private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Response {
+    // The runtime has decoded the path's %XX escapes.
+    key = path
+    fun outside(part: String) -> Bool {
+        part == ".." || part == "." || part.is_empty()
+    }
+    if key.split("/").any(outside) {
+        return problem(404, "Not Found", "no file at /media/{path}")
+    }
+    etag = request.headers.get("if-none-match") ?? ""
+    match bucket.get_if_changed(key, etag) {
+        Failure(error) => {
+            if error.status ?? 0 == 404 {
+                problem(404, "Not Found", "no file at /media/{path}")
+            } else {
+                problem(502, "Bad Gateway", "the bucket could not be read: {error.message}")
+            }
+        }
+        found => found? {
+            headers = Map(
+                "content-type" -> found.content_type,
+                "x-content-type-options" -> "nosniff",
+            )
+            Response(
+                200,
+                "OK",
+                if found.etag.is_empty() { headers } else { headers.with("etag", found.etag) },
+                found.body,
+            )
+        } else {
+            Response(304, "Not Modified", Map("etag" -> etag), "")
+        }
+    }
 }
 
 // A client's file name cut to what is safe in a path.
