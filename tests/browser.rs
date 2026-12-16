@@ -1698,3 +1698,102 @@ app.serve(port = 0)!
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Builds `file` in `folder` with the cache in `cache` (and the build's
+/// times shown); what it printed.
+fn build_cached(folder: &Path, file: &str, cache: &Path) -> String {
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["build", file])
+        .current_dir(folder)
+        .env("DESTRIER_CACHE", cache)
+        .env("DESTRIER_BUILD_TIMES", "1")
+        .output()
+        .expect("dst runs");
+    let printed = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(built.status.success(), "{printed}");
+    printed
+}
+
+/// The cached files whose names start with `kind`.
+fn cached(cache: &Path, kind: &str) -> usize {
+    std::fs::read_dir(cache)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(kind))
+        .count()
+}
+
+#[test]
+fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
+    if !tools() {
+        return;
+    }
+    let work = work("rebuilt");
+    copy(&root().join("examples/notes"), &work);
+    let program = std::fs::read_to_string(work.join("notes.dst"))
+        .unwrap()
+        .replace("app.serve(port = 8000)!", "app.serve(port = 0)!");
+    std::fs::write(work.join("notes.dst"), &program).unwrap();
+    let cache = work.join("cache");
+    let first = build_cached(&work, "notes.dst", &cache);
+    assert!(first.contains("program: object file"), "{first}");
+    assert_eq!(cached(&cache, "program-"), 2, "the object and its parts");
+    // Nothing changed: nothing is compiled, but the runtime's link.
+    let again = build_cached(&work, "notes.dst", &cache);
+    assert!(again.contains("program: object from the cache"), "{again}");
+    assert!(!again.contains("LLVM"), "{again}");
+    // The page changed: the server is not compiled again, and serves the
+    // new page.
+    let page = std::fs::read_to_string(work.join("web/app.dst")).unwrap();
+    assert!(page.contains("\"Notes ("), "{page}");
+    std::fs::write(
+        work.join("web/app.dst"),
+        page.replace("\"Notes (", "\"Saved notes ("),
+    )
+    .unwrap();
+    let page_changed = build_cached(&work, "notes.dst", &cache);
+    assert!(
+        page_changed.contains("program: object from the cache"),
+        "{page_changed}"
+    );
+    assert_eq!(cached(&cache, "program-"), 2);
+    assert_eq!(
+        cached(&cache, "page-"),
+        4,
+        "two WebAssembly and two renderers"
+    );
+    let mut child = Command::new(work.join("notes"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let (status, _, body) = get(port, "/");
+    let served = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains("200"), "{status}");
+    assert!(served.contains("<h1>Saved notes (0)</h1>"), "{served}");
+    let (_, _, wasm) = get(port, "/app.wasm");
+    assert_eq!(&wasm[..4], b"\0asm");
+    let _ = child.kill();
+    let _ = child.wait();
+    // The server changed: it is compiled again.
+    std::fs::write(
+        work.join("notes.dst"),
+        program.replace("\"a note needs some text\"", "\"write something\""),
+    )
+    .unwrap();
+    let server_changed = build_cached(&work, "notes.dst", &cache);
+    assert!(
+        server_changed.contains("program: object file"),
+        "{server_changed}"
+    );
+    assert_eq!(cached(&cache, "program-"), 4);
+}
