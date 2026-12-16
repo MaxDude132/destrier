@@ -43,7 +43,8 @@ use std::fmt::Write;
 /// order; effects on different targets may run at the same time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
-    /// Standard input and output: `print` and `read_line`.
+    /// Standard input, output and error output: `print`, `eprint` and
+    /// `read_line`, in one order so that a terminal shows them as written.
     Console,
     /// The system clock: `now`. A clock read comes after every statement
     /// written before it in its block, so that it sees their work done; it
@@ -1769,7 +1770,7 @@ impl<'a> Analyzer<'a> {
                 return value;
             }
             match crate::modules::built_in_function(name).unwrap_or("") {
-                "print" => {
+                "print" | "eprint" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
                         (arguments.first(), argument_values.first())
@@ -1971,6 +1972,13 @@ impl<'a> Analyzer<'a> {
                         FileUse::Write
                     };
                     value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "exit" => {
+                    // A barrier, unlike `panic`: nothing written after an
+                    // `exit` starts early, so it never runs ahead of it.
+                    value.effects.insert(Target::Pause);
+                    self.mark_exit();
                     return value;
                 }
                 "panic" => {

@@ -1,0 +1,31 @@
+// exit(code) and eprint (spec-questions item 137). Effects written before
+// an exit happen, nothing written after it starts, and an atomic block it
+// leaves is dropped with what it printed. eprint keeps its place among
+// prints.
+from system import exit
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun check(n: Int) -> Int {
+    if n > 2 {
+        eprint("too big: {n}")
+        exit(3)
+    }
+    n
+}
+
+print("start")
+eprint("a warning")
+atomic {
+    print("held")
+    eprint("held warning")
+}
+total = fibonacci(25)
+eprint([total])
+atomic {
+    print("dropped")
+    print(check(total))
+}
+print("never printed")

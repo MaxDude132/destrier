@@ -298,16 +298,45 @@ static char *copy_text(const char *text) {
     return copy;
 }
 
+// `exit(code)` travels like a panic, so that the statements written before
+// it still run and the first of several statements leaving at once wins
+// (spec item 43). Its message is this mark followed by the code.
+#define EXIT_MARK "\x1b" "exit "
+
+static bool is_exit(const char *message) {
+    return message != NULL && strncmp(message, EXIT_MARK, strlen(EXIT_MARK)) == 0;
+}
+
+// Stops the program with the code an `exit` message carries. Open atomic
+// groups are dropped: their held output is never written, staged files are
+// removed at exit, and their transactions end with the connections.
+static _Noreturn void finish_exit(const char *message) {
+    int code = atoi(message + strlen(EXIT_MARK));
+    fflush(stdout);
+    fflush(stderr);
+    print_statistics();
+    exit(code);
+}
+
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
 #ifdef DESTRIER_WEB
     // The page's script throws, unwinding to the event that ran this.
     fflush(stdout);
+    if (is_exit(message)) {
+        char stopped[64];
+        snprintf(stopped, sizeof stopped, "the page called exit(%s)",
+                 message + strlen(EXIT_MARK));
+        destrier_web_panic(stopped, (int32_t)strlen(stopped));
+    }
     destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
         panic_message = message;
         siglongjmp(boundary->jump, 1);
+    }
+    if (is_exit(message)) {
+        finish_exit(message);
     }
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
@@ -321,6 +350,23 @@ _Noreturn void destrier_panic_text(const char *message) {
 
 _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
+}
+
+String *destrier_int_to_string(int64_t word);
+
+// `exit(code)`: stops the program with `code`, from 0 to 255.
+_Noreturn void destrier_exit(int64_t word) {
+    // A small Int is tagged: its value shifted left, with the low bit set.
+    if ((word & 1) == 0 || (word >> 1) < 0 || (word >> 1) > 255) {
+        String *text = destrier_int_to_string(word);
+        size_t length = (size_t)text->length + 64;
+        char *message = allocate_bytes(length);
+        snprintf(message, length, "exit code %s is not between 0 and 255", text->bytes);
+        raise_panic(message);
+    }
+    char message[32];
+    snprintf(message, sizeof message, EXIT_MARK "%d", (int)(word >> 1));
+    raise_panic(copy_text(message));
 }
 
 String *destrier_string_new(const char *bytes, int64_t length);
@@ -1459,6 +1505,35 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
+// Holds a printed line: a byte for the stream ('o' for `print`, 'e' for
+// `eprint`), its length, then the text and its line break, so that the
+// group writes both streams in the order they were printed.
+static void hold_line(Group *group, char stream, const String *string) {
+    size_t length = (size_t)string->length + 1;
+    hold_text(group, &stream, 1);
+    hold_text(group, (const char *)&length, sizeof length);
+    hold_text(group, string->bytes, (size_t)string->length);
+    hold_text(group, "\n", 1);
+}
+
+// Writes out the lines `hold_line` held.
+static void write_held(const char *held, size_t held_length) {
+    size_t at = 0;
+    while (at < held_length) {
+        char stream = held[at];
+        size_t length;
+        memcpy(&length, held + at + 1, sizeof length);
+        at += 1 + sizeof length;
+        if (stream == 'e') {
+            fflush(stdout);
+            fwrite(held + at, 1, length, stderr);
+        } else {
+            fwrite(held + at, 1, length, stdout);
+        }
+        at += length;
+    }
+}
+
 void destrier_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
@@ -1690,7 +1765,7 @@ static void atomic_put_in_place(Group *group) {
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
-        fwrite(group->printed, 1, group->printed_length, stdout);
+        write_held(group->printed, group->printed_length);
     }
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
@@ -1744,12 +1819,23 @@ static bool in_atomic_group(void) {
 
 void destrier_print(String *string) {
     if (current_group != NULL) {
-        hold_text(current_group, string->bytes, (size_t)string->length);
-        hold_text(current_group, "\n", 1);
+        hold_line(current_group, 'o', string);
         return;
     }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
+}
+
+// `eprint`: a line on the error output. What `print` wrote before it is
+// written out first, so that a terminal shows both in the written order.
+void destrier_eprint(String *string) {
+    if (current_group != NULL) {
+        hold_line(current_group, 'e', string);
+        return;
+    }
+    fflush(stdout);
+    fwrite(string->bytes, 1, (size_t)string->length, stderr);
+    fputc('\n', stderr);
 }
 
 // A line without its line break, or NULL at the end of input.

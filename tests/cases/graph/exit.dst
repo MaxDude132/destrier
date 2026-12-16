@@ -1,0 +1,13 @@
+// exit is a barrier: everything written before it comes first, and nothing
+// written after it starts before it (spec-questions item 137).
+from system import exit
+
+fun stop(quiet: Bool) -> Unit {
+    if !quiet { eprint("stopping") }
+    exit(2)
+}
+
+a = 1 + 2
+print(a)
+stop(false)
+print(a + 1)

@@ -1358,6 +1358,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_retain"
             | "destrier_release"
             | "destrier_print"
+            | "destrier_eprint"
             | "destrier_panic"
             | "destrier_panic_text"
             | "destrier_script_failed" => void.fn_type(&[pointer], false),
@@ -1380,6 +1381,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "destrier_read_line" => pointer_return.fn_type(&[], false),
+            "destrier_exit" => void.fn_type(&[i64_type], false),
             "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
@@ -1614,7 +1616,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "destrier_panic" | "destrier_panic_text" | "destrier_script_failed"
+            "destrier_panic" | "destrier_panic_text" | "destrier_script_failed" | "destrier_exit"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(

@@ -139,14 +139,14 @@ pub const FILE_FUNCTIONS: [&str; 8] = [
 
 /// The functions of the built-in `system` module: the program's
 /// command-line arguments and its environment variables.
-pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
+pub const SYSTEM_FUNCTIONS: [&str; 3] = ["arguments", "environment", "exit"];
 
 /// Library modules made only of functions the compiler provides, with no
 /// Destrier source.
 const VIRTUAL_MODULES: [&str; 1] = ["system"];
 
 /// The built-in function a name in the merged program stands for, by its
-/// short name: `print`, `read_line` and `panic` are always there; the file
+/// short name: `print`, `eprint`, `read_line` and `panic` are always there; the file
 /// functions come from `files`.
 pub fn built_in_function(name: &str) -> Option<&'static str> {
     if let Some((module, short)) = name.rsplit_once('.') {
@@ -156,7 +156,7 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
             .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
-    ["print", "read_line", "panic"]
+    ["print", "eprint", "read_line", "panic"]
         .into_iter()
         .find(|function| *function == name)
 }

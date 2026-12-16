@@ -1155,7 +1155,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(None);
         };
         let names: Vec<String> = match name {
-            "print" => vec!["value".into()],
+            "print" | "eprint" => vec!["value".into()],
             "read_line"
             | "system_seed"
             | "now"
@@ -1169,6 +1169,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
+            "exit" => vec!["code".into()],
             "pause" => vec!["nanoseconds".into()],
             "server_run" => vec![
                 "host".into(),
@@ -1228,10 +1229,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty: CType::Unit,
         };
         Ok(Some(match name {
-            "print" => {
+            "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
-                self.call_runtime("destrier_print", &[text.value])?;
+                let function = if name == "print" {
+                    "destrier_print"
+                } else {
+                    "destrier_eprint"
+                };
+                self.call_runtime(function, &[text.value])?;
                 self.release(text.value, &CType::String)?;
                 unit
             }
@@ -1680,6 +1686,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let slot = self.entry_alloca(&CType::String)?;
                 self.builder.build_store(slot, message)?;
                 self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            "exit" => {
+                let code = values.into_iter().next().expect("one argument");
+                self.call_runtime("destrier_exit", &[code.value])?;
+                self.builder.build_unreachable()?;
+                self.start_dead_block();
+                self.never()
             }
             _ => {
                 let message = values.into_iter().next().expect("one argument");

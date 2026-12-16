@@ -1,0 +1,5 @@
+// An exit code must be between 0 and 255 (spec-questions item 137).
+from system import exit
+
+print("before")
+exit(256)
