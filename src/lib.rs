@@ -29,6 +29,7 @@ pub mod lexer;
 pub mod lift;
 pub mod modules;
 pub mod parser;
+pub mod regex;
 pub mod server;
 pub mod source;
 pub mod sql;

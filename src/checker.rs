@@ -475,6 +475,42 @@ struct Checker {
 }
 
 impl Checker {
+    /// Reports a pattern written as a literal in `Regex(...)` that is not
+    /// a valid one, with the parser the program uses (spec item 137).
+    fn check_regex_literal(&mut self, arguments: &[Argument]) {
+        let pattern = arguments
+            .iter()
+            .find(|argument| {
+                argument
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| name.name == "pattern")
+            })
+            .map(|argument| &argument.value);
+        let Some(Expression {
+            kind: ExpressionKind::String(parts),
+            span,
+            ..
+        }) = pattern
+        else {
+            return;
+        };
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                StringPart::Text(piece) => text.push_str(piece),
+                StringPart::Interpolation(_) => return,
+            }
+        }
+        if let Some(problem) = crate::regex::pattern_error(&text) {
+            self.error(
+                Diagnostic::error(format!("not a valid pattern: {problem}"), *span)
+                    .with_label("this pattern")
+                    .with_help("patterns use the syntax of RE2, Go and Rust (see the regex module's page)"),
+            );
+        }
+    }
+
     fn error(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
     }
@@ -4514,7 +4550,12 @@ impl Checker {
                     let signature = self.functions[index].clone();
                     return self.call_signature(&signature, arguments, span, &format!("`{name}`"));
                 }
-                Some(Declaration::Class(id)) => return self.construct(id, arguments, span),
+                Some(Declaration::Class(id)) => {
+                    if name == "regex.Regex" {
+                        self.check_regex_literal(arguments);
+                    }
+                    return self.construct(id, arguments, span);
+                }
                 None if matches!(name.as_str(), "Map" | "Set") => {
                     return self.collection_of(name, arguments, span);
                 }
