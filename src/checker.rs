@@ -5132,6 +5132,20 @@ impl Checker {
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "regex_run" => (
+                vec![
+                    ("pattern".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                    ("start".to_string(), Type::Int),
+                    ("mode".to_string(), Type::Int),
+                ],
+                Type::List(Box::new(Type::Int)),
+            ),
+            "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
+            "regex_names" => (
+                vec![("pattern".to_string(), Type::String)],
+                Type::List(Box::new(Type::String)),
+            ),
             "server_state" | "security_run" | "mail_run" => (
                 vec![
                     ("operation".to_string(), Type::String),

@@ -19,7 +19,12 @@ use std::process::Command;
 use std::sync::Once;
 
 /// The runtime's source, compiled and linked into every program.
-const RUNTIME: &str = include_str!("../runtime/runtime.c");
+const RUNTIME: &str = concat!(
+    include_str!("../runtime/runtime.c"),
+    "\n",
+    // Regular expressions (spec item 137), in every program and page.
+    include_str!("../runtime/regex.c")
+);
 
 /// The runtime's stand-ins for threads and signals in a browser.
 const WEB_HEADER: &str = include_str!("../runtime/web.h");

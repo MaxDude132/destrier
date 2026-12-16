@@ -1816,7 +1816,10 @@ impl<'a> Analyzer<'a> {
                 | "json_token_position"
                 | "arguments"
                 | "environment"
-                | "server_fields" => {
+                | "server_fields"
+                | "regex_run"
+                | "regex_error"
+                | "regex_names" => {
                     return value;
                 }
                 "sql_run" => {

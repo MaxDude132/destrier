@@ -1441,7 +1441,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
-            "destrier_json_tokens" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_json_tokens" | "destrier_regex_names" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
+            "destrier_regex_run" => {
+                pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
+            }
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
