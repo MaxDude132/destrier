@@ -1,6 +1,6 @@
 # Installing Destrier
 
-Destrier's compiler is a single program, `dst`. Prebuilt binaries are published for Linux (x86_64 and arm64) and macOS (Apple Silicon and Intel).
+Destrier's compiler is a single program, `dst`. Prebuilt binaries are published for Linux (x86_64 and arm64) and macOS on Apple Silicon. Intel Macs are not supported by the prebuilt binaries; they can build `dst` from source (see the README).
 
 ## With the install script
 

@@ -77,6 +77,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | One formatter style, no options | 2026-12-12 | [item 62](spec-questions.md#item-62) |
 | Language server plus a VS Code extension | 2026-12-12 | [item 63](spec-questions.md#item-63) |
 | Releases for four platforms, nightly builds, install script | 2026-12-14 | [Releasing](releasing.md) |
+| Intel Macs dropped from releases; three platforms | 2026-12-16 | [Releasing](releasing.md) |
 | Documentation site built with mdBook, published on GitHub Pages | 2026-12-14 | [Writing these docs](contributing/docs.md) |
 
 ## Standard library

@@ -18,7 +18,7 @@ Every error points at the exact place, shows the line, and adds a `help:` when a
 
 ## Releases
 
-- Four platforms: Linux x86_64 and arm64, macOS Apple Silicon and Intel. No native Windows build, since the runtime uses POSIX threads and files; WSL runs the Linux build.
+- Three platforms: Linux x86_64 and arm64, macOS on Apple Silicon. Intel Macs were dropped before 1.0.0 (their builds were too slow on GitHub's runners); they can build from source. No native Windows build, since the runtime uses POSIX threads and files; WSL runs the Linux build.
 - Tagged releases (`vX.Y.Z`) plus a rolling `nightly` rebuilt on every push to `main`.
 - An install script that checks SHA-256 sums; a Homebrew tap may come later.
 - `dst` carries everything it needs: release builds use an LLVM compiled without extra dependencies, and SQLite, Mbed TLS and mimalloc are built in, so it runs anywhere with the C library.
