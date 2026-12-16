@@ -1,4 +1,4 @@
-// system.run_all (spec-questions item 142): programs run at the same time,
+// system.run_all (spec-questions item 144): programs run at the same time,
 // outputs in the order given, the first failure in that order, a timeout
 // that stops one program while the others finish. Three programs sleeping
 // 0.4 s each finish well before 1.2 s.

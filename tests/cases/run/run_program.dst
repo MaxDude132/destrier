@@ -1,4 +1,4 @@
-// system.run (spec-questions item 142): output, errors, input, folder,
+// system.run (spec-questions item 144): output, errors, input, folder,
 // environment, a non-zero exit code, a missing program, a timeout.
 from system import run, RunError
 from time import Duration

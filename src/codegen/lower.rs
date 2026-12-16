@@ -177,6 +177,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         &mut self,
         read_later: &std::collections::HashSet<String>,
     ) -> Result<()> {
+        // The debugger shows every binding in scope.
+        if self.debugging() {
+            return Ok(());
+        }
         let mut released = Vec::new();
         if let Some(scope) = self.state().scopes.last_mut() {
             for local in scope.iter_mut().rev() {
@@ -295,6 +299,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         statement: &Statement,
         used: bool,
     ) -> Result<Value<'ctx>> {
+        self.probe(super::parallel::statement_span(statement).start)?;
         match statement {
             Statement::Function(_) => {
                 unreachable!("local functions are lifted out before this phase")
@@ -792,6 +797,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Partial { function, captured } => {
                 self.lower_partial(function, captured, None, span)
             }
+            ExpressionKind::Foreign(call) => self.lower_foreign(call, span),
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
             ExpressionKind::Spread(_) => unreachable!("the annotation pass expands spreads"),
@@ -2738,8 +2744,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         body: &Block,
     ) -> Result<Value<'ctx>> {
         let (source, owned) = self.lower_operand(iterable)?;
-        if self.lower_keyed_for(variable, &source, owned, body)?
-            || self.lower_pipelined_for(variable, &source, owned, body)?
+        if !self.debugging()
+            && (self.lower_keyed_for(variable, &source, owned, body)?
+                || self.lower_pipelined_for(variable, &source, owned, body)?)
         {
             return Ok(Value {
                 value: self.unit_value(),
@@ -3019,8 +3026,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if matches!(result_type, CType::Unit | CType::Never | CType::None) {
             // A body without a value: the loop runs at once, as a statement.
             unsafe { function.delete() };
-            if self.lower_keyed_for(variable, &source, owned, body)?
-                || self.lower_pipelined_for(variable, &source, owned, body)?
+            if !self.debugging()
+                && (self.lower_keyed_for(variable, &source, owned, body)?
+                    || self.lower_pipelined_for(variable, &source, owned, body)?)
             {
                 return Ok(Value {
                     value: self.unit_value(),
@@ -3108,6 +3116,10 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         ExpressionKind::Partial { captured, .. } => {
             captured.iter().for_each(|item| collect_names(item, names))
         }
+        ExpressionKind::Foreign(call) => call
+            .arguments
+            .iter()
+            .for_each(|item| collect_names(item, names)),
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);

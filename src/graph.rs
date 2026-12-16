@@ -857,6 +857,7 @@ impl<'a> Analyzer<'a> {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
                 | Item::Store(_) => {}
@@ -1236,6 +1237,18 @@ impl<'a> Analyzer<'a> {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    let result = self.expression(argument, true);
+                    value.effects.extend(result.effects);
+                }
+                // Calls into one C library run in the order written, and
+                // alongside every other target; `pure` ones need no order.
+                if !call.pure {
+                    let path = FilePath::Literal(format!("<foreign {}>", call.library));
+                    value.effects.insert(Target::File(path, FileUse::Write));
+                }
+            }
             ExpressionKind::Partial { function, captured } => {
                 // A local function used as a value: calling it later runs
                 // the lifted function with these captured values first.
@@ -3018,6 +3031,11 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
                 expression_names(value, names);
             }
         }
+        ExpressionKind::Foreign(call) => {
+            for value in &call.arguments {
+                expression_names(value, names);
+            }
+        }
         ExpressionKind::String(parts) => {
             for part in parts {
                 if let StringPart::Interpolation(inner) = part {
@@ -3259,7 +3277,13 @@ impl Printer<'_> {
             Target::Pause => "pause".to_string(),
             Target::File(path, file_use) => {
                 let file = match path {
-                    FilePath::Literal(path) => format!("file {path:?}"),
+                    FilePath::Literal(path) => match path
+                        .strip_prefix("<foreign ")
+                        .and_then(|rest| rest.strip_suffix('>'))
+                    {
+                        Some(library) => format!("C library {library:?}"),
+                        None => format!("file {path:?}"),
+                    },
                     FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("file <{name}>"),
                     FilePath::Computed => "file <computed>".to_string(),

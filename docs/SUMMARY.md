@@ -13,6 +13,7 @@
 - [Generics](language/generics.md)
 - [Default values](language/defaults.md)
 - [Effects and concurrency in depth](language/effects.md)
+- [Calling C libraries](language/foreign.md)
 
 # Standard library
 
@@ -45,6 +46,7 @@
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)
+- [Debugging and coverage](tools/debugging.md)
 
 # Design rationale
 

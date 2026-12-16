@@ -344,6 +344,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.enter_branch(block.span)?;
             }
             self.state().tail = tail;
+            if !matches!(arm.body.kind, ExpressionKind::Block(_)) {
+                self.probe(arm.body.span.start)?;
+            }
             let body = self.lower_expression(&arm.body, used)?;
             self.state().tail = false;
             self.pop_scope()?;
