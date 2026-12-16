@@ -983,3 +983,5 @@ Build step 5 (the thread pool) needed these.
     - The name after `as` follows the rules of any imported name (item 61): it may not clash with a declaration of the same file or with a different import of the same name. Importing one declaration under two names is allowed.
     - `as`, like `from` and `import`, is not a reserved word. `dst format` keeps the renames as written.
     - Still no whole-module import (`import i18n`, then `i18n.fill`), as item 61 decided.
+
+120. **A `\r` escape in strings (issue #106).** `"\r"` is a carriage return, beside `\n`, `\t`, `\"`, `\\` and `\{`, so a program can write `"\r\n"` line breaks (form posts from a `<textarea>`, CSV, mail, headers) and name them in `replace` and `split`. `dst format` writes the character back as `\r`.
