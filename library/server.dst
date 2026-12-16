@@ -491,7 +491,9 @@ class App {
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
         client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
-        attributes = request.attributes.with("scheme", request.attributes.get("scheme") ?? "http")
+        attributes = request.attributes
+            .with("scheme", request.attributes.get("scheme") ?? "http")
+            .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
         parts = if multipart {
@@ -543,19 +545,6 @@ class App {
             )
         }
         response
-    }
-
-    fun through(context: Context, index: Int, request: Request) -> Response {
-        layers = self.settings.middleware.append_all(self.middleware)
-        match layers.get(index) {
-            none => self.route(context.with(request = request))
-            layer => {
-                fun next(inner: Request) -> Response {
-                    self.through(context, index + 1, inner)
-                }
-                layer(request, next)
-            }
-        }
     }
 
     // The route the request is for.
@@ -641,19 +630,61 @@ class App {
                     given.get(6) ?? "",
                     opening.with(parameters = values),
                 )
-                step = socket.handle(event)
-                fun publication(pair: Pair<String, String>) -> String {
-                    field(pair.first) + field(pair.second)
+                if event.kind == "open" {
+                    return self.open_socket(socket, event)
                 }
-                [
-                    field(step.state),
-                    field(if step.close { "1" } else { "" }),
-                    field(step.send.map(field).join("")),
-                    field(step.join.map(field).join("")),
-                    field(step.leave.map(field).join("")),
-                    field(step.publish.map(publication).join("")),
-                    field(step.refusal),
-                ].join("")
+                encode_step(socket.handle(event))
+            }
+        }
+    }
+
+    // Opens a websocket: its upgrade request goes through the middleware
+    // first, like any request, so that `sessions(...)` can say who is
+    // signed in and the others may refuse it; then `on_open` runs.
+    fun open_socket(socket: Socket, event: SocketEvent) -> String {
+        context = event.context
+        translations = self.settings.translations
+        spoken = translations? { translations.languages().join(",") } else { "" }
+        given = context.request.with(
+            attributes = context.request.attributes.with("languages", spoken),
+        )
+        settings = self.settings
+        inner = context.with(
+            translations = translations,
+            upload_limit = settings.upload_limit,
+            image_pixels = settings.image_pixels,
+            media = media_folder(settings.media),
+            bucket = media_bucket(settings.media),
+        )
+        fun opened(request: Request) -> Response {
+            step = socket.handle(event.with(context = inner.with(request = request)))
+            Response(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
+        }
+        response = self.layered(0, given, opened)
+        if response.headers.contains_key("x-destrier-socket") {
+            response.body
+        } else {
+            encode_step(SocketStep("", [], [], [], [], true, refusal = encode_response(response)))
+        }
+    }
+
+    fun through(context: Context, index: Int, request: Request) -> Response {
+        fun last(inner: Request) -> Response {
+            self.route(context.with(request = inner))
+        }
+        self.layered(index, request, last)
+    }
+
+    // The request through the middleware from `index` on, then `last`.
+    fun layered(index: Int, request: Request, last: (Request) -> Response) -> Response {
+        layers = self.settings.middleware.append_all(self.middleware)
+        match layers.get(index) {
+            none => last(request)
+            layer => {
+                fun next(inner: Request) -> Response {
+                    self.layered(index + 1, inner, last)
+                }
+                layer(request, next)
             }
         }
     }
@@ -956,7 +987,7 @@ fun sessions(
         token = from_header ?? from_cookie
         value = token? { session_value(token, secret, store) } else { none }
         by_cookie = from_header is none && !(value is none)
-        if by_cookie && !is_safe(request.method) && is_cross_site(request) {
+        if by_cookie && (!is_safe(request.method) || is_upgrade(request)) && is_cross_site(request) {
             return problem(403, "Forbidden", "a request from another site cannot use this session")
         }
         inner = value? {
@@ -1697,6 +1728,13 @@ private fun is_safe(method: String) -> Bool {
     upper == "GET" || upper == "HEAD" || upper == "OPTIONS"
 }
 
+// A websocket's opening request: a GET, but what it opens acts for the
+// user, so another site may not open one with the user's cookie.
+private fun is_upgrade(request: Request) -> Bool {
+    upgrade = request.headers.get("upgrade") ?? ""
+    upgrade.lowercase() == "websocket"
+}
+
 // Whether a browser says the request comes from a page of another site.
 private fun is_cross_site(request: Request) -> Bool {
     origin = request.headers.get("origin") ?? return false
@@ -1704,6 +1742,28 @@ private fun is_cross_site(request: Request) -> Bool {
     scheme_end = origin.index_of("://")
     origin_host = scheme_end? { origin.slice(scheme_end + 3, origin.length()) } else { origin }
     origin_host.lowercase() != host.lowercase()
+}
+
+// For middleware, which sees the request but not its context: the values
+// of the query, by name (`query_values(request).get("next")`).
+fun query_values(request: Request) -> Map<String, List<String>> {
+    pairs_of(fields(request.attributes.get("query") ?? ""))
+}
+
+// For middleware: the request's cookies, by name.
+fun request_cookies(request: Request) -> Map<String, String> {
+    cookies_of(request)
+}
+
+private fun query_fields(query: Map<String, List<String>>) -> String {
+    fun entry(pair: Pair<String, List<String>>) -> String {
+        name = pair.first
+        fun one(value: String) -> String {
+            field(name) + field(value)
+        }
+        pair.second.map(one).join("")
+    }
+    query.entries().map(entry).join("")
 }
 
 private fun cookies_of(request: Request) -> Map<String, String> {
@@ -1814,7 +1874,7 @@ private fun context_of(given: List<String>) -> Context {
     body = given.get(6) ?? ""
     client = given.get(7) ?? ""
     scheme = given.get(8) ?? "http"
-    attributes = Map("scheme" -> scheme)
+    attributes = Map("scheme" -> scheme, "query" -> given.get(4) ?? "")
     request = Request(
         method,
         path,
@@ -1834,6 +1894,22 @@ private fun context_of(given: List<String>) -> Context {
 // A refused websocket's answer, for the runtime.
 fun refusal_of(failed: Failed) -> String {
     encode_response(failed.response)
+}
+
+// What a socket's handler gave, for the runtime.
+private fun encode_step(step: SocketStep) -> String {
+    fun publication(pair: Pair<String, String>) -> String {
+        field(pair.first) + field(pair.second)
+    }
+    [
+        field(step.state),
+        field(if step.close { "1" } else { "" }),
+        field(step.send.map(field).join("")),
+        field(step.join.map(field).join("")),
+        field(step.leave.map(field).join("")),
+        field(step.publish.map(publication).join("")),
+        field(step.refusal),
+    ].join("")
 }
 
 private fun encode_response(response: Response) -> String {
