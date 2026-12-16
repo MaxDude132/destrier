@@ -25,6 +25,7 @@
 //! contain `#`, which no name in a source file can.
 
 pub mod analyze;
+pub mod backend;
 pub mod fetch;
 pub mod make;
 pub mod migrate;
@@ -36,9 +37,10 @@ use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::syntax::*;
 use analyze::{Column, Kind, Operation};
+use backend::{BACKENDS, Backend};
 use query::{
-    Arithmetic, Assignments, Backend, Comparison, Condition, Conflict, Join, OrderKey, Rows,
-    Select, Source, Value,
+    Arithmetic, Assignments, Comparison, Condition, Conflict, Join, OrderKey, Rows, Select, Source,
+    Value,
 };
 use schema::Schema;
 use std::collections::HashMap;
@@ -318,7 +320,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     // Without migrations, a database the program's admin shows gets the
     // accounts table when it already has the others (made by a program
     // without the admin): the runtime makes these statements, sections
-    // 5 (SQLite) and 6 (Postgres), when the database differs.
+    // 5 and 6 (each backend's, as in `BACKENDS`), when the database differs.
     for (index, schema) in schemas.iter().enumerate() {
         if histories[index].is_some() {
             continue;
@@ -333,10 +335,10 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         if creations[index].split('\x1e').count() < 5 {
             creations[index].push('\x1e');
         }
-        creations[index].push('\x1e');
-        creations[index].push_str(&schema.create_table(table, false));
-        creations[index].push('\x1e');
-        creations[index].push_str(&schema.create_table(table, true));
+        for backend in BACKENDS {
+            creations[index].push('\x1e');
+            creations[index].push_str(&backend.create_table(schema, table));
+        }
     }
 
     // A data block's database is written for the real one's backends.
@@ -473,11 +475,11 @@ fn backends_of(location: &Expression) -> Vec<&'static dyn Backend> {
     if let ExpressionKind::Call { callee, .. } = &location.kind
         && let ExpressionKind::Name(name) = &callee.kind
         && let Some(driver) = name.strip_prefix("sql.")
-        && let Some(backend) = query::backend(driver)
+        && let Some(backend) = backend::backend(driver)
     {
         return vec![backend];
     }
-    query::BACKENDS.to_vec()
+    BACKENDS.to_vec()
 }
 
 /// A Destrier string literal holding `text`.
@@ -735,13 +737,19 @@ impl Generator<'_> {
             let begin = self.run(index, MIGRATE, &literal("begin"), &list(&[&file.name]));
             let _ = writeln!(body, "        go{position} = {begin}!");
             let _ = writeln!(body, "        if go{position}.changed == 1 {{");
-            if !file.sqlite.is_empty() || !file.postgres.is_empty() {
-                let ddl = self.run(
-                    index,
-                    MIGRATE,
-                    &literal("ddl"),
-                    &list(&[&file.sqlite.join("\x1f"), &file.postgres.join("\x1f")]),
-                );
+            if file
+                .statements
+                .iter()
+                .any(|statements| !statements.is_empty())
+            {
+                // Each backend's statements, in the order of `BACKENDS`.
+                let texts: Vec<String> = file
+                    .statements
+                    .iter()
+                    .map(|statements| statements.join("\x1f"))
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                let ddl = self.run(index, MIGRATE, &literal("ddl"), &list(&texts));
                 let _ = writeln!(body, "            {ddl}!");
             }
             if let Some(data) = &file.data {

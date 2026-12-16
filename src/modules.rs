@@ -1263,8 +1263,7 @@ fn replay_migrations(
         });
         files.push(migrate::MigrationFile {
             name: name.clone(),
-            sqlite: replayed.sqlite,
-            postgres: replayed.postgres,
+            statements: replayed.statements,
             data,
             module: String::new(),
         });
