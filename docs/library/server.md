@@ -255,12 +255,12 @@ fun signup(form: Form<Signup>) -> String {
     "{form.email}, {form.age}, {form.newsletter}, {form.topics}"
 }
 
-fun post(body: String) -> String {
+fun post(body: String) -> String ! TextError {
     app.test(Request.post("/signup", body).with_header("content-type", "application/x-www-form-urlencoded")).text()!
 }
 
-print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines"))
-print(post("email=bo%40example.com&age=old"))
+print(post("email=ada%40example.com&age=36&newsletter=on&topics=math&topics=engines")!)
+print(post("email=bo%40example.com&age=old")!)
 ```
 
 ```text output
@@ -328,7 +328,7 @@ fun add(form: Form<Post>) -> String {
     "{form.photo.kind}, {form.photo.width} × {form.photo.height}"
 }
 
-fun post(file: String) -> String {
+fun post(file: String) -> String ! TextError {
     body = "--edge
 content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
 
@@ -338,8 +338,8 @@ content-disposition: form-data; name=\"photo\"; filename=\"photo.gif\"
     app.test(Request.post("/posts", body).with_header("content-type", "multipart/form-data; boundary=edge")).text()!
 }
 
-print(post("GIF89a \t \t"))
-print(post("<svg onload=\"alert(1)\"></svg>"))
+print(post("GIF89a \t \t")!)
+print(post("<svg onload=\"alert(1)\"></svg>")!)
 ```
 
 ```text output

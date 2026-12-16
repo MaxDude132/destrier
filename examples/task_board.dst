@@ -440,8 +440,11 @@ fun call(request: Request, token: String? = none) -> () {
     signed = token? { request.with_header("authorization", "Bearer {token}") } else { request }
     response = app.test(signed)
     print("{request.method} {request.url} -> {response.status}")
-    if !response.text()!.is_empty() {
-        print("    {response.text()!}")
+    match response.text() {
+        Failure(error) => print("    (a body that is {error})")
+        text => if !text.is_empty() {
+            print("    {text}")
+        }
     }
 }
 
@@ -498,8 +501,8 @@ fun session() -> () {
     print("cors {origin}, version {headers.get("x-api-version") ?? "missing"}")
     call(Request.put("/tasks/1", "\{}"), token = "ana-token")
     call(Request.get("/nowhere"))
-    documented = app.test(Request.get("/openapi.json")).text()!
-    take_documented = documented.contains("/tasks/\{id}/take")
+    documented = app.test(Request.get("/openapi.json")).body
+    take_documented = documented.contains("/tasks/\{id}/take".to_bytes())
     print("openapi.json: {documented.length() > 1000}, lists /tasks/\{id}/take: {take_documented}")
     print("-- a websocket, method by method")
     ana = match Member.get(Member.token == "ana-token") {

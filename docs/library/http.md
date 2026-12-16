@@ -95,7 +95,7 @@ print("{saved.status} {saved.reason}")
 
 ## `HttpError`
 
-`HttpError { url: String, status: Int?, message: String, body: String? }`, whose `to_string()` gives `url: message`.
+`HttpError { url: String, status: Int?, message: String, body: Bytes? }`, whose `to_string()` gives `url: message`.
 
 - When the server answered with a status of 400 or more, `status` and `body` hold its answer and `message` is the status line, like `404 Not Found`, or `status 404` when the server sends no reason phrase (HTTP/2 never does).
 - When no answer came (no connection, a bad URL, a timeout), `status` and `body` are `none` and `message` says what went wrong.
@@ -103,7 +103,7 @@ print("{saved.status} {saved.reason}")
 ```destrier check
 from http import post, HttpError
 
-fun explain(error: HttpError) -> String {
+fun explain(error: HttpError) -> String ! TextError {
     status = error.status
     status? {
         "the server said {status}: {(error.body ?? "".to_bytes()).to_text()!}"
@@ -113,7 +113,7 @@ fun explain(error: HttpError) -> String {
 }
 
 print(match post("https://example.com/notes", "hello") {
-    Failure(error) => explain(error)
+    Failure(error) => explain(error)!
     response => "saved: {response.text()!}"
 })
 ```
