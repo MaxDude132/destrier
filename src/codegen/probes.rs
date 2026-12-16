@@ -29,26 +29,50 @@ pub(super) struct Probes<'ctx> {
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
-    pub(super) fn start_probes(&mut self, mode: Mode, lines: Lines) {
+    /// Defines the globals the runtime reads to find the probes:
+    /// `destrier_probe_mode` (0 none, 1 coverage, 2 debug),
+    /// `destrier_probe_count`, the number of lines of code, and
+    /// `destrier_coverage_counts`, a counter per line. Every native program
+    /// defines all three, probes or not: the runtime refers to them, and a
+    /// weak reference left undefined, which ELF linkers accept, is an error
+    /// for the macOS linker.
+    pub(super) fn define_probe_globals(&mut self, probes: Option<(Mode, Lines)>) {
+        let i32_type = self.context.i32_type();
         let i64_type = self.context.i64_type();
+        let mode = probes.as_ref().map(|(mode, _)| *mode);
+        let line_count = probes.as_ref().map_or(0, |(_, lines)| lines.len());
+        let mode_global = self
+            .module
+            .add_global(i32_type, None, "destrier_probe_mode");
+        let mode_number = match mode {
+            None => 0,
+            Some(Mode::Coverage) => 1,
+            Some(Mode::Debug) => 2,
+        };
+        mode_global.set_initializer(&i32_type.const_int(mode_number, false));
+        mode_global.set_constant(true);
         let size = self
             .module
             .add_global(i64_type, None, "destrier_probe_count");
-        size.set_initializer(&i64_type.const_int(lines.len() as u64, false));
+        size.set_initializer(&i64_type.const_int(line_count as u64, false));
         size.set_constant(true);
-        let counts = (mode == Mode::Coverage).then(|| {
-            let array = i64_type.array_type(lines.len().max(1) as u32);
-            let counts = self
-                .module
-                .add_global(array, None, "destrier_coverage_counts");
-            counts.set_initializer(&array.const_zero());
-            counts
-        });
-        self.probes = Some(Probes {
-            mode,
-            lines,
-            counts,
-        });
+        let length = if mode == Some(Mode::Coverage) {
+            line_count.max(1)
+        } else {
+            1
+        };
+        let array = i64_type.array_type(length as u32);
+        let counts = self
+            .module
+            .add_global(array, None, "destrier_coverage_counts");
+        counts.set_initializer(&array.const_zero());
+        if let Some((mode, lines)) = probes {
+            self.probes = Some(Probes {
+                mode,
+                lines,
+                counts: (mode == Mode::Coverage).then_some(counts),
+            });
+        }
     }
 
     /// Whether the debugger's probes are on: values then live until their
