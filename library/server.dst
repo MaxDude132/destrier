@@ -16,7 +16,7 @@
 
 from http import Request, Response
 from json import to_json, JsonError
-from time import Duration, now
+from time import Duration, now, Instant, Zone, Time, TimeError, Date, Weekday
 from files import read_file, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
@@ -62,6 +62,8 @@ class Server {
     // parameters: `translations = read_translations("locale", "en") ??
     // panic(...)`. Read once, when the server starts.
     translations: Translations? = none
+    // How many jobs run at the same time while serving.
+    job_workers: Int = 4
 }
 
 // A group of routes declared in a file of its own:
@@ -444,6 +446,11 @@ class App {
     middleware: List<(Request, (Request) -> Response) -> Response>
     sockets: List<Socket>
     openapi: String
+    // The functions annotated `@app.job(...)` and `@app.schedule(...)`, and
+    // where queued jobs wait.
+    jobs: List<Job> = []
+    schedules: List<Scheduled> = []
+    store: JobStore = memory_jobs()
 
     // Answers requests until the program is stopped (Ctrl-C or SIGTERM),
     // then finishes the requests already started. Fails at once when it
@@ -461,6 +468,24 @@ class App {
         media = if folder.is_empty() { no_media } else { Map("/media" -> folder) }
         mounts = media.with_all(self.settings.files).entries().map(mount).join("")
         socket_paths = self.sockets.map(socket_path).join("")
+        // A schedule that cannot say when it runs stops the server at once.
+        fun schedule_problem(scheduled: Scheduled) -> String? {
+            match scheduled.next(now()) {
+                Failure(error) => "the schedule of {scheduled.name} fails: {error.to_string()}"
+                _ => none
+            }
+        }
+        match self.schedules.map(schedule_problem).present().get(0) {
+            none => ()
+            first => fail ServerError(first)
+        }
+        if !self.jobs.is_empty() || !self.schedules.is_empty() {
+            server_state(
+                "job_start",
+                field("{if self.jobs.is_empty() { 0 } else { self.settings.job_workers }}") +
+                    field(if self.schedules.is_empty() { "" } else { "1" }),
+            )
+        }
         problem = server_run(
             host,
             port,
@@ -617,8 +642,105 @@ class App {
         if kind == "socket" {
             return self.socket_raw(given)
         }
+        if kind == "job" {
+            return field("{self.step_job()}")
+        }
+        if kind == "schedule" {
+            return self.step_schedules(given.get(1) ?? "")
+        }
         response = self.handle(context_of(given))
         encode_response(response)
+    }
+
+    // Runs every job that is due now, one after the other, until none is,
+    // and gives how many ran: for tests, and programs that do not serve.
+    // A job that fails is given its next run later, as when serving.
+    fun run_jobs() -> Int {
+        self.run_due(0)
+    }
+
+    fun run_due(count: Int) -> Int {
+        if self.step_job() < 0 { self.run_due(count + 1) } else { count }
+    }
+
+    // The jobs kept as failed, after every run they were given failed.
+    fun failed_jobs() -> List<FailedJob> {
+        self.store.failed()
+    }
+
+    // Runs the next job due, if there is one: gives -1 when one ran, or
+    // else how many milliseconds until one may be due.
+    fun step_job() -> Int {
+        taken = self.store.take(due_now())
+        if taken.name.is_empty() {
+            return taken.wait
+        }
+        fun named(job: Job) -> Bool {
+            job.name == taken.name
+        }
+        job = self.jobs.find(named)
+        failure = job? { job.run(taken.arguments) } else { "this program has no job {taken.name}" }
+        retries = job? { job.retries } else { 0 }
+        runs = taken.attempts + 1
+        again = if failure.is_empty() {
+            0
+        } else if runs <= retries {
+            due_now() + retry_delay(runs)
+        } else {
+            -1
+        }
+        if !failure.is_empty() {
+            job_log(
+                if again < 0 {
+                    "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
+                } else {
+                    "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
+                },
+            )
+        }
+        self.store.finish(taken, failure, again)
+        -1
+    }
+
+    // Runs the schedules that are due. `state` holds when each runs next,
+    // in Unix milliseconds ("" at first); gives how many milliseconds to
+    // wait, then the new state.
+    fun step_schedules(state: String) -> String {
+        at = due_now()
+        known = fields(state)
+        fun next_after(scheduled: Scheduled, time: Int) -> Int {
+            match scheduled.next(Instant(nanoseconds = time * 1000000)) {
+                Failure(error) => {
+                    job_log("the schedule of {scheduled.name} fails: {error.to_string()}")
+                    time + 60000
+                }
+                next => milliseconds(next)
+            }
+        }
+        fun step(pair: Pair<Int, Scheduled>) -> Int {
+            scheduled = pair.second
+            due = (known.get(pair.first) ?? "").to_int() ?? next_after(scheduled, at)
+            if due > at {
+                return due
+            }
+            next = next_after(scheduled, at)
+            if self.store.claim(scheduled.name, due, next) {
+                failure = scheduled.run()
+                if !failure.is_empty() {
+                    job_log("scheduled {scheduled.name} failed: {failure}")
+                }
+            }
+            next
+        }
+        nexts = self.schedules.with_index().map(step)
+        fun sooner(soonest: Int, next: Int) -> Int {
+            soonest.minimum(next)
+        }
+        soonest = nexts.fold(at + 60000, sooner)
+        fun number(next: Int) -> String {
+            field("{next}")
+        }
+        field("{(soonest - at).maximum(1)}") + nexts.map(number).join("")
     }
 
     fun socket_raw(given: List<String>) -> String {
@@ -664,6 +786,251 @@ class App {
 // atomic, it happens only once the handler has succeeded.
 fun publish(topic: String, text: String) {
     server_publish(topic, text)
+}
+
+// ----- Background jobs and schedules ------------------------------------------
+
+// When a scheduled function runs: `@app.schedule(Every(minutes = 5))`. Any
+// class with this method can be a schedule.
+type Schedule = {
+    fun next(after: Instant) -> Instant ! TimeError
+}
+
+// Every so often, at the multiples of the period counted from
+// 1970-01-01T00:00Z: `Every(minutes = 5)` runs at 12:00, 12:05, 12:10...,
+// whenever the server started.
+class Every {
+    days: Int = 0
+    hours: Int = 0
+    minutes: Int = 0
+    seconds: Int = 0
+
+    fun period() -> Duration {
+        Duration.of_days(self.days)
+            .plus(Duration.of_hours(self.hours))
+            .plus(Duration.of_minutes(self.minutes))
+            .plus(Duration.of_seconds(self.seconds))
+    }
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        step = self.period().nanoseconds
+        if step <= 0 {
+            fail TimeError(message = "a schedule's period must be longer than nothing")
+        }
+        Instant(nanoseconds = (whole_steps(after.nanoseconds, step) + 1) * step)
+    }
+}
+
+// Each day at a time of day, in a zone of the system's zone database:
+// `Daily(hour = 3, zone = "Europe/Paris")`.
+class Daily {
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        first = today.at(time).in_zone(zone)
+        if first.is_after(after) { first } else { today.plus_days(1).at(time).in_zone(zone) }
+    }
+}
+
+// Each week on a day, at a time of day: `Weekly(Weekday.Monday, hour = 9)`.
+class Weekly {
+    day: Weekday
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        ahead = (weekday_number(self.day) - weekday_number(today.weekday()) + 7) % 7
+        first = today.plus_days(ahead).at(time).in_zone(zone)
+        if first.is_after(after) { first } else { today.plus_days(ahead + 7).at(time).in_zone(zone) }
+    }
+}
+
+// Each month on a day, at a time of day: `Monthly(day = 1, hour = 6)`. A day
+// a month does not have (31 in April) is that month's last day.
+class Monthly {
+    day: Int = 1
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        if self.day < 1 || self.day > 31 {
+            fail TimeError(message = "there is no day {self.day} in a month")
+        }
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        fun in_month(months: Int) -> Instant {
+            Date(year = today.year, month = today.month, day = self.day)
+                .plus_months(months)
+                .at(time)
+                .in_zone(zone)
+        }
+        first = in_month(0)
+        if first.is_after(after) { first } else { in_month(1) }
+    }
+}
+
+private fun zone_named(name: String) -> Zone ! TimeError {
+    if name == "UTC" { Zone.utc() } else { Zone.named(name)! }
+}
+
+private fun weekday_number(day: Weekday) -> Int {
+    match day {
+        Weekday.Monday => 0
+        Weekday.Tuesday => 1
+        Weekday.Wednesday => 2
+        Weekday.Thursday => 3
+        Weekday.Friday => 4
+        Weekday.Saturday => 5
+        Weekday.Sunday => 6
+    }
+}
+
+// How many whole `step`s fit in `number` (rounding down, for times before
+// 1970 too).
+private fun whole_steps(number: Int, step: Int) -> Int {
+    quotient = match number / step {
+        Failure(_) => 0
+        quotient => quotient
+    }
+    if quotient * step > number { quotient - 1 } else { quotient }
+}
+
+// A function annotated `@app.job(...)`, as the compiler gathers it: `run`
+// reads the arguments from JSON and calls it in an atomic block, and gives
+// "" when it succeeded or why it failed.
+class Job {
+    name: String
+    retries: Int
+    run: (String) -> String
+}
+
+// A function annotated `@app.schedule(...)`.
+class Scheduled {
+    name: String
+    next: (Instant) -> Instant ! TimeError
+    run: () -> String
+}
+
+// A job taken from where jobs wait: its name is "" when none was due, and
+// then `wait` is how many milliseconds until one may be.
+class Taken {
+    id: String
+    name: String
+    arguments: String
+    // The runs it had before this one.
+    attempts: Int
+    wait: Int
+}
+
+// Where jobs wait to run: the server's memory, or the tables of the
+// database given as `Server(jobs = Shop)` (the compiler writes that one).
+// Times are Unix milliseconds.
+class JobStore {
+    // Takes the next job due at the time given, for this process.
+    take: (Int) -> Taken
+    // A run ended: `failure` is "" when it succeeded; `again` is when to
+    // run it again, or -1 to keep it as failed.
+    finish: (Taken, String, Int) -> ()
+    // Whether this process runs a schedule's run due at a time, and when
+    // the next is due (with a database, one process of all those sharing
+    // it gets each run).
+    claim: (String, Int, Int) -> Bool
+    // Jobs kept as failed: name, arguments and failure of each.
+    failed: () -> List<FailedJob>
+}
+
+// A job that failed every run it was given.
+class FailedJob {
+    name: String
+    arguments: String
+    failure: String
+}
+
+// The pause before the run after a failed one: 10 seconds, a minute, 10
+// minutes, then an hour.
+fun retry_delay(attempts: Int) -> Int {
+    match attempts {
+        1 => 10000
+        2 => 60000
+        3 => 600000
+        _ => 3600000
+    }
+}
+
+// Unix milliseconds.
+fun milliseconds(instant: Instant) -> Int {
+    whole_steps(instant.nanoseconds, 1000000)
+}
+
+// Jobs kept in the server's memory: lost when it stops.
+fun memory_jobs() -> JobStore {
+    fun take(at: Int) -> Taken {
+        given = fields(server_state("job_take", field("{at}")))
+        Taken(
+            given.get(1) ?? "",
+            given.get(2) ?? "",
+            given.get(3) ?? "",
+            (given.get(4) ?? "0").to_int() ?? 0,
+            (given.get(0) ?? "1000").to_int() ?? 1000,
+        )
+    }
+    fun finish(taken: Taken, failure: String, again: Int) {
+        if !failure.is_empty() && again >= 0 {
+            server_state(
+                "job_push",
+                field(taken.name) + field(taken.arguments) + field("{again}") + field("{taken.attempts + 1}"),
+            )
+        } else if !failure.is_empty() {
+            server_state("job_failed", field(taken.name) + field(taken.arguments) + field(failure))
+        }
+    }
+    fun claim(name: String, due: Int, next: Int) -> Bool {
+        true
+    }
+    fun failed() -> List<FailedJob> {
+        given = fields(server_state("job_failures", ""))
+        fun job(index: Int) -> FailedJob {
+            FailedJob(given.get(index * 3) ?? "", given.get(index * 3 + 1) ?? "", given.get(index * 3 + 2) ?? "")
+        }
+        for index in 0..(given.length() / 3) { job(index) }.to_list()
+    }
+    JobStore(take, finish, claim, failed)
+}
+
+// What `job.later(...)` does with the server's memory: the job waits there
+// until it is due, from when the atomic block it is in (a handler) ends well.
+fun queue_in_memory(name: String, arguments: String, due: Int) {
+    server_state("job_push", field(name) + field(arguments) + field("{due}") + field("0"))
+}
+
+// Wakes this process's job runners, once the atomic block it is in ends
+// well: a job was queued in a database.
+fun wake_jobs() {
+    server_state("job_wake", "")
+}
+
+fun job_log(text: String) {
+    server_state("job_log", field(text))
+}
+
+// The time a job queued now with a delay is due.
+fun due_after(delay: Duration) -> Int {
+    milliseconds(now().plus(delay))
+}
+
+fun due_now() -> Int {
+    milliseconds(now())
 }
 
 // ----- Helpers for the generated code ---------------------------------------

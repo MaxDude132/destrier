@@ -9,7 +9,7 @@
 //! calls it. Generated code names the program's declarations through
 //! placeholders (`Name3`), renamed to their full names after parsing.
 
-use super::annotations::{Collected, Middleware, Route, Socket};
+use super::annotations::{Background, Collected, Middleware, Route, Socket};
 use super::openapi;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
@@ -91,6 +91,8 @@ pub struct Gathered {
     pub routes: Vec<Placed>,
     pub middleware: Vec<Middleware>,
     pub sockets: Vec<(String, Socket)>,
+    pub jobs: Vec<Background>,
+    pub schedules: Vec<Background>,
 }
 
 pub fn generate(
@@ -130,7 +132,14 @@ pub fn generate(
         settings: Vec::new(),
         defaults: Vec::new(),
         documents: Vec::new(),
+        classes_written: Vec::new(),
+        job_databases: HashMap::new(),
     };
+    let mut table_problems = Vec::new();
+    generator.job_databases = add_job_tables(program, &apps, &mut table_problems);
+    if !table_problems.is_empty() {
+        return table_problems;
+    }
     for item in &program.items {
         match item {
             Item::Function(function) => {
@@ -218,6 +227,14 @@ pub fn generate(
         super::visit::walk_item(&mut rewriter, item);
     }
     diagnostics.append(&mut rewriter.diagnostics);
+    let mut job_calls = JobCalls {
+        jobs: collected.jobs.iter().map(|job| job.name.clone()).collect(),
+        diagnostics: Vec::new(),
+    };
+    for item in &mut program.items {
+        super::visit::walk_item(&mut job_calls, item);
+    }
+    diagnostics.append(&mut job_calls.diagnostics);
     strip_markers(program);
 
     let base = sources.end() + 1;
@@ -243,6 +260,7 @@ pub fn generate(
     {
         program.items.push(Item::Function(function));
     }
+    program.items.append(&mut generator.classes_written);
     crate::enums::resolve(program);
     diagnostics
 }
@@ -432,6 +450,10 @@ struct Generator {
     defaults: Vec<Function>,
     /// Each server's OpenAPI document, by the server's name.
     documents: Vec<(String, String)>,
+    /// Classes written as syntax: the arguments of jobs.
+    classes_written: Vec<Item>,
+    /// The database each server keeps its jobs in, when not its memory.
+    job_databases: HashMap<String, String>,
 }
 
 impl Generator {
@@ -634,6 +656,16 @@ impl Generator {
             gathered
                 .sockets
                 .push((join_paths(&prefix, &path), socket.clone()));
+        }
+        for job in collected.jobs.iter().filter(|job| job.app == app.name.name) {
+            gathered.jobs.push(job.clone());
+        }
+        for scheduled in collected
+            .schedules
+            .iter()
+            .filter(|scheduled| scheduled.app == app.name.name)
+        {
+            gathered.schedules.push(scheduled.clone());
         }
         for router in self.routers_of(app) {
             match apps.get(&router) {
@@ -1680,7 +1712,7 @@ impl Generator {
                 !argument
                     .name
                     .as_ref()
-                    .is_some_and(|name| name.name == "routers")
+                    .is_some_and(|name| name.name == "routers" || name.name == "jobs")
             })
             .cloned()
             .collect();
@@ -1749,19 +1781,448 @@ impl Generator {
             format!("[{}]", layers.join(", "))
         };
         let socket_list = self.typed_list(&sockets, "empty_sockets");
+        let database = self.job_databases.get(&app.name.name).cloned();
+        // Jobs, schedules and where jobs wait, when the app has any.
+        let (declarations, background) = if gathered.jobs.is_empty()
+            && gathered.schedules.is_empty()
+            && database.is_none()
+        {
+            (String::new(), String::new())
+        } else {
+            let jobs: Vec<String> = gathered
+                .jobs
+                .iter()
+                .map(|job| self.job(job, database.as_deref()))
+                .collect();
+            let schedules: Vec<String> = gathered
+                .schedules
+                .iter()
+                .map(|scheduled| self.schedule(scheduled))
+                .collect();
+            let job_class = self.server("Job");
+            let scheduled_class = self.server("Scheduled");
+            let store = self.job_store(app, database.as_deref());
+            let job_list = self.typed_list(&jobs, "empty_jobs");
+            let schedule_list = self.typed_list(&schedules, "empty_schedules");
+            (
+                format!(
+                    "\n    empty_jobs: List<{job_class}> = []\n    empty_schedules: List<{scheduled_class}> = []"
+                ),
+                format!(", jobs = {job_list}, schedules = {schedule_list}, store = {store}"),
+            )
+        };
         writeln!(
             self.source,
             "fun {placeholder}() -> {app_class} {{
     empty_routes: List<{route_class}> = []
     empty_layers: List<{layer_type}> = []
-    empty_sockets: List<{socket_class}> = []
-    {app_class}({settings}(), {route_list}, {layer_list}, {socket_list}, \"{}\")
+    empty_sockets: List<{socket_class}> = []{declarations}
+    {app_class}({settings}(), {route_list}, {layer_list}, {socket_list}, \"{}\"{background})
 }}
 ",
             escape(&document)
         )
         .unwrap();
         function
+    }
+
+    /// A literal option of a job or schedule annotation: `retries = 5`.
+    fn integer_option(&mut self, background: &Background, name: &str, default: i64) -> i64 {
+        let Some(argument) = background.arguments.iter().find(|argument| {
+            argument
+                .name
+                .as_ref()
+                .is_some_and(|given| given.name == name)
+        }) else {
+            return default;
+        };
+        match &argument.value.kind {
+            ExpressionKind::Integer(count) if *count >= 0 => *count,
+            _ => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{name}` is a whole number, 0 or more, written as is"),
+                        argument.value.span,
+                    )
+                    .with_label("not a plain number")
+                    .with_help("the compiler reads it when it builds the program"),
+                );
+                default
+            }
+        }
+    }
+
+    fn bool_option(&mut self, background: &Background, name: &str, default: bool) -> bool {
+        let Some(argument) = background.arguments.iter().find(|argument| {
+            argument
+                .name
+                .as_ref()
+                .is_some_and(|given| given.name == name)
+        }) else {
+            return default;
+        };
+        match &argument.value.kind {
+            ExpressionKind::Bool(value) => *value,
+            _ => {
+                self.error(
+                    Diagnostic::error(
+                        format!("`{name}` is `true` or `false`, written as is"),
+                        argument.value.span,
+                    )
+                    .with_label("not a plain Bool"),
+                );
+                default
+            }
+        }
+    }
+
+    /// The functions that call a job or scheduled function in an atomic
+    /// block (unless `atomic = false`) and describe how it ended: gives the
+    /// one taking the call's arguments (`arguments`, or none) and giving ""
+    /// or why it failed.
+    fn background_call(&mut self, background: &Background, arguments: Option<&str>) -> String {
+        let atomic = self.bool_option(background, "atomic", true);
+        let (_, error) = split_fallible(background.return_type.as_ref());
+        let function = self.name(&background.function);
+        let names: Vec<String> = background
+            .parameters
+            .iter()
+            .filter_map(|parameter| match parameter {
+                Parameter::Named { name, .. } => Some(format!("arguments.{}", name.name)),
+                Parameter::SelfParameter(_) => None,
+            })
+            .collect();
+        let pass = if error.is_some() { "!" } else { "" };
+        let call = format!("{function}({}){pass}", names.join(", "));
+        let body = if atomic {
+            format!("atomic {{\n        {call}\n    }}")
+        } else {
+            call
+        };
+        let result = background
+            .return_type
+            .as_ref()
+            .map_or(String::new(), |ty| format!(" -> {}", self.type_text(ty)));
+        let parameter = arguments.map_or(String::new(), |class| format!("arguments: {class}"));
+        let passed = if arguments.is_some() { "arguments" } else { "" };
+        let inner = self.fresh("background_call");
+        writeln!(
+            self.source,
+            "fun {inner}({parameter}){result} {{\n    {body}\n}}\n"
+        )
+        .unwrap();
+        let outer = self.fresh("background_run");
+        let failure = match &error {
+            Some(error_type) => {
+                let text = if self.type_has_method(error_type, "to_string", 0) {
+                    "error.to_string()".to_string()
+                } else {
+                    format!("\"{}\"", escape(&type_text(error_type)))
+                };
+                format!("Failure(error) => {text}\n        ")
+            }
+            None => String::new(),
+        };
+        writeln!(
+            self.source,
+            "fun {outer}({parameter}) -> String {{\n    match {inner}({passed}) {{\n        {failure}_ => \"\"\n    }}\n}}\n"
+        )
+        .unwrap();
+        outer
+    }
+
+    /// The `server.Job` of a function annotated `@app.job(...)`, and the
+    /// functions queuing it (`job.later(...)`, `job.after(delay, ...)`).
+    fn job(&mut self, job: &Background, database: Option<&str>) -> String {
+        let retries = self.integer_option(job, "retries", DEFAULT_RETRIES);
+        for argument in &job.arguments {
+            match argument.name.as_ref().map(|name| name.name.as_str()) {
+                Some("retries" | "atomic") => {}
+                _ => self.error(
+                    Diagnostic::error(
+                        "a job's settings are `retries` and `atomic`",
+                        argument.value.span,
+                    )
+                    .with_label("not a setting of jobs")
+                    .with_help("`@app.job(retries = 5)`"),
+                ),
+            }
+        }
+        // The arguments, as a class: JSON when queued.
+        let class_name = format!("{}#arguments", job.name);
+        let span = job.span;
+        let mut fields = Vec::new();
+        for parameter in &job.parameters {
+            if let Parameter::Named {
+                name,
+                type_expression,
+                default,
+            } = parameter
+            {
+                fields.push(Field {
+                    name: name.clone(),
+                    type_expression: type_expression.clone(),
+                    exposed: false,
+                    default: default.clone(),
+                });
+            }
+        }
+        self.classes_written.push(Item::Class(Class {
+            name: Identifier {
+                name: class_name.clone(),
+                span,
+            },
+            type_parameters: Vec::new(),
+            fields,
+            methods: Vec::new(),
+            span,
+        }));
+        let class = self.name(&class_name);
+        let later = self.name(&format!("{}#later", job.name));
+        let after = self.name(&format!("{}#after", job.name));
+        let duration = self.name("time.Duration");
+        let to_json = self.name("json.to_json");
+        let parse = self.name("json.parse");
+        let label = escape(&job.name);
+        let (result, queue_now, queue_after) = match database {
+            None => {
+                let queue = self.server("queue_in_memory");
+                let now = self.server("due_now");
+                let due_after = self.server("due_after");
+                (
+                    String::new(),
+                    format!("{queue}(\"{label}\", {to_json}(arguments), {now}())"),
+                    format!("{queue}(\"{label}\", {to_json}(arguments), {due_after}(delay))"),
+                )
+            }
+            Some(database) => {
+                let table = self.name(&module_name(database, JOB_TABLE));
+                let error = self.name("sql.SqlError");
+                let now = self.server("due_now");
+                let due_after = self.server("due_after");
+                let wake = self.server("wake_jobs");
+                let create = |due: String| {
+                    format!(
+                        "{table}.create(name = \"{label}\", arguments = {to_json}(arguments), due = {due}, attempts = 0, failed = false, error = \"\")!\n    {wake}()"
+                    )
+                };
+                (
+                    format!(" -> () ! {error}"),
+                    create(format!("{now}()")),
+                    create(format!("{due_after}(delay)")),
+                )
+            }
+        };
+        writeln!(
+            self.source,
+            "fun {later}(arguments: {class}){result} {{\n    {queue_now}\n}}\n\nfun {after}(delay: {duration}, arguments: {class}){result} {{\n    {queue_after}\n}}\n"
+        )
+        .unwrap();
+        let call = self.background_call(job, Some(&class));
+        let run = self.fresh("job_run");
+        writeln!(
+            self.source,
+            "fun {run}(text: String) -> String {{\n    match {parse}<{class}>(text) {{\n        Failure(error) => \"its arguments cannot be read: {{error.to_string()}}\"\n        arguments => {call}(arguments)\n    }}\n}}\n"
+        )
+        .unwrap();
+        let job_class = self.server("Job");
+        format!("{job_class}(\"{label}\", {retries}, {run})")
+    }
+
+    /// The `server.Scheduled` of a function annotated
+    /// `@app.schedule(when)`.
+    fn schedule(&mut self, scheduled: &Background) -> String {
+        let span = scheduled.span;
+        let when = scheduled
+            .arguments
+            .first()
+            .filter(|argument| argument.name.is_none());
+        let Some(when) = when.cloned() else {
+            self.error(
+                Diagnostic::error("a schedule says when it runs, first", span)
+                    .with_label("no schedule")
+                    .with_help("`@app.schedule(Every(minutes = 5))`, `Daily(hour = 3)`, `Weekly(Weekday.Monday)` or `Monthly(day = 1)`"),
+            );
+            return String::new();
+        };
+        for argument in &scheduled.arguments[1..] {
+            match argument.name.as_ref().map(|name| name.name.as_str()) {
+                Some("atomic") => {}
+                _ => self.error(
+                    Diagnostic::error("a schedule's only setting is `atomic`", argument.value.span)
+                        .with_label("not a setting of schedules"),
+                ),
+            }
+        }
+        if !scheduled.parameters.is_empty() {
+            self.error(
+                Diagnostic::error("a scheduled function takes no parameters", span)
+                    .with_label("it has parameters")
+                    .with_help("nothing calls it with values: read what it needs from a database, a file or the environment"),
+            );
+            return String::new();
+        }
+        // `fun sweep#when(after: Instant) -> Instant ! TimeError { when.next(after) }`.
+        let named = |name: &str| TypeExpression {
+            kind: TypeKind::Named {
+                name: Identifier {
+                    name: name.to_string(),
+                    span,
+                },
+                arguments: Vec::new(),
+            },
+            span,
+        };
+        let next_name = format!("{}#when", scheduled.name);
+        let after = Expression {
+            kind: ExpressionKind::Name("after".to_string()),
+            span,
+        };
+        self.settings.push(Function {
+            name: Identifier {
+                name: next_name.clone(),
+                span,
+            },
+            type_parameters: Vec::new(),
+            parameters: vec![Parameter::Named {
+                name: Identifier {
+                    name: "after".to_string(),
+                    span,
+                },
+                type_expression: named("time.Instant"),
+                default: None,
+            }],
+            return_type: Some(TypeExpression {
+                kind: TypeKind::Fallible {
+                    success: Box::new(named("time.Instant")),
+                    error: Box::new(named("time.TimeError")),
+                },
+                span,
+            }),
+            body: Block {
+                statements: vec![Statement::Expression(Expression {
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(Expression {
+                            kind: ExpressionKind::Field {
+                                object: Box::new(when.value.clone()),
+                                field: Identifier {
+                                    name: "next".to_string(),
+                                    span,
+                                },
+                            },
+                            span,
+                        }),
+                        arguments: vec![Argument {
+                            name: None,
+                            value: after,
+                        }],
+                    },
+                    span,
+                })],
+                span,
+            },
+            span,
+        });
+        let next = self.name(&next_name);
+        let run = self.background_call(scheduled, None);
+        let class = self.server("Scheduled");
+        format!("{class}(\"{}\", {next}, {run})", escape(&scheduled.name))
+    }
+
+    /// Where an app's jobs wait: its memory, or the jobs database's tables.
+    fn job_store(&mut self, app: &App, database: Option<&str>) -> String {
+        let Some(database) = database else {
+            return format!("{}()", self.server("memory_jobs"));
+        };
+        let job = self.name(&module_name(database, JOB_TABLE));
+        let schedule = self.name(&module_name(database, SCHEDULE_TABLE));
+        let error = self.name("sql.SqlError");
+        let taken = self.server("Taken");
+        let failed_job = self.server("FailedJob");
+        let store = self.server("JobStore");
+        let log = self.server("job_log");
+        let function = self.name(&format!("{}#jobs", app.name.name));
+        writeln!(
+            self.source,
+            "fun {function}() -> {store} {{
+    fun take_or_fail(at: Int) -> {taken} ! {error} {{
+        atomic {{
+            found = {job}.filter({job}.due <= at && {job}.failed == false).order_by({job}.due).first()!
+            found? {{
+                {job}.filter({job}.id == found.id).update(due = at + 600000, attempts = found.attempts + 1)!
+                {taken}(\"{{found.id}}\", found.name, found.arguments, found.attempts, 0)
+            }} else {{
+                next = {job}.filter({job}.failed == false).order_by({job}.due).first()!
+                {taken}(\"\", \"\", \"\", 0, next? {{ (next.due - at).maximum(1) }} else {{ 60000 }})
+            }}
+        }}
+    }}
+    fun take(at: Int) -> {taken} {{
+        match take_or_fail(at) {{
+            Failure(error) => {{
+                {log}(\"jobs cannot be read from the database: {{error.to_string()}}\")
+                {taken}(\"\", \"\", \"\", 0, 1000)
+            }}
+            taken => taken
+        }}
+    }}
+    fun finish_or_fail(taken: {taken}, failure: String, again: Int) -> Int ! {error} {{
+        id = taken.id.to_int() ?? 0
+        if failure.is_empty() {{
+            {job}.filter({job}.id == id).delete()!
+        }} else if again >= 0 {{
+            {job}.filter({job}.id == id).update(due = again, error = failure)!
+        }} else {{
+            {job}.filter({job}.id == id).update(failed = true, error = failure)!
+        }}
+    }}
+    fun finish(taken: {taken}, failure: String, again: Int) {{
+        match finish_or_fail(taken, failure, again) {{
+            Failure(error) => {log}(\"job {{taken.name}} cannot be updated in the database: {{error.to_string()}}\")
+            _ => ()
+        }}
+    }}
+    fun claim_or_fail(name: String, due: Int, next: Int) -> Bool ! {error} {{
+        atomic {{
+            moved = {schedule}.filter({schedule}.name == name && {schedule}.due <= due).update(due = next)!
+            if moved > 0 {{
+                true
+            }} else if {schedule}.filter({schedule}.name == name).exists()! {{
+                false
+            }} else {{
+                {schedule}.create(name = name, due = next)!
+                true
+            }}
+        }}
+    }}
+    fun claim(name: String, due: Int, next: Int) -> Bool {{
+        match claim_or_fail(name, due, next) {{
+            Failure(error) => {{
+                {log}(\"the schedule of {{name}} cannot be read from the database: {{error.to_string()}}\")
+                false
+            }}
+            claimed => claimed
+        }}
+    }}
+    fun failed_or_fail() -> List<{failed_job}> ! {error} {{
+        fun kept(row: {job}) -> {failed_job} {{
+            {failed_job}(row.name, row.arguments, row.error)
+        }}
+        {job}.filter({job}.failed == true).order_by({job}.id).all()!.map(kept)
+    }}
+    fun failed() -> List<{failed_job}> {{
+        empty: List<{failed_job}> = []
+        match failed_or_fail() {{
+            Failure(_) => empty
+            found => found
+        }}
+    }}
+    {store}(take, finish, claim, failed)
+}}
+"
+        )
+        .unwrap();
+        format!("{function}()")
     }
 
     fn typed_list(&mut self, items: &[String], empty: &str) -> String {
@@ -1904,3 +2365,245 @@ pub fn escape(text: &str) -> String {
     }
     escaped
 }
+
+/// The tables a jobs database gets: queued jobs and schedules' next runs.
+pub const JOB_TABLE: &str = "ServerJob";
+pub const SCHEDULE_TABLE: &str = "ServerSchedule";
+
+/// How many times a failed job runs again unless it says otherwise.
+pub const DEFAULT_RETRIES: i64 = 3;
+
+/// `Server(jobs = Shop)`: the database named, if any.
+fn jobs_database(app: &App) -> Option<(String, Span)> {
+    app.arguments.iter().find_map(|argument| {
+        let named = argument.name.as_ref()?;
+        if named.name != "jobs" {
+            return None;
+        }
+        match &argument.value.kind {
+            ExpressionKind::Name(name) => Some((name.clone(), argument.value.span)),
+            _ => Some((String::new(), argument.value.span)),
+        }
+    })
+}
+
+/// Adds the jobs tables to each database a server keeps jobs in; gives
+/// each such server's database, by the server's name.
+fn add_job_tables(
+    program: &mut Program,
+    apps: &[App],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    let mut added: HashSet<String> = HashSet::new();
+    for app in apps.iter().filter(|app| app.kind == AppKind::Server) {
+        let Some((database, span)) = jobs_database(app) else {
+            continue;
+        };
+        let index = program.items.iter().position(
+            |item| matches!(item, Item::Database(found) if !database.is_empty() && found.name.name == database),
+        );
+        let Some(index) = index else {
+            diagnostics.push(
+                Diagnostic::error("`jobs` names the database jobs wait in", span)
+                    .with_label("not a declared database")
+                    .with_help("`Server(jobs = Shop)`, where `database Shop on ... { ... }` is declared; leave it out to keep jobs in memory"),
+            );
+            continue;
+        };
+        found.insert(app.name.name.clone(), database.clone());
+        if !added.insert(database.clone()) {
+            continue;
+        }
+        let module = database
+            .rsplit_once('.')
+            .map(|(module, _)| module.to_string());
+        let full = |name: &str| match &module {
+            Some(module) => format!("{module}.{name}"),
+            None => name.to_string(),
+        };
+        let Item::Database(declared) = &mut program.items[index] else {
+            unreachable!("found above");
+        };
+        for table in [JOB_TABLE, SCHEDULE_TABLE] {
+            let name = full(table);
+            let taken = declared.members.iter().any(
+                |member| matches!(member, DatabaseMember::Table(found) if found.name.name == name),
+            );
+            if taken {
+                diagnostics.push(
+                    Diagnostic::error(
+                        format!("jobs add a table `{table}` to this database"),
+                        declared.name.span,
+                    )
+                    .with_label("it already has one")
+                    .with_help(format!("rename your table: a server keeps its jobs in `{JOB_TABLE}` and `{SCHEDULE_TABLE}`")),
+                );
+                continue;
+            }
+            let columns: &[(&str, &str, bool)] = if table == JOB_TABLE {
+                &JOB_COLUMNS
+            } else {
+                &SCHEDULE_COLUMNS
+            };
+            declared
+                .members
+                .push(DatabaseMember::Table(job_table(&name, columns, app.span)));
+        }
+    }
+    found
+}
+
+fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
+    let identifier = |text: &str| Identifier {
+        name: text.to_string(),
+        span,
+    };
+    Table {
+        name: identifier(name),
+        columns: columns
+            .iter()
+            .map(|(field, type_name, unique)| Column {
+                field: Field {
+                    name: identifier(field),
+                    type_expression: TypeExpression {
+                        kind: TypeKind::Named {
+                            name: identifier(type_name),
+                            arguments: Vec::new(),
+                        },
+                        span,
+                    },
+                    exposed: false,
+                    default: None,
+                },
+                unique: *unique,
+                on_delete: None,
+                through: None,
+                back: None,
+            })
+            .collect(),
+        span,
+    }
+}
+
+/// Replaces `welcome.later(...)` and `welcome.after(delay, ...)` with the
+/// calls queuing the job `welcome`, its arguments read into a class (so
+/// that named arguments and defaults work as in a call of the function).
+struct JobCalls {
+    jobs: HashSet<String>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl super::visit::Visitor for JobCalls {
+    fn expression(&mut self, expression: &mut Expression) {
+        super::visit::walk_expression(self, expression);
+        let ExpressionKind::Call { callee, arguments } = &mut expression.kind else {
+            return;
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return;
+        };
+        let ExpressionKind::Name(job) = &object.kind else {
+            return;
+        };
+        if !self.jobs.contains(job) {
+            return;
+        }
+        let span = callee.span;
+        let job = job.clone();
+        let name_of = |text: String| Expression {
+            kind: ExpressionKind::Name(text),
+            span,
+        };
+        let (function, skip) = match field.name.as_str() {
+            "later" => (format!("{job}#later"), 0),
+            "after" => (format!("{job}#after"), 1),
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("a job has no `{other}`"), field.span)
+                        .with_label("not a way to queue it")
+                        .with_help("`job.later(arguments)` queues it to run now, `job.after(delay, arguments)` after a `Duration`"),
+                );
+                return;
+            }
+        };
+        if skip == 1 && arguments.first().is_none_or(|first| first.name.is_some()) {
+            self.diagnostics.push(
+                Diagnostic::error("`after` takes the delay first", span)
+                    .with_label("no delay")
+                    .with_help("`job.after(Duration.of_minutes(5), arguments)`"),
+            );
+            return;
+        }
+        let rest: Vec<Argument> = arguments.drain(skip..).collect();
+        // Calls are told apart by their spans: this one starts at `later`.
+        let packed = Expression {
+            kind: ExpressionKind::Call {
+                callee: Box::new(name_of(format!("{job}#arguments"))),
+                arguments: rest,
+            },
+            span: Span::new(field.span.start, expression.span.end),
+        };
+        arguments.push(Argument {
+            name: None,
+            value: packed,
+        });
+        **callee = name_of(function);
+    }
+}
+
+/// A table's full name in the module of a database.
+fn module_name(database: &str, table: &str) -> String {
+    match database.rsplit_once('.') {
+        Some((module, _)) => format!("{module}.{table}"),
+        None => table.to_string(),
+    }
+}
+
+/// The databases servers keep their jobs in (`Server(jobs = Shop)`).
+pub fn job_databases(program: &Program) -> Vec<String> {
+    program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::App(app) if app.kind == AppKind::Server => jobs_database(app)
+                .map(|(name, _)| name)
+                .filter(|name| !name.is_empty()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Adds the jobs tables to a database declared as written (short names),
+/// unless it has them: what `dst migrations make` diffs.
+pub fn add_job_tables_to(database: &mut Database) {
+    for table in [JOB_TABLE, SCHEDULE_TABLE] {
+        let taken = database.members.iter().any(
+            |member| matches!(member, DatabaseMember::Table(found) if found.name.name == table),
+        );
+        if taken {
+            continue;
+        }
+        let columns: &[(&str, &str, bool)] = if table == JOB_TABLE {
+            &JOB_COLUMNS
+        } else {
+            &SCHEDULE_COLUMNS
+        };
+        database.members.push(DatabaseMember::Table(job_table(
+            table,
+            columns,
+            database.name.span,
+        )));
+    }
+}
+
+const JOB_COLUMNS: [(&str, &str, bool); 6] = [
+    ("name", "String", false),
+    ("arguments", "String", false),
+    ("due", "Int", false),
+    ("attempts", "Int", false),
+    ("failed", "Bool", false),
+    ("error", "String", false),
+];
+
+const SCHEDULE_COLUMNS: [(&str, &str, bool); 2] = [("name", "String", true), ("due", "Int", false)];
