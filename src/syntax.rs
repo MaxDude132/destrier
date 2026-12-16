@@ -68,6 +68,21 @@ pub enum Item {
     /// attach routes to. The loader makes these out of top-level bindings;
     /// the `web` pass turns them into functions before checking.
     App(App),
+    /// `store Visits: Int (limit = 1000)`: values kept in the program's
+    /// memory by text key, shared by everything that runs. The `stores`
+    /// pass turns it into a class of functions before checking.
+    Store(StoreDeclaration),
+}
+
+/// `store Name: Type`, with settings in parentheses after the type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreDeclaration {
+    pub name: Identifier,
+    pub value_type: TypeExpression,
+    /// `limit = 1000`: the most keys kept; the least recently used key is
+    /// dropped to make room.
+    pub limit: Option<Expression>,
+    pub span: Span,
 }
 
 /// Annotations before a declaration, outermost first.

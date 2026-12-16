@@ -83,7 +83,8 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::Table(_)
             | Item::Migration(_)
             | Item::Annotated(_)
-            | Item::App(_) => {}
+            | Item::App(_)
+            | Item::Store(_) => {}
         }
     }
     for function in lifter.lifted {

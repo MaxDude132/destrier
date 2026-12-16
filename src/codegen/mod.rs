@@ -347,6 +347,8 @@ pub struct Generator<'ctx, 'program> {
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// `compare` helpers for classes used as keys or sorted, by class.
+    compare_helpers: HashMap<CType, FunctionValue<'ctx>>,
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
@@ -513,6 +515,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
+            compare_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
@@ -1469,6 +1472,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
+            "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_store_put" => {
+                void.fn_type(&[pointer, i64_type, pointer, pointer, i64_type], false)
+            }
+            "destrier_store_swap" => bool_type.fn_type(
+                &[pointer, i64_type, pointer, pointer, pointer, i64_type],
+                false,
+            ),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),

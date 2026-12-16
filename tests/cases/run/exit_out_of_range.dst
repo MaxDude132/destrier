@@ -1,4 +1,4 @@
-// An exit code must be between 0 and 255 (spec-questions item 139).
+// An exit code must be between 0 and 255 (spec-questions item 141).
 from system import exit
 
 print("before")

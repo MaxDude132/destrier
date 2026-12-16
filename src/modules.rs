@@ -58,7 +58,8 @@ const LIBRARY: [(&str, &str); 15] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
+    (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -738,6 +739,29 @@ pub fn load_with(
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
         make_apps(&mut program);
+        // A store's `put` and `change` take a `time.Duration`: its module
+        // comes along, under a name no file can write.
+        if let Some(span) = program.items.iter().find_map(|item| match item {
+            Item::Store(store) => Some(store.span),
+            _ => None,
+        }) {
+            program.items.push(Item::Import(Import {
+                level: 0,
+                path: vec![Identifier {
+                    name: "time".to_string(),
+                    span,
+                }],
+                names: vec![ImportName {
+                    name: "Duration".to_string(),
+                    span,
+                    alias: Some(Identifier {
+                        name: "Duration#store".to_string(),
+                        span,
+                    }),
+                }],
+                span,
+            }));
+        }
         let mut declared = HashMap::new();
         for item in &program.items {
             let name = match item {
@@ -752,6 +776,7 @@ impl Module {
                 Item::Enum(enumeration) => &enumeration.name,
                 Item::TypeDeclaration(declaration) => &declaration.name,
                 Item::Table(table) => &table.name,
+                Item::Store(store) => &store.name,
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
@@ -1531,6 +1556,10 @@ impl Renamer {
                 let saved = std::mem::take(&mut self.locals);
                 self.table(table);
                 self.locals = saved;
+            }
+            Item::Store(store) => {
+                self.rename(&mut store.name);
+                self.type_expression(&mut store.value_type);
             }
             Item::Annotated(annotated) => {
                 for annotation in &mut annotated.annotations {
