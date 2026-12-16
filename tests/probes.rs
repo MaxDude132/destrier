@@ -1,0 +1,455 @@
+//! `dst coverage` and `dst debug` (spec item 137): the probes put before
+//! each line of code, the coverage report, and a debugging session driven
+//! as an editor drives it, over the Debug Adapter Protocol.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn dst() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder =
+        std::env::temp_dir().join(format!("destrier-probes-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("a temporary folder");
+    folder
+}
+
+const PROGRAM: &str = "\
+fun classify(n: Int) -> String {
+    if n < 0 {
+        return \"negative\"
+    }
+    if n == 0 {
+        \"zero\"
+    } else {
+        \"positive\"
+    }
+}
+
+fun unused(x: Int) -> Int {
+    y = x * 2
+    y + 1
+}
+
+class Point {
+    x: Int
+    y: Int
+
+    fun sum() -> Int {
+        self.x + self.y
+    }
+}
+
+items = [1, 2, 3]
+for item in items {
+    print(classify(item))
+}
+point = Point(x = 1, y = 2)
+total = point.sum()
+label = match point.x {
+    1 => \"one\"
+    _ => \"other\"
+}
+print(\"{total} {label}\")
+";
+
+#[test]
+fn coverage_counts_each_line_of_code() {
+    let folder = folder("coverage");
+    std::fs::write(folder.join("app.dst"), PROGRAM).unwrap();
+    let output = dst()
+        .args(["coverage", "--lcov", "app.lcov", "app.dst"])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "positive\npositive\npositive\n3 one\n"
+    );
+    assert!(
+        stderr.contains("app.dst   70.6%  12/17  not run: 3, 6, 13-14, 34"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("total     70.6%  12/17"), "{stderr}");
+    let lcov = std::fs::read_to_string(folder.join("app.lcov")).unwrap();
+    let path = std::fs::canonicalize(folder.join("app.dst")).unwrap();
+    assert!(
+        lcov.starts_with(&format!("TN:\nSF:{}\n", path.display())),
+        "{lcov}"
+    );
+    // The loop's body ran three times, the function never.
+    for line in [
+        "DA:2,3", "DA:3,0", "DA:13,0", "DA:28,3", "DA:30,1", "LF:17", "LH:12",
+    ] {
+        assert!(lcov.lines().any(|found| found == line), "{line} in\n{lcov}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn coverage_counts_lines_run_on_the_thread_pool() {
+    let folder = folder("pool");
+    std::fs::write(
+        folder.join("app.dst"),
+        "\
+fun slow(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    slow(n - 1) + slow(n - 2)
+}
+
+a = slow(15)
+b = slow(16)
+print(a + b)
+",
+    )
+    .unwrap();
+    let output = dst()
+        .args(["coverage", "--lcov", "app.lcov", "app.dst"])
+        .current_dir(&folder)
+        .env("DESTRIER_THREADS", "4")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1597\n");
+    let lcov = std::fs::read_to_string(folder.join("app.lcov")).unwrap();
+    // slow(15) and slow(16) make 1973 + 3193 calls, 987 + 1597 of them
+    // with n < 2, all counted although the two run at once.
+    assert!(lcov.contains("DA:2,5166\n"), "{lcov}");
+    assert!(lcov.contains("DA:3,2584\n"), "{lcov}");
+    assert!(lcov.contains("DA:5,2582\n"), "{lcov}");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn coverage_is_written_when_the_program_fails() {
+    let folder = folder("failure");
+    std::fs::write(
+        folder.join("app.dst"),
+        "print(\"before\")\npanic(\"stop\")\nprint(\"after\")\n",
+    )
+    .unwrap();
+    let output = dst()
+        .args(["coverage", "app.dst"])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("app.dst   66.7%  2/3  not run: 3"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Every program under tests/cases/run prints the same, and frees
+/// everything, when built with coverage counters and with the debugger's
+/// probes (run without a debugger: the probes only check that none is
+/// there), which also turn off running statements at once and freeing
+/// values early.
+#[test]
+fn every_run_case_prints_the_same_with_probes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
+    let mut cases: Vec<PathBuf> = std::fs::read_dir(root.join("run"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "dst"))
+        .filter(|path| path.with_extension("output").is_file())
+        .collect();
+    cases.sort();
+    let threads = std::thread::available_parallelism().map_or(2, |count| count.get());
+    let chunks: Vec<Vec<PathBuf>> = cases
+        .chunks(cases.len().div_ceil(threads))
+        .map(<[PathBuf]>::to_vec)
+        .collect();
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let root = root.clone();
+                scope.spawn(move || {
+                    let mut failures = Vec::new();
+                    for case in chunk {
+                        let name = case.strip_prefix(&root).unwrap().display().to_string();
+                        let expected =
+                            std::fs::read_to_string(case.with_extension("output")).unwrap();
+                        let fails = case.with_extension("errors").is_file();
+                        for mode in ["coverage", "debug"] {
+                            let mut command = dst();
+                            if mode == "coverage" {
+                                command.args(["coverage", &name]);
+                            } else {
+                                command.args(["run", &name]).env("DESTRIER_PROBES", "debug");
+                            }
+                            let output = command
+                                .current_dir(&root)
+                                .env("DESTRIER_CHECK_LEAKS", "1")
+                                .output()
+                                .unwrap();
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            if stdout != expected || output.status.success() == fails {
+                                failures.push(format!(
+                                    "{name} with {mode} probes:\n{stdout}\n{}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                ));
+                            }
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An editor's side of a debugging session.
+struct Editor {
+    adapter: std::process::Child,
+    messages: mpsc::Receiver<Value>,
+    sequence: i64,
+    output: String,
+}
+
+impl Editor {
+    fn start() -> Editor {
+        let mut adapter = dst()
+            .arg("debug")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = adapter.stdout.take().unwrap();
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.strip_prefix("Content-Length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if sender.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        Editor {
+            adapter,
+            messages,
+            sequence: 0,
+            output: String::new(),
+        }
+    }
+
+    fn request(&mut self, command: &str, arguments: Value) -> Value {
+        self.sequence += 1;
+        let body = json!({
+            "seq": self.sequence,
+            "type": "request",
+            "command": command,
+            "arguments": arguments,
+        })
+        .to_string();
+        let stdin = self.adapter.stdin.as_mut().unwrap();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+        let sequence = self.sequence;
+        self.wait(|message| message["type"] == "response" && message["request_seq"] == sequence)
+    }
+
+    fn wait(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let message = self
+                .messages
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a message from the debugger");
+            if message["event"] == "output" && message["body"]["category"] == "stdout" {
+                self.output
+                    .push_str(message["body"]["output"].as_str().unwrap());
+            }
+            if wanted(&message) {
+                return message;
+            }
+        }
+    }
+
+    fn stopped(&mut self) -> Value {
+        self.wait(|message| message["event"] == "stopped" || message["event"] == "terminated")
+    }
+
+    /// `(function, line)` of each frame, and `name = value` of each binding.
+    fn place(&mut self) -> (Vec<(String, u64)>, Vec<String>) {
+        let frames = self.request("stackTrace", json!({"threadId": 1}));
+        let frames = frames["body"]["stackFrames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| {
+                (
+                    frame["name"].as_str().unwrap().to_string(),
+                    frame["line"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let scopes = self.request("scopes", json!({"frameId": 0}));
+        let reference = scopes["body"]["scopes"][0]["variablesReference"].clone();
+        let variables = self.request("variables", json!({"variablesReference": reference}));
+        let variables = variables["body"]["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variable| {
+                format!(
+                    "{} = {}",
+                    variable["name"].as_str().unwrap(),
+                    variable["value"].as_str().unwrap()
+                )
+            })
+            .collect();
+        (frames, variables)
+    }
+}
+
+fn frames(list: &[(&str, u64)]) -> Vec<(String, u64)> {
+    list.iter()
+        .map(|(name, line)| (name.to_string(), *line))
+        .collect()
+}
+
+#[test]
+fn a_debugging_session_stops_steps_and_shows_bindings() {
+    let folder = folder("debug");
+    let program = folder.join("app.dst");
+    std::fs::write(&program, PROGRAM).unwrap();
+    let path = std::fs::canonicalize(&program).unwrap();
+    let path = path.to_str().unwrap();
+    let mut editor = Editor::start();
+    let initialized = editor.request("initialize", json!({"adapterID": "destrier"}));
+    assert_eq!(
+        initialized["body"]["supportsConfigurationDoneRequest"],
+        true
+    );
+    let launched = editor.request(
+        "launch",
+        json!({"program": path, "cwd": folder.to_str().unwrap()}),
+    );
+    assert_eq!(launched["success"], true, "{launched}");
+    editor.wait(|message| message["event"] == "initialized");
+    // Line 4 holds no code: the breakpoint moves to line 5.
+    let set = editor.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 4}, {"line": 31}]}),
+    );
+    assert_eq!(
+        set["body"]["breakpoints"],
+        json!([{"verified": true, "line": 5}, {"verified": true, "line": 31}])
+    );
+    editor.request("configurationDone", json!({}));
+
+    let stop = editor.stopped();
+    assert_eq!(stop["body"]["reason"], "breakpoint");
+    let (stack, bindings) = editor.place();
+    assert_eq!(stack, frames(&[("classify", 5), ("script", 28)]));
+    assert_eq!(bindings, ["n = 1"]);
+
+    // Step over: the `else` branch.
+    editor.request("next", json!({"threadId": 1}));
+    assert_eq!(editor.stopped()["body"]["reason"], "step");
+    assert_eq!(editor.place().0, frames(&[("classify", 8), ("script", 28)]));
+
+    // Step out: back in the loop, for the next item, which stops at the
+    // breakpoint again.
+    editor.request("stepOut", json!({"threadId": 1}));
+    editor.stopped();
+    let (stack, bindings) = editor.place();
+    assert_eq!(stack, frames(&[("script", 28)]));
+    assert_eq!(bindings, ["items = [1, 2, 3]", "item = 2"]);
+    editor.request("continue", json!({"threadId": 1}));
+    editor.stopped();
+    assert_eq!(editor.place().1, ["n = 2"]);
+
+    // Clear the breakpoint in `classify`: the next stop is line 31.
+    editor.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 31}]}),
+    );
+    editor.request("continue", json!({"threadId": 1}));
+    editor.stopped();
+    assert_eq!(editor.place().0, frames(&[("script", 31)]));
+
+    // Step in to `Point.sum`, then over, where the class is shown field by
+    // field.
+    editor.request("stepIn", json!({"threadId": 1}));
+    editor.stopped();
+    let (stack, bindings) = editor.place();
+    assert_eq!(stack, frames(&[("Point.sum", 22), ("script", 31)]));
+    assert_eq!(bindings, ["self = Point(x = 1, y = 2)"]);
+    let hover = editor.request(
+        "evaluate",
+        json!({"expression": "self", "context": "hover"}),
+    );
+    assert_eq!(hover["body"]["result"], "Point(x = 1, y = 2)");
+    editor.request("stepOut", json!({"threadId": 1}));
+    editor.stopped();
+    let (stack, bindings) = editor.place();
+    assert_eq!(stack, frames(&[("script", 32)]));
+    assert_eq!(
+        bindings,
+        [
+            "items = [1, 2, 3]",
+            "point = Point(x = 1, y = 2)",
+            "total = 3"
+        ]
+    );
+
+    editor.request("continue", json!({"threadId": 1}));
+    assert_eq!(editor.stopped()["event"], "terminated");
+    assert!(editor.output.ends_with("3 one\n"), "{}", editor.output);
+    editor.request("disconnect", json!({}));
+    let _ = editor.adapter.wait();
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_program_that_does_not_compile_is_reported_to_the_editor() {
+    let folder = folder("broken");
+    let program = folder.join("app.dst");
+    std::fs::write(&program, "print(missing)\n").unwrap();
+    let mut editor = Editor::start();
+    editor.request("initialize", json!({"adapterID": "destrier"}));
+    let launched = editor.request(
+        "launch",
+        json!({"program": program.to_str().unwrap(), "cwd": folder.to_str().unwrap()}),
+    );
+    assert_eq!(launched["success"], false);
+    editor.request("disconnect", json!({}));
+    let _ = editor.adapter.wait();
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -38,6 +38,7 @@ mod lower;
 mod parallel;
 mod patterns;
 mod pipeline;
+mod probes;
 mod recursion;
 mod reuse;
 pub(crate) mod split;
@@ -139,7 +140,15 @@ pub fn generate_for<'ctx, 'program>(
     threads: bool,
 ) -> Result<Module<'ctx>> {
     let graph = crate::graph::build(program, checked);
-    let split = if threads {
+    let mode = crate::probes::mode().filter(|_| source.is_some() && threads);
+    let lines = match (mode, source) {
+        (Some(_), Some(source)) => Some(crate::probes::Lines::of(program, source)),
+        _ => None,
+    };
+    // Split statements run their parts apart, each with the statement's
+    // line: probes would count it twice. The debugger also runs statements
+    // in order, as written (see `debugging`).
+    let split = if threads && mode.is_none() {
         split::split(program, checked, &graph)
     } else {
         None
@@ -156,6 +165,9 @@ pub fn generate_for<'ctx, 'program>(
     generator.source = source;
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
+    }
+    if let (Some(mode), Some(lines)) = (mode, lines) {
+        generator.start_probes(mode, lines);
     }
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
@@ -394,6 +406,9 @@ pub struct Generator<'ctx, 'program> {
     /// Functions turning the table of one shape into the table of another,
     /// filled in once every class that can reach them is known.
     dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
+    /// The probes put before each line of the program's own files, for
+    /// `dst coverage` and `dst debug` (see `crate::probes`).
+    probes: Option<probes::Probes<'ctx>>,
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -530,6 +545,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
+            probes: None,
         }
     }
 

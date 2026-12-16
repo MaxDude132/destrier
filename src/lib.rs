@@ -12,6 +12,8 @@
 pub mod admin_page;
 pub mod checker;
 pub mod codegen;
+pub mod coverage;
+pub mod debug;
 pub mod defaults;
 pub mod diagnostic;
 pub mod driver;
@@ -29,6 +31,7 @@ pub mod lexer;
 pub mod lift;
 pub mod modules;
 pub mod parser;
+pub mod probes;
 pub mod server;
 pub mod source;
 pub mod sql;

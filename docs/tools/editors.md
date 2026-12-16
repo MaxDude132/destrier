@@ -13,7 +13,7 @@ It knows `database` blocks and migration files: a migration file is checked toge
 
 ## VS Code
 
-The extension in [editors/vscode](../../editors/vscode) adds syntax colors and starts `dst lsp`. Build and install it from a clone of the repository:
+The extension in [editors/vscode](../../editors/vscode) adds syntax colors, starts `dst lsp`, and runs programs under the debugger (`dst debug`, see [Debugging and coverage](debugging.md)): set breakpoints in the gutter and press F5. Build and install it from a clone of the repository:
 
 ```sh
 cd editors/vscode
