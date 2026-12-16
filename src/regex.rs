@@ -5,8 +5,11 @@
 use std::ffi::{CStr, c_char, c_void};
 
 unsafe extern "C" {
-    fn destrier_regex_compile(pattern: *const c_char, length: usize, error: *mut *mut c_char)
-    -> *mut c_void;
+    fn destrier_regex_compile(
+        pattern: *const c_char,
+        length: usize,
+        error: *mut *mut c_char,
+    ) -> *mut c_void;
     fn destrier_regex_free(program: *mut c_void);
     fn free(pointer: *mut c_void);
 }

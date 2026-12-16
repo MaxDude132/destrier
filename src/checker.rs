@@ -506,7 +506,9 @@ impl Checker {
             self.error(
                 Diagnostic::error(format!("not a valid pattern: {problem}"), *span)
                     .with_label("this pattern")
-                    .with_help("patterns use the syntax of RE2, Go and Rust (see the regex module's page)"),
+                    .with_help(
+                        "patterns use the syntax of RE2, Go and Rust (see the regex module's page)",
+                    ),
             );
         }
     }

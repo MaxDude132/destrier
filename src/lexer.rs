@@ -638,9 +638,12 @@ impl<'a> Lexer<'a> {
             }
             None => {
                 self.error(
-                    Diagnostic::error("unterminated raw string", Span::new(start, start + 2 + hashes))
-                        .with_label("this raw string is never closed")
-                        .with_help(format!("close it with `{closing}`")),
+                    Diagnostic::error(
+                        "unterminated raw string",
+                        Span::new(start, start + 2 + hashes),
+                    )
+                    .with_label("this raw string is never closed")
+                    .with_help(format!("close it with `{closing}`")),
                 );
                 let text = self.text[self.position..].to_string();
                 self.position = self.text.len();

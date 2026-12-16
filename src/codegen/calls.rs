@@ -1349,7 +1349,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let info = self.type_info(&CType::Int)?;
                 let found = self.call_runtime_value(
                     "destrier_regex_run",
-                    &[pattern.value, text.value, start.value, mode.value, info.into()],
+                    &[
+                        pattern.value,
+                        text.value,
+                        start.value,
+                        mode.value,
+                        info.into(),
+                    ],
                 )?;
                 self.release(pattern.value, &CType::String)?;
                 self.release(text.value, &CType::String)?;
@@ -1372,8 +1378,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "regex_names" => {
                 let pattern = values[0].clone();
                 let info = self.type_info(&CType::String)?;
-                let names = self
-                    .call_runtime_value("destrier_regex_names", &[pattern.value, info.into()])?;
+                let names =
+                    self.call_runtime_value("destrier_regex_names", &[pattern.value, info.into()])?;
                 self.release(pattern.value, &CType::String)?;
                 Value {
                     value: names,
