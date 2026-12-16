@@ -12,11 +12,11 @@ error: `==` cannot compare `Couple` with `Couple`
    |     ^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
    = help: `==` calls `equals`, but `fun equals(other: Couple) -> Int` is not `fun equals(other: Couple) -> Bool`
 
-error: `==` cannot compare `List<Int>` with `List<Int>`
+error: `==` cannot compare `List<Point>` with `List<Point>`
   --> check/errors/equality.dst:15:5
    |
-15 | c = [1] == [1]
-   |     ^^^^^^^^^^ incompatible operands
-   = help: `==` compares two values of the same basic type, or values whose type has an `equals` method
+15 | c = [Point(1)] == [Point(1)]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
+   = help: lists, maps and sets compare item by item: their items (a map's values) must compare with `==`, and both sides must hold the same type
 
 3 errors found in check/errors/equality.dst

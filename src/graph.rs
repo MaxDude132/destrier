@@ -857,7 +857,8 @@ impl<'a> Analyzer<'a> {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_) => {}
             }
         }
         analyzer
@@ -1768,7 +1769,8 @@ impl<'a> Analyzer<'a> {
                 // Asks the pool whether to run a split statement's parts.
                 return value;
             }
-            match crate::modules::built_in_function(name).unwrap_or("") {
+            let short = crate::modules::built_in_function(name).unwrap_or("");
+            match short {
                 "print" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
@@ -1859,6 +1861,24 @@ impl<'a> Analyzer<'a> {
                 "server_run" => {
                     // Serving runs until the program is stopped.
                     value.effects.insert(Target::Pause);
+                    return value;
+                }
+                "store_get" | "store_put" | "store_swap" | "store_forget" => {
+                    // Each store is a target: reads of it may overlap,
+                    // writes wait for the reads and writes before them.
+                    let store = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let store_use = if short == "store_get" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(format!("#store {store}")),
+                        store_use,
+                    ));
                     return value;
                 }
                 "server_state" => {
@@ -1990,7 +2010,11 @@ impl<'a> Analyzer<'a> {
             if matches!(name.as_str(), "Map" | "Set")
                 && !self.class_names.contains_key(name.as_str())
             {
-                // `Map(...)` and `Set(...)` are pure.
+                // `Map(...)` and `Set(...)` are pure, unless their keys
+                // are a class ordered by its `compare` method.
+                if let Some(Type::Map(key, _) | Type::Set(key)) = self.type_of(call) {
+                    value.effects.extend(self.compare_effects(key));
+                }
                 return value;
             }
             if let Some(&class) = self.class_names.get(name.as_str()) {
@@ -2031,6 +2055,22 @@ impl<'a> Analyzer<'a> {
             let receiver = object_value.value;
             let object_type = self.type_of(object);
             let method = field.name.as_str();
+            // Keys, and items sorted, of a class are ordered by its
+            // `compare` method.
+            let ordered = match (object_type, method) {
+                (Some(Type::Map(key, _) | Type::Set(key)), _) => Some(&**key),
+                (Some(Type::List(item)), "sorted" | "minimum" | "maximum" | "to_set") => {
+                    Some(&**item)
+                }
+                (Some(Type::List(_)), "to_map") => match self.type_of(call) {
+                    Some(Type::Map(key, _)) => Some(&**key),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ordered) = ordered {
+                value.effects.extend(self.compare_effects(ordered));
+            }
             match (object_type, method) {
                 (Some(Type::List(_) | Type::Generator(_)), "map" | "filter" | "fold") => {
                     let function = match argument_values.last() {
@@ -2271,6 +2311,30 @@ impl<'a> Analyzer<'a> {
     /// The effects of calling `method` on a receiver: exact when its class
     /// is known, left to the caller when it comes from a parameter, and
     /// otherwise every class's method of that name that fits its type.
+    /// What a class's `compare` method acts on, when maps, sets and sorting
+    /// order its values with it; nothing for other types.
+    fn compare_effects(&self, ty: &Type) -> Targets {
+        let Type::Class(class) = ty else {
+            return Targets::new();
+        };
+        let receiver = Abstract {
+            class: Some(*class),
+            ..Abstract::default()
+        };
+        let slots = vec![
+            Some(Slot {
+                value: receiver.clone(),
+                expression: None,
+            }),
+            Some(Slot {
+                value: receiver.clone(),
+                expression: None,
+            }),
+        ];
+        self.method_effects(&receiver, Some(ty), "compare", CallSite { slots }, None)
+            .0
+    }
+
     fn method_effects(
         &self,
         receiver: &Abstract,
@@ -3193,7 +3257,10 @@ impl Printer<'_> {
             }
             Target::Web(url, web_use) => {
                 let web = match url {
-                    FilePath::Literal(url) => format!("url {url:?}"),
+                    FilePath::Literal(url) => match url.strip_prefix("#store ") {
+                        Some(store) => format!("store {store}"),
+                        None => format!("url {url:?}"),
+                    },
                     FilePath::Parameter(index) => format!("url <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("url <{name}>"),
                     FilePath::Computed => "url <computed>".to_string(),
