@@ -832,8 +832,8 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 8] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage",
+pub const NOT_IN_BROWSER: [&str; 9] = [
+    "files", "system", "sql", "server", "http", "security", "mail", "storage", "log",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

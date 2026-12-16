@@ -1290,6 +1290,14 @@ typedef struct Staged {
     struct Staged *next;
 } Staged;
 
+typedef struct HeldLog {
+    // The file the line is appended to; NULL for standard error.
+    char *path;
+    char *text;
+    size_t length;
+    struct HeldLog *next;
+} HeldLog;
+
 typedef struct Group {
     struct Group *parent;
     Staged *files;
@@ -1303,12 +1311,19 @@ typedef struct Group {
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
+    // Log lines for standard error or a file, held like printed text
+    // (lines for standard output go with it, in `printed`).
+    struct HeldLog *logs;
     // Database transactions and savepoints the group opened (sql.c).
     void *transactions;
     // The databases the group's block may write, by name, each followed by
     // a line break, or "*" when the compiler cannot tell (a literal string).
     const String *writes;
 } Group;
+
+static void log_put(const char *path, const char *text, size_t length);
+static void log_pass_on(Group *group);
+static void log_drop(Group *group);
 
 static _Thread_local Group *current_group = NULL;
 
@@ -1692,6 +1707,7 @@ static void atomic_put_in_place(Group *group) {
     } else if (group->printed_length > 0) {
         fwrite(group->printed, 1, group->printed_length, stdout);
     }
+    log_pass_on(group);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
     if (parent == NULL) {
@@ -1713,6 +1729,7 @@ void destrier_atomic_abort(void) {
     if (group->parent == NULL) {
         server_turn_done();
     }
+    log_drop(group);
     Staged *staged = group->files;
     while (staged != NULL) {
         Staged *next = staged->next;
@@ -1750,6 +1767,427 @@ void destrier_print(String *string) {
     }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
+}
+
+// ----- Logging -------------------------------------------------------------
+//
+// The `log` module's lines, and the server's line per request. A line goes
+// to standard output (beside what `print` writes, in order with it),
+// standard error or the end of a file. Inside an atomic group it is held
+// like printed text: written when the outermost group commits, dropped
+// when it fails.
+
+enum { LOG_DEBUG, LOG_INFO, LOG_WARNING, LOG_ERROR };
+enum { LOG_STANDARD, LOG_ERROR_OUTPUT, LOG_FILE };
+
+static const char *const log_level_names[] = {"debug", "info", "warning", "error"};
+
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Writes a finished line (with its line break) now.
+static void log_put(const char *path, const char *text, size_t length) {
+    pthread_mutex_lock(&log_lock);
+    if (path == NULL) {
+        fflush(stdout);
+        fwrite(text, 1, length, stderr);
+        fflush(stderr);
+    } else {
+        FILE *file = fopen(path, "a");
+        if (file == NULL) {
+            fprintf(stderr, "log: cannot write to %s: %s\n", path, strerror(errno));
+            fwrite(text, 1, length, stderr);
+        } else {
+            fwrite(text, 1, length, file);
+            fclose(file);
+        }
+    }
+    pthread_mutex_unlock(&log_lock);
+}
+
+static void log_pass_on(Group *group) {
+    HeldLog *held = group->logs;
+    group->logs = NULL;
+    if (group->parent != NULL) {
+        HeldLog **slot = &group->parent->logs;
+        while (*slot != NULL) {
+            slot = &(*slot)->next;
+        }
+        *slot = held;
+        return;
+    }
+    fflush(stdout);
+    while (held != NULL) {
+        HeldLog *next = held->next;
+        log_put(held->path, held->text, held->length);
+        free(held->path);
+        free(held->text);
+        free(held);
+        held = next;
+    }
+}
+
+static void log_drop(Group *group) {
+    HeldLog *held = group->logs;
+    group->logs = NULL;
+    while (held != NULL) {
+        HeldLog *next = held->next;
+        free(held->path);
+        free(held->text);
+        free(held);
+        held = next;
+    }
+}
+
+// Growing text for one line.
+typedef struct LogText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} LogText;
+
+static void log_add(LogText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            out_of_memory();
+        }
+        text->capacity = capacity;
+    }
+    memcpy(text->bytes + text->length, bytes, length);
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+static void log_add_text(LogText *text, const char *bytes) {
+    log_add(text, bytes, strlen(bytes));
+}
+
+// A JSON string, quotes included.
+static void log_add_json(LogText *text, const char *bytes) {
+    log_add(text, "\"", 1);
+    for (const unsigned char *at = (const unsigned char *)bytes; *at != '\0'; at++) {
+        char escaped[8];
+        switch (*at) {
+        case '"':
+            log_add(text, "\\\"", 2);
+            break;
+        case '\\':
+            log_add(text, "\\\\", 2);
+            break;
+        case '\n':
+            log_add(text, "\\n", 2);
+            break;
+        case '\r':
+            log_add(text, "\\r", 2);
+            break;
+        case '\t':
+            log_add(text, "\\t", 2);
+            break;
+        default:
+            if (*at < 0x20) {
+                snprintf(escaped, sizeof escaped, "\\u%04x", *at);
+                log_add_text(text, escaped);
+            } else {
+                log_add(text, (const char *)at, 1);
+            }
+        }
+    }
+    log_add(text, "\"", 1);
+}
+
+// A value in a text line: as it is when it is one plain word, else quoted
+// like a JSON string.
+static void log_add_value(LogText *text, const char *value) {
+    bool plain = value[0] != '\0';
+    for (const unsigned char *at = (const unsigned char *)value; *at != '\0'; at++) {
+        if (*at <= ' ' || *at == '"' || *at == '=' || *at == '\\' || *at == 0x7f) {
+            plain = false;
+            break;
+        }
+    }
+    if (plain) {
+        log_add_text(text, value);
+    } else {
+        log_add_json(text, value);
+    }
+}
+
+// A message in a text line: one line, with line breaks written `\n`.
+static void log_add_message(LogText *text, const char *message) {
+    for (const char *at = message; *at != '\0'; at++) {
+        if (*at == '\n') {
+            log_add(text, "\\n", 2);
+        } else if (*at == '\r') {
+            log_add(text, "\\r", 2);
+        } else {
+            log_add(text, at, 1);
+        }
+    }
+}
+
+static void log_add_time(LogText *text) {
+    struct timespec moment;
+    clock_gettime(CLOCK_REALTIME, &moment);
+    struct tm parts;
+    time_t seconds = moment.tv_sec;
+    gmtime_r(&seconds, &parts);
+    char written[40];
+    snprintf(written, sizeof written, "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+             parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min,
+             parts.tm_sec, moment.tv_nsec / 1000000);
+    log_add_text(text, written);
+}
+
+// One field of a line. `number` marks a value written as a JSON number.
+typedef struct LogField {
+    const char *name;
+    const char *value;
+    bool number;
+} LogField;
+
+// Writes (or holds) one line. `format` is "text", "json" or "" (text when
+// the output is a terminal, JSON otherwise).
+static void log_line(int output, const char *path, const char *format, int level,
+                     const char *logger, const char *message, const LogField *fields,
+                     size_t field_count) {
+    bool terminal = output == LOG_STANDARD       ? isatty(STDOUT_FILENO)
+                    : output == LOG_ERROR_OUTPUT ? isatty(STDERR_FILENO)
+                                                 : false;
+    bool json = strcmp(format, "json") == 0 || (strcmp(format, "text") != 0 && !terminal);
+    // Colors only on a terminal, and not when NO_COLOR is set.
+    bool color = terminal && getenv("NO_COLOR") == NULL;
+    LogText text = {0};
+    if (json) {
+        log_add_text(&text, "{\"time\":\"");
+        log_add_time(&text);
+        log_add_text(&text, "\",\"level\":\"");
+        log_add_text(&text, log_level_names[level]);
+        log_add_text(&text, "\"");
+        if (logger[0] != '\0') {
+            log_add_text(&text, ",\"logger\":");
+            log_add_json(&text, logger);
+        }
+        log_add_text(&text, ",\"message\":");
+        log_add_json(&text, message);
+        for (size_t index = 0; index < field_count; index++) {
+            log_add_text(&text, ",");
+            log_add_json(&text, fields[index].name);
+            log_add_text(&text, ":");
+            if (fields[index].number) {
+                log_add_text(&text, fields[index].value);
+            } else {
+                log_add_json(&text, fields[index].value);
+            }
+        }
+        log_add_text(&text, "}\n");
+    } else {
+        static const char *const colors[] = {"\033[2m", "\033[32m", "\033[33m", "\033[31m"};
+        static const char *const labels[] = {"DEBUG  ", "INFO   ", "WARNING", "ERROR  "};
+        if (color) {
+            log_add_text(&text, "\033[2m");
+        }
+        log_add_time(&text);
+        log_add_text(&text, color ? "\033[0m " : " ");
+        if (color) {
+            log_add_text(&text, colors[level]);
+        }
+        log_add_text(&text, labels[level]);
+        log_add_text(&text, color ? "\033[0m " : " ");
+        if (logger[0] != '\0') {
+            if (color) {
+                log_add_text(&text, "\033[1m");
+            }
+            log_add_text(&text, logger);
+            log_add_text(&text, color ? ":\033[0m " : ": ");
+        }
+        log_add_message(&text, message);
+        for (size_t index = 0; index < field_count; index++) {
+            log_add_text(&text, " ");
+            if (color) {
+                log_add_text(&text, "\033[2m");
+            }
+            log_add_text(&text, fields[index].name);
+            log_add_text(&text, color ? "=\033[0m" : "=");
+            log_add_value(&text, fields[index].value);
+        }
+        log_add_text(&text, "\n");
+    }
+    if (current_group != NULL) {
+        if (output == LOG_STANDARD) {
+            hold_text(current_group, text.bytes, text.length);
+            free(text.bytes);
+            return;
+        }
+        HeldLog *held = allocate_bytes(sizeof(HeldLog));
+        held->path = output == LOG_FILE ? copy_text(path) : NULL;
+        held->text = text.bytes;
+        held->length = text.length;
+        held->next = NULL;
+        HeldLog **slot = &current_group->logs;
+        while (*slot != NULL) {
+            slot = &(*slot)->next;
+        }
+        *slot = held;
+        return;
+    }
+    if (output == LOG_STANDARD) {
+        // After what was printed before it; one `write`, so that lines from
+        // several threads never mix.
+        pthread_mutex_lock(&log_lock);
+        fflush(stdout);
+        const char *at = text.bytes;
+        size_t left = text.length;
+        while (left > 0) {
+            ssize_t written = write(STDOUT_FILENO, at, left);
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (written <= 0) {
+                break;
+            }
+            at += written;
+            left -= (size_t)written;
+        }
+        pthread_mutex_unlock(&log_lock);
+    } else {
+        log_put(output == LOG_FILE ? path : NULL, text.bytes, text.length);
+    }
+    free(text.bytes);
+}
+
+static int log_level_of(const char *name) {
+    for (int level = LOG_DEBUG; level <= LOG_ERROR; level++) {
+        if (strcmp(name, log_level_names[level]) == 0) {
+            return level;
+        }
+    }
+    return LOG_INFO;
+}
+
+static int log_output_of(const char *name) {
+    return strcmp(name, "error") == 0  ? LOG_ERROR_OUTPUT
+           : strcmp(name, "file") == 0 ? LOG_FILE
+                                       : LOG_STANDARD;
+}
+
+// Fields as the library writes them: each its length in characters, `:`,
+// then the text. Gives how many were read into `fields` (each malloc'd).
+static size_t log_fields(const char *bytes, size_t length, char **fields, size_t room) {
+    size_t count = 0;
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end && count < room) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        fields[count] = strndup(start, (size_t)(stop - start));
+        count++;
+        at = stop;
+    }
+    return count;
+}
+
+// The server's logger (`Server(logger = ...)`), set by `log_run("server",
+// ...)` before it serves; `log_server_on` is false with `logger = none`.
+static bool log_server_on = false;
+static int log_server_output = LOG_STANDARD;
+static char *log_server_path = NULL;
+static char *log_server_format = NULL;
+static int log_server_level = LOG_INFO;
+static char *log_server_name = NULL;
+static LogField *log_server_fields = NULL;
+static size_t log_server_field_count = 0;
+
+#define LOG_FIELD_ROOM 512
+
+// What the `log` module calls. "write": output, path, format, level,
+// logger's name, message, then names and values in turns. "server": the
+// same before the message (none for `logger = none`), the server's
+// logger kept for its request lines. Gives "".
+String *destrier_log_run(String *operation, String *arguments) {
+    char *fields[LOG_FIELD_ROOM] = {0};
+    size_t count =
+        log_fields(arguments->bytes, (size_t)arguments->length, fields, LOG_FIELD_ROOM);
+    bool server = strcmp(operation->bytes, "server") == 0;
+    size_t fixed = server ? 5 : 6;
+    if (server && count < fixed) {
+        log_server_on = false;
+    } else if (count >= fixed) {
+        size_t pairs = (count - fixed) / 2;
+        LogField *named = allocate_bytes((pairs + 1) * sizeof(LogField));
+        for (size_t index = 0; index < pairs; index++) {
+            named[index].name = fields[fixed + index * 2];
+            named[index].value = fields[fixed + index * 2 + 1];
+            named[index].number = false;
+        }
+        int output = log_output_of(fields[0]);
+        int level = log_level_of(fields[3]);
+        if (server) {
+            pthread_mutex_lock(&log_lock);
+            log_server_on = true;
+            log_server_output = output;
+            free(log_server_path);
+            log_server_path = copy_text(fields[1]);
+            free(log_server_format);
+            log_server_format = copy_text(fields[2]);
+            log_server_level = level;
+            free(log_server_name);
+            log_server_name = copy_text(fields[4]);
+            // The old fields' text is kept: a server is set up once.
+            log_server_fields = named;
+            log_server_field_count = pairs;
+            pthread_mutex_unlock(&log_lock);
+            // Their text now belongs to the server's logger.
+            for (size_t index = 0; index < fixed; index++) {
+                free(fields[index]);
+            }
+            for (size_t index = fixed + pairs * 2; index < count; index++) {
+                free(fields[index]);
+            }
+            return destrier_string_new("", 0);
+        }
+        log_line(output, fields[1], fields[2], level, fields[4], fields[5], named, pairs);
+        free(named);
+    }
+    for (size_t index = 0; index < count; index++) {
+        free(fields[index]);
+    }
+    return destrier_string_new("", 0);
+}
+
+// A line of the server's logger, after its own fields.
+static void log_server_line(int level, const char *message, const LogField *extra,
+                            size_t extra_count) {
+    if (!log_server_on || level < log_server_level) {
+        return;
+    }
+    size_t total = log_server_field_count + extra_count;
+    LogField *all = allocate_bytes((total + 1) * sizeof(LogField));
+    memcpy(all, log_server_fields, log_server_field_count * sizeof(LogField));
+    memcpy(all + log_server_field_count, extra, extra_count * sizeof(LogField));
+    // Request lines are written by the server's own threads, outside any
+    // handler's group.
+    Group *group = current_group;
+    current_group = NULL;
+    log_line(log_server_output, log_server_path, log_server_format, level, log_server_name,
+             message, all, total);
+    current_group = group;
+    free(all);
 }
 
 // A line without its line break, or NULL at the end of input.

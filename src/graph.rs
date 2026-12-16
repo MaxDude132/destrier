@@ -1870,6 +1870,12 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
+                "log_run" => {
+                    // Log lines keep their order with each other and with
+                    // what `print` writes, wherever they go.
+                    value.effects.insert(Target::Console);
+                    return value;
+                }
                 "mail_run" => {
                     // Mail goes out in the order it is written.
                     value.effects.insert(Target::Web(

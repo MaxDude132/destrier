@@ -1213,8 +1213,13 @@ static String *web_call(WebText *text) {
     }
     boundary = here.outer;
     fflush(stdout);
-    fprintf(stderr, "server: a request panicked: %s\n",
-            panic_message != NULL ? panic_message : "(no message)");
+    const char *panicked = panic_message != NULL ? panic_message : "(no message)";
+    if (log_server_on) {
+        LogField fields[] = {{"panic", panicked, false}};
+        log_server_line(LOG_ERROR, "a request panicked", fields, 1);
+    } else {
+        fprintf(stderr, "server: a request panicked: %s\n", panicked);
+    }
     free(panic_message);
     panic_message = NULL;
     // Undo what the handler's open atomic groups did.
@@ -3301,35 +3306,28 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
 
 // ----- Logging ---------------------------------------------------------------------------
 
-// One line on standard error per request, written with one call: no lock
-// on `stderr` for the connections' threads to wait on.
+// One line per request, through the server's logger (`Server(logger =
+// ...)`): an error for a 5xx answer, else info.
 static void web_log(WebConnection *connection, const char *method, const char *path, int status,
                     int64_t started) {
+    if (!log_server_on) {
+        return;
+    }
     double milliseconds = (double)(now() - started) / 1e6;
-    char line[1024];
-    int length = snprintf(line, sizeof line, "server: %s %s %s %d %.1f ms\n", connection->address,
-                          method, path, status, milliseconds);
-    if (length < 0) {
-        return;
-    }
-    if ((size_t)length >= sizeof line) {
-        // A long path: as before, through stdio.
-        fprintf(stderr, "server: %s %s %s %d %.1f ms\n", connection->address, method, path, status,
-                milliseconds);
-        return;
-    }
-    const char *at = line;
-    while (length > 0) {
-        ssize_t written = write(STDERR_FILENO, at, (size_t)length);
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-        if (written <= 0) {
-            return;
-        }
-        at += written;
-        length -= (int)written;
-    }
+    size_t size = strlen(method) + strlen(path) + 2;
+    char *message = allocate_bytes(size);
+    snprintf(message, size, "%s %s", method, path);
+    char status_text[16];
+    snprintf(status_text, sizeof status_text, "%d", status);
+    char duration_text[32];
+    snprintf(duration_text, sizeof duration_text, "%.1f", milliseconds);
+    LogField fields[] = {
+        {"status", status_text, true},
+        {"milliseconds", duration_text, true},
+        {"client", connection->address, false},
+    };
+    log_server_line(status >= 500 ? LOG_ERROR : LOG_INFO, message, fields, 3);
+    free(message);
 }
 
 // Writes out what the handler printed. Only when there is something:

@@ -21,6 +21,7 @@ Destrier's standard library comes in two parts.
 - [Buckets](storage.md): the `storage` module (files in S3-compatible buckets such as AWS S3, Cloudflare R2, Railway buckets and MinIO: put, get, delete and signed URLs; a server keeps its uploads there with `Server(media = bucket)`, or in a `Folder`).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite and Postgres: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
+- [Logging](log.md): the `log` module (named loggers with levels and fields, text on a terminal and JSON lines elsewhere, to standard output, standard error or a file, held by atomic blocks like `print`; the server's line per request).
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English, French and Norwegian, and in any language a program brings; with the server's `languages()` middleware, each request's language).
 
 A file of your project with the same name as a library module (`json.dst`, `path.dst`) makes the import an error until one of them is renamed.
