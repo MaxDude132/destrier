@@ -168,6 +168,117 @@ fun send(request: Request) -> Response ! HttpError {
     }
 }
 
+// A client for many requests: it keeps its connections open from one
+// request to the next, so requests to the same server do not connect (and
+// shake hands for TLS) again. Open it in a `with` block, which closes its
+// connections at the end:
+//
+//     with api = Client.open("https://api.example.com") {
+//         users = api.get("/users")!
+//         api.post("/users", "\{\"name\": \"Ann\"}")!
+//     }
+//
+// Its requests are ordered like those of the plain functions: by URL, GET
+// and HEAD overlapping one another. Requests running at the same time each
+// get a connection of their own.
+class Client {
+    // Put before every URL starting with `/`: `api.get("/users")` asks
+    // `https://api.example.com/users`. A whole URL is used as it is.
+    base: String
+    // Sent with every request; a request's own header of the same name wins.
+    headers: Map<String, String>
+    timeout: Duration
+    // The runtime's number for the client's connections.
+    number: Int
+
+    // A client whose URLs start with `base` (none by default).
+    fun open(
+        base: String = "",
+        headers: Map<String, String> = Map(),
+        timeout: Duration = Duration.of_seconds(30),
+    ) -> Client {
+        Client(base, headers, timeout, http_open())
+    }
+
+    // GET: reads the resource at the URL.
+    fun get(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
+        self.send(Request("GET", url, headers, "", self.timeout))
+    }
+
+    // HEAD: the headers GET would give, without the body.
+    fun head(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
+        self.send(Request("HEAD", url, headers, "", self.timeout))
+    }
+
+    // POST: sends the body to the URL.
+    fun post(
+        url: String,
+        body: String,
+        headers: Map<String, String> = Map(),
+    ) -> Response ! HttpError {
+        self.send(Request("POST", url, headers, body, self.timeout))
+    }
+
+    // PUT: stores the body at the URL.
+    fun put(
+        url: String,
+        body: String,
+        headers: Map<String, String> = Map(),
+    ) -> Response ! HttpError {
+        self.send(Request("PUT", url, headers, body, self.timeout))
+    }
+
+    // PATCH: changes part of the resource at the URL.
+    fun patch(
+        url: String,
+        body: String,
+        headers: Map<String, String> = Map(),
+    ) -> Response ! HttpError {
+        self.send(Request("PATCH", url, headers, body, self.timeout))
+    }
+
+    // DELETE: removes the resource at the URL.
+    fun delete(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
+        self.send(Request("DELETE", url, headers, "", self.timeout))
+    }
+
+    // Makes any request, with the request's own timeout.
+    fun send(request: Request) -> Response ! HttpError {
+        url = self.full_url(request.url)
+        method = request.method.uppercase()
+        headers = header_text(request.headers.entries().fold(self.headers, with_entry))
+        waited = milliseconds(request.timeout)
+        if method == "GET" || method == "HEAD" {
+            finish(url, client_read(self.number, method, url, headers, request.body, waited))
+        } else {
+            finish(url, client_write(self.number, method, url, headers, request.body, waited))
+        }
+    }
+
+    // `base` and the URL, when it starts with `/`.
+    fun full_url(url: String) -> String {
+        if !url.starts_with("/") || self.base.is_empty() {
+            return url
+        }
+        if self.base.ends_with("/") {
+            return self.base.slice(0, self.base.length() - 1) + url
+        }
+        self.base + url
+    }
+
+    // Closes the client's open connections.
+    fun close() -> Unit {
+        http_close(self.number)
+    }
+}
+
+private fun with_entry(
+    headers: Map<String, String>,
+    entry: Pair<String, String>,
+) -> Map<String, String> {
+    headers.with(entry.first, entry.second)
+}
+
 // Headers as the runtime takes them: one `Name: value` line each.
 private fun header_text(headers: Map<String, String>) -> String {
     headers.entries().map(header_line).join("\n")

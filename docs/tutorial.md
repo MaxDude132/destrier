@@ -970,6 +970,8 @@ Any value with a `close()` method can be used, as with every shape in Destrier; 
 
 In an `atomic` block, closing is one more effect of the block.
 
+The standard library has three resources made for `with`: a [temporary folder](library/files-and-paths.md#temporary-folders) deleted at the end, an [HTTP client](library/http.md#client-one-connection-for-many-requests) keeping its connections open between requests, and a [mail session](library/mail.md#sessions-many-messages-over-one-connection) sending many messages over one connection.
+
 ## Annotations
 
 An annotation wraps a function in another one. `@logged` above `fun add` means that `add` is what `logged(add)` gives: `logged` takes the function and gives one to use in its place. An annotation with arguments, `@retry(3)`, passes them after the function: `retry(add, 3)`.

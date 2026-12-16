@@ -1848,6 +1848,30 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
+                "http_open" | "http_close" => {
+                    // Ordered only with the other clients opened and closed.
+                    let path = FilePath::Literal("<http clients>".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Write));
+                    return value;
+                }
+                short @ ("client_read" | "client_write") => {
+                    let parameters = [
+                        "client".to_string(),
+                        "method".to_string(),
+                        "url".to_string(),
+                    ];
+                    let url = match line_up(&parameters, arguments)[2] {
+                        Some(index) => self.url_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let web_use = if short == "client_read" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(url, web_use));
+                    return value;
+                }
                 short @ ("http_read" | "http_write" | "browser_fetch") => {
                     let parameters = ["method".to_string(), "url".to_string()];
                     let url = match line_up(&parameters, arguments)[1] {
@@ -1862,6 +1886,13 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Web(url, web_use));
                     return value;
                 }
+                "temporary_folder_path" => {
+                    // Makes a folder of a new name: ordered only with the
+                    // other temporary folders made.
+                    let path = FilePath::Literal("<temporary folders>".to_string());
+                    value.effects.insert(Target::File(path, FileUse::Write));
+                    return value;
+                }
                 "system_seed" => {
                     // Reads the system's source of randomness.
                     let path = FilePath::Literal("/dev/urandom".to_string());
@@ -1869,7 +1900,7 @@ impl<'a> Analyzer<'a> {
                     return value;
                 }
                 short @ ("read_file" | "write_file" | "append_file" | "delete_file"
-                | "file_exists" | "list_folder" | "create_folder") => {
+                | "file_exists" | "list_folder" | "create_folder" | "delete_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),

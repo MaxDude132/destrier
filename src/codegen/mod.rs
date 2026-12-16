@@ -1432,7 +1432,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_read_file" | "destrier_write_file" | "destrier_append_file" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
-            "destrier_delete_file" | "destrier_create_folder" => {
+            "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
+            "destrier_delete_file" | "destrier_create_folder" | "destrier_delete_folder" => {
                 pointer_return.fn_type(&[pointer], false)
             }
             "destrier_file_exists" => bool_type.fn_type(&[pointer], false),
@@ -1452,6 +1453,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 &[pointer, pointer, pointer, pointer, i64_type, pointer],
                 false,
             ),
+            "destrier_http_client" => pointer_return.fn_type(
+                &[
+                    i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
+                ],
+                false,
+            ),
+            "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
+            "destrier_http_close" => void.fn_type(&[i64_type], false),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),

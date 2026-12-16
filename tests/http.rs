@@ -175,3 +175,107 @@ fn items_overlap() {
     assert!(output.status.success());
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A server keeping connections open: it answers `POST /count` with the
+/// number of its connection, and `GET /closed` with how many connections
+/// were closed by the client (after waiting up to a second for one).
+fn serve_keeping_connections() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let opened = Arc::new(Mutex::new(0usize));
+    let closed = Arc::new(Mutex::new(0usize));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let number = {
+                let mut opened = opened.lock().expect("the count");
+                *opened += 1;
+                *opened
+            };
+            let closed = Arc::clone(&closed);
+            std::thread::spawn(move || keep_answering(stream, number, &closed));
+        }
+    });
+    base
+}
+
+fn keep_answering(stream: TcpStream, number: usize, closed: &Mutex<usize>) {
+    let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
+    let mut stream = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            *closed.lock().expect("the count") += 1;
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; length];
+        let _ = reader.read_exact(&mut body);
+        let text = if path == "/closed" {
+            for _ in 0..100 {
+                if *closed.lock().expect("the count") > 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            closed.lock().expect("the count").to_string()
+        } else {
+            number.to_string()
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        if stream.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+/// A `Client` in a `with` block sends its requests over one connection, and
+/// closes it at the end of the block.
+#[test]
+fn clients_keep_their_connection() {
+    let base = serve_keeping_connections();
+    let work = std::env::temp_dir().join(format!("destrier-http-client-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(cases().join("client.dst"))
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    assert!(
+        built.status.success(),
+        "client.dst does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("client"))
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the program runs");
+    writeln!(child.stdin.take().expect("stdin"), "{base}").expect("stdin");
+    let output = child.wait_with_output().expect("the program ends");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "one connection: true\nclosed: 1\n",
+        "errors:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
+    let _ = std::fs::remove_dir_all(&work);
+}

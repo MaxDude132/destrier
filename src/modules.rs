@@ -37,9 +37,10 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 12] = [
+const LIBRARY: [(&str, &str); 13] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
+    ("files", include_str!("../library/files.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
@@ -55,9 +56,20 @@ const LIBRARY: [(&str, &str); 12] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 14] = [
     ("browser", &["browser_next", "browser_fetch"], true),
-    ("http", &["http_read", "http_write"], true),
+    (
+        "http",
+        &[
+            "http_read",
+            "http_write",
+            "http_open",
+            "http_close",
+            "client_read",
+            "client_write",
+        ],
+        true,
+    ),
     ("sql", &["sql_run"], true),
     (
         "server",
@@ -83,6 +95,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 13] = [
         true,
     ),
     ("files", &FILE_FUNCTIONS, false),
+    ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
     ("random", &["system_seed"], true),
     ("security", &["security_run"], true),
@@ -111,7 +124,7 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 7] = [
+pub const FILE_FUNCTIONS: [&str; 8] = [
     "read_file",
     "write_file",
     "append_file",
@@ -119,6 +132,7 @@ pub const FILE_FUNCTIONS: [&str; 7] = [
     "file_exists",
     "list_folder",
     "create_folder",
+    "delete_folder",
 ];
 
 /// The functions of the built-in `system` module: the program's
@@ -127,7 +141,7 @@ pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
 
 /// Library modules made only of functions the compiler provides, with no
 /// Destrier source.
-const VIRTUAL_MODULES: [&str; 2] = ["files", "system"];
+const VIRTUAL_MODULES: [&str; 1] = ["system"];
 
 /// The built-in function a name in the merged program stands for, by its
 /// short name: `print`, `read_line` and `panic` are always there; the file

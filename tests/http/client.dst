@@ -1,0 +1,17 @@
+// Run by tests/http.rs, which serves the base URL it writes to standard input.
+from http import Client, get
+
+base = read_line() ?? panic("no base URL")
+
+numbers = with api = Client.open(base) {
+    first = api.post("/count", "1")!.body
+    second = api.post("/count", "2")!.body
+    third = api.post("/count", "3")!.body
+    [first, second, third]
+}
+print("one connection: {numbers.all(same_as_first)}")
+print("closed: {get("{base}/closed")!.body}")
+
+fun same_as_first(number: String) -> Bool {
+    number == "1"
+}

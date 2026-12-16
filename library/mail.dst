@@ -80,54 +80,107 @@ class Mailer {
     // server delivers it only once the block succeeds: a block that fails,
     // or runs again, sends nothing.
     fun send(message: Message) -> Unit ! MailError {
-        security = match self.security {
-            Security.Tls => "tls"
-            Security.StartTls => "starttls"
-            Security.Plain => "plain"
-        }
-        // Addresses go to the runtime one per line, so a line break inside
-        // one would make two.
-        addresses = [message.sender, message.reply_to ?? ""] + message.to + message.cc + message.bcc
-        broken = addresses.filter(has_line_break)
-        if !broken.is_empty() {
-            fail MailError("the address \"{broken.get(0) ?? ""}\" has a line break")
-        }
-        for header in message.headers.entries() {
-            if has_line_break(header.first) || has_line_break(header.second) {
-                fail MailError("the header \"{header.first}\" has a line break")
-            }
-        }
-        port = self.port? { "{self.port}" } else { "" }
-        extra = message.headers.entries().map(header_line).join("\n")
-        results = fields(
-            mail_run(
-                "send",
-                [
-                    self.host,
-                    port,
-                    security,
-                    self.user ?? "",
-                    self.password ?? "",
-                    self.trusted_certificates ?? "",
-                    "{self.timeout.nanoseconds / 1000000}",
-                    message.sender,
-                    message.to.join("\n"),
-                    message.cc.join("\n"),
-                    message.bcc.join("\n"),
-                    message.reply_to ?? "",
-                    message.subject,
-                    message.text,
-                    message.html ?? "",
-                    message.html? { "yes" } else { "" },
-                    extra,
-                ]
-                    .map(field)
-                    .join(""),
-            ),
-        )
+        send_through(self, "", message)
+    }
+
+    // A session: one connection to the server, signed in once, for many
+    // messages. Use it in a `with` block, which says goodbye to the server
+    // at the end:
+    //
+    //     with session = mailer.connect()! {
+    //         for message in messages {
+    //             session.send(message)!
+    //         }
+    //     }
+    //
+    // Connecting fails at once when the server cannot be reached or refuses
+    // the password.
+    fun connect() -> MailSession ! MailError {
+        results = fields(mail_run("connect", server_fields(self).map(field).join("")))
         if results.get(0) ?? "" != "ok" {
             fail MailError(results.get(2) ?? "mail: unknown error", (results.get(1) ?? "").to_int())
         }
+        MailSession(self, results.get(1) ?? "")
+    }
+}
+
+// One connection to a mail server for many messages (`mailer.connect()`).
+// Its sends keep their source order like every send. Inside an atomic
+// block a message still goes over a connection of its own, held until the
+// block succeeds. A connection the server dropped is made again once.
+class MailSession {
+    mailer: Mailer
+    // The runtime's number for the connection.
+    number: String
+
+    // Sends one message over the session's connection.
+    fun send(message: Message) -> Unit ! MailError {
+        send_through(self.mailer, self.number, message)
+    }
+
+    // Says goodbye to the server and closes the connection.
+    fun close() -> Unit {
+        sent = server_fields(self.mailer) + empty_message() + [self.number]
+        closed = mail_run("close", sent.map(field).join(""))
+    }
+}
+
+// The fields naming the server, in the runtime's order.
+private fun server_fields(mailer: Mailer) -> List<String> {
+    security = match mailer.security {
+        Security.Tls => "tls"
+        Security.StartTls => "starttls"
+        Security.Plain => "plain"
+    }
+    port = mailer.port? { "{mailer.port}" } else { "" }
+    [
+        mailer.host,
+        port,
+        security,
+        mailer.user ?? "",
+        mailer.password ?? "",
+        mailer.trusted_certificates ?? "",
+        "{mailer.timeout.nanoseconds / 1000000}",
+    ]
+}
+
+// The ten fields of a message, empty.
+private fun empty_message() -> List<String> {
+    ["", "", "", "", "", "", "", "", "", ""]
+}
+
+// Sends a message through `session` ("" for a connection of its own).
+private fun send_through(mailer: Mailer, session: String, message: Message) -> Unit ! MailError {
+    // Addresses go to the runtime one per line, so a line break inside
+    // one would make two.
+    addresses = [message.sender, message.reply_to ?? ""] + message.to + message.cc + message.bcc
+    broken = addresses.filter(has_line_break)
+    if !broken.is_empty() {
+        fail MailError("the address \"{broken.get(0) ?? ""}\" has a line break")
+    }
+    for header in message.headers.entries() {
+        if has_line_break(header.first) || has_line_break(header.second) {
+            fail MailError("the header \"{header.first}\" has a line break")
+        }
+    }
+    extra = message.headers.entries().map(header_line).join("\n")
+    sent = server_fields(mailer) +
+        [
+            message.sender,
+            message.to.join("\n"),
+            message.cc.join("\n"),
+            message.bcc.join("\n"),
+            message.reply_to ?? "",
+            message.subject,
+            message.text,
+            message.html ?? "",
+            message.html? { "yes" } else { "" },
+            extra,
+            session,
+        ]
+    results = fields(mail_run("send", sent.map(field).join("")))
+    if results.get(0) ?? "" != "ok" {
+        fail MailError(results.get(2) ?? "mail: unknown error", (results.get(1) ?? "").to_int())
     }
 }
 

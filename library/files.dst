@@ -1,0 +1,32 @@
+// Files and folders. The functions reading and writing them (`read_file`,
+// `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`,
+// `create_folder`, `delete_folder`) are part of the compiler, which orders
+// their effects by path; this module adds what is written in Destrier.
+
+// A folder of its own in the system's temporary folder, deleted with
+// everything in it when its `with` block ends:
+//
+//     with folder = temporary_folder()! {
+//         write_file(folder.file("notes.txt"), "draft")!
+//     }!
+class TemporaryFolder {
+    // Where it is: `/tmp/destrier-a1B2c3`.
+    path: String
+
+    // The path of `name` inside the folder.
+    fun file(name: String) -> String {
+        "{self.path}/{name}"
+    }
+
+    // Deletes the folder and everything in it.
+    fun close() -> Unit ! FileError {
+        delete_folder(self.path)
+    }
+}
+
+// A new, empty folder, in `TMPDIR` (else /tmp), with a name no other
+// folder has, readable by this user only. Use it in a `with` block so that
+// it is deleted at the end.
+fun temporary_folder() -> TemporaryFolder ! FileError {
+    TemporaryFolder(temporary_folder_path()!)
+}

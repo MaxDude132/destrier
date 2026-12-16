@@ -5062,7 +5062,10 @@ impl Checker {
         let contents = || ("contents".to_string(), Type::String);
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
-            "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
+            "delete_file" | "create_folder" | "delete_folder" => {
+                (vec![path()], fallible(Type::Unit))
+            }
+            "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
@@ -5156,6 +5159,22 @@ impl Checker {
                         ("parameters".to_string(), Type::List(Box::new(Type::String))),
                     ],
                     fallible(Type::List(Box::new(Type::String))),
+                )
+            }
+            "http_open" => (Vec::new(), Type::Int),
+            "http_close" => (vec![("client".to_string(), Type::Int)], Type::Unit),
+            "client_read" | "client_write" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        ("client".to_string(), Type::Int),
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        text("body"),
+                        ("milliseconds".to_string(), Type::Int),
+                    ],
+                    fallible(Type::String),
                 )
             }
             "http_read" | "http_write" | "browser_fetch" => {

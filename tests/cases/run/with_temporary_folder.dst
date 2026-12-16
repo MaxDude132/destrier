@@ -1,0 +1,27 @@
+from files import temporary_folder, write_file, read_file, file_exists, create_folder, delete_folder
+
+fun work() -> String ! FileError {
+    kept = (with folder = temporary_folder()! {
+        create_folder(folder.file("inner"))!
+        write_file(folder.file("inner/a.txt"), "hello")!
+        print(file_exists(folder.file("inner/a.txt")))
+        folder.path
+    })!
+    print(file_exists(kept))
+    read_file(kept)
+}
+
+match work() {
+    Failure(error) => print("failed as expected: {error.message}")
+    text => print(text)
+}
+create_folder("/tmp/destrier-with-tree/a/b")!
+write_file("/tmp/destrier-with-tree/a/b/c.txt", "x")!
+delete_folder("/tmp/destrier-with-tree")!
+print(file_exists("/tmp/destrier-with-tree"))
+atomic {
+    (with folder = temporary_folder()! {
+        write_file(folder.file("x.txt"), "staged")!
+        print(read_file(folder.file("x.txt"))!)
+    })!
+}
