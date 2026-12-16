@@ -1,0 +1,7 @@
+// A literal pattern is checked when the program is compiled (spec item 137).
+from regex import Regex
+
+dates = Regex(r"(\d{4})-(\d{2}")
+words = Regex(r"(?<=\s)\w+")
+built = Regex("{dates}")
+fine = Regex(r"\d+")
