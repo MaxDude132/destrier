@@ -629,6 +629,13 @@ pub enum ExpressionKind {
     /// `atomic { ... }`: the effects inside happen all together or not at
     /// all.
     Atomic(Block),
+    /// `with name = value, other = value { ... }`: the values are bound for
+    /// the block and closed (their `close()` called) once it is done, in the
+    /// reverse order, also when the block leaves early.
+    With {
+        bindings: Vec<WithBinding>,
+        body: Block,
+    },
     /// A local function used as a value, after it was lifted to the top
     /// level: the lifted function with the values it captured filled in
     /// first. Never written by hand; made by the lifting pass.
@@ -641,6 +648,16 @@ pub enum ExpressionKind {
     /// `...arguments` as a call argument: passes every value of an argument
     /// pack. The annotation pass replaces it with the values.
     Spread(Box<Expression>),
+}
+
+/// One resource of a `with`: `name = value`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WithBinding {
+    pub name: Identifier,
+    pub value: Expression,
+    /// `name.close()`, made by the parser (its spans are not in the source)
+    /// so that every phase checks, orders and runs it as an ordinary call.
+    pub close: Expression,
 }
 
 impl Block {
@@ -732,6 +749,9 @@ impl Expression {
                 iterable.mentions_self() || body.mentions_self()
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block.mentions_self(),
+            ExpressionKind::With { bindings, body } => {
+                bindings.iter().any(|binding| binding.value.mentions_self()) || body.mentions_self()
+            }
             ExpressionKind::Partial { captured, .. } => any(captured),
             ExpressionKind::Return(value) => {
                 value.as_ref().is_some_and(|value| value.mentions_self())

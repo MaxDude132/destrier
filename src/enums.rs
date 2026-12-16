@@ -379,6 +379,13 @@ impl Resolver {
                 self.block(body);
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&mut binding.value);
+                    self.expression(&mut binding.close);
+                }
+                self.block(body);
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

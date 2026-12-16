@@ -328,6 +328,9 @@ struct Context {
     bindings: Vec<(String, Type)>,
     /// How many `atomic` blocks the checker is inside.
     atomic_depth: usize,
+    /// The types of the resources of the `with` blocks the checker is
+    /// inside: a `return` or `fail` may not carry one out.
+    resources: Vec<Type>,
 }
 
 /// Which cases of a matched value a pattern, or a set of arms, covers.
@@ -1891,6 +1894,7 @@ impl Checker {
             self_class: None,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -1925,6 +1929,7 @@ impl Checker {
             self_class: if has_self { class } else { None },
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -2020,6 +2025,7 @@ impl Checker {
             self_class: None,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         self.locals.clear();
         self.consumed.clear();
@@ -2534,6 +2540,171 @@ impl Checker {
         ty
     }
 
+    /// `with name = value, ... { body }`: each value is bound for the block
+    /// and closed after it. The value is the block's, with the failures of
+    /// `close()` added when it can fail.
+    fn with_expression(&mut self, bindings: &[WithBinding], body: &Block, used: bool) -> Type {
+        self.push_scope();
+        let mut failures: Vec<(Type, Span)> = Vec::new();
+        let mut resources = Vec::new();
+        for binding in bindings {
+            let ty = self.expression(&binding.value, true);
+            let ty = match ty {
+                Type::Optional(_) | Type::None => {
+                    self.error(
+                        Diagnostic::error("a resource of `with` may be absent", binding.value.span)
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help("pass absence up with `?`, or give a default with `??`: the block only runs with a value"),
+                    );
+                    Type::Error
+                }
+                Type::Fallible(..) => {
+                    self.error(
+                        Diagnostic::error("a resource of `with` may be a failure", binding.value.span)
+                            .with_label(format!("this is `{}`", self.display(&ty)))
+                            .with_help("pass the failure up with `!`: a value that failed to open never enters the block"),
+                    );
+                    Type::Error
+                }
+                other => other,
+            };
+            self.bind(&binding.name.name, ty.clone(), binding.name.span);
+            if ty.is_error() || ty == Type::Never {
+                continue;
+            }
+            let close = self
+                .types
+                .members(&ty)
+                .and_then(|members| members.method("close").cloned());
+            match close {
+                None => {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`{}` has no `close()` method", self.display(&ty)),
+                            binding.value.span,
+                        )
+                        .with_label("a resource of `with` is closed with `close()` after the block")
+                        .with_help("give the class a method `fun close() -> Unit` (or `-> Unit ! SomeError`)"),
+                    );
+                    continue;
+                }
+                Some(signature)
+                    if signature
+                        .defaults
+                        .as_ref()
+                        .map_or(signature.parameters.len(), |defaults| defaults.required)
+                        > 0 =>
+                {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the `close` method of `{}` takes arguments", self.display(&ty)),
+                            binding.value.span,
+                        )
+                        .with_label("`with` calls `close()` with none")
+                        .with_help("give every parameter of `close` a default value, or write a `close()` without parameters"),
+                    );
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let closed = self.expression(&binding.close, true);
+            match closed {
+                Type::Unit | Type::Error | Type::Never => {}
+                Type::Fallible(value, failure) if *value == Type::Unit => {
+                    failures.push((*failure, binding.value.span));
+                }
+                other => {
+                    self.error(
+                        Diagnostic::error(
+                            format!("the `close` method of `{}` gives `{}`", self.display(&ty), self.display(&other)),
+                            binding.value.span,
+                        )
+                        .with_label("`close()` must give `Unit`, or `Unit ! SomeError`")
+                        .with_help("make `close()` return `Unit`, or `Unit ! SomeError` when closing can fail"),
+                    );
+                }
+            }
+            resources.push(ty);
+        }
+        let depth = self.context().resources.len();
+        self.context
+            .as_mut()
+            .expect("context")
+            .resources
+            .extend(resources);
+        let body_type = self.block(body, used);
+        let value_span = match body.statements.last() {
+            Some(Statement::Expression(last)) => last.span,
+            _ => body.span,
+        };
+        self.check_kept_resource(&body_type, value_span, "the block's value");
+        self.context
+            .as_mut()
+            .expect("context")
+            .resources
+            .truncate(depth);
+        self.pop_scope();
+        // One failure type for the whole: the block's own (when its value is
+        // a failure) and those of every `close()` must agree.
+        let (value, mut failure) = match body_type {
+            Type::Fallible(value, failure) if !failures.is_empty() => (*value, Some(*failure)),
+            other => (other, None),
+        };
+        if failures.is_empty() {
+            return value;
+        }
+        for (ty, span) in failures {
+            match &failure {
+                None => failure = Some(ty),
+                Some(existing) => {
+                    if self.types.fits(&ty, existing) {
+                    } else if self.types.fits(existing, &ty) {
+                        failure = Some(ty);
+                    } else {
+                        let message = format!(
+                            "closing fails with `{}`, which is not `{}`",
+                            self.display(&ty),
+                            self.display(existing)
+                        );
+                        self.error(
+                            Diagnostic::error(message, span)
+                                .with_label("the `with` gives one failure type")
+                                .with_help("close resources failing the same way in one `with`, or nest two `with` blocks and convert one failure with `map_failure`"),
+                        );
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(failure) => Type::Fallible(Box::new(value), Box::new(failure)),
+            None => value,
+        }
+    }
+
+    /// Reports a resource of an enclosing `with` that `ty` could carry out of
+    /// its block, where it would be used after `close()`.
+    fn check_kept_resource(&mut self, ty: &Type, span: Span, what: &str) {
+        let Some(context) = &self.context else { return };
+        let found = context
+            .resources
+            .iter()
+            .find(|resource| type_holds(&self.types, ty, resource, &mut Vec::new()))
+            .cloned();
+        if let Some(resource) = found {
+            let message = format!(
+                "{what} could carry a `{}` out of its `with` block",
+                self.display(&resource)
+            );
+            self.error(
+                Diagnostic::error(message, span)
+                    .with_label("it is closed when the block ends")
+                    .with_help(
+                        "keep a resource inside its block: give back what you read from it instead",
+                    ),
+            );
+        }
+    }
+
     fn expression_type(&mut self, expression: &Expression, used: bool) -> Type {
         let span = expression.span;
         match &expression.kind {
@@ -2879,6 +3050,7 @@ impl Checker {
                 }
             }
             ExpressionKind::Block(block) => self.block(block, used),
+            ExpressionKind::With { bindings, body } => self.with_expression(bindings, body, used),
             ExpressionKind::Atomic(block) => {
                 self.context.as_mut().expect("context").atomic_depth += 1;
                 let ty = self.block(block, used);
@@ -2932,6 +3104,7 @@ impl Checker {
                 match value {
                     Some(value) => {
                         let ty = self.expression(value, true);
+                        self.check_kept_resource(&ty, value.span, "`return`");
                         if !self.types.fits(&ty, &return_type) {
                             let message =
                                 format!("the function returns `{}`", self.display(&return_type));
@@ -2968,6 +3141,7 @@ impl Checker {
             ExpressionKind::Fail(value) => {
                 self.note_lazy_exit(span, "`fail`");
                 let ty = self.expression(value, true);
+                self.check_kept_resource(&ty, value.span, "`fail`");
                 match self.context().return_type.clone() {
                     Type::Fallible(_, error) => {
                         if !self.types.fits(&ty, &error) {
@@ -3202,6 +3376,7 @@ impl Checker {
             self_class: enclosing.self_class,
             bindings: Vec::new(),
             atomic_depth: 0,
+            resources: Vec::new(),
         });
         let consumed = std::mem::take(&mut self.consumed);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
@@ -4888,7 +5063,10 @@ impl Checker {
         let contents = || ("contents".to_string(), Type::String);
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
-            "delete_file" | "create_folder" => (vec![path()], fallible(Type::Unit)),
+            "delete_file" | "create_folder" | "delete_folder" => {
+                (vec![path()], fallible(Type::Unit))
+            }
+            "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
@@ -4982,6 +5160,22 @@ impl Checker {
                         ("parameters".to_string(), Type::List(Box::new(Type::String))),
                     ],
                     fallible(Type::List(Box::new(Type::String))),
+                )
+            }
+            "http_open" => (Vec::new(), Type::Int),
+            "http_close" => (vec![("client".to_string(), Type::Int)], Type::Unit),
+            "client_read" | "client_write" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        ("client".to_string(), Type::Int),
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        text("body"),
+                        ("milliseconds".to_string(), Type::Int),
+                    ],
+                    fallible(Type::String),
                 )
             }
             "http_read" | "http_write" | "browser_fetch" => {
@@ -6204,6 +6398,38 @@ fn is_ordered(ty: &Type) -> bool {
         ty,
         Type::Int | Type::Float | Type::String | Type::Never | Type::Error
     )
+}
+
+/// Whether a value of type `ty` can hold a `resource`: it is one, or a list,
+/// optional, failure, map, set or class field of `ty` holds one.
+fn type_holds(types: &Types, ty: &Type, resource: &Type, seen: &mut Vec<ClassId>) -> bool {
+    if ty == resource {
+        return true;
+    }
+    match ty {
+        Type::List(inner) | Type::Generator(inner) | Type::Set(inner) | Type::Optional(inner) => {
+            type_holds(types, inner, resource, seen)
+        }
+        Type::Fallible(value, failure) => {
+            type_holds(types, value, resource, seen) || type_holds(types, failure, resource, seen)
+        }
+        Type::Map(key, value) => {
+            type_holds(types, key, resource, seen) || type_holds(types, value, resource, seen)
+        }
+        Type::Class(class) => {
+            if seen.contains(class) {
+                return false;
+            }
+            seen.push(*class);
+            types.members(ty).is_some_and(|members| {
+                members
+                    .fields
+                    .iter()
+                    .any(|(_, field)| type_holds(types, field, resource, seen))
+            })
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

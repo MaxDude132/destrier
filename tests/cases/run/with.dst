@@ -1,0 +1,62 @@
+class Resource {
+    name: String
+
+    fun close() -> Unit {
+        print("close {self.name}")
+    }
+}
+
+class Shaky {
+    fun close() -> Unit ! String {
+        fail "shaky failed to close"
+    }
+}
+
+fun open(name: String) -> Resource ! String {
+    if name == "" {
+        fail "no name"
+    }
+    print("open {name}")
+    Resource(name)
+}
+
+fun use_both() -> Int ! String {
+    with a = open("a")!, b = open("b")! {
+        print("using {a.name} and {b.name}")
+    }
+    total = with c = open("c")! {
+        print("in c")
+        42
+    }
+    total
+}
+
+fun early() -> Int ! String {
+    with a = open("early")! {
+        x = open("")!
+        print("never {x.name}")
+    }
+    1
+}
+
+fun returns() -> Int {
+    with a = Resource("ret") {
+        return 7
+    }
+    0
+}
+
+fun shaky() -> Int ! String {
+    value = with s = Shaky() {
+        5
+    }
+    value!
+}
+
+print(use_both()!)
+print(early() ! "ok" : "early failed")
+print(returns())
+match shaky() {
+    Failure(message) => print("shaky: {message}")
+    value => print(value)
+}

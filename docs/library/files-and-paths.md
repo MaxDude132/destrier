@@ -18,6 +18,8 @@ from path import join
 | `file_exists(path)` | `Bool` | `true` for folders too |
 | `list_folder(path)` | `List<String> ! FileError` | The names inside the folder, sorted |
 | `create_folder(path)` | `Unit ! FileError` | Makes missing parent folders too; an existing folder is fine |
+| `delete_folder(path)` | `Unit ! FileError` | The folder and everything in it |
+| `temporary_folder()` | `TemporaryFolder ! FileError` | A new empty folder, deleted by its `with` block (below) |
 
 A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message.
 
@@ -50,6 +52,29 @@ missing.txt: No such file or directory
 Each file is a target, named by its path. Reads (`read_file`, `file_exists`, `list_folder`) of a file may overlap one another; a write (every other function) waits for every earlier read and write of its file, and a read waits for the last write before it. Effects on different files run at the same time.
 
 A folder is the same target as everything inside it, so `list_folder("logs")` waits for an earlier `append_file("logs/today.txt", ...)`, and `write_file("notes/todo.txt", ...)` waits for an earlier `create_folder("notes")`. Two siblings are different targets, though: `create_folder("notes/2026")` makes `notes` as well, but a later `write_file("notes/todo.txt", ...)` does not wait for it, since `notes/todo.txt` is not inside `notes/2026`. Create the folder you are about to write into, as the example above does with `create_folder("notes")`. Two paths that are the same file after removing `.` and `..` are one target. When a path is only known while the program runs, the compiler compares the paths then.
+
+### Temporary folders
+
+`temporary_folder()` makes a new, empty folder in the system's temporary folder (`TMPDIR`, else `/tmp`), with a name no other folder has and readable by this user only. It gives a `TemporaryFolder`: `path` is where it is, `file(name)` the path of a file inside it, and `close()` deletes it with everything in it. Use it in a [`with` block](../tutorial.md#resources-with), which closes it when the block ends, also when the block leaves early:
+
+```destrier
+from files import temporary_folder, write_file, read_file, file_exists
+
+fun draft() -> String ! FileError {
+    with folder = temporary_folder()! {
+        write_file(folder.file("draft.txt"), "first draft")!
+        read_file(folder.file("draft.txt"))!
+    }!
+}
+
+print(draft()!)
+```
+
+```text output
+first draft
+```
+
+Deleting the folder can fail, so the `with` gives `String ! FileError` and the `!` after the block passes that failure up. Inside an `atomic` block, `delete_folder` (and so the end of the `with`) removes the folder when the block succeeds.
 
 ### Inside `atomic`
 

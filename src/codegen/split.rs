@@ -204,6 +204,12 @@ impl Splitter<'_> {
                 self.nested_expression(iterable);
                 self.block(body);
             }
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.nested_expression(&mut binding.value);
+                }
+                self.block(body);
+            }
             _ => for_each_child(expression, &mut |child| self.nested_expression(child)),
         }
     }
@@ -517,6 +523,7 @@ fn has_blocks(expression: &Expression) -> bool {
                 | ExpressionKind::For { .. }
                 | ExpressionKind::Block(_)
                 | ExpressionKind::Atomic(_)
+                | ExpressionKind::With { .. }
         ) {
             found = true;
         }
@@ -538,6 +545,7 @@ fn stays(expression: &Expression) -> bool {
         | ExpressionKind::For { .. }
         | ExpressionKind::Block(_)
         | ExpressionKind::Atomic(_)
+        | ExpressionKind::With { .. }
         | ExpressionKind::Spread(_) => stays = false,
         ExpressionKind::Name(name) if name == "panic" => stays = false,
         _ => {}

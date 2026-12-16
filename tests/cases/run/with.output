@@ -1,0 +1,15 @@
+open a
+open b
+using a and b
+close b
+close a
+open c
+in c
+close c
+42
+open early
+close early
+early failed
+close ret
+7
+shaky: shaky failed to close

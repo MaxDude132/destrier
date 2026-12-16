@@ -2198,6 +2198,15 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.scopes.pop();
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                self.scopes.push(HashMap::new());
+                for binding in bindings.iter_mut() {
+                    self.expression(&mut binding.value);
+                    self.bind(&binding.name.name, None);
+                }
+                self.block(body);
+                self.scopes.pop();
+            }
             ExpressionKind::Return(Some(value)) => self.expression(value),
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
