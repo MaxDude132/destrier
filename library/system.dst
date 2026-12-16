@@ -1,0 +1,141 @@
+// The program's command line and environment, stopping it, and running
+// other programs. `arguments`, `environment` and `exit` are part of the
+// compiler; this module adds `run`, written in Destrier.
+//
+// Running a program is a barrier, like `sleep`: it may read or write any
+// file, URL or database, so everything written before a `run` is done
+// first, and everything written after it waits for it.
+
+from time import Duration
+
+// What a program wrote, once it ended with code 0: its standard output and
+// its error output, whole. Bytes that are not UTF-8 become U+FFFD.
+class Output {
+    output: String
+    errors: String
+}
+
+// Why a program did not succeed. `code` is its exit code when it ended
+// with one other than 0, with what it wrote in `output` and `errors`; it is
+// none when the program could not start, was stopped by a signal, or took
+// longer than its timeout.
+class RunError {
+    program: String
+    message: String
+    code: Int? = none
+    output: String = ""
+    errors: String = ""
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Runs `program` with `arguments` and waits for it to end. A name with no
+// `/` is looked up in the folders of `PATH`. No shell runs in between, so
+// each argument reaches the program as it is: nothing is split on spaces
+// and `*` or `$HOME` mean nothing special.
+//
+// `input` is given to the program on its standard input. It runs in
+// `folder` when one is given, else in this program's folder, with this
+// program's environment plus the variables in `environment`. With a
+// `timeout`, a program still running after it is stopped and `run` fails.
+fun run(
+    program: String,
+    arguments: List<String> = [],
+    input: String = "",
+    folder: String? = none,
+    environment: Map<String, String> = Map(),
+    timeout: Duration? = none,
+) -> Output ! RunError {
+    command = Command(program, arguments, input, folder, environment, timeout)
+    answers = fields(process_run(field(request_of(command))))
+    result_of(command, answers.get(0) ?? "")
+}
+
+// A program to run with `run_all`, with what `run` takes.
+class Command {
+    program: String
+    arguments: List<String> = []
+    input: String = ""
+    folder: String? = none
+    environment: Map<String, String> = Map()
+    timeout: Duration? = none
+}
+
+// Runs the programs at the same time and waits for all of them. It gives
+// their outputs in the order of `commands`, or, when any failed, the
+// first failure in that order. As a whole it is one barrier, like `run`.
+fun run_all(commands: List<Command>) -> List<Output> ! RunError {
+    answers = fields(process_run(commands.map(request_of).map(field).join("")))
+    if answers.length() != commands.length() {
+        fail RunError((commands.first() ?? Command("")).program, "programs cannot run here")
+    }
+    results_of(commands, answers, 0, [])
+}
+
+// The outputs from `index` on, after `done`, or the first failure.
+private fun results_of(
+    commands: List<Command>,
+    answers: List<String>,
+    index: Int,
+    done: List<Output>,
+) -> List<Output> ! RunError {
+    command = commands.get(index) ?? return done
+    output = result_of(command, answers.get(index) ?? "")!
+    results_of(commands, answers, index + 1, done.append(output))
+}
+
+// The fields of one program's request to the runtime.
+private fun request_of(command: Command) -> String {
+    limit = command.timeout? { "{command.timeout.nanoseconds / 1000000}" } else { "" }
+    variables = command.environment.entries()
+    request = [
+        command.program,
+        command.folder ?? "",
+        command.input,
+        limit,
+        "{command.arguments.length()}",
+    ] + command.arguments + variables.map(name_of) + variables.map(value_of)
+    request.map(field).join("")
+}
+
+// What one program's answer from the runtime means.
+private fun result_of(command: Command, answer: String) -> Output ! RunError {
+    results = fields(answer)
+    status = results.get(0) ?? "start"
+    output = results.get(2) ?? ""
+    errors = results.get(3) ?? ""
+    message = results.get(4) ?? "{command.program}: programs cannot run here"
+    if status == "ok" {
+        return Output(output, errors)
+    }
+    code = if status == "exited" { (results.get(1) ?? "").to_int() } else { none }
+    fail RunError(command.program, message, code, output, errors)
+}
+
+private fun name_of(entry: Pair<String, String>) -> String {
+    entry.first
+}
+
+private fun value_of(entry: Pair<String, String>) -> String {
+    entry.second
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        if rest.is_empty() {
+            return found
+        }
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    from(text, [])
+}

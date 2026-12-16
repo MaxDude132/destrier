@@ -1212,6 +1212,13 @@ static String *web_call(WebText *text) {
         return result;
     }
     boundary = here.outer;
+    if (is_exit(panic_message)) {
+        // `exit` in a handler stops the whole server, its request undone.
+        while (current_group != NULL) {
+            destrier_atomic_abort();
+        }
+        finish_exit(panic_message);
+    }
     fflush(stdout);
     const char *panicked = panic_message != NULL ? panic_message : "(no message)";
     if (log_server_on) {

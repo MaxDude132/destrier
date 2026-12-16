@@ -1,0 +1,24 @@
+fun stop
+  effects: console, pause
+  6: if !quiet { eprint("stopping") }
+     effects: console
+     then:
+       6: eprint("stopping")
+          effects: console
+  7: exit(2)
+     effects: pause
+     after: 6 (pause)
+     may leave early
+
+top level
+  effects: console, pause
+  10: a = 1 + 2
+  11: print(a)
+      effects: console
+      after: 10 (a)
+  12: stop(false)
+      effects: console, pause
+      after: 10 (pause), 11 (console, pause)
+  13: print(a + 1)
+      effects: console
+      after: 10 (a), 12 (console, pause)

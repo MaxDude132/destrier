@@ -30,7 +30,7 @@
                 literal: "true false none self",
                 built_in:
                     "Int Float Bool String Unit List Map Set Pair Generator Never print " +
-                    "read_line panic",
+                    "read_line panic eprint",
             },
             contains: [
                 hljs.C_LINE_COMMENT_MODE,
