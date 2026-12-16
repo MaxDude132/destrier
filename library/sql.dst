@@ -21,6 +21,7 @@ from json import parse, to_json
 // TIMESTAMPTZ in Postgres, as DATE and DATETIME(6) (in UTC) in MySQL and
 // MariaDB.
 from time import Date, DateTime, Instant, TimeError, Zone
+from uuid import Uuid
 
 // Why a statement failed: the database's name and the database's message.
 class SqlError {
@@ -270,6 +271,24 @@ class Rows {
         none
     }
 
+    fun uuid(row: Int, column: Int) -> Uuid ! SqlError {
+        self.optional_uuid(row, column)! ?? fail self.failure(row, column, "a Uuid")
+    }
+
+    fun optional_uuid(row: Int, column: Int) -> Uuid? ! SqlError {
+        text = self.optional_string(row, column)!
+        text? {
+            return match Uuid.parse(text) {
+                Failure(error) => fail SqlError(
+                    self.database,
+                    "column {column + 1}: {error.message}",
+                )
+                found => found
+            }
+        }
+        none
+    }
+
     fun instant(row: Int, column: Int) -> Instant ! SqlError {
         self.optional_instant(row, column)! ?? fail self.failure(row, column, "an Instant")
     }
@@ -358,6 +377,16 @@ fun encode_instant(value: Instant) -> String {
     time = moment.time
     micro = time.nanosecond / 1000
     "s{moment.date} {padded(time.hour, 2)}:{padded(time.minute, 2)}:{padded(time.second, 2)}.{padded(micro, 6)}"
+}
+
+// A UUID as its lowercase text, tagged `u`: a `UUID` in Postgres, text in
+// SQLite.
+fun encode_uuid(value: Uuid) -> String {
+    "u{value.text}"
+}
+
+fun encode_optional_uuid(value: Uuid?) -> String {
+    value ? encode_uuid(value) : "n"
 }
 
 fun encode_optional_date(value: Date?) -> String {

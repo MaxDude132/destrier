@@ -14,3 +14,5 @@ BASE/missing: 404 Not Found (404, no such thing)
 500 Internal Server Error: it broke
 no answer: 0, no body
 logged 1 2 3
+bytes: 7 true ff00800a0aff0d
+not UTF-8 text at byte 0

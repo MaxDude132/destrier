@@ -56,6 +56,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         && collected.routes.is_empty()
         && collected.sockets.is_empty()
         && collected.middleware.is_empty()
+        && collected.jobs.is_empty()
+        && collected.schedules.is_empty()
     {
         return Vec::new();
     }

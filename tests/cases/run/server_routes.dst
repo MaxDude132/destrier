@@ -57,19 +57,19 @@ fun hello(name: String = "world") -> String {
     "hello {name}"
 }
 
-fun see(response: Response) {
-    print("{response.status} {response.body}")
+fun see(response: Response) -> Unit ! TextError {
+    print("{response.status} {response.text()!}")
 }
 
-see(app.test(Request.get("/users/3")))
-see(app.test(Request.get("/users/3?full=true")))
-see(app.test(Request.get("/users/30")))
-see(app.test(Request.get("/users/abc")))
-see(app.test(Request.get("/nothing")))
-see(app.test(Request.post("/users/3", "")))
-see(app.test(Request.get("/hello?name=Max")))
-see(app.test(Request.get("/hello")))
-see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "secret")))
-see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "nope")))
-see(app.test(Request.post("/users", "\{\"name\": \"\"}").with_header("token", "secret")))
-see(app.test(Request.post("/users", "\{}").with_header("token", "secret")))
+see(app.test(Request.get("/users/3")))!
+see(app.test(Request.get("/users/3?full=true")))!
+see(app.test(Request.get("/users/30")))!
+see(app.test(Request.get("/users/abc")))!
+see(app.test(Request.get("/nothing")))!
+see(app.test(Request.post("/users/3", "")))!
+see(app.test(Request.get("/hello?name=Max")))!
+see(app.test(Request.get("/hello")))!
+see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "secret")))!
+see(app.test(Request.post("/users", "\{\"name\": \"Bob\"}").with_header("token", "nope")))!
+see(app.test(Request.post("/users", "\{\"name\": \"\"}").with_header("token", "secret")))!
+see(app.test(Request.post("/users", "\{}").with_header("token", "secret")))!

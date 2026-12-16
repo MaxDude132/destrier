@@ -1387,7 +1387,7 @@ app = Server(frontend = "web/app.dst")
 
 @app.get("/")
 fun root() -> Response {
-    Response(302, "Found", Map("location" -> "/en"), "")
+    Response.of(302, "Found", Map("location" -> "/en"), "")
 }
 
 app.serve(port = 0)!
@@ -1468,7 +1468,7 @@ app = Server(frontend = "web/app.dst")
 
 @app.get("/")
 fun root() -> Response {
-    Response(302, "Found", Map("location" -> "/en"), "")
+    Response.of(302, "Found", Map("location" -> "/en"), "")
 }
 
 app.serve(port = 0)!

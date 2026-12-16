@@ -1,0 +1,83 @@
+// The regex module (spec item 147).
+from regex import Regex, Match
+
+fun text_of(found: Match) -> String {
+    found.text()
+}
+
+fun found_text(found: Match?) -> String {
+    found ? found.text() : "-"
+}
+
+fun found_start(found: Match?) -> Int {
+    found ? found.start() : -1
+}
+
+fun shout(found: Match) -> String {
+    found.text().uppercase()
+}
+
+date = Regex(r"(?<year>\d{4})-(?<month>\d{2})-(\d{2})")
+text = "due 2026-12-16, paid 2027-01-02"
+first = date.find(text)
+first? {
+    print("{first.text()} at {first.start()}..{first.end()}")
+    print(first.named("year") ?? "-")
+    print(first.group(3) ?? "-")
+    print(first.group(9) ?? "no group 9")
+    print(first.named("day") ?? "no group named day")
+    print(first.groups())
+} else {
+    print("no date")
+}
+print(date.find_all(text).map(text_of))
+print(date.group_names())
+print(date.replace(text, r"$3/$month/${year}"))
+print(date.replace_first(text, "[$0] $$"))
+print(found_text(date.find_from(text, 10)))
+print(date.find("no dates here") is none)
+
+// Whole text or anywhere.
+digits = Regex(r"\d+")
+print(digits.matches("123"))
+print(digits.matches("12a"))
+print(digits.found_in("a1"))
+print(Regex("a|ab").matches("ab"))
+
+// Leftmost first, greedy and lazy.
+print(found_text(Regex(r"<.+>").find("<a><b>")))
+print(found_text(Regex(r"<.+?>").find("<a><b>")))
+print(Regex(r"x{2,3}").find_all("xxxxxxx").map(text_of))
+
+// Splitting and replacing.
+print(Regex(r",\s*").split("a, b,c,,  d"))
+print(Regex("x*").replace("abc", "-"))
+print(Regex(r"\w+").replace_with("hello big world", shout))
+print(Regex(r"\s+").split(""))
+
+// Characters, not bytes; case and lines.
+print(found_start(Regex("é").find("café")))
+print(Regex(r"(?i)école").find_all("ÉCOLE école Ecole").length())
+print(Regex(r"\w+").find_all("Ça va, Ηλίας?").map(text_of))
+print(Regex(r"(?m)^\w+$").find_all("one\ntwo\nthree four").map(text_of))
+print(Regex(r"\bcat\b").find_all("cat concat cat.").length())
+print(Regex(r"(?s)a.b").matches("a\nb"))
+print(Regex(r"a.b").matches("a\nb"))
+
+// Escaping text, and patterns built while running.
+print(Regex.escape("1.5+2 (approx)"))
+print(Regex(Regex.escape("1.5+2")).matches("1.5+2"))
+match Regex.parse("a(") {
+    Failure(error) => print(error)
+    pattern => print(pattern)
+}
+match Regex.parse(r"(a)\1") {
+    Failure(error) => print(error)
+    pattern => print(pattern)
+}
+print(Regex.parse("[a-z]+")!.matches("abc"))
+
+// Linear time: this would take ages with backtracking.
+long = "a".repeat(5000)
+print(Regex("(a*)*b").found_in(long))
+print(Regex("(a|aa)+$").matches(long))

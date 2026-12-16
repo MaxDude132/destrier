@@ -47,7 +47,7 @@ fun login(form: Form<Login>) -> SignIn<String> ! Unauthorized {
 
 @app.get("/me")
 fun me(name: SignedIn<String>, request: Request) -> Response {
-    Response(200, "OK", Map(), "{name} from {client_address(request)}")
+    Response.of(200, "OK", Map(), "{name} from {client_address(request)}")
         .with_cookie("theme", "dark")
         .with_cookie("lang", "fr")
 }

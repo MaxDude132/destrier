@@ -120,6 +120,40 @@ long destrier_rsa_oaep_encrypt(const char *pem, const unsigned char *input, size
     return written;
 }
 
+// The `md` digest named `name` (md5, sha1, sha256, sha512, sha3-256...), or
+// NULL.
+static const mbedtls_md_info_t *digest_named(const char *name) {
+    static const struct {
+        const char *name;
+        mbedtls_md_type_t type;
+    } digests[] = {
+        {"md5", MBEDTLS_MD_MD5},           {"sha1", MBEDTLS_MD_SHA1},
+        {"sha224", MBEDTLS_MD_SHA224},     {"sha256", MBEDTLS_MD_SHA256},
+        {"sha384", MBEDTLS_MD_SHA384},     {"sha512", MBEDTLS_MD_SHA512},
+        {"sha3-256", MBEDTLS_MD_SHA3_256}, {"sha3-512", MBEDTLS_MD_SHA3_512},
+    };
+    for (size_t index = 0; index < sizeof digests / sizeof digests[0]; index++) {
+        if (strcmp(digests[index].name, name) == 0) {
+            return mbedtls_md_info_from_type(digests[index].type);
+        }
+    }
+    return NULL;
+}
+
+// The digest named `name` of `input` into `out` (64 bytes of room): its
+// size in bytes, or 0 for an unknown name. With a key, the HMAC.
+size_t destrier_digest(const char *name, const unsigned char *key, size_t key_length,
+                       bool keyed, const unsigned char *input, size_t length,
+                       unsigned char out[64]) {
+    const mbedtls_md_info_t *info = digest_named(name);
+    if (info == NULL) {
+        return 0;
+    }
+    int failed = keyed ? mbedtls_md_hmac(info, key, key_length, input, length, out)
+                       : mbedtls_md(info, input, length, out);
+    return failed != 0 ? 0 : mbedtls_md_get_size(info);
+}
+
 // Base64 of `length` bytes into `out`, which has room for 4 * ((length + 2)
 // / 3) + 1 bytes, ending with a NUL.
 void destrier_base64(const unsigned char *input, size_t length, char *out, size_t room) {

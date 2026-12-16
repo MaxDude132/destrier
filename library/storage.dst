@@ -5,7 +5,7 @@
 //
 //     bucket = Bucket.from_environment() ?? panic("no bucket configured")
 //     bucket.put("notes/hello.txt", "Hello", content_type = "text/plain")!
-//     text = bucket.get("notes/hello.txt")!.body
+//     text = bucket.get("notes/hello.txt")!.text()!
 //     link = bucket.signed_url("notes/hello.txt")
 //
 // Requests are signed with signature version 4 and go through the `http`
@@ -13,7 +13,7 @@
 // overlapping one another. A server keeps its uploads in a bucket with
 // `Server(bucket = ...)`.
 
-from http import send, Request, Response
+from http import send, Request, Response, Body
 from time import Duration, now, Instant
 from system import environment
 
@@ -56,8 +56,13 @@ class Folder {
 
 // A file read from a bucket.
 class StoredFile {
-    // Its bytes, as they are.
-    body: String
+    // The body as text; fails when it is not UTF-8.
+    fun text() -> String ! TextError {
+        self.body.to_text()
+    }
+
+    // Its bytes, as they are: `text()` reads them as text.
+    body: Bytes
     // The type it was stored with ("application/octet-stream" when none).
     content_type: String
     // The bucket's tag for this version of the file, quoted as in HTTP.
@@ -113,21 +118,21 @@ class Bucket {
         )
     }
 
-    // Stores `body` (any bytes) under `key`, replacing what was there.
+    // Stores `body` (text or bytes) under `key`, replacing what was there.
     fun put(
         key: String,
-        body: String,
+        body: Body,
         content_type: String = "application/octet-stream",
     ) -> () ! StorageError {
         extra = Map("content-type" -> content_type)
-        self.request("PUT", key, body, extra)!
+        self.request("PUT", key, body.to_bytes(), extra)!
         ()
     }
 
     // The file stored under `key`; fails with status 404 when there is
     // none.
     fun get(key: String) -> StoredFile ! StorageError {
-        response = self.request("GET", key, "", Map())!
+        response = self.request("GET", key, "".to_bytes(), Map())!
         stored_file(response)
     }
 
@@ -139,7 +144,7 @@ class Bucket {
         } else {
             Map("if-none-match" -> etag)
         }
-        response = self.request("GET", key, "", extra)!
+        response = self.request("GET", key, "".to_bytes(), extra)!
         if response.status == 304 {
             return none
         }
@@ -149,7 +154,7 @@ class Bucket {
     // Removes the file stored under `key`. Removing a key that holds
     // nothing is not a failure.
     fun delete(key: String) -> () ! StorageError {
-        self.request("DELETE", key, "", Map())!
+        self.request("DELETE", key, "".to_bytes(), Map())!
         ()
     }
 
@@ -192,7 +197,7 @@ class Bucket {
     fun request(
         method: String,
         key: String,
-        body: String,
+        body: Bytes,
         extra: Map<String, String>,
     ) -> Response ! StorageError {
         place = self.place(key)
@@ -238,7 +243,7 @@ class Bucket {
                     none => error.message
                     404 => "no such file in the bucket"
                     403 => "the bucket refused the keys (403)"
-                    found => "the bucket answered {found}{reason_of(error.body ?? "")}"
+                    found => "the bucket answered {found}{reason_of(error.body ?? "".to_bytes())}"
                 }
                 fail StorageError(key, status, message)
             }
@@ -314,16 +319,20 @@ private fun amz_date(at: Instant) -> String {
 
 // The code S3's XML error body names (`<Code>SlowDown</Code>`), after a
 // colon; empty when there is none.
-private fun reason_of(body: String) -> String {
+private fun reason_of(given: Bytes) -> String {
+    body = match given.to_text() {
+        Failure(_) => return ""
+        text => text
+    }
     start = body.index_of("<Code>") ?? return ""
     end = body.index_of("</Code>") ?? return ""
     if end <= start + 6 { "" } else { ": {body.slice(start + 6, end)}" }
 }
 
-// The SHA-256 of the text's bytes in hex. The text goes whole, not as a
-// field, since a body need not be UTF-8.
-private fun sha256_hex(text: String) -> String {
-    results = parts(security_run("sha256_hex", text))
+// The SHA-256 of the bytes in hex. They go whole, not as a field, since a
+// body need not be UTF-8.
+private fun sha256_hex(data: Body) -> String {
+    results = parts(security_run("sha256_hex", bytes_text(data.to_bytes())))
     results.get(1) ?? panic("storage: no SHA-256")
 }
 

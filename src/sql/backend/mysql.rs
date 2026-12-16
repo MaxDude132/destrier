@@ -202,6 +202,8 @@ impl Backend for Mysql {
             Kind::Bool => "BOOLEAN",
             Kind::Date => "DATE",
             Kind::Instant => "DATETIME(6)",
+            // Lowercase text, as SQLite keeps it (spec item 147).
+            Kind::Uuid => "CHAR(36)",
         }
     }
 
@@ -680,6 +682,7 @@ impl Mysql {
                     (Kind::Bool, _) => "tinyint",
                     (Kind::Date, _) => "date",
                     (Kind::Instant, _) => "datetime(6)",
+                    (Kind::Uuid, _) => "char(36)",
                 };
                 let not_null = if column.optional && column.name != "id" {
                     ""

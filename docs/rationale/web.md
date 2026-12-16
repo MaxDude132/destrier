@@ -27,6 +27,8 @@ Dependencies are default values, `user: User = depends(current_user)`, like Fast
 
 Requests run at the same time. Their writes to the same table, file or URL are ordered by arrival, like effects anywhere else. **Every handler is atomic** by default: a failure or panic undoes its database and file writes (`atomic = false` turns it off). Opt-in atomicity was rejected: a half-written request is almost never what anyone wants.
 
+**Background jobs** follow the same rules. A job is a named function attached to the app, queued with `job.later(...)` only once the handler succeeds (a job queued by a failed request would act on changes that were undone), and each run is atomic, retried with backoff when it fails. Jobs are named so that they can be stored: in a database given as `Server(jobs = Shop)`, a job is written in the handler's own transaction. Schedules are typed values (`Every(minutes = 5)`, `Daily(hour = 3)`) rather than cron text, so that a mistake is a type error and the reader needs no second syntax.
+
 ## Websockets without mutation
 
 A websocket is an annotated class whose state is passed along, never changed, Elm style: `on_message(text) -> Reply<Chat>` returns the new state and the messages to send. A socket value with a `send` effect and a loop reading messages was rejected: it would need mutable state per connection. Broadcasts go through topics, delivered to members as events.

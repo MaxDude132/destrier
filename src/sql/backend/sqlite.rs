@@ -18,7 +18,7 @@ impl Backend for Sqlite {
         match kind {
             Kind::Int | Kind::Bool => "INTEGER",
             Kind::Float => "REAL",
-            Kind::String | Kind::Date | Kind::Instant => "TEXT",
+            Kind::String | Kind::Date | Kind::Instant | Kind::Uuid => "TEXT",
         }
     }
 

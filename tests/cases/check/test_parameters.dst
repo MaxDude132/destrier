@@ -1,0 +1,4 @@
+@test
+fun takes(value: Int) {
+    expect(value > 0)
+}

@@ -85,12 +85,31 @@ pub struct PageRoute {
     pub span: Span,
 }
 
+/// `@app.job(retries = 3) fun welcome(id: Int) -> () ! MailError` or
+/// `@app.schedule(Every(minutes = 5)) fun sweep()`: a function run in the
+/// background.
+#[derive(Clone, Debug)]
+pub struct Background {
+    pub app: String,
+    /// The annotation's arguments.
+    pub arguments: Vec<Argument>,
+    /// The function run, as it is at the annotation.
+    pub function: String,
+    /// The annotated function's own (full) name: the job's name.
+    pub name: String,
+    pub parameters: Vec<Parameter>,
+    pub return_type: Option<TypeExpression>,
+    pub span: Span,
+}
+
 #[derive(Default, Debug)]
 pub struct Collected {
     pub routes: Vec<Route>,
     pub page_routes: Vec<PageRoute>,
     pub middleware: Vec<Middleware>,
     pub sockets: Vec<Socket>,
+    pub jobs: Vec<Background>,
+    pub schedules: Vec<Background>,
 }
 
 /// Replaces every annotated item with plain items, and collects what is
@@ -301,6 +320,29 @@ impl Expander<'_> {
     }
 
     fn function(&mut self, annotations: Vec<Expression>, mut function: Function) {
+        // `@test` marks a test for `dst test` (spec item 148): it leaves the
+        // function as it is.
+        let (tests, annotations): (Vec<Expression>, Vec<Expression>) =
+            annotations.into_iter().partition(is_test);
+        if !tests.is_empty() {
+            if !function.parameters.is_empty() || !function.type_parameters.is_empty() {
+                self.error(
+                    Diagnostic::error("a test takes no parameters", function.name.span)
+                        .with_label("has parameters")
+                        .with_help("`dst test` calls each `@test` function with no arguments"),
+                );
+            }
+            if tests.len() > 1 {
+                self.error(
+                    Diagnostic::error("`@test` is written twice", tests[1].span)
+                        .with_label("once is enough"),
+                );
+            }
+            if annotations.is_empty() {
+                self.new_items.push(Item::Function(function));
+                return;
+            }
+        }
         if !function.type_parameters.is_empty() {
             self.error(
                 Diagnostic::error(
@@ -360,6 +402,21 @@ impl Expander<'_> {
                             return_type: return_type.clone(),
                             span: annotation.span,
                         });
+                    } else if member == "job" || member == "schedule" && arguments.is_some() {
+                        let background = Background {
+                            app,
+                            arguments: arguments.clone().unwrap_or_default(),
+                            function: current.clone(),
+                            name: name.clone(),
+                            parameters: parameters.clone(),
+                            return_type: return_type.clone(),
+                            span: annotation.span,
+                        };
+                        if member == "job" {
+                            self.collected.jobs.push(background);
+                        } else {
+                            self.collected.schedules.push(background);
+                        }
                     } else if member == "middleware" && arguments.is_none() {
                         self.collected.middleware.push(Middleware {
                             app,
@@ -381,7 +438,7 @@ impl Expander<'_> {
                         });
                     } else {
                         let help = format!(
-                            "an app's annotations are {}, `middleware`, and `websocket(path)` on a class; a page's is `route(path)`",
+                            "an app's annotations are {}, `middleware`, `job(...)`, `schedule(when)`, and `websocket(path)` on a class; a page's is `route(path)`",
                             ROUTE_METHODS
                                 .iter()
                                 .map(|method| format!("`{method}(path)`"))
@@ -919,4 +976,9 @@ fn mentions(type_expression: &TypeExpression, name: &str) -> bool {
     let mut finder = Finder(name, false);
     finder.type_expression(&mut type_expression.clone());
     finder.1
+}
+
+/// Whether an annotation is `@test`, which marks a test for `dst test`.
+pub fn is_test(annotation: &Expression) -> bool {
+    matches!(&annotation.kind, ExpressionKind::Name(name) if name == "test")
 }

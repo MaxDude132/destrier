@@ -19,7 +19,12 @@ use std::process::Command;
 use std::sync::Once;
 
 /// The runtime's source, compiled and linked into every program.
-const RUNTIME: &str = include_str!("../runtime/runtime.c");
+const RUNTIME: &str = concat!(
+    include_str!("../runtime/runtime.c"),
+    "\n",
+    // Regular expressions (spec item 147), in every program and page.
+    include_str!("../runtime/regex.c")
+);
 
 /// The runtime's stand-ins for threads and signals in a browser.
 const WEB_HEADER: &str = include_str!("../runtime/web.h");
@@ -895,6 +900,13 @@ fn cache_folder() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(folder));
     }
+    user_cache_folder()
+}
+
+/// The user's cache folder for dst, whatever `DESTRIER_CACHE` says:
+/// `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
+/// `~/.cache/destrier`.
+pub fn user_cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
         return Some(PathBuf::from(folder).join("destrier"));
     }
@@ -968,8 +980,9 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 9] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth",
+pub const NOT_IN_BROWSER: [&str; 12] = [
+    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
+    "hashing", "uuid",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

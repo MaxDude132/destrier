@@ -1,0 +1,180 @@
+// Logging: named loggers writing lines with a level and fields.
+//
+//     from log import Logger, Level, Output
+//
+//     billing = Logger(name = "billing", fields = ["region" -> "eu"])
+//     billing.info("charged", ["amount" -> "{amount}"])
+//
+// A line is text when its output is a terminal and one JSON object
+// otherwise (in a container, on a host's log collector, in a file):
+//
+//     2026-12-16T18:15:00.123Z INFO    billing: charged region=eu amount=12
+//     {"time":"2026-12-16T18:15:00.123Z","level":"info","logger":"billing","message":"charged","region":"eu","amount":"12"}
+//
+// Lines are written like `print`: in the order the code writes them, after
+// what was printed before them, and inside an atomic block (a server's
+// handler is one) only when the block succeeds.
+//
+// A logger that sets no `level` takes the `DESTRIER_LOG_LEVEL` environment
+// variable (`debug`, `info`, `warning` or `error`), else `info`; one that
+// sets no `format` takes `DESTRIER_LOG_FORMAT` (`text` or `json`), else
+// chooses by its output as above.
+
+from system import environment
+
+// How serious a line is. A logger writes the lines of its level and above.
+enum Level {
+    Debug
+    Info
+    Warning
+    Error
+
+    fun rank() -> Int {
+        match self {
+            Level.Debug => 0
+            Level.Info => 1
+            Level.Warning => 2
+            Level.Error => 3
+        }
+    }
+
+    fun to_string() -> String {
+        match self {
+            Level.Debug => "debug"
+            Level.Info => "info"
+            Level.Warning => "warning"
+            Level.Error => "error"
+        }
+    }
+
+    // The level a name gives (`"warning"`, any case), if any.
+    fun named(name: String) -> Level? {
+        match name.trim().lowercase() {
+            "debug" => Level.Debug
+            "info" => Level.Info
+            "warning" => Level.Warning
+            "error" => Level.Error
+            _ => none
+        }
+    }
+}
+
+// Where a logger's lines go.
+enum Output {
+    // Standard output, beside what `print` writes.
+    Standard
+    // Standard error.
+    Error
+    // The end of a file, created when missing. Its lines are always JSON
+    // unless the logger's `format` says otherwise.
+    File { path: String }
+}
+
+// What a line looks like.
+enum Format {
+    // `time LEVEL name: message key=value ...`, in color on a terminal
+    // (unless NO_COLOR is set).
+    Text
+    // One JSON object per line: time, level, logger, message, then the
+    // fields, their values as strings.
+    Json
+}
+
+// A logger: `Logger(name = "billing")`. Its `fields` start every line it
+// writes, before the fields of the line itself.
+class Logger {
+    name: String = ""
+    // `none`: from DESTRIER_LOG_LEVEL, else info.
+    level: Level? = none
+    // `none`: from DESTRIER_LOG_FORMAT, else text on a terminal and JSON
+    // otherwise.
+    format: Format? = none
+    output: Output = Output.Standard
+    fields: List<Pair<String, String>> = []
+
+    fun debug(message: String, fields: List<Pair<String, String>> = []) -> Unit {
+        self.write(Level.Debug, message, fields)
+    }
+
+    fun info(message: String, fields: List<Pair<String, String>> = []) -> Unit {
+        self.write(Level.Info, message, fields)
+    }
+
+    fun warning(message: String, fields: List<Pair<String, String>> = []) -> Unit {
+        self.write(Level.Warning, message, fields)
+    }
+
+    fun error(message: String, fields: List<Pair<String, String>> = []) -> Unit {
+        self.write(Level.Error, message, fields)
+    }
+
+    // The same logger with more fields on every line:
+    // `log.adding(["request" -> id])`.
+    fun adding(fields: List<Pair<String, String>>) -> Logger {
+        self.with(fields = self.fields.append_all(fields))
+    }
+
+    // Whether a line of this level would be written: to skip building an
+    // expensive message.
+    fun writes(level: Level) -> Bool {
+        level.rank() >= self.chosen_level().rank()
+    }
+
+    // The level the logger writes from, once the environment is read.
+    fun chosen_level() -> Level {
+        self.level ?? Level.named(environment("DESTRIER_LOG_LEVEL") ?? "") ?? Level.Info
+    }
+
+    fun write(level: Level, message: String, fields: List<Pair<String, String>> = []) -> Unit {
+        if self.writes(level) {
+            written = log_run("write", (self.settings(level) + [message] + flat(self.fields.append_all(fields))).map(field).join(""))
+        }
+    }
+
+    // What the runtime reads before the message: output, path, format,
+    // level and name.
+    fun settings(level: Level) -> List<String> {
+        format = match self.format {
+            none => format_named(environment("DESTRIER_LOG_FORMAT") ?? "")
+            Format.Text => "text"
+            Format.Json => "json"
+        }
+        match self.output {
+            Output.Standard => ["standard", "", format, level.to_string(), self.name]
+            Output.Error => ["error", "", format, level.to_string(), self.name]
+            Output.File { path } => ["file", path, format, level.to_string(), self.name]
+        }
+    }
+}
+
+// Gives a server its logger for request lines (`Server(logger = ...)`):
+// what the compiler's code calls before serving.
+fun use_for_requests(logger: Logger?) -> Unit {
+    settings = logger? {
+        (logger.settings(logger.chosen_level()) + flat(logger.fields)).map(field).join("")
+    } else {
+        ""
+    }
+    written = log_run("server", settings)
+}
+
+private fun format_named(name: String) -> String {
+    match name.trim().lowercase() {
+        "text" => "text"
+        "json" => "json"
+        _ => ""
+    }
+}
+
+private fun flat(fields: List<Pair<String, String>>) -> List<String> {
+    fun add(found: List<String>, pair: Pair<String, String>) -> List<String> {
+        found.append(pair.first).append(pair.second)
+    }
+    empty: List<String> = []
+    fields.fold(empty, add)
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
