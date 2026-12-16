@@ -5381,11 +5381,9 @@ impl Checker {
                 ("right".to_string(), Type::Error),
             ];
             let matched = self.match_arguments(&parameters, arguments, span, "`expect`");
-            for found in matched.iter().skip(1) {
-                if let Some((ty, value_span)) = found {
-                    let (ty, value_span) = (ty.clone(), *value_span);
-                    self.require_printable(&ty, value_span, "shown");
-                }
+            for (ty, value_span) in matched.iter().skip(1).flatten() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_printable(&ty, value_span, "shown");
             }
             return Some(Type::Unit);
         }

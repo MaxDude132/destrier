@@ -293,7 +293,7 @@ pub fn load_with(
     load_options(path, text, root, read, false)
 }
 
-/// Loads the test program `dst test` writes (spec item 137): `text`
+/// Loads the test program `dst test` writes (spec item 140): `text`
 /// imports the `@test` functions of the project's files, private ones
 /// included, and calls the one its argument names. The statements of the
 /// files it imports, which may be scripts of their own, are left out.

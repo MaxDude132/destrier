@@ -301,11 +301,10 @@ impl Expander<'_> {
     }
 
     fn function(&mut self, annotations: Vec<Expression>, mut function: Function) {
-        // `@test` marks a test for `dst test` (spec item 137): it leaves the
+        // `@test` marks a test for `dst test` (spec item 140): it leaves the
         // function as it is.
-        let (tests, annotations): (Vec<Expression>, Vec<Expression>) = annotations
-            .into_iter()
-            .partition(|annotation| is_test(annotation));
+        let (tests, annotations): (Vec<Expression>, Vec<Expression>) =
+            annotations.into_iter().partition(is_test);
         if !tests.is_empty() {
             if !function.parameters.is_empty() || !function.type_parameters.is_empty() {
                 self.error(
