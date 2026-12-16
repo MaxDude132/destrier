@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -474,6 +475,7 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed);
 static const char *postgres_aborted(Connection *connection);
+static void postgres_guard(Connection *connection, bool guard);
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty);
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
@@ -855,9 +857,15 @@ static bool sql_group_commit(Group *group) {
             snprintf(statement, sizeof statement, "COMMIT");
         }
         // After a conflict the transaction can only be rolled back (a
-        // COMMIT would roll it back without an error).
-        char *error = atomic_conflict ? copy_text("conflict")
-                                      : driver_command(transaction->connection, statement);
+        // COMMIT would roll it back without an error). So can a Postgres
+        // transaction that a failed statement ended: its block let the
+        // failure go, but its writes cannot be committed.
+        const char *aborted = transaction->database->driver == DRIVER_POSTGRES
+                                  ? postgres_aborted(transaction->connection)
+                                  : NULL;
+        char *error = atomic_conflict    ? copy_text("conflict")
+                      : aborted != NULL ? copy_text(aborted)
+                                        : driver_command(transaction->connection, statement);
         if (error != NULL && atomic_conflict) {
             // A savepoint of a transaction that failed: the outermost
             // group finds it at its own commit.
@@ -978,11 +986,24 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
+    // A plain `SELECT` writes nothing a failure could take with it, and
+    // rarely fails: it goes without the savepoint, which costs the server
+    // about a tenth of a read-only handler's time. If one fails and the
+    // block lets it go, the transaction is over: later statements fail with
+    // that failure (above), and so does the commit, never silently.
+    bool guard = grouped && database->driver == DRIVER_POSTGRES &&
+                 strncasecmp(statement->bytes, "SELECT", 6) != 0;
+    if (guard) {
+        postgres_guard(connection, true);
+    }
     failure = !grouped && database->driver == DRIVER_SQLITE
                   ? sqlite_execute_gated(connection, statement->bytes, parameters, &expected,
                                          &cells, &columns, &changed, database)
                   : driver_execute(connection, statement->bytes, parameters, &expected, &cells,
                                    &columns, &changed);
+    if (guard) {
+        postgres_guard(connection, false);
+    }
     database_wrote(database, &expected);
     expected_free(&expected);
     if (!grouped) {
@@ -1599,6 +1620,9 @@ typedef struct Postgres {
     char status;
     // While `status` is 'E', the failure that ended the transaction.
     char *aborted;
+    // Each statement runs inside a savepoint of its own (a statement of an
+    // atomic block, see `postgres_execute`).
+    bool guard;
 } Postgres;
 
 // ----- Where: the URL ---------------------------------------------------------------
@@ -2497,6 +2521,29 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
     }
 }
 
+#define STATEMENT_SAVEPOINT "destrier_statement"
+
+// Adds the extended-protocol messages that run `statement`, which has no
+// parameters and gives no rows, without a Sync.
+static void postgres_plain(Postgres *postgres, const char *statement) {
+    message_start(postgres, 'P');
+    out_text(postgres, "");
+    out_text(postgres, statement);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'B');
+    out_text(postgres, "");
+    out_text(postgres, "");
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'E');
+    out_text(postgres, "");
+    out_32(postgres, 0);
+    message_end(postgres);
+}
+
 // Runs the statement once; `typed` gives each parameter the type of its
 // value instead of letting the server infer it.
 static char *postgres_run(Postgres *postgres, const char *statement, List *parameters,
@@ -2506,9 +2553,22 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     if (parameters == NULL) {
         // A command: the simple protocol, which allows several at once.
         message_start(postgres, 'Q');
-        out_text(postgres, statement);
+        if (postgres->guard) {
+            char *guarded = text_format("SAVEPOINT " STATEMENT_SAVEPOINT ";\n%s;\nRELEASE "
+                                        "SAVEPOINT " STATEMENT_SAVEPOINT,
+                                        statement);
+            out_text(postgres, guarded);
+            free(guarded);
+        } else {
+            out_text(postgres, statement);
+        }
         message_end(postgres);
     } else {
+        // The savepoint, the statement and its release go in one round
+        // trip: after a failure, the server skips to the Sync.
+        if (postgres->guard) {
+            postgres_plain(postgres, "SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'P');
         out_text(postgres, "");
         out_text(postgres, statement);
@@ -2586,6 +2646,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         out_text(postgres, "");
         out_32(postgres, 0);
         message_end(postgres);
+        if (postgres->guard) {
+            postgres_plain(postgres, "RELEASE SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'S');
         message_end(postgres);
     }
@@ -2605,6 +2668,34 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     return answer;
 }
 
+// A statement of an atomic block that failed (a unique column, a check)
+// is undone alone, back to its savepoint, so that the transaction goes on:
+// the block may let the failure go (`match`) and its other writes are still
+// committed. Postgres would otherwise end the whole transaction at the
+// first failure and turn the block's COMMIT into a silent ROLLBACK. A
+// conflict (40001, 40P01, 53200) is not undone: the block runs again.
+static void postgres_statement_undo(Connection *connection, const char *failure) {
+    Postgres *postgres = connection->handle;
+    if (failure == NULL || !postgres->guard || connection->broken || postgres->status != 'E' ||
+        atomic_conflict) {
+        return;
+    }
+    postgres->guard = false;
+    Cells ignored = {0};
+    char *error = postgres_run(postgres,
+                               "ROLLBACK TO SAVEPOINT " STATEMENT_SAVEPOINT
+                               ";\nRELEASE SAVEPOINT " STATEMENT_SAVEPOINT,
+                               NULL, false, &ignored, NULL, NULL, NULL, &connection->broken);
+    cells_free(&ignored);
+    free(error);
+    postgres->guard = true;
+}
+
+static void postgres_guard(Connection *connection, bool guard) {
+    Postgres *postgres = connection->handle;
+    postgres->guard = guard;
+}
+
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed) {
@@ -2613,6 +2704,7 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
     char code[6];
     char *failure = postgres_run(postgres, statement, parameters, false, cells, columns, changed,
                                  code, &connection->broken);
+    postgres_statement_undo(connection, failure);
     // A parameter whose type the server cannot infer (`SELECT $1`): again,
     // with the types of the values.
     if (failure != NULL && !connection->broken && strcmp(code, "42P18") == 0) {
@@ -2620,6 +2712,7 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
         cells_free(cells);
         failure = postgres_run(postgres, statement, parameters, true, cells, columns, changed,
                                code, &connection->broken);
+        postgres_statement_undo(connection, failure);
     }
     if (postgres->status != 'E') {
         free(postgres->aborted);

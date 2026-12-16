@@ -456,12 +456,12 @@ fn postgres_reading_blocks_take_no_predicate_locks() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// After a statement fails inside an atomic block on Postgres, the
-/// transaction is aborted: the block's next statements fail at once with
-/// that first failure, not with "current transaction is aborted" after a
-/// round trip each.
+/// A statement that fails inside an atomic block on Postgres is undone
+/// alone: the block may let the failure go and go on, and its other writes
+/// are committed, as on SQLite. (Postgres ends the whole transaction at the
+/// first failure; each statement now runs inside a savepoint of its own.)
 #[test]
-fn postgres_statements_after_a_failure_fail_with_it() {
+fn postgres_a_failed_statement_does_not_end_the_block() {
     let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
@@ -469,9 +469,63 @@ fn postgres_statements_after_a_failure_fail_with_it() {
     let _database = postgres_lock();
     let work = work("postgres-aborted");
     postgres_clear(&work, &url);
+    let source = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("aborted.db") {
+    table Item {
+        name: String unique
+    }
+}
+
+fun run() -> () ! SqlError {
+    Item.create("a")!
+    seen = atomic {
+        Item.create("b")!
+        first = match Item.create("a") {
+            Failure(problem) => problem.message
+            item => "made {item.name}"
+        }
+        print(first.contains("made"))
+        count = Item.filter(Item.name != first).count()!
+        Item.create("c")!
+        "{count}"
+    }
+    print(seen)
+    print(Item.count()!)
+}
+
+run()!
+"#;
+    let expected = "false\n2\n3\n";
+    let on_sqlite = build(&work, "aborted_sqlite", source);
+    let output = run(&work, &on_sqlite, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "on SQLite: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let program = build(
         &work,
         "aborted",
+        &source
+            .replace("sqlite(\"aborted.db\")", &format!("postgres({url:?})"))
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let output = run(&work, &program, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "on Postgres: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A plain SELECT has no savepoint: when one fails and the block lets it
+    // go, the transaction is over, and the commit fails rather than
+    // dropping the block's writes without a word.
+    let select = build(
+        &work,
+        "select",
         &format!(
             r#"from sql import postgres, SqlError
 
@@ -482,39 +536,25 @@ database Shop on postgres({url:?}) {{
 }}
 
 fun run() -> () ! SqlError {{
-    Item.create("a")!
-    seen = atomic {{
-        first = match Item.create("a") {{
+    atomic {{
+        Item.create("d")!
+        tried = match Shop.query("SELECT 1 / (count(*) - count(*)) AS n FROM item") {{
             Failure(problem) => problem.message
-            item => "made {{item.name}}"
+            rows => "{{rows.length()}} rows"
         }}
-        second = match Item.filter(Item.name != first).count() {{
-            Failure(problem) => problem.message
-            count => "{{count}}"
-        }}
-        print(first == second)
-        print(second.contains("current transaction is aborted"))
-        second
+        print(tried)
     }}
-    print(seen.contains("unique"))
-    print(Item.count()!)
 }}
 
 run()!
 "#
         ),
     );
-    let output = Command::new(&program)
-        .current_dir(&work)
-        .env("DESTRIER_CHECK_LEAKS", "1")
-        .output()
-        .expect("the program runs");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "true\nfalse\ntrue\n1\n",
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = run(&work, &select, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{errors}");
+    assert!(errors.contains("division by zero"), "{errors}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{errors}");
     let _ = std::fs::remove_dir_all(&work);
 }
 
