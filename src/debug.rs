@@ -479,6 +479,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot start the program: {error}"))?;
+    let mut readers = Vec::new();
     for (stream, category) in [
         (
             child
@@ -497,7 +498,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     ] {
         let Some(mut stream) = stream else { continue };
         let sender = sender.clone();
-        std::thread::spawn(move || {
+        readers.push(std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             while let Ok(count) = stream.read(&mut buffer) {
                 if count == 0 {
@@ -505,7 +506,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
                 }
                 sender.output(category, &String::from_utf8_lossy(&buffer[..count]));
             }
-        });
+        }));
     }
     let socket = accept(&listener, &mut child)?;
     let stop = Arc::new(Mutex::new(Stop::default()));
@@ -515,7 +516,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     {
         let stop = stop.clone();
         let sender = sender.clone();
-        std::thread::spawn(move || listen(reader, stop, sender));
+        std::thread::spawn(move || listen(reader, stop, sender, readers));
     }
     Ok(Session {
         probes,
@@ -552,8 +553,13 @@ fn accept(listener: &UnixListener, child: &mut Child) -> Result<UnixStream, Stri
 }
 
 /// Reads what the program sends: a stop at a time, then the end of the
-/// program, which closes the socket.
-fn listen(socket: UnixStream, stop: Arc<Mutex<Stop>>, sender: Sender) {
+/// program, which closes the socket; `readers` forward its output.
+fn listen(
+    socket: UnixStream,
+    stop: Arc<Mutex<Stop>>,
+    sender: Sender,
+    readers: Vec<std::thread::JoinHandle<()>>,
+) {
     let mut reader = BufReader::new(socket);
     let mut current = Stop::default();
     let mut reason = String::new();
@@ -605,6 +611,10 @@ fn listen(socket: UnixStream, stop: Arc<Mutex<Stop>>, sender: Sender) {
                 }),
             );
         }
+    }
+    // Everything the program printed comes before the end.
+    for reader in readers {
+        let _ = reader.join();
     }
     sender.event("terminated", json!({}));
 }

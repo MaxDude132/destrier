@@ -241,6 +241,7 @@ struct Editor {
     messages: mpsc::Receiver<Value>,
     sequence: i64,
     output: String,
+    pending: Vec<Value>,
 }
 
 impl Editor {
@@ -282,9 +283,11 @@ impl Editor {
             messages,
             sequence: 0,
             output: String::new(),
+            pending: Vec::new(),
         }
     }
 
+    #[track_caller]
     fn request(&mut self, command: &str, arguments: Value) -> Value {
         self.sequence += 1;
         let body = json!({
@@ -301,7 +304,13 @@ impl Editor {
         self.wait(|message| message["type"] == "response" && message["request_seq"] == sequence)
     }
 
+    /// The next message `wanted` takes, in order. Others are kept for a
+    /// later wait: a step's `stopped` event may come before its response.
+    #[track_caller]
     fn wait(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        if let Some(index) = self.pending.iter().position(&wanted) {
+            return self.pending.remove(index);
+        }
         loop {
             let message = self
                 .messages
@@ -314,14 +323,19 @@ impl Editor {
             if wanted(&message) {
                 return message;
             }
+            if message["type"] == "event" && message["event"] != "output" {
+                self.pending.push(message);
+            }
         }
     }
 
+    #[track_caller]
     fn stopped(&mut self) -> Value {
         self.wait(|message| message["event"] == "stopped" || message["event"] == "terminated")
     }
 
     /// `(function, line)` of each frame, and `name = value` of each binding.
+    #[track_caller]
     fn place(&mut self) -> (Vec<(String, u64)>, Vec<String>) {
         let frames = self.request("stackTrace", json!({"threadId": 1}));
         let frames = frames["body"]["stackFrames"]
