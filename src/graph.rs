@@ -407,40 +407,7 @@ pub enum Label {
 /// the top-level statements. The program must have type checked.
 pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     let mut analyzer = Analyzer::new(program, checked);
-    let mut instances: Vec<Instance> = analyzer
-        .keys()
-        .into_iter()
-        .map(|key| analyzer.generic_instance(key))
-        .collect();
-    // Find the summaries. Effects only grow and there are finitely many
-    // targets and copies, so this settles. What a call returns is not
-    // guaranteed to settle; if it has not after many rounds, returned values
-    // are treated as unknown, which is always safe, and the rest settles.
-    let mut rounds = 0;
-    loop {
-        rounds += 1;
-        let before = analyzer.summaries.clone();
-        for instance in instances.clone() {
-            let (summary, _) = analyzer.analyze(&instance);
-            analyzer.summaries.insert(instance, summary);
-        }
-        analyzer.analyze_script();
-        let wanted: Vec<Instance> = analyzer.wanted.borrow_mut().drain().collect();
-        let mut added = false;
-        for instance in wanted {
-            if !instances.contains(&instance) {
-                instances.push(instance);
-                added = true;
-            }
-        }
-        if !added && analyzer.summaries == before {
-            break;
-        }
-        if rounds == 50 {
-            analyzer.forget_returns = true;
-        }
-        assert!(rounds < 500, "effect inference did not settle");
-    }
+    settle(&mut analyzer);
 
     let mut functions = Vec::new();
     for key in analyzer.keys() {
@@ -473,6 +440,93 @@ pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     ProgramGraph {
         functions,
         pure_calls,
+    }
+}
+
+/// Finds every copy's summary. Effects only grow and there are finitely
+/// many targets and copies, so this settles. A copy is analyzed again only
+/// when a summary it read changed (and the top-level statements likewise),
+/// not every copy in rounds: a server with its admin has some 1,500 copies
+/// and needed some 15 rounds. What a call returns is not guaranteed to
+/// settle; if it has not after many analyses, returned values are treated
+/// as unknown, which is always safe, and the rest settles.
+fn settle(analyzer: &mut Analyzer) {
+    use std::collections::VecDeque;
+    let mut queue: VecDeque<Instance> = analyzer
+        .keys()
+        .into_iter()
+        .map(|key| analyzer.generic_instance(key))
+        .collect();
+    let mut queued: HashSet<Instance> = queue.iter().cloned().collect();
+    let mut known: Vec<Instance> = queue.iter().cloned().collect();
+    // Who read each copy's summary: a copy, or `None` for the top level.
+    let mut readers: HashMap<Instance, HashSet<Option<Instance>>> = HashMap::new();
+    let mut script_stale = true;
+    let mut analyses = 0usize;
+    loop {
+        let reader = match queue.pop_front() {
+            Some(instance) => {
+                queued.remove(&instance);
+                Some(instance)
+            }
+            None if script_stale => None,
+            None => break,
+        };
+        analyzer.reads.borrow_mut().clear();
+        let changed = match &reader {
+            Some(instance) => {
+                let (summary, _) = analyzer.analyze(instance);
+                let changed = analyzer
+                    .summaries
+                    .get(instance)
+                    .is_none_or(|before| *before != summary);
+                analyzer.summaries.insert(instance.clone(), summary);
+                changed
+            }
+            None => {
+                script_stale = false;
+                analyzer.analyze_script();
+                false
+            }
+        };
+        for read in analyzer.reads.borrow_mut().drain() {
+            readers.entry(read).or_default().insert(reader.clone());
+        }
+        if changed && let Some(instance) = &reader {
+            for waiting in readers.get(instance).into_iter().flatten() {
+                match waiting {
+                    Some(copy) => {
+                        if queued.insert(copy.clone()) {
+                            queue.push_back(copy.clone());
+                        }
+                    }
+                    None => script_stale = true,
+                }
+            }
+        }
+        let wanted: Vec<Instance> = analyzer.wanted.borrow_mut().drain().collect();
+        for instance in wanted {
+            if !analyzer.summaries.contains_key(&instance) && queued.insert(instance.clone()) {
+                known.push(instance.clone());
+                queue.push_back(instance);
+            }
+        }
+        analyses += 1;
+        // About 50 rounds of every copy: returned values are forgotten,
+        // and every copy is analyzed again with them unknown.
+        if analyses == 50 * known.len() && !analyzer.forget_returns {
+            analyzer.forget_returns = true;
+            for instance in &known {
+                if queued.insert(instance.clone()) {
+                    queue.push_back(instance.clone());
+                }
+            }
+            script_stale = true;
+        }
+        assert!(
+            analyses < 500 * known.len().max(1),
+            "effect inference did not settle"
+        );
     }
 }
 
@@ -741,6 +795,8 @@ struct Analyzer<'a> {
     summaries: HashMap<Instance, Summary>,
     /// Copies asked for that have no summary yet.
     wanted: RefCell<HashSet<Instance>>,
+    /// The copies whose summaries the body being analyzed read.
+    reads: RefCell<HashSet<Instance>>,
     /// The copies whose summaries are being put into a caller's terms. A
     /// recursive method on a recursive class (`next.count()`) would
     /// otherwise unfold forever: its inner calls' effects are those of the
@@ -770,6 +826,7 @@ impl<'a> Analyzer<'a> {
             script: Vec::new(),
             summaries: HashMap::new(),
             wanted: RefCell::new(HashSet::new()),
+            reads: RefCell::new(HashSet::new()),
             applying: RefCell::new(Vec::new()),
             forget_returns: false,
             scopes: Vec::new(),
@@ -856,6 +913,7 @@ impl<'a> Analyzer<'a> {
     /// The summary of a copy. A copy not analyzed yet acts on nothing for
     /// now, and is analyzed in the next round.
     fn summary(&self, instance: Instance) -> Summary {
+        self.reads.borrow_mut().insert(instance.clone());
         match self.summaries.get(&instance) {
             Some(summary) => summary.clone(),
             None => {
