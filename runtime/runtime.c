@@ -2568,6 +2568,37 @@ static uint32_t change_case(uint32_t code, bool upper) {
     return code;
 }
 
+// Whether `part` is in `string`, ignoring the case of the letters `lowercase`
+// changes: both are compared a character at a time in lowercase.
+bool destrier_string_icontains(String *string, String *part) {
+    if (part->length == 0) {
+        return true;
+    }
+    for (int64_t start = 0; start < string->length;) {
+        int64_t at = start;
+        int64_t in_part = 0;
+        while (in_part < part->length && at < string->length) {
+            int64_t length;
+            int64_t part_length;
+            uint32_t mine = decode_character(string->bytes + at, string->length - at, &length);
+            uint32_t theirs =
+                decode_character(part->bytes + in_part, part->length - in_part, &part_length);
+            if (change_case(mine, false) != change_case(theirs, false)) {
+                break;
+            }
+            at += length;
+            in_part += part_length;
+        }
+        if (in_part == part->length) {
+            return true;
+        }
+        int64_t length;
+        decode_character(string->bytes + start, string->length - start, &length);
+        start += length > 0 ? length : 1;
+    }
+    return false;
+}
+
 String *destrier_string_case(String *string, int64_t upper) {
     // ASCII text keeps its length: each byte is mapped in place.
     int64_t ascii = 0;

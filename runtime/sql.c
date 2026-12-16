@@ -1045,8 +1045,9 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
 
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
 // and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
-// conditions like `User.name.lowercase().contains(text)` then find the same
-// rows as on Postgres, whose `lower` knows accented letters too.
+// `User.name.icontains(text)` then finds the same rows as on Postgres, whose
+// `lower` knows accented letters too. `LIKE` is made case-sensitive, as on
+// Postgres, so that `contains` is the same on both.
 static void sqlite_case(sqlite3_context *context, int count, sqlite3_value **values) {
     (void)count;
     if (sqlite3_value_type(values[0]) == SQLITE_NULL) {
@@ -1094,8 +1095,9 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
         return message;
     }
     sqlite3_busy_timeout(db, 30000);
-    const char *setup = database->memory ? "PRAGMA foreign_keys = ON"
-                                         : "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON";
+    const char *setup = database->memory ? "PRAGMA foreign_keys = ON; PRAGMA case_sensitive_like = ON"
+                                         : "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; "
+                                           "PRAGMA case_sensitive_like = ON";
     char *error = NULL;
     if (sqlite3_exec(db, setup, NULL, NULL, &error) != SQLITE_OK) {
         char *message = text_format("cannot set up %s: %s", database->address,

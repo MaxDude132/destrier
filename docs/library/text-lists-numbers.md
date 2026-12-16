@@ -21,7 +21,8 @@ The global functions are here too:
 | `to_int()` | `Int?` | An optional sign and digits only, no spaces |
 | `to_float()` | `Float?` | What C's `strtod` reads, without leading spaces |
 | `to_string()` | `String` | The text itself |
-| `contains(part)` | `Bool` | |
+| `contains(part)` | `Bool` | Matches the case of letters |
+| `icontains(part)` | `Bool` | Ignores the case of letters `lowercase` changes (accented Latin, Greek, Cyrillic): `"École".icontains("éco")` |
 | `starts_with(prefix)` | `Bool` | |
 | `ends_with(suffix)` | `Bool` | |
 | `index_of(part)` | `Int?` | Position of the first match |

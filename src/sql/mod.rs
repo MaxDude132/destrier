@@ -2797,29 +2797,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         parameters,
                     );
                 }
-                // `User.name.lowercase().contains(text)`: the column in
-                // lowercase (or uppercase), by the database's `lower`.
-                let (column, case) = match &object.kind {
-                    ExpressionKind::Call {
-                        callee: inner,
-                        arguments: none,
-                    } if none.is_empty() => match &inner.kind {
-                        ExpressionKind::Field { object, field }
-                            if field.name == "lowercase" || field.name == "uppercase" =>
-                        {
-                            let function = if field.name == "lowercase" {
-                                "lower"
-                            } else {
-                                "upper"
-                            };
-                            (object.as_ref(), Some(function))
-                        }
-                        _ => (object.as_ref(), None),
-                    },
-                    _ => (object.as_ref(), None),
-                };
                 let Some(path) = self
-                    .column_path(column)
+                    .column_path(object)
                     .filter(|path| !path.steps.is_empty())
                 else {
                     return self.unsupported(expression);
@@ -2835,7 +2814,6 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             table,
                             last,
                             language.as_ref(),
-                            case,
                             &method,
                             argument.as_ref(),
                             parameters,
@@ -3271,22 +3249,16 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         Some(format!("COALESCE({name} IN (?), FALSE)"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn method_predicate(
         &mut self,
         table: TableId,
         step: &Identifier,
         language: Option<&Expression>,
-        case: Option<&str>,
         method: &str,
         argument: Option<&Expression>,
         parameters: &mut Vec<Expression>,
     ) -> Option<String> {
         let (column, name) = self.column_text(table, step, language, parameters)?;
-        let name = match case {
-            Some(function) => format!("{function}({name})"),
-            None => name,
-        };
         if column.kind != Kind::String {
             self.errors.push(
                 Diagnostic::error(
@@ -3301,12 +3273,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             "starts_with" => ("", "%"),
             "ends_with" => ("%", ""),
             "contains" => ("%", "%"),
+            "icontains" => ("%", "%"),
             "is_empty" => return Some(format!("{name} = ''")),
             _ => {
                 self.errors.push(
                     Diagnostic::error(format!("the compiler cannot turn `{method}` into SQL"), step.span)
                         .with_label("in this condition")
-                        .with_help("conditions may use `starts_with`, `ends_with`, `contains` and `is_empty` on String columns"),
+                        .with_help("conditions may use `starts_with`, `ends_with`, `contains`, `icontains` and `is_empty` on String columns"),
                 );
                 return None;
             }
@@ -3344,6 +3317,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             };
         }
         parameters.push(encode(pattern, Kind::String, false));
+        if method == "icontains" {
+            // Both sides in lowercase, by the database (on SQLite, the
+            // runtime's `lower`, which knows accented letters).
+            return Some(format!("lower({name}) LIKE lower(?) ESCAPE '\\'"));
+        }
         Some(format!("{name} LIKE ? ESCAPE '\\'"))
     }
 

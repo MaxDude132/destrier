@@ -1509,6 +1509,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_same_file" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_range" => pointer_return.fn_type(&[i64_type, i64_type, i64_type], false),
             "destrier_string_contains"
+            | "destrier_string_icontains"
             | "destrier_string_starts_with"
             | "destrier_string_ends_with" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_string_index_of"

@@ -1,6 +1,5 @@
-// Conditions may compare a column in lowercase (or uppercase): the database
-// changes the case of accented letters too, like `lowercase` does, on SQLite
-// as on Postgres (issue #116).
+// `contains` matches the case of letters, on SQLite as on Postgres;
+// `icontains` ignores it, accented letters included (issue #116).
 from sql import sqlite, SqlError
 
 database Site on sqlite(":memory:") {
@@ -10,7 +9,7 @@ database Site on sqlite(":memory:") {
 }
 
 fun found(text: String) -> Int ! SqlError {
-    Technology.filter(Technology.name.lowercase().contains(text.lowercase())).count()!
+    Technology.filter(Technology.name.icontains(text)).count()!
 }
 
 fun run() -> Unit ! SqlError {
@@ -24,9 +23,16 @@ fun run() -> Unit ! SqlError {
     print(found("élan")!)
     print(found("0%")!)
     print(found("1_0")!)
-    print(Technology.filter(Technology.name.uppercase().starts_with("ÉC")).count()!)
-    print(Technology.filter(Technology.name.lowercase().ends_with("go")).count()!)
-    print(Technology.filter(Technology.name.lowercase().is_empty()).count()!)
+    print(Technology.filter(Technology.name.contains("djan")).count()!)
+    print(Technology.filter(Technology.name.contains("Djan")).count()!)
+    print(Technology.filter(Technology.name.starts_with("d")).count()!)
+    print(Technology.filter(Technology.name.ends_with("GO")).count()!)
+    // The same in memory.
+    print("Django".icontains("dJAN"))
+    print("ÉLAN".icontains("éla"))
+    print("Django".icontains(""))
+    print("Django".icontains("x"))
+    print("Django".contains("djan"))
 }
 
 run()!
