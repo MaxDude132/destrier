@@ -13,19 +13,19 @@ Each archive holds a folder `dst-<version>-<platform>/` with `dst` and `README.m
 
 ## A tagged release
 
-1. Set `version` in `Cargo.toml` to the new version (say `0.2.0`), run `cargo build` so `Cargo.lock` follows, and merge that to `main`.
+1. Set `version` in `Cargo.toml` to the new version (say `1.1.0`), run `cargo build` so `Cargo.lock` follows, and merge that to `main`.
 2. Tag the merge commit and push the tag:
 
    ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v1.1.0
+   git push origin v1.1.0
    ```
 
-The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v0.2.0`, titled "Destrier 0.2.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `dst --version` prints `dst 0.2.0`.
+The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v1.1.0`, titled "Destrier 1.1.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `dst --version` prints `dst 1.1.0`.
 
 ## Nightly builds
 
-Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `dst-nightly-<platform>.tar.gz`, so their download addresses never change, and `dst --version` prints `dst 0.1.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.
+Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `dst-nightly-<platform>.tar.gz`, so their download addresses never change, and `dst --version` prints `dst 1.0.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.
 
 ## Trying the workflow without publishing
 
