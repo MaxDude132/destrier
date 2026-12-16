@@ -999,6 +999,14 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
             }
         }
     }
+    // So do servers keeping their jobs in a database.
+    for database in destrier::web::generate::job_databases(&program) {
+        for migrations in &mut program.migrations {
+            if migrations.database == database {
+                destrier::web::generate::add_job_tables_to(&mut migrations.declared);
+            }
+        }
+    }
     if program.migrations.is_empty() {
         println!("`{path}` declares no database");
         return ExitCode::SUCCESS;

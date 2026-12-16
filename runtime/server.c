@@ -645,6 +645,8 @@ static void web_deliver(const char *topic, const char *text) {
     pthread_mutex_unlock(&web_topics_lock);
 }
 
+static void web_jobs_group_done(Group *group, Group *parent, bool committed);
+
 // Publishes made inside an atomic group wait for it to commit.
 typedef struct WebHeld {
     Group *group;
@@ -675,6 +677,7 @@ void destrier_server_publish(String *topic, String *text) {
 // An atomic group ended: its publishes go to its parent, out (when it was
 // the outermost and committed), or away (when it was undone).
 static void server_group_done(Group *group, Group *parent, bool committed) {
+    web_jobs_group_done(group, parent, committed);
     WebHeld **slot = &web_held;
     while (*slot != NULL) {
         WebHeld *held = *slot;
@@ -1935,6 +1938,191 @@ static size_t web_state_arguments(String *text, char **items, size_t *lengths, s
     return count;
 }
 
+// ----- Background jobs ------------------------------------------------------------------
+
+// Jobs queued in the server's memory (`job.later(...)` without a jobs
+// database), by the time they are due, in Unix milliseconds; the ones
+// queued first first among those due at the same time.
+typedef struct WebJob {
+    char *name;
+    char *arguments;
+    int64_t due;
+    int64_t attempts;
+    struct WebJob *next;
+} WebJob;
+
+static pthread_mutex_t web_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t web_jobs_changed = PTHREAD_COND_INITIALIZER;
+static WebJob *web_jobs = NULL;
+// Jobs kept as failed: name, arguments and failure, as fields.
+static WebText web_jobs_failed = {0};
+// Raised by every wake: a runner that saw it change looks again at once.
+static uint64_t web_jobs_generation = 0;
+static bool web_jobs_stopping = false;
+static int web_jobs_running = 0;
+// What `app.serve` asked for: job runners and a schedule runner.
+static int web_job_workers = 0;
+static bool web_job_schedules = false;
+
+// Pushes made inside an atomic group, and wakes, wait for it to commit.
+typedef struct WebJobHeld {
+    Group *group;
+    WebJob *job;  // NULL for a wake
+    struct WebJobHeld *next;
+} WebJobHeld;
+
+static _Thread_local WebJobHeld *web_jobs_held = NULL;
+
+static void web_jobs_wake(void) {
+    pthread_mutex_lock(&web_jobs_lock);
+    web_jobs_generation++;
+    pthread_cond_broadcast(&web_jobs_changed);
+    pthread_mutex_unlock(&web_jobs_lock);
+}
+
+static void web_jobs_insert(WebJob *job) {
+    pthread_mutex_lock(&web_jobs_lock);
+    WebJob **slot = &web_jobs;
+    while (*slot != NULL && (*slot)->due <= job->due) {
+        slot = &(*slot)->next;
+    }
+    job->next = *slot;
+    *slot = job;
+    web_jobs_generation++;
+    pthread_cond_broadcast(&web_jobs_changed);
+    pthread_mutex_unlock(&web_jobs_lock);
+}
+
+static void web_jobs_free(WebJob *job) {
+    free(job->name);
+    free(job->arguments);
+    free(job);
+}
+
+static void web_jobs_hold(WebJob *job) {
+    if (current_group == NULL) {
+        if (job == NULL) {
+            web_jobs_wake();
+        } else {
+            web_jobs_insert(job);
+        }
+        return;
+    }
+    WebJobHeld *held = allocate_bytes(sizeof(WebJobHeld));
+    held->group = current_group;
+    held->job = job;
+    held->next = NULL;
+    WebJobHeld **slot = &web_jobs_held;
+    while (*slot != NULL) {
+        slot = &(*slot)->next;
+    }
+    *slot = held;
+}
+
+// An atomic group ended: its jobs go to its parent, to the queue (when it
+// was the outermost and committed), or away (when it was undone).
+static void web_jobs_group_done(Group *group, Group *parent, bool committed) {
+    WebJobHeld **slot = &web_jobs_held;
+    while (*slot != NULL) {
+        WebJobHeld *held = *slot;
+        if (held->group != group) {
+            slot = &held->next;
+            continue;
+        }
+        if (committed && parent != NULL) {
+            held->group = parent;
+            slot = &held->next;
+            continue;
+        }
+        *slot = held->next;
+        if (committed) {
+            if (held->job == NULL) {
+                web_jobs_wake();
+            } else {
+                web_jobs_insert(held->job);
+            }
+        } else if (held->job != NULL) {
+            web_jobs_free(held->job);
+        }
+        free(held);
+    }
+}
+
+static int64_t web_number(const char *text) {
+    return (int64_t)strtoll(text, NULL, 10);
+}
+
+// The `job_...` operations of `server_state`.
+static String *web_jobs_state(const char *name, String *arguments) {
+    char *items[4];
+    size_t lengths[4];
+    web_state_arguments(arguments, items, lengths, 4);
+    WebText out = {0};
+    char number[32];
+    if (strcmp(name, "job_push") == 0) {
+        // name, arguments, due, attempts
+        WebJob *job = allocate_bytes(sizeof(WebJob));
+        job->name = items[0];
+        job->arguments = items[1];
+        items[0] = items[1] = NULL;
+        job->due = web_number(items[2]);
+        job->attempts = web_number(items[3]);
+        job->next = NULL;
+        web_jobs_hold(job);
+    } else if (strcmp(name, "job_wake") == 0) {
+        web_jobs_hold(NULL);
+    } else if (strcmp(name, "job_take") == 0) {
+        // Gives the wait in milliseconds ("0" when one is taken), then the
+        // job's id, name, arguments and attempts.
+        int64_t at = web_number(items[0]);
+        pthread_mutex_lock(&web_jobs_lock);
+        WebJob *job = web_jobs;
+        if (job != NULL && job->due <= at) {
+            web_jobs = job->next;
+        } else {
+            job = NULL;
+        }
+        int64_t wait = web_jobs == NULL ? 60000 : web_jobs->due - at;
+        pthread_mutex_unlock(&web_jobs_lock);
+        if (job == NULL) {
+            snprintf(number, sizeof number, "%lld", (long long)(wait < 1 ? 1 : wait));
+            web_field_c(&out, number);
+        } else {
+            web_field_c(&out, "0");
+            web_field_c(&out, "");
+            web_field_c(&out, job->name);
+            web_field_c(&out, job->arguments);
+            snprintf(number, sizeof number, "%lld", (long long)job->attempts);
+            web_field_c(&out, number);
+            web_jobs_free(job);
+        }
+    } else if (strcmp(name, "job_failed") == 0) {
+        pthread_mutex_lock(&web_jobs_lock);
+        for (size_t index = 0; index < 3; index++) {
+            web_field(&web_jobs_failed, items[index], lengths[index]);
+        }
+        pthread_mutex_unlock(&web_jobs_lock);
+    } else if (strcmp(name, "job_failures") == 0) {
+        pthread_mutex_lock(&web_jobs_lock);
+        if (web_jobs_failed.bytes != NULL) {
+            web_add(&out, web_jobs_failed.bytes, web_jobs_failed.length);
+        }
+        pthread_mutex_unlock(&web_jobs_lock);
+    } else if (strcmp(name, "job_log") == 0) {
+        fflush(stdout);
+        fprintf(stderr, "server: %s\n", items[0]);
+    } else if (strcmp(name, "job_start") == 0) {
+        web_job_workers = (int)web_number(items[0]);
+        web_job_schedules = items[1][0] != '\0';
+    }
+    for (size_t index = 0; index < 4; index++) {
+        free(items[index]);
+    }
+    String *result = destrier_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
+    free(out.bytes);
+    return result;
+}
+
 // The files of `app.test`'s uploads, deleted when the program ends.
 static char **web_test_uploads = NULL;
 static size_t web_test_upload_count = 0;
@@ -1955,6 +2143,12 @@ String *destrier_server_state(String *operation, String *arguments) {
     web_state_arguments(arguments, items, lengths, 3);
     WebText out = {0};
     const char *name = operation->bytes;
+    if (strncmp(name, "job_", 4) == 0) {
+        for (size_t index = 0; index < 3; index++) {
+            free(items[index]);
+        }
+        return web_jobs_state(name, arguments);
+    }
     if (strcmp(name, "rate") == 0) {
         // A bucket of `limit` requests, filling again over `window`
         // milliseconds. Gives whether this one may go, how many are left,
@@ -4112,6 +4306,142 @@ static void web_address(struct sockaddr_storage *peer, char *out, size_t room) {
     }
 }
 
+// ----- Job and schedule runners ---------------------------------------------------------
+
+// Asks the app to run the next due job ("job") or the due schedules
+// ("schedule" with their state); gives the first field of what it answers
+// as a wait in milliseconds and the rest in `rest` (when not NULL).
+static int64_t web_jobs_step(const char *kind, const char *state, char **rest) {
+    WebText text = {0};
+    web_field_c(&text, kind);
+    if (state != NULL) {
+        web_field_c(&text, state);
+    }
+    // A run takes turns on the files it writes with requests and other
+    // runs, as a request does.
+    web_turn_begin();
+    String *answer = web_call(&text);
+    web_turn_end();
+    free(text.bytes);
+    if (answer == NULL) {
+        return 1000;  // it panicked; the message is printed
+    }
+    const char *at = answer->bytes;
+    const char *end = answer->bytes + answer->length;
+    const char *bytes;
+    size_t length;
+    int64_t wait = 1000;
+    if (web_read_field(&at, end, &bytes, &length)) {
+        char *copy = web_copy(bytes, length);
+        wait = web_number(copy);
+        free(copy);
+    }
+    if (rest != NULL) {
+        free(*rest);
+        *rest = web_copy(at, (size_t)(end - at));
+    }
+    destrier_release(answer);
+    return wait;
+}
+
+// Waits for `milliseconds` (at most a second, so that jobs queued by other
+// processes in a shared database are seen), or until a job is queued here
+// or the server stops.
+static void web_jobs_pause(int64_t milliseconds, uint64_t seen) {
+    if (milliseconds > 1000) {
+        milliseconds = 1000;
+    }
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += milliseconds / 1000;
+    limit.tv_nsec += (milliseconds % 1000) * 1000000;
+    if (limit.tv_nsec >= 1000000000) {
+        limit.tv_sec++;
+        limit.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&web_jobs_lock);
+    while (!web_jobs_stopping && web_jobs_generation == seen) {
+        if (pthread_cond_timedwait(&web_jobs_changed, &web_jobs_lock, &limit) != 0) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&web_jobs_lock);
+}
+
+static void *web_jobs_main(void *argument) {
+    bool schedules = argument != NULL;
+    serial_thread = true;
+    prepare_thread_stack();
+    char *state = schedules ? copy_text("") : NULL;
+    for (;;) {
+        pthread_mutex_lock(&web_jobs_lock);
+        bool stopping = web_jobs_stopping;
+        uint64_t seen = web_jobs_generation;
+        pthread_mutex_unlock(&web_jobs_lock);
+        if (stopping) {
+            break;
+        }
+        int64_t wait = schedules ? web_jobs_step("schedule", state, &state)
+                                 : web_jobs_step("job", NULL, NULL);
+        if (wait >= 0 && !schedules) {
+            web_jobs_pause(wait, seen);
+        } else if (schedules) {
+            web_jobs_pause(wait, seen);
+        }
+    }
+    free(state);
+    pthread_mutex_lock(&web_jobs_lock);
+    web_jobs_running--;
+    pthread_cond_broadcast(&web_jobs_changed);
+    pthread_mutex_unlock(&web_jobs_lock);
+    return NULL;
+}
+
+// Starts what `app.serve` asked for.
+static void web_jobs_start(void) {
+    pthread_mutex_lock(&web_jobs_lock);
+    web_jobs_stopping = false;
+    pthread_mutex_unlock(&web_jobs_lock);
+    int count = web_job_workers + (web_job_schedules ? 1 : 0);
+    for (int index = 0; index < count; index++) {
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
+        pthread_t thread;
+        bool schedules = index == web_job_workers;
+        pthread_mutex_lock(&web_jobs_lock);
+        web_jobs_running++;
+        pthread_mutex_unlock(&web_jobs_lock);
+        if (pthread_create(&thread, &attributes, web_jobs_main, schedules ? (void *)1 : NULL) != 0) {
+            pthread_mutex_lock(&web_jobs_lock);
+            web_jobs_running--;
+            pthread_mutex_unlock(&web_jobs_lock);
+        }
+        pthread_attr_destroy(&attributes);
+    }
+}
+
+// Stops the runners: each finishes the job it runs, for a while.
+static bool web_jobs_stop(int seconds) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += seconds;
+    pthread_mutex_lock(&web_jobs_lock);
+    web_jobs_stopping = true;
+    pthread_cond_broadcast(&web_jobs_changed);
+    while (web_jobs_running > 0) {
+        if (pthread_cond_timedwait(&web_jobs_changed, &web_jobs_lock, &limit) != 0) {
+            break;
+        }
+    }
+    bool finished = web_jobs_running == 0;
+    pthread_mutex_unlock(&web_jobs_lock);
+    web_job_workers = 0;
+    web_job_schedules = false;
+    return finished;
+}
+
 // Serves until SIGINT or SIGTERM, then waits (a while) for the requests
 // already started. Gives "" or why the server could not start.
 String *destrier_server_run(String *host, int64_t port_word, String *certificate, String *key,
@@ -4228,6 +4558,7 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     for (int index = 0; index < web_least_workers; index++) {
         web_add_worker();
     }
+    web_jobs_start();
     // Deadlines are looked at every second, and stuck threads more often,
     // here, while this thread waits for the signal to stop.
     int64_t swept = now();
@@ -4247,6 +4578,8 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         }
     }
     fprintf(stderr, "server: stopping\n");
+    // Job runners finish the job they run (for a while) and stop.
+    web_jobs_stop(WEB_DRAIN_SECONDS);
     // The listener stops being watched; it is closed once the threads that
     // could still be taking a connection from it are done.
     pthread_mutex_lock(&web_lock);

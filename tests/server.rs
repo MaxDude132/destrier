@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid, depends
+const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid, depends, Every
 from system import environment
 from files import append_file, write_file
 from http import Request, Response
@@ -136,6 +136,46 @@ class Room {
 
     fun on_message(text: String) -> Reply<Room> {
         Reply(self, send = ["{self.name}: {text}"])
+    }
+}
+
+class Refused {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Runs after the request that queues it, on a job runner.
+@app.job(retries = 0)
+fun note(text: String) -> () ! Refused {
+    if text == "refuse" { fail Refused("refused on purpose") }
+    match append_file("jobs.log", "{text}\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+}
+
+@app.post("/notes")
+fun queue_note(text: String) -> String {
+    note.later(text)
+    note.after(Duration.of_milliseconds(300), "{text} later")
+    "queued"
+}
+
+// A request that fails queues nothing.
+@app.post("/notes/undone")
+fun undone_note(text: String) -> String ! Invalid {
+    note.later(text)
+    fail Invalid("undone")
+}
+
+@app.schedule(Every(seconds = 1))
+fun beat() {
+    match append_file("beats.log", "beat\n") {
+        Failure(_) => ()
+        _ => ()
     }
 }
 
@@ -451,6 +491,32 @@ fn a_panic_is_a_500_and_undoes_the_handler() {
     assert_eq!(served.get("/boom").status, 500);
     assert!(!served.work.join("boom.txt").exists());
     assert_eq!(served.get("/hello/after").body, "hello after");
+}
+
+#[test]
+fn jobs_and_schedules_run_while_serving() {
+    let served = Served::start("jobs", false);
+    assert_eq!(served.post("/notes?text=first", "").body, "queued");
+    assert_eq!(served.post("/notes/undone?text=undone", "").status, 422);
+    assert_eq!(served.post("/notes?text=refuse", "").body, "queued");
+    let read = |name: &str| std::fs::read_to_string(served.work.join(name)).unwrap_or_default();
+    let mut waited = 0;
+    while (!read("jobs.log").contains("first later") || read("beats.log").is_empty()) && waited < 50
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 1;
+    }
+    let log = read("jobs.log");
+    assert!(log.starts_with("first\n"), "{log}");
+    assert!(log.contains("first later\n"), "{log}");
+    assert!(!log.contains("undone"), "{log}");
+    assert!(read("beats.log").starts_with("beat\n"));
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    assert!(
+        printed.contains("server: job note failed, run 1 of 1, kept as failed: refused on purpose"),
+        "{printed}"
+    );
 }
 
 #[test]
