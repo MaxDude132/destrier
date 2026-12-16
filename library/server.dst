@@ -491,7 +491,9 @@ class App {
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
         client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
-        attributes = request.attributes.with("scheme", request.attributes.get("scheme") ?? "http")
+        attributes = request.attributes
+            .with("scheme", request.attributes.get("scheme") ?? "http")
+            .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
         parts = if multipart {
@@ -1742,6 +1744,28 @@ private fun is_cross_site(request: Request) -> Bool {
     origin_host.lowercase() != host.lowercase()
 }
 
+// For middleware, which sees the request but not its context: the values
+// of the query, by name (`query_values(request).get("next")`).
+fun query_values(request: Request) -> Map<String, List<String>> {
+    pairs_of(fields(request.attributes.get("query") ?? ""))
+}
+
+// For middleware: the request's cookies, by name.
+fun request_cookies(request: Request) -> Map<String, String> {
+    cookies_of(request)
+}
+
+private fun query_fields(query: Map<String, List<String>>) -> String {
+    fun entry(pair: Pair<String, List<String>>) -> String {
+        name = pair.first
+        fun one(value: String) -> String {
+            field(name) + field(value)
+        }
+        pair.second.map(one).join("")
+    }
+    query.entries().map(entry).join("")
+}
+
 private fun cookies_of(request: Request) -> Map<String, String> {
     header = request.headers.get("cookie") ?? ""
     fun add(found: Map<String, String>, part: String) -> Map<String, String> {
@@ -1850,7 +1874,7 @@ private fun context_of(given: List<String>) -> Context {
     body = given.get(6) ?? ""
     client = given.get(7) ?? ""
     scheme = given.get(8) ?? "http"
-    attributes = Map("scheme" -> scheme)
+    attributes = Map("scheme" -> scheme, "query" -> given.get(4) ?? "")
     request = Request(
         method,
         path,

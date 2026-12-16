@@ -53,6 +53,9 @@ pub enum Source {
     Language,
     /// `server.Translation`: that language's catalog.
     Translation,
+    /// `oauth.OAuthUser`: who signed in with a provider, as the `oauth(...)`
+    /// middleware found on its callback path.
+    OAuthUser,
 }
 
 /// A parameter as the generated code sees it.
@@ -794,7 +797,8 @@ impl Generator {
                     | Source::Bearer { .. }
                     | Source::Basic { .. }
                     | Source::Language
-                    | Source::Translation => {
+                    | Source::Translation
+                    | Source::OAuthUser => {
                         let same = |known: &Input| {
                             known.name == input.name
                                 && std::mem::discriminant(&known.source)
@@ -861,6 +865,8 @@ impl Generator {
                 Source::Translation
             } else if location.is_none() && plain == "server.Basic" {
                 Source::Basic { optional }
+            } else if location.is_none() && type_text(&inner) == "oauth.OAuthUser" {
+                Source::OAuthUser
             } else if location == Some("form") {
                 bodies += 1;
                 if bodies > 1 {
@@ -1014,6 +1020,10 @@ impl Generator {
                     };
                     writeln!(out, "    {binding} = {reader}(context)!").unwrap();
                 }
+                Source::OAuthUser => {
+                    let reader = self.name("oauth.read_oauth_user");
+                    writeln!(out, "    {binding} = {reader}(context)!").unwrap();
+                }
                 _ => {}
             }
         }
@@ -1028,7 +1038,8 @@ impl Generator {
                 | Source::Bearer { .. }
                 | Source::Basic { .. }
                 | Source::Language
-                | Source::Translation => {
+                | Source::Translation
+                | Source::OAuthUser => {
                     passed.push(binding);
                     continue;
                 }
