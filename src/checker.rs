@@ -4493,7 +4493,7 @@ impl Checker {
             self.display(expected).as_str(),
             "storage.Media" | "storage.Media?"
         );
-        // Bodies became bytes (spec item 143): text is turned into bytes
+        // Bodies became bytes (spec item 144): text is turned into bytes
         // with `.to_bytes()`, which `dst fix` writes.
         if matches!(actual, Type::String) && matches!(expected, Type::Bytes) {
             diagnostic = diagnostic

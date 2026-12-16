@@ -120,7 +120,7 @@ fn fixes_a_servers_media_folder_text() {
 
 #[test]
 fn fixes_text_given_where_bytes_are_wanted() {
-    // Since spec item 143 bodies are `Bytes`: text built by hand gets
+    // Since spec item 144 bodies are `Bytes`: text built by hand gets
     // `.to_bytes()`, inside parentheses only when it is more than one
     // operand.
     let path = place("bytes");
