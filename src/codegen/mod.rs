@@ -1541,10 +1541,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
-            "destrier_int_power" => self
-                .context
-                .i64_type()
-                .fn_type(&[self.context.i64_type().into(), self.context.i64_type().into()], false),
+            "destrier_int_power" => self.context.i64_type().fn_type(
+                &[
+                    self.context.i64_type().into(),
+                    self.context.i64_type().into(),
+                ],
+                false,
+            ),
             "destrier_int_clamp" | "destrier_int_absolute" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }

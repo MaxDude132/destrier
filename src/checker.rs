@@ -5520,8 +5520,7 @@ impl Checker {
             // `2.power(10)`: an exponent written as a literal cannot be
             // negative, so the power cannot fail.
             (Type::Int, "power")
-                if arguments.len() == 1
-                    && arguments[0].value.is_nonnegative_integer_literal() =>
+                if arguments.len() == 1 && arguments[0].value.is_nonnegative_integer_literal() =>
             {
                 let signature = Signature {
                     defaults: None,

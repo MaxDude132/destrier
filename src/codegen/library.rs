@@ -49,8 +49,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 else {
                     return Ok(Some(self.never_value()));
                 };
-                let literal = arguments.len() == 1
-                    && arguments[0].value.is_nonnegative_integer_literal();
+                let literal =
+                    arguments.len() == 1 && arguments[0].value.is_nonnegative_integer_literal();
                 let value = self.int_power(receiver.value, values[0].value, literal, span)?;
                 self.discard(values[0].clone())?;
                 Some(value)

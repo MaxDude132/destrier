@@ -766,7 +766,10 @@ impl Expression {
     /// division by it can never fail.
     /// `0`, `2`, `10`: an exponent `Int.power` cannot fail with.
     pub fn is_nonnegative_integer_literal(&self) -> bool {
-        matches!(self.kind, ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_))
+        matches!(
+            self.kind,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_)
+        )
     }
 
     pub fn is_nonzero_integer_literal(&self) -> bool {
