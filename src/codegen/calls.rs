@@ -1247,7 +1247,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "mode".into(),
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
-            "server_state" | "security_run" | "mail_run" => {
+            "server_state" | "security_run" | "mail_run" | "log_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
             "server_stream" => vec!["connection".into(), "text".into()],
@@ -1593,12 +1593,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run") => {
+            short @ ("server_state" | "security_run" | "mail_run" | "log_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
+                    "log_run" => "destrier_log_run",
                     _ => "destrier_mail_run",
                 };
                 let result =

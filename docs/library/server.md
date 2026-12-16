@@ -68,6 +68,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `image_pixels` | `Int` | `40000000` | The most pixels of an `Image` a form takes (see [Limits](#limits)) |
 | `media` | `storage.Media?` | `Folder("media")` | Where `upload.store(...)` saves files, served at `/media/`: a `Folder(path)` or an S3-compatible `Bucket` (see [Storing files](#storing-files) and [Files in a bucket](#files-in-a-bucket)); `none` keeps no files |
 | `translations` | `i18n.Translations?` | `none` | The catalogs `t: Translation` parameters read (see [Translations](i18n.md#on-a-server)) |
+| `logger` | `log.Logger?` | `Logger(name = "server")` | Writes a line per request, and one when a handler panics (see [Logging](log.md#the-servers-lines)); `none` writes none |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
 
@@ -167,7 +168,7 @@ What the handler gives becomes the answer:
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
-A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and prints the panic on standard error; the server goes on.
+A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and writes the panic through the server's `logger` (on standard error when it has none); the server goes on.
 
 ## Dependencies
 
@@ -839,11 +840,11 @@ An HTTP handler publishes to a topic with `app.publish(topic, text)` (or `publis
 
 ## Serving
 
-`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens and one line per request on standard error:
+`app.serve(port = 8000, host = "127.0.0.1", tls = none)` answers requests until the program gets Ctrl-C (SIGINT) or SIGTERM, then waits up to 10 seconds for the requests already started, closes websockets, and returns. It fails at once with `ServerError` when it cannot listen (the port is taken) or read the TLS files. `port = 0` picks a free port. It prints where it listens on standard error, and its `logger` writes one line per request (on standard output, unless the logger says otherwise; see [Logging](log.md#the-servers-lines)):
 
 ```text
 server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
-server: 127.0.0.1 GET /items/1 200 0.2 ms
+2026-12-16T18:15:00.123Z INFO    server: GET /items/1 status=200 milliseconds=0.2 client=127.0.0.1
 ```
 
 `host = "0.0.0.0"` listens on every network interface. [Deploying a web app](../deployment.md) shows how to read these settings from the environment, run the app in a container and behind a proxy, and stop it cleanly. For HTTPS, give the certificate chain and the private key as PEM files: `tls = Tls("cert.pem", "key.pem")`.

@@ -1532,9 +1532,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 void.fn_type(&[pointer, pointer], false)
             }
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_server_state" | "destrier_security_run" | "destrier_mail_run" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
+            "destrier_server_state"
+            | "destrier_security_run"
+            | "destrier_mail_run"
+            | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "destrier_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_list_map" | "destrier_generator_map" => {

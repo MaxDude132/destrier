@@ -101,7 +101,7 @@ print("{response.status} {response.text()!}")
 200 ok
 ```
 
-**Logs.** The server writes one line per request, and the line saying where it listens, to standard error; what the program prints goes to standard output. Both are plain lines, which Docker, systemd and every log collector read as they are. Nothing is written to files.
+**Logs.** The server's `logger` writes one line per request, and the program's own [loggers](library/log.md) their lines, to standard output by default, beside what the program prints. Away from a terminal (in Docker, under systemd) each is one JSON object per line, which log collectors read field by field; `DESTRIER_LOG_LEVEL=debug` or `DESTRIER_LOG_FORMAT=text` change every logger that does not set its own level or format. The lines saying where the server listens and when it stops go to standard error. Nothing is written to files unless a logger's `output` is a file.
 
 ## Docker
 

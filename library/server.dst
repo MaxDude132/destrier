@@ -22,6 +22,7 @@ from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
 from uuid import Uuid
+from log import Logger, use_for_requests
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -63,6 +64,10 @@ class Server {
     // parameters: `translations = read_translations("locale", "en") ??
     // panic(...)`. Read once, when the server starts.
     translations: Translations? = none
+    // Writes a line per request (method and path, then status,
+    // milliseconds and client; an error for a 5xx answer, else info), and
+    // one when a handler panics. `none` writes none.
+    logger: Logger? = Logger(name = "server")
 }
 
 // A group of routes declared in a file of its own:
@@ -462,6 +467,7 @@ class App {
         media = if folder.is_empty() { no_media } else { Map("/media" -> folder) }
         mounts = media.with_all(self.settings.files).entries().map(mount).join("")
         socket_paths = self.sockets.map(socket_path).join("")
+        use_for_requests(self.settings.logger)
         problem = server_run(
             host,
             port,

@@ -29,8 +29,8 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 19] = [
-    "admin", "browser", "files", "hashing", "http", "i18n", "json", "mail", "oauth", "path",
+const LIBRARY: [&str; 20] = [
+    "admin", "browser", "files", "hashing", "http", "i18n", "json", "log", "mail", "oauth", "path",
     "random", "regex", "security", "server", "sql", "storage", "system", "time", "uuid",
 ];
 
