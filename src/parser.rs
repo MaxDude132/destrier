@@ -325,7 +325,10 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
                     || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "store")
                         && matches!(self.nth_kind(2), TokenKind::Identifier(_))
-                        && matches!(self.nth_kind(3), TokenKind::Colon)));
+                        && matches!(self.nth_kind(3), TokenKind::Colon))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "redis")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_))
+                        && matches!(self.nth_kind(3), TokenKind::Identifier(on) if on == "on")));
             if is_private {
                 self.advance();
                 let first = items.len();
@@ -345,6 +348,7 @@ impl Parser {
                         },
                         Item::App(app) => Some(&app.name),
                         Item::Store(store) => Some(&store.name),
+                        Item::Redis(block) => Some(&block.name),
                         Item::Statement(_)
                         | Item::Import(_)
                         | Item::Migration(_)
@@ -425,6 +429,13 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Colon) =>
             {
                 Ok(Item::Store(self.store()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "redis"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
+            {
+                Ok(Item::Redis(self.redis()?))
             }
             TokenKind::Identifier(word)
                 if word == "foreign" && matches!(self.nth_kind(1), TokenKind::String(_)) =>
@@ -1140,7 +1151,34 @@ impl Parser {
             "`:` before the type of the store's values",
         )?;
         let value_type = self.type_expression()?;
+        let mut location = None;
         let mut limit = None;
+        if matches!(self.peek_kind(), TokenKind::Identifier(on) if on == "on") {
+            self.advance();
+            let mut place = self.expression()?;
+            // `on redis(url) (limit = 10)` reads as a call of the location:
+            // its named arguments are the settings.
+            if let ExpressionKind::Call { callee, arguments } = &place.kind
+                && matches!(callee.kind, ExpressionKind::Call { .. })
+                && !arguments.is_empty()
+                && arguments.iter().all(|argument| argument.name.is_some())
+            {
+                for argument in arguments {
+                    let setting = argument.name.clone().expect("named");
+                    if setting.name != "limit" {
+                        return Err(Diagnostic::error(
+                            format!("a store has no setting `{}`", setting.name),
+                            setting.span,
+                        )
+                        .with_label("unknown setting")
+                        .with_help("the setting of a store is `limit`, the most keys it keeps"));
+                    }
+                    limit = Some(argument.value.clone());
+                }
+                place = callee.as_ref().clone();
+            }
+            location = Some(place);
+        }
         if self.at(&TokenKind::LeftParenthesis) {
             self.advance();
             self.skip_newlines();
@@ -1179,6 +1217,77 @@ impl Parser {
             name,
             value_type,
             limit,
+            location,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`,
+    /// one key per line. None of the kind words is reserved.
+    fn redis(&mut self) -> Result<RedisBlock> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a name for the Redis keys")?;
+        self.advance(); // `on`
+        let location = self.with_no_block(true, |parser| parser.expression())?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the Redis keys")?
+            .span;
+        self.skip_newlines();
+        let mut keys = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            match self
+                .redis_key()
+                .and_then(|key| self.end_of_statement("Redis key").map(|()| key))
+            {
+                Ok(key) => keys.push(key),
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the Redis keys")?;
+        Ok(RedisBlock {
+            name,
+            location,
+            keys,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `kind Name(parameters): Type`; a counter has no type.
+    fn redis_key(&mut self) -> Result<RedisKey> {
+        let kind = match self.peek_kind() {
+            TokenKind::Identifier(word) => RedisKind::from_word(word),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return Err(self.expected(
+                "a Redis key: `value`, `counter`, `list`, `set`, `hash` or `channel`, then its name",
+            ));
+        };
+        let start = self.advance().span.start;
+        let name = self.identifier("the key's name")?;
+        let parameters = if self.at(&TokenKind::LeftParenthesis) {
+            self.parameters()?
+        } else {
+            Vec::new()
+        };
+        let value_type = if kind == RedisKind::Counter {
+            if self.at(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    "a counter holds an `Int`, so it has no type",
+                    self.peek().span,
+                )
+                .with_label("remove the type"));
+            }
+            None
+        } else {
+            self.expect(&TokenKind::Colon, "`:` before the type of the key's values")?;
+            Some(self.type_expression()?)
+        };
+        Ok(RedisKey {
+            kind,
+            name,
+            parameters,
+            value_type,
             span: self.span_from(start),
         })
     }

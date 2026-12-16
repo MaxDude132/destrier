@@ -1,0 +1,5 @@
+from redis import redis
+
+redis Cache on redis("redis://localhost") {
+    counter Hits: Int
+}

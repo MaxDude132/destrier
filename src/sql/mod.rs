@@ -112,7 +112,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
-                | Item::Store(_) => return true,
+                | Item::Store(_)
+                | Item::Redis(_) => return true,
             };
             !unused
                 .iter()

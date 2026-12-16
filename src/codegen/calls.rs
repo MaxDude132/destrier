@@ -1251,6 +1251,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 vec!["operation".into(), "arguments".into()]
             }
             "server_stream" => vec!["connection".into(), "text".into()],
+            "redis_run" => vec![
+                "target".into(),
+                "operation".into(),
+                "url".into(),
+                "words".into(),
+            ],
+            "redis_listen" => vec!["target".into(), "url".into(), "key".into()],
+            "redis_subscribe" => vec![
+                "target".into(),
+                "url".into(),
+                "key".into(),
+                "handler".into(),
+            ],
             "sql_run" => vec![
                 "name".into(),
                 "driver".into(),
@@ -1582,6 +1595,71 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 value: values[0].value,
                 ty: CType::String,
             },
+            "redis_run" => {
+                let [target, operation, url, words] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_redis_run",
+                    &[
+                        target.value,
+                        operation.value,
+                        url.value,
+                        words.value,
+                        info.into(),
+                    ],
+                )?;
+                for text in [target, operation, url] {
+                    self.release(text.value, &CType::String)?;
+                }
+                self.release(words.value, &words.ty)?;
+                Value {
+                    value: result,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "redis_listen" => {
+                let [target, url, key] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_redis_listen",
+                    &[target.value, url.value, key.value, info.into()],
+                )?;
+                for text in [target, url, key] {
+                    self.release(text.value, &CType::String)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
+                }
+            }
+            "redis_subscribe" => {
+                let [target, url, key, handler] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let CType::Function(function_type) = handler.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a channel's handler is a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                self.call_runtime(
+                    "destrier_redis_subscribe",
+                    &[
+                        target.value,
+                        url.value,
+                        key.value,
+                        handler.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                for text in [target, url, key] {
+                    self.release(text.value, &CType::String)?;
+                }
+                self.release(handler.value, &handler.ty)?;
+                unit
+            }
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;

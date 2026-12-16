@@ -1,0 +1,8 @@
+error: a store kept in Redis has no limit
+ --> check/redis_store_limit.dst:3:63
+  |
+3 | store Sessions: String on redis("redis://localhost") (limit = 10)
+  |                                                               ^^ Redis decides what it drops
+  = help: Redis drops keys by its own `maxmemory-policy`; give keys an expiry with `put(key, value, expires = ...)`
+
+1 error found in check/redis_store_limit.dst

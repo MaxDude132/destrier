@@ -21,6 +21,7 @@ Destrier's standard library comes in two parts.
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [Signing in with Google, GitHub and others](oauth.md): the `oauth` module (a middleware for OAuth 2 and OpenID Connect sign-in, with state, PKCE and ID token checks; the app's handler links the identity to its users).
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
+- [Redis](redis.md): the `redis` module and `redis` blocks (values, counters, lists, sets, hashes and channels kept in a Redis server and shared by every process, written as JSON; channel handlers; writes held until an atomic block succeeds; stores kept in Redis).
 - [Buckets](storage.md): the `storage` module (files in S3-compatible buckets such as AWS S3, Cloudflare R2, Railway buckets and MinIO: put, get, delete and signed URLs; a server keeps its uploads there with `Server(media = bucket)`, or in a `Folder`).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite, Postgres, MySQL and MariaDB: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
@@ -29,4 +30,4 @@ Destrier's standard library comes in two parts.
 
 A file of your project with the same name as a library module (`json.dst`, `path.dst`) makes the import an error until one of them is renamed.
 
-Every value in the library is immutable, like every other Destrier value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`, `MailError`, `StorageError`), and every effect (the console, a file, a URL, a database table, the clock, mail) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.
+Every value in the library is immutable, like every other Destrier value: methods that "change" something return a new value. Functions that can fail give `T ! E` with a specific error class (`FileError`, `JsonError`, `HttpError`, `TimeError`, `SqlError`, `ServerError`, `MailError`, `StorageError`, `RedisError`), and every effect (the console, a file, a URL, a database table, the clock, mail) is ordered by its target, as the [tutorial](../tutorial.md#automatic-concurrency) explains.

@@ -657,7 +657,8 @@ impl Checker {
                 | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
-                | Item::Store(_) => {
+                | Item::Store(_)
+                | Item::Redis(_) => {
                     continue;
                 }
             };
@@ -5671,6 +5672,43 @@ impl Checker {
                 vec![("pattern".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "redis_run" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("target"),
+                        text("operation"),
+                        text("url"),
+                        ("words".to_string(), Type::List(Box::new(Type::String))),
+                    ],
+                    Type::List(Box::new(Type::String)),
+                )
+            }
+            "redis_listen" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![text("target"), text("url"), text("key")],
+                    Type::Generator(Box::new(Type::String)),
+                )
+            }
+            "redis_subscribe" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                let handler = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![text("message")],
+                    return_type: Type::String,
+                }));
+                (
+                    vec![
+                        text("target"),
+                        text("url"),
+                        text("key"),
+                        ("handler".to_string(), handler),
+                    ],
+                    Type::Unit,
+                )
+            }
             "server_state" | "security_run" | "mail_run" | "log_run" => (
                 vec![
                     ("operation".to_string(), Type::String),
@@ -6914,7 +6952,8 @@ impl Checker {
                 | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
-                | Item::Store(_) => {}
+                | Item::Store(_)
+                | Item::Redis(_) => {}
             }
         }
         if !self.script_bindings.is_empty()
