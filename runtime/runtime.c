@@ -2420,7 +2420,8 @@ String *destrier_read_line(void) {
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *destrier_read_file(String *path, String **error) {
+// The whole file, as it is; NULL with `*error` set when it cannot be read.
+String *destrier_read_bytes(String *path, String **error) {
     // Inside an atomic group, a file the group wrote reads as written.
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -2464,6 +2465,26 @@ String *destrier_read_file(String *path, String **error) {
     }
     String *contents = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
+    return contents;
+}
+
+int64_t destrier_bytes_text_error(String *bytes);
+
+// The whole file, as text: fails when it is not UTF-8.
+String *destrier_read_file(String *path, String **error) {
+    String *contents = destrier_read_bytes(path, error);
+    if (contents == NULL) {
+        return NULL;
+    }
+    int64_t position = destrier_bytes_text_error(contents);
+    if (position >= 0) {
+        destrier_release(contents);
+        char message[96];
+        snprintf(message, sizeof message,
+                 "not UTF-8 text at byte %lld (read it with read_bytes)", (long long)position);
+        *error = string_from_c(message);
+        return NULL;
+    }
     return contents;
 }
 
@@ -2568,7 +2589,7 @@ String *destrier_append_file(String *path, String *contents) {
         return string_from_c(CLAIM_CONFLICT);
     }
     String *error = NULL;
-    String *old = destrier_read_file(path, &error);
+    String *old = destrier_read_bytes(path, &error);
     if (old == NULL) {
         bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
                        memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
@@ -3562,6 +3583,276 @@ String *destrier_string_slice(String *string, int64_t start, int64_t end) {
         return string_retained(string);
     }
     return destrier_string_new(string->bytes + first, last - first);
+}
+
+// ----- Library: bytes --------------------------------------------------------
+
+// `Bytes` values are `String` objects whose bytes need not be UTF-8: the
+// same layout, counting, equality and joining. Positions count bytes.
+
+static int64_t clamp_position(int64_t position, int64_t length) {
+    return position < 0 ? 0 : position > length ? length : position;
+}
+
+// The byte at `index` (0 to 255), or -1 past either end.
+int64_t destrier_bytes_get(String *bytes, int64_t index) {
+    if (index < 0 || index >= bytes->length) {
+        return -1;
+    }
+    return (unsigned char)bytes->bytes[index];
+}
+
+// Bytes from `start` up to (not including) `end`, both clamped.
+String *destrier_bytes_slice(String *bytes, int64_t start, int64_t end) {
+    start = clamp_position(start, bytes->length);
+    end = clamp_position(end, bytes->length);
+    if (end <= start) {
+        return destrier_string_new("", 0);
+    }
+    if (start == 0 && end == bytes->length) {
+        return string_retained(bytes);
+    }
+    return destrier_string_new(bytes->bytes + start, end - start);
+}
+
+// The byte position of the first occurrence, or -1.
+int64_t destrier_bytes_index_of(String *bytes, String *part) {
+    return find_bytes(bytes, part, 0);
+}
+
+// Each byte as an `Int`.
+List *destrier_bytes_to_list(String *bytes, const TypeInfo *info) {
+    List *list = destrier_list_new(info, bytes->length);
+    int64_t *items = (int64_t *)list->data;
+    for (int64_t index = 0; index < bytes->length; index++) {
+        items[index] = small_word((unsigned char)bytes->bytes[index]);
+    }
+    return list;
+}
+
+// A list of `Int`s as bytes, or NULL when one is not 0 to 255.
+String *destrier_bytes_from_list(List *list) {
+    const int64_t *items = (const int64_t *)list->data;
+    char *buffer = allocate_bytes((size_t)list->length + 1);
+    for (int64_t index = 0; index < list->length; index++) {
+        int64_t word = items[index];
+        if (!is_small(word) || small_value(word) < 0 || small_value(word) > 255) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)small_value(word);
+    }
+    String *made = destrier_string_new(buffer, list->length);
+    free(buffer);
+    return made;
+}
+
+// The length of the UTF-8 sequence starting at `at`, or 0 when it is not
+// one (overlong forms, surrogates and code points past U+10FFFF included).
+static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t length) {
+    unsigned char first = bytes[at];
+    if (first < 0x80) {
+        return 1;
+    }
+    int64_t size;
+    unsigned char low = 0x80, high = 0xBF;
+    if (first >= 0xC2 && first <= 0xDF) {
+        size = 2;
+    } else if (first >= 0xE0 && first <= 0xEF) {
+        size = 3;
+        if (first == 0xE0) {
+            low = 0xA0;
+        } else if (first == 0xED) {
+            high = 0x9F;
+        }
+    } else if (first >= 0xF0 && first <= 0xF4) {
+        size = 4;
+        if (first == 0xF0) {
+            low = 0x90;
+        } else if (first == 0xF4) {
+            high = 0x8F;
+        }
+    } else {
+        return 0;
+    }
+    if (at + size > length || bytes[at + 1] < low || bytes[at + 1] > high) {
+        return 0;
+    }
+    for (int64_t next = 2; next < size; next++) {
+        if ((bytes[at + next] & 0xC0) != 0x80) {
+            return 0;
+        }
+    }
+    return size;
+}
+
+// The position of the first byte that starts no UTF-8 character, or -1
+// when the bytes are all UTF-8 text.
+int64_t destrier_bytes_text_error(String *bytes) {
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    for (int64_t at = 0; at < bytes->length;) {
+        int64_t size = utf8_sequence(data, at, bytes->length);
+        if (size == 0) {
+            return at;
+        }
+        at += size;
+    }
+    return -1;
+}
+
+// Two lowercase hexadecimal digits per byte.
+String *destrier_bytes_to_hex(String *bytes) {
+    static const char digits[] = "0123456789abcdef";
+    char *buffer = allocate_bytes((size_t)bytes->length * 2 + 1);
+    for (int64_t index = 0; index < bytes->length; index++) {
+        unsigned char byte = (unsigned char)bytes->bytes[index];
+        buffer[2 * index] = digits[byte >> 4];
+        buffer[2 * index + 1] = digits[byte & 15];
+    }
+    String *text = destrier_string_new(buffer, bytes->length * 2);
+    free(buffer);
+    return text;
+}
+
+static int hex_digit(char digit) {
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+    return -1;
+}
+
+// Hexadecimal text (either case, two digits per byte) as bytes, or NULL.
+String *destrier_bytes_from_hex(String *text) {
+    if (text->length % 2 != 0) {
+        return NULL;
+    }
+    int64_t length = text->length / 2;
+    char *buffer = allocate_bytes((size_t)length + 1);
+    for (int64_t index = 0; index < length; index++) {
+        int high = hex_digit(text->bytes[2 * index]);
+        int low = hex_digit(text->bytes[2 * index + 1]);
+        if (high < 0 || low < 0) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)(high << 4 | low);
+    }
+    String *bytes = destrier_string_new(buffer, length);
+    free(buffer);
+    return bytes;
+}
+
+// Base64 (RFC 4648), padded; `url` picks the URL-safe alphabet, unpadded.
+String *destrier_bytes_to_base64(String *bytes, int64_t url) {
+    const char *alphabet =
+        url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    char *buffer = allocate_bytes((size_t)(bytes->length + 2) / 3 * 4 + 1);
+    int64_t written = 0;
+    for (int64_t at = 0; at < bytes->length; at += 3) {
+        int64_t left = bytes->length - at;
+        uint32_t group = (uint32_t)data[at] << 16;
+        if (left > 1) {
+            group |= (uint32_t)data[at + 1] << 8;
+        }
+        if (left > 2) {
+            group |= data[at + 2];
+        }
+        buffer[written++] = alphabet[group >> 18 & 63];
+        buffer[written++] = alphabet[group >> 12 & 63];
+        if (left > 1) {
+            buffer[written++] = alphabet[group >> 6 & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+        if (left > 2) {
+            buffer[written++] = alphabet[group & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+    }
+    String *text = destrier_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+static int base64_digit(char digit) {
+    if (digit >= 'A' && digit <= 'Z') {
+        return digit - 'A';
+    }
+    if (digit >= 'a' && digit <= 'z') {
+        return digit - 'a' + 26;
+    }
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0' + 52;
+    }
+    if (digit == '+' || digit == '-') {
+        return 62;
+    }
+    if (digit == '/' || digit == '_') {
+        return 63;
+    }
+    return -1;
+}
+
+// Base64 in either alphabet, padded or not, as bytes, or NULL. Line breaks
+// (as in MIME and PEM) are skipped.
+String *destrier_bytes_from_base64(String *text) {
+    char *buffer = allocate_bytes((size_t)text->length / 4 * 3 + 3);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int count = 0;
+    int64_t at = 0;
+    for (; at < text->length; at++) {
+        char digit = text->bytes[at];
+        if (digit == '\r' || digit == '\n') {
+            continue;
+        }
+        if (digit == '=') {
+            break;
+        }
+        int value = base64_digit(digit);
+        if (value < 0) {
+            free(buffer);
+            return NULL;
+        }
+        group = group << 6 | (uint32_t)value;
+        if (++count == 4) {
+            buffer[written++] = (char)(group >> 16);
+            buffer[written++] = (char)(group >> 8);
+            buffer[written++] = (char)group;
+            group = 0;
+            count = 0;
+        }
+    }
+    // Only padding may follow the digits.
+    for (; at < text->length; at++) {
+        char rest = text->bytes[at];
+        if (rest != '=' && rest != '\r' && rest != '\n') {
+            free(buffer);
+            return NULL;
+        }
+    }
+    if (count == 1) {
+        free(buffer);
+        return NULL;
+    }
+    if (count == 2) {
+        buffer[written++] = (char)(group >> 4);
+    } else if (count == 3) {
+        buffer[written++] = (char)(group >> 10);
+        buffer[written++] = (char)(group >> 2);
+    }
+    String *bytes = destrier_string_new(buffer, written);
+    free(buffer);
+    return bytes;
 }
 
 // ----- Library: numbers ------------------------------------------------------

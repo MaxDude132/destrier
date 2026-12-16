@@ -41,8 +41,8 @@ fun list(page: Int = 1, size: Int = 20, v: Int = depends(version)) -> String ! I
     "page {page} of {size}, v{v}"
 }
 
-fun see(response: Response) {
-    print("{response.status} {response.body}")
+fun see(response: Response) -> Unit ! TextError {
+    print("{response.status} {response.text()!}")
 }
 
 see(
@@ -66,9 +66,9 @@ see(
         ),
     ),
 )
-see(app.test(Request.get("/shapes?page=2").with_header("accept-version", "1")))
-see(app.test(Request.get("/shapes?page=0").with_header("accept-version", "1")))
-see(app.test(Request.get("/shapes?size=500").with_header("accept-version", "1")))
-see(app.test(Request.get("/shapes?page=60").with_header("accept-version", "1")))
-see(app.test(Request.get("/shapes?page=7").with_header("accept-version", "1")))
-see(app.test(Request.get("/shapes").with_header("accept-version", "3")))
+see(app.test(Request.get("/shapes?page=2").with_header("accept-version", "1")))!
+see(app.test(Request.get("/shapes?page=0").with_header("accept-version", "1")))!
+see(app.test(Request.get("/shapes?size=500").with_header("accept-version", "1")))!
+see(app.test(Request.get("/shapes?page=60").with_header("accept-version", "1")))!
+see(app.test(Request.get("/shapes?page=7").with_header("accept-version", "1")))!
+see(app.test(Request.get("/shapes").with_header("accept-version", "3")))!

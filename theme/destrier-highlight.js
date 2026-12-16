@@ -29,7 +29,7 @@
                     "destructive data unique cascade clear restrict",
                 literal: "true false none self",
                 built_in:
-                    "Int Float Bool String Unit List Map Set Pair Generator Never print " +
+                    "Int Float Bool String Bytes Unit List Map Set Pair Generator Never print " +
                     "read_line panic eprint",
             },
             contains: [

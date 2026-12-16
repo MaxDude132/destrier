@@ -11,9 +11,10 @@ from path import join
 
 | Function | Gives | Notes |
 | --- | --- | --- |
-| `read_file(path)` | `String ! FileError` | The whole file, as UTF-8 text |
-| `write_file(path, contents)` | `Unit ! FileError` | Creates the file or replaces its contents |
-| `append_file(path, contents)` | `Unit ! FileError` | Adds to the end; creates a missing file |
+| `read_file(path)` | `String ! FileError` | The whole file, as UTF-8 text; fails when it is not UTF-8 |
+| `read_bytes(path)` | `Bytes ! FileError` | The whole file, as [`Bytes`](text-lists-numbers.md#bytes): any file, a picture or a zip |
+| `write_file(path, contents)` | `Unit ! FileError` | Creates the file or replaces its contents, text or bytes |
+| `append_file(path, contents)` | `Unit ! FileError` | Adds text or bytes to the end; creates a missing file |
 | `delete_file(path)` | `Unit ! FileError` | Files only, not folders |
 | `file_exists(path)` | `Bool` | `true` for folders too |
 | `list_folder(path)` | `List<String> ! FileError` | The names inside the folder, sorted |
@@ -21,7 +22,9 @@ from path import join
 | `delete_folder(path)` | `Unit ! FileError` | The folder and everything in it |
 | `temporary_folder()` | `TemporaryFolder ! FileError` | A new empty folder, deleted by its `with` block (below) |
 
-A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message.
+A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message. `read_file` on a file that is not UTF-8 fails with `not UTF-8 text at byte N (read it with read_bytes)`.
+
+`contents` is text or bytes: any value with a `to_bytes()` method. Copying a file of any kind is `write_file(copy, read_bytes(original)!)!`.
 
 ```destrier
 from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder

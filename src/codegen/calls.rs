@@ -154,6 +154,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.bytes_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -1035,6 +1043,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
+            CType::Bytes => {
+                let text = self.call_runtime_value("destrier_bytes_to_hex", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Int => {
                 let text = self.call_runtime_value("destrier_int_to_string", &[value.value])?;
                 self.release(value.value, &value.ty)?;
@@ -1191,8 +1204,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "arguments"
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
-            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-            | "delete_folder" | "zone_data" => {
+            "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
+            | "create_folder" | "delete_folder" | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
@@ -1213,6 +1226,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
             "process_run" => vec!["request".into()],
+            "bytes_text" => vec!["bytes".into()],
             "server_state" | "security_run" | "mail_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1305,6 +1319,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "read_bytes" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let contents = self
+                    .call_runtime_value("destrier_read_bytes", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(contents, "")?;
+                self.file_result(path, CType::Bytes, contents.into(), failed, slot, span)?
             }
             "list_folder" => {
                 let path = values[0].clone();
@@ -1448,6 +1471,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            // The same object, as the server's protocol text.
+            "bytes_text" => Value {
+                value: values[0].value,
+                ty: CType::String,
+            },
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1715,7 +1743,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
             }
             "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
@@ -1743,7 +1771,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                let ty = if name == "browser_fetch" {
+                    CType::String
+                } else {
+                    CType::Bytes
+                };
+                self.file_result(url, ty, answer.into(), failed, slot, span)?
             }
             "arguments" => {
                 let info = self.type_info(&CType::String)?;

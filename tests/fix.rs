@@ -117,3 +117,18 @@ fn fixes_a_servers_media_folder_text() {
         "from server import Server\nfrom storage import Bucket, Folder\n\napp = Server(media = Folder(\"\"))\n"
     );
 }
+
+#[test]
+fn fixes_text_given_where_bytes_are_wanted() {
+    // Since spec item 146 bodies are `Bytes`: text built by hand gets
+    // `.to_bytes()`, inside parentheses only when it is more than one
+    // operand.
+    let path = place("bytes");
+    let before = "from http import Request, Response\n\nname = \"Ada\"\nfirst = Response(200, \"OK\", Map(), \"hello\")\nsecond = Request(\"PUT\", \"/users/1\", Map(), \"\\{\\\"name\\\": \\\"\" + name + \"\\\"}\")\nthird = Response(200, \"OK\", Map(), name)\nprint(first.status + third.status)\nprint(second.method)\n";
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(count, 3);
+    assert_eq!(
+        fixed,
+        "from http import Request, Response\n\nname = \"Ada\"\nfirst = Response(200, \"OK\", Map(), \"hello\".to_bytes())\nsecond = Request(\"PUT\", \"/users/1\", Map(), (\"\\{\\\"name\\\": \\\"\" + name + \"\\\"}\").to_bytes())\nthird = Response(200, \"OK\", Map(), name.to_bytes())\nprint(first.status + third.status)\nprint(second.method)\n"
+    );
+}

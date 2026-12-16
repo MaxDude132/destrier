@@ -1,0 +1,17 @@
+from files import read_file, read_bytes
+from http import Response
+
+data = "abc".to_bytes()
+// Bytes are shown on purpose, never by interpolation.
+print(data)
+print("got {data}")
+// Text where bytes are wanted, and bytes where text is wanted.
+response = Response(200, "OK", Map(), "hello")
+words: String = read_bytes("notes.txt")!
+// Bytes and text do not mix.
+both = data + "d"
+// `to_text` can fail.
+text: String = data.to_text()
+// Bytes are not keys.
+seen: Set<Bytes> = Set()
+print(Bytes.from_text("x"))

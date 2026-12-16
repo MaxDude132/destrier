@@ -92,6 +92,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | JSON: both `Json` values and typed classes, exact key names | 2026-12-13 | [item 69](spec-questions.md#item-69) |
 | HTTP: exact URL targets, status 400+ fails, simple and full forms | 2026-12-13 | [item 70](spec-questions.md#item-70) |
 | Library additions from the sample programs; `system` module | 2026-12-14 | [item 73](spec-questions.md#item-73), [item 74](spec-questions.md#item-74) |
+| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 146](spec-questions.md#item-146) |
 
 ## Applications
 

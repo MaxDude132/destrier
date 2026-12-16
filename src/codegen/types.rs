@@ -19,6 +19,8 @@ pub enum CType {
     Float,
     Bool,
     String,
+    /// `Bytes`, the runtime's `String` object holding any bytes.
+    Bytes,
     Unit,
     List(Rc<CType>),
     Generator(Rc<CType>),
@@ -81,6 +83,7 @@ impl CType {
     pub fn is_counted(&self) -> bool {
         match self {
             CType::String
+            | CType::Bytes
             | CType::Int
             | CType::List(_)
             | CType::Generator(_)
@@ -148,6 +151,7 @@ impl fmt::Display for CType {
             CType::Int => write!(formatter, "Int"),
             CType::Float => write!(formatter, "Float"),
             CType::Bool => write!(formatter, "Bool"),
+            CType::Bytes => write!(formatter, "Bytes"),
             CType::String => write!(formatter, "String"),
             CType::Unit => write!(formatter, "Unit"),
             CType::List(element) => write!(formatter, "List<{element}>"),

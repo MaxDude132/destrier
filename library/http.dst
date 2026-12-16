@@ -8,13 +8,31 @@
 
 from time import Duration
 
+// What a request or a response body may be given as: text or bytes, or
+// any value with a `to_bytes` method.
+type Body = {
+    fun to_bytes() -> Bytes
+}
+
 // What the server answered. Header names are lowercase; a header sent more
 // than once has its values joined with ", ".
 class Response {
     status: Int
     reason: String
     headers: Map<String, String>
-    body: String
+    // Its bytes, as they came: `text()` reads them as text.
+    body: Bytes
+
+    // A response whose body is `body`, text or bytes:
+    // `Response.of(200, "OK", Map("content-type" -> "text/plain"), "Hello")`.
+    fun of(status: Int, reason: String, headers: Map<String, String>, body: Body) -> Response {
+        Response(status, reason, headers, body.to_bytes())
+    }
+
+    // The body as text; fails when it is not UTF-8.
+    fun text() -> String ! TextError {
+        self.body.to_text()
+    }
 
     // The value of a header, by its name in any case.
     fun header(name: String) -> String? {
@@ -56,7 +74,7 @@ class HttpError {
     url: String
     status: Int?
     message: String
-    body: String?
+    body: Bytes?
 
     fun to_string() -> String {
         "{self.url}: {self.message}"
@@ -70,7 +88,8 @@ class Request {
     method: String
     url: String
     headers: Map<String, String>
-    body: String
+    // Its bytes: `text()` reads them as text.
+    body: Bytes
     timeout: Duration = Duration.of_seconds(30)
     // On a server: the address of the client that sent it.
     client: String = ""
@@ -79,31 +98,36 @@ class Request {
     attributes: Map<String, String> = Map()
 
     fun get(url: String) -> Request {
-        Request("GET", url, Map(), "", Duration.of_seconds(30))
+        Request("GET", url, Map(), "".to_bytes(), Duration.of_seconds(30))
     }
 
     fun head(url: String) -> Request {
-        Request("HEAD", url, Map(), "", Duration.of_seconds(30))
+        Request("HEAD", url, Map(), "".to_bytes(), Duration.of_seconds(30))
     }
 
-    fun post(url: String, body: String) -> Request {
-        Request("POST", url, Map(), body, Duration.of_seconds(30))
+    fun post(url: String, body: Body) -> Request {
+        Request("POST", url, Map(), body.to_bytes(), Duration.of_seconds(30))
     }
 
-    fun put(url: String, body: String) -> Request {
-        Request("PUT", url, Map(), body, Duration.of_seconds(30))
+    fun put(url: String, body: Body) -> Request {
+        Request("PUT", url, Map(), body.to_bytes(), Duration.of_seconds(30))
     }
 
-    fun patch(url: String, body: String) -> Request {
-        Request("PATCH", url, Map(), body, Duration.of_seconds(30))
+    fun patch(url: String, body: Body) -> Request {
+        Request("PATCH", url, Map(), body.to_bytes(), Duration.of_seconds(30))
     }
 
     fun delete(url: String) -> Request {
-        Request("DELETE", url, Map(), "", Duration.of_seconds(30))
+        Request("DELETE", url, Map(), "".to_bytes(), Duration.of_seconds(30))
     }
 
     fun options(url: String) -> Request {
-        Request("OPTIONS", url, Map(), "", Duration.of_seconds(30))
+        Request("OPTIONS", url, Map(), "".to_bytes(), Duration.of_seconds(30))
+    }
+
+    // The body as text; fails when it is not UTF-8.
+    fun text() -> String ! TextError {
+        self.body.to_text()
     }
 
     // The same request with one more header (or a new value for it).
@@ -122,27 +146,29 @@ fun get(
     headers: Map<String, String> = Map(),
     timeout: Duration = Duration.of_seconds(30),
 ) -> Response ! HttpError {
-    finish(url, http_read("GET", url, header_text(headers), "", milliseconds(timeout)))
+    finish(url, http_read("GET", url, header_text(headers), "".to_bytes(), milliseconds(timeout)))
 }
 
 // POST: sends the body to the URL.
 fun post(
     url: String,
-    body: String,
+    body: Body,
     headers: Map<String, String> = Map(),
     timeout: Duration = Duration.of_seconds(30),
 ) -> Response ! HttpError {
-    finish(url, http_write("POST", url, header_text(headers), body, milliseconds(timeout)))
+    sent = body.to_bytes()
+    finish(url, http_write("POST", url, header_text(headers), sent, milliseconds(timeout)))
 }
 
 // PUT: stores the body at the URL.
 fun put(
     url: String,
-    body: String,
+    body: Body,
     headers: Map<String, String> = Map(),
     timeout: Duration = Duration.of_seconds(30),
 ) -> Response ! HttpError {
-    finish(url, http_write("PUT", url, header_text(headers), body, milliseconds(timeout)))
+    sent = body.to_bytes()
+    finish(url, http_write("PUT", url, header_text(headers), sent, milliseconds(timeout)))
 }
 
 // DELETE: removes the resource at the URL.
@@ -151,7 +177,8 @@ fun delete(
     headers: Map<String, String> = Map(),
     timeout: Duration = Duration.of_seconds(30),
 ) -> Response ! HttpError {
-    finish(url, http_write("DELETE", url, header_text(headers), "", milliseconds(timeout)))
+    nothing = "".to_bytes()
+    finish(url, http_write("DELETE", url, header_text(headers), nothing, milliseconds(timeout)))
 }
 
 // Makes any request. GET and HEAD count as reads of the URL, every other
@@ -202,44 +229,44 @@ class Client {
 
     // GET: reads the resource at the URL.
     fun get(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
-        self.send(Request("GET", url, headers, "", self.timeout))
+        self.send(Request("GET", url, headers, "".to_bytes(), self.timeout))
     }
 
     // HEAD: the headers GET would give, without the body.
     fun head(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
-        self.send(Request("HEAD", url, headers, "", self.timeout))
+        self.send(Request("HEAD", url, headers, "".to_bytes(), self.timeout))
     }
 
     // POST: sends the body to the URL.
     fun post(
         url: String,
-        body: String,
+        body: Body,
         headers: Map<String, String> = Map(),
     ) -> Response ! HttpError {
-        self.send(Request("POST", url, headers, body, self.timeout))
+        self.send(Request("POST", url, headers, body.to_bytes(), self.timeout))
     }
 
     // PUT: stores the body at the URL.
     fun put(
         url: String,
-        body: String,
+        body: Body,
         headers: Map<String, String> = Map(),
     ) -> Response ! HttpError {
-        self.send(Request("PUT", url, headers, body, self.timeout))
+        self.send(Request("PUT", url, headers, body.to_bytes(), self.timeout))
     }
 
     // PATCH: changes part of the resource at the URL.
     fun patch(
         url: String,
-        body: String,
+        body: Body,
         headers: Map<String, String> = Map(),
     ) -> Response ! HttpError {
-        self.send(Request("PATCH", url, headers, body, self.timeout))
+        self.send(Request("PATCH", url, headers, body.to_bytes(), self.timeout))
     }
 
     // DELETE: removes the resource at the URL.
     fun delete(url: String, headers: Map<String, String> = Map()) -> Response ! HttpError {
-        self.send(Request("DELETE", url, headers, "", self.timeout))
+        self.send(Request("DELETE", url, headers, "".to_bytes(), self.timeout))
     }
 
     // Makes any request, with the request's own timeout.
@@ -294,16 +321,19 @@ private fun header_line(header: Pair<String, String>) -> String {
 
 // Turns what the runtime gives (the status code, the status line, the
 // header lines, an empty line, then the body) into a response or a failure.
-private fun finish(url: String, answer: String ! FileError) -> Response ! HttpError {
-    text = match answer {
+private fun finish(url: String, answer: Bytes ! FileError) -> Response ! HttpError {
+    exchanged = match answer {
         Failure(error) => fail HttpError(url, none, error.message, none)
         exchanged => exchanged
     }
-    // Split by bytes, not characters: a body that is not UTF-8 (a picture)
-    // may start with bytes that a character position would skip.
-    pieces = text.split("\n\n")
-    head = (pieces.first() ?? "").lines()
-    body = pieces.skip(1).join("\n\n")
+    // The head is text; the body is bytes, kept as they came.
+    split = exchanged.index_of("\n\n".to_bytes()) ?? exchanged.length()
+    head_text = match exchanged.slice(0, split).to_text() {
+        Failure(error) => fail HttpError(url, none, "the answer's headers are {error}", none)
+        text => text
+    }
+    head = head_text.lines()
+    body = exchanged.slice(split + 2, exchanged.length())
     status = (head.first() ?? "").to_int() ?? 0
     status_line = head.get(1) ?? ""
     reason = reason_of(status_line)
