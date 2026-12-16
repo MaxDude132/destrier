@@ -13,7 +13,7 @@
 FROM debian:bookworm-slim AS build
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Which dst to install: a release such as 0.2.0, or nightly (the newest

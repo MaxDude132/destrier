@@ -28,6 +28,7 @@ pub mod json;
 pub mod lexer;
 pub mod lift;
 pub mod modules;
+pub mod packages;
 pub mod parser;
 pub mod server;
 pub mod source;
