@@ -1,0 +1,84 @@
+class Message
+  text: String
+  from_user: Int
+fun told(item: String) -> Unit ! redis.RedisError
+fun visit(page: String) -> Int ! redis.RedisError
+fun read(user: Int) -> List<Message> ! redis.RedisError
+  first: Message?
+  rest: List<Message>
+class Sessions
+  fun get(key: String) -> Message?
+    found: String
+  fun put(key: String, value: Message, expires: time.Duration?)
+  fun change(key: String, step: (Message?) -> Message, expires: time.Duration?) -> Message
+    old: String?
+    current: Message?
+    new: Message
+  fun forget(key: String)
+class Cache
+  fun url() -> String
+  fun run(words: List<String>) -> redis.Reply ! redis.RedisError
+class Greeting
+  fun redis_key() -> String
+  fun get() -> String? ! redis.RedisError
+    found: String
+  fun put(value: String, expires: time.Duration?) -> Unit ! redis.RedisError
+  fun forget() -> Unit ! redis.RedisError
+  fun expire(after: time.Duration) -> Unit ! redis.RedisError
+  fun exists() -> Bool ! redis.RedisError
+class Hits
+  page: String
+  fun redis_key() -> String
+  fun get() -> Int ! redis.RedisError
+  fun add(step: Int) -> Int ! redis.RedisError
+    tokens: List<String>
+  fun put(value: Int, expires: time.Duration?) -> Unit ! redis.RedisError
+  fun forget() -> Unit ! redis.RedisError
+  fun expire(after: time.Duration) -> Unit ! redis.RedisError
+  fun exists() -> Bool ! redis.RedisError
+class Inbox
+  user: Int
+  fun redis_key() -> String
+  fun push(item: Message) -> Unit ! redis.RedisError
+  fun push_front(item: Message) -> Unit ! redis.RedisError
+  fun pop() -> Message? ! redis.RedisError
+    tokens: List<String>
+    found: String
+  fun pop_back() -> Message? ! redis.RedisError
+    tokens: List<String>
+    found: String
+  fun items() -> List<Message> ! redis.RedisError
+  fun take(count: Int) -> List<Message> ! redis.RedisError
+  fun size() -> Int ! redis.RedisError
+  fun forget() -> Unit ! redis.RedisError
+  fun expire(after: time.Duration) -> Unit ! redis.RedisError
+  fun exists() -> Bool ! redis.RedisError
+class Online
+  fun redis_key() -> String
+  fun add(item: String) -> Unit ! redis.RedisError
+  fun remove(item: String) -> Unit ! redis.RedisError
+  fun has(item: String) -> Bool ! redis.RedisError
+  fun items() -> List<String> ! redis.RedisError
+  fun size() -> Int ! redis.RedisError
+  fun forget() -> Unit ! redis.RedisError
+  fun expire(after: time.Duration) -> Unit ! redis.RedisError
+  fun exists() -> Bool ! redis.RedisError
+class Profiles
+  fun redis_key() -> String
+  fun get(field: String) -> Message? ! redis.RedisError
+    found: String
+  fun put(field: String, value: Message) -> Unit ! redis.RedisError
+  fun remove(field: String) -> Unit ! redis.RedisError
+  fun has(field: String) -> Bool ! redis.RedisError
+  fun all() -> Map<String, Message> ! redis.RedisError
+  fun fields() -> List<String> ! redis.RedisError
+  fun size() -> Int ! redis.RedisError
+  fun forget() -> Unit ! redis.RedisError
+  fun expire(after: time.Duration) -> Unit ! redis.RedisError
+  fun exists() -> Bool ! redis.RedisError
+class News
+  fun redis_key() -> String
+  fun publish(item: String) -> Unit ! redis.RedisError
+  fun listen() -> Generator<String>
+fun built_in.failure.map<S, E, F>(value: S ! E, change: (E) -> F) -> S ! F
+script

@@ -35,6 +35,7 @@
 - [Databases and migrations](library/sql.md)
 - [Web servers](library/server.md)
 - [Stores: shared state in memory](library/stores.md)
+- [Redis](library/redis.md)
 - [Pages in the browser](library/browser.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)

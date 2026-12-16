@@ -654,6 +654,10 @@ impl Formatter<'_> {
                     text(format!("store {}: ", store.name.name)),
                     self.type_expression(&store.value_type),
                 ];
+                if let Some(location) = &store.location {
+                    parts.push(text(" on "));
+                    parts.push(self.expression(location));
+                }
                 if let Some(limit) = &store.limit {
                     parts.push(text(" (limit = "));
                     parts.push(self.expression(limit));
@@ -661,6 +665,7 @@ impl Formatter<'_> {
                 }
                 concat(parts)
             }
+            Item::Redis(block) => self.redis(block),
             Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
             Item::Foreign(foreign) => self.foreign(foreign),
@@ -740,6 +745,34 @@ impl Formatter<'_> {
             self.expression(&database.location),
             text(" "),
             self.body(database.span, 2, opening, lines),
+        ])
+    }
+
+    /// `redis Name on location { keys }`, one key per line.
+    fn redis(&self, block: &RedisBlock) -> Doc {
+        let opening = self.opening_comment(block.location.span.end);
+        let lines = self.lines(
+            &block.keys,
+            |key| key.span,
+            |key| {
+                let mut parts = vec![text(format!("{} {}", key.kind.word(), key.name.name))];
+                if !key.parameters.is_empty() {
+                    parts.push(self.parameters(&key.parameters));
+                }
+                if let Some(value_type) = &key.value_type {
+                    parts.push(text(": "));
+                    parts.push(self.type_expression(value_type));
+                }
+                concat(parts)
+            },
+            block.span.end,
+        );
+        concat(vec![
+            self.private(&block.name),
+            text(format!("redis {} on ", block.name.name)),
+            self.expression(&block.location),
+            text(" "),
+            self.body(block.span, 2, opening, lines),
         ])
     }
 
@@ -1886,6 +1919,7 @@ fn item_span(item: &Item) -> Span {
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
         Item::Store(store) => store.span,
+        Item::Redis(block) => block.span,
     }
 }
 

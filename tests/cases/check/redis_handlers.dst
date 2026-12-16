@@ -1,0 +1,21 @@
+from redis import redis
+
+redis Cache on redis("redis://localhost") {
+    channel Room(id: Int): String
+    list Log: String
+}
+
+@Cache.on(Room)
+fun in_room(item: String) {
+    print(item)
+}
+
+@Cache.on(Log)
+fun logged(item: String) {
+    print(item)
+}
+
+@Cache.on(Missing)
+fun missing(item: String) {
+    print(item)
+}

@@ -118,4 +118,4 @@ Each store is a target of its own (see [effects](../language/effects.md)): reads
 
 ## What a store is not
 
-A store lives in the memory of one process. It is empty when the program starts, gone when it stops, and two server processes (two machines, or a server and a script) each have their own. Keep what must last or be shared between processes in a [database](sql.md); keep in a store what can be rebuilt: caches, counters for this run, the latest copy of something fetched.
+A store lives in the memory of one process. It is empty when the program starts, gone when it stops, and two server processes (two machines, or a server and a script) each have their own. Keep what must last in a [database](sql.md); keep in a store what can be rebuilt: caches, counters for this run, the latest copy of something fetched. A store shared by several processes is kept in Redis: `store Visits: Int on redis(url)` has the same functions (see [Redis](redis.md#stores-kept-in-redis)).

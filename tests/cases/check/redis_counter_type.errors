@@ -1,0 +1,7 @@
+error: a counter holds an `Int`, so it has no type
+ --> check/redis_counter_type.dst:4:17
+  |
+4 |     counter Hits: Int
+  |                 ^ remove the type
+
+1 error found in check/redis_counter_type.dst
