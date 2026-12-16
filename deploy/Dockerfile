@@ -18,9 +18,9 @@ RUN apt-get update \
 
 # Which dst to install: a release such as 0.2.0, or nightly (the newest
 # build of main). Pin a release for builds you can repeat.
-ARG MUR_VERSION=nightly
+ARG DST_VERSION=nightly
 RUN curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh \
-    | sh -s -- --version "$MUR_VERSION" --dir /usr/local/bin
+    | sh -s -- --version "$DST_VERSION" --dir /usr/local/bin
 
 WORKDIR /src
 COPY . .

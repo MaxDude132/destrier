@@ -10,8 +10,8 @@ Syntax colors for `.dst` files, and the Destrier language server (`dst lsp`): er
    ```sh
    cd editors/vscode
    npm install
-   npm run package                       # writes destrier-0.1.0.vsix
-   code --install-extension destrier-0.1.0.vsix
+   npm run package                       # writes destrier-1.0.0.vsix
+   code --install-extension destrier-1.0.0.vsix
    ```
 
 To format on save, add to your settings:
