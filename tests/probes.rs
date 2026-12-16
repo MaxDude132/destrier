@@ -1,4 +1,4 @@
-//! `dst coverage` and `dst debug` (spec item 140): the probes put before
+//! `dst coverage` and `dst debug` (spec item 141): the probes put before
 //! each line of code, the coverage report, and a debugging session driven
 //! as an editor drives it, over the Debug Adapter Protocol.
 

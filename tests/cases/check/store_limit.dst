@@ -1,0 +1,5 @@
+store Visits: Int (limit = 0)
+
+fun show() -> Int {
+    Visits.get("home") ?? 0
+}

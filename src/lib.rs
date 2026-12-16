@@ -35,6 +35,7 @@ pub mod probes;
 pub mod server;
 pub mod source;
 pub mod sql;
+pub mod stores;
 pub mod syntax;
 pub mod tree;
 pub mod types;

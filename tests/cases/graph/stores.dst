@@ -1,0 +1,6 @@
+store Visits: Int
+
+Visits.put("a", 1)
+x = Visits.get("a") ?? 0
+y = Visits.get("b") ?? 0
+print(x + y)
