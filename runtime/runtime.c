@@ -2568,6 +2568,65 @@ static uint32_t change_case(uint32_t code, bool upper) {
     return code;
 }
 
+// The length in bytes of the start of `string` (from `at`) that is `part`
+// ignoring the case of the letters `lowercase` changes, or -1: the two are
+// compared a character at a time in lowercase.
+static int64_t match_ignoring_case(String *string, int64_t at, String *part) {
+    int64_t start = at;
+    int64_t in_part = 0;
+    while (in_part < part->length) {
+        if (at >= string->length) {
+            return -1;
+        }
+        int64_t length;
+        int64_t part_length;
+        uint32_t mine = decode_character(string->bytes + at, string->length - at, &length);
+        uint32_t theirs =
+            decode_character(part->bytes + in_part, part->length - in_part, &part_length);
+        if (change_case(mine, false) != change_case(theirs, false)) {
+            return -1;
+        }
+        at += length > 0 ? length : 1;
+        in_part += part_length > 0 ? part_length : 1;
+    }
+    return at - start;
+}
+
+bool destrier_string_icontains(String *string, String *part) {
+    if (part->length == 0) {
+        return true;
+    }
+    for (int64_t start = 0; start < string->length;) {
+        if (match_ignoring_case(string, start, part) >= 0) {
+            return true;
+        }
+        int64_t length;
+        decode_character(string->bytes + start, string->length - start, &length);
+        start += length > 0 ? length : 1;
+    }
+    return false;
+}
+
+bool destrier_string_istarts_with(String *string, String *prefix) {
+    return match_ignoring_case(string, 0, prefix) >= 0;
+}
+
+// Tries each character boundary from which the rest of `string` is `suffix`.
+bool destrier_string_iends_with(String *string, String *suffix) {
+    if (suffix->length == 0) {
+        return true;
+    }
+    for (int64_t start = 0; start < string->length;) {
+        if (match_ignoring_case(string, start, suffix) == string->length - start) {
+            return true;
+        }
+        int64_t length;
+        decode_character(string->bytes + start, string->length - start, &length);
+        start += length > 0 ? length : 1;
+    }
+    return false;
+}
+
 String *destrier_string_case(String *string, int64_t upper) {
     // ASCII text keeps its length: each byte is mapped in place.
     int64_t ascii = 0;

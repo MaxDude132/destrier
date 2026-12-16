@@ -60,6 +60,21 @@ int sqlite3_set_authorizer(sqlite3 *db,
 int sqlite3_get_autocommit(sqlite3 *db);
 int sqlite3_reset(sqlite3_stmt *statement);
 int sqlite3_stmt_readonly(sqlite3_stmt *statement);
+typedef struct sqlite3_context sqlite3_context;
+typedef struct sqlite3_value sqlite3_value;
+int sqlite3_create_function_v2(sqlite3 *db, const char *name, int arguments, int encoding,
+                               void *data,
+                               void (*function)(sqlite3_context *, int, sqlite3_value **),
+                               void (*step)(sqlite3_context *, int, sqlite3_value **),
+                               void (*final)(sqlite3_context *), void (*destroy)(void *));
+int sqlite3_value_type(sqlite3_value *value);
+const unsigned char *sqlite3_value_text(sqlite3_value *value);
+int sqlite3_value_bytes(sqlite3_value *value);
+void *sqlite3_user_data(sqlite3_context *context);
+void sqlite3_result_null(sqlite3_context *context);
+void sqlite3_result_text(sqlite3_context *context, const char *text, int bytes,
+                         void (*destructor)(void *));
+void sqlite3_result_error_nomem(sqlite3_context *context);
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -79,6 +94,9 @@ int sqlite3_stmt_readonly(sqlite3_stmt *statement);
 #define SQLITE_READ 20
 #define SQLITE_UPDATE 23
 #define SQLITE_TRANSIENT ((void (*)(void *))-1)
+#define SQLITE_UTF8 1
+#define SQLITE_DETERMINISTIC 0x000000800
+#define SQLITE_INNOCUOUS 0x000200000
 
 // ----- Growing text -------------------------------------------------------------
 
@@ -1025,6 +1043,41 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
     slot->statement = prepared;
 }
 
+// `lower(text)` and `upper(text)` change the case of the letters `lowercase`
+// and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
+// `User.name.icontains(text)` then finds the same rows as on Postgres, whose
+// `lower` knows accented letters too. `LIKE` is made case-sensitive, as on
+// Postgres, so that `contains` is the same on both.
+static void sqlite_case(sqlite3_context *context, int count, sqlite3_value **values) {
+    (void)count;
+    if (sqlite3_value_type(values[0]) == SQLITE_NULL) {
+        sqlite3_result_null(context);
+        return;
+    }
+    const unsigned char *bytes = sqlite3_value_text(values[0]);
+    int64_t length = sqlite3_value_bytes(values[0]);
+    if (bytes == NULL) {
+        sqlite3_result_error_nomem(context);
+        return;
+    }
+    bool upper = sqlite3_user_data(context) != NULL;
+    // As in `destrier_string_case`, twice the length is always enough.
+    char *buffer = malloc((size_t)length * 2 + 1);
+    if (buffer == NULL) {
+        sqlite3_result_error_nomem(context);
+        return;
+    }
+    int64_t written = 0;
+    int64_t index = 0;
+    while (index < length) {
+        int64_t size;
+        uint32_t code = decode_character((const char *)bytes + index, length - index, &size);
+        written += encode_character(change_case(code, upper), buffer + written);
+        index += size;
+    }
+    sqlite3_result_text(context, buffer, (int)written, free);
+}
+
 static char *sqlite_open(Database *database, sqlite3 **out) {
     sqlite3 *db = NULL;
     int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
@@ -1042,8 +1095,9 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
         return message;
     }
     sqlite3_busy_timeout(db, 30000);
-    const char *setup = database->memory ? "PRAGMA foreign_keys = ON"
-                                         : "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON";
+    const char *setup = database->memory ? "PRAGMA foreign_keys = ON; PRAGMA case_sensitive_like = ON"
+                                         : "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; "
+                                           "PRAGMA case_sensitive_like = ON";
     char *error = NULL;
     if (sqlite3_exec(db, setup, NULL, NULL, &error) != SQLITE_OK) {
         char *message = text_format("cannot set up %s: %s", database->address,
@@ -1052,6 +1106,11 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
         sqlite3_close_v2(db);
         return message;
     }
+    static char upper_flag = 1;
+    int flags_case = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS;
+    sqlite3_create_function_v2(db, "lower", 1, flags_case, NULL, sqlite_case, NULL, NULL, NULL);
+    sqlite3_create_function_v2(db, "upper", 1, flags_case, &upper_flag, sqlite_case, NULL, NULL,
+                               NULL);
     *out = db;
     return NULL;
 }

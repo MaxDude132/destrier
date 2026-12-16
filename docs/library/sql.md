@@ -252,7 +252,7 @@ A condition is a Destrier expression about the table's columns, written with the
 
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
 - `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
-- On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included) and `is_empty()`.
+- On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included, and the case of letters too, on SQLite as on Postgres), `istarts_with(text)`, `iends_with(text)` and `icontains(text)` (the same, ignoring the case of letters, accented ones too) and `is_empty()`. On SQLite the runtime makes `LIKE` case-sensitive and gives `lower`/`upper` the case mapping of `lowercase`/`uppercase`, so a program's own SQL there agrees with Postgres too (on Postgres, `lower` follows the database's locale: one made with the `C` locale changes ASCII letters only).
 - Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep; through [relations](#conditions-through-relations), about some related row.
 - One of several values: `ids.contains(User.id)`, `["Ana", "Ben"].contains(User.name)`, with a list of values of the column's type (not for enum columns). An empty list matches no row.
 - Values may be any expression that does not mention the table: `User.age > limit + 1`.

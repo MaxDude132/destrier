@@ -201,6 +201,7 @@ fn postgres() {
         "sql_translated",
         "sql_translated_relations",
         "sql_relations",
+        "sql_case",
     ] {
         let (source, expected) = case(name);
         let source = source

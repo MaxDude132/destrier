@@ -1,0 +1,47 @@
+// `contains` matches the case of letters, on SQLite as on Postgres;
+// `icontains` ignores it, accented letters included (issue #116).
+from sql import sqlite, SqlError
+
+database Site on sqlite(":memory:") {
+    table Technology {
+        name: String
+    }
+}
+
+fun found(text: String) -> Int ! SqlError {
+    Technology.filter(Technology.name.icontains(text)).count()!
+}
+
+fun run() -> Unit ! SqlError {
+    Technology.create("Django")!
+    Technology.create("École")!
+    Technology.create("ÉLAN 100%")!
+    print(found("djan")!)
+    print(found("DJAN")!)
+    print(found("éco")!)
+    print(found("ÉCO")!)
+    print(found("élan")!)
+    print(found("0%")!)
+    print(found("1_0")!)
+    print(Technology.filter(Technology.name.contains("djan")).count()!)
+    print(Technology.filter(Technology.name.contains("Djan")).count()!)
+    print(Technology.filter(Technology.name.starts_with("d")).count()!)
+    print(Technology.filter(Technology.name.ends_with("GO")).count()!)
+    print(Technology.filter(Technology.name.istarts_with("dj")).count()!)
+    print(Technology.filter(Technology.name.istarts_with("éC")).count()!)
+    print(Technology.filter(Technology.name.iends_with("GO")).count()!)
+    print(Technology.filter(Technology.name.iends_with("0%")).count()!)
+    print(Technology.filter(Technology.name.iends_with("dj")).count()!)
+    // The same in memory.
+    print("Django".icontains("dJAN"))
+    print("ÉLAN".icontains("éla"))
+    print("Django".icontains(""))
+    print("Django".icontains("x"))
+    print("Django".contains("djan"))
+    print("École".istarts_with("éC"))
+    print("École".iends_with("OLE"))
+    print("École".iends_with("É"))
+    print("".iends_with(""))
+}
+
+run()!

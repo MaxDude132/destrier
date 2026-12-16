@@ -318,6 +318,9 @@ impl Types {
                     method("to_int", Type::optional(Type::Int)),
                     method("to_float", Type::optional(Type::Float)),
                     taking("contains", &[("part", Type::String)], Type::Bool),
+                    taking("icontains", &[("part", Type::String)], Type::Bool),
+                    taking("istarts_with", &[("prefix", Type::String)], Type::Bool),
+                    taking("iends_with", &[("suffix", Type::String)], Type::Bool),
                     taking("starts_with", &[("prefix", Type::String)], Type::Bool),
                     taking("ends_with", &[("suffix", Type::String)], Type::Bool),
                     taking(
