@@ -52,9 +52,12 @@ case $(uname -m) in
     *) fail "no prebuilt dst for $(uname -m) processors; build from source (see the README)" ;;
 esac
 # A shell running under Rosetta on an Apple Silicon Mac reports x86_64.
-if [ "$system" = macos ] && [ "$machine" = x86_64 ] &&
-    [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
-    machine=arm64
+if [ "$system" = macos ] && [ "$machine" = x86_64 ]; then
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        machine=arm64
+    else
+        fail "no prebuilt dst for Intel Macs: releases are built for Apple Silicon Macs only; build from source (see the README)"
+    fi
 fi
 platform=$system-$machine
 

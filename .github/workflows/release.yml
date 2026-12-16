@@ -54,8 +54,6 @@ jobs:
           # within its 15-minute queue limit; the newer image has more.
           - platform: macos-arm64
             runner: macos-26
-          - platform: macos-x86_64
-            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     env:
