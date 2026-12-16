@@ -152,32 +152,20 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
 fn make_apps(program: &mut Program) {
     let mut imported = Vec::new();
     for item in &program.items {
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "server"
-        {
-            for name in &import.names {
-                if name.name == "Server" || name.name == "Router" {
-                    imported.push(name.name.clone());
-                }
-            }
+        let Item::Import(import) = item else { continue };
+        if import.level != 0 || import.path.len() != 1 {
+            continue;
         }
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "browser"
-            && import.names.iter().any(|name| name.name == "Page")
-        {
-            imported.push("Page".to_string());
-        }
-        if let Item::Import(import) = item
-            && import.level == 0
-            && import.path.len() == 1
-            && import.path[0].name == "admin"
-            && import.names.iter().any(|name| name.name == "Admin")
-        {
-            imported.push("Admin".to_string());
+        let module = import.path[0].name.as_str();
+        for name in &import.names {
+            let kind = match (module, name.name.as_str()) {
+                ("server", "Server") => AppKind::Server,
+                ("server", "Router") => AppKind::Router,
+                ("browser", "Page") => AppKind::Page,
+                ("admin", "Admin") => AppKind::Admin,
+                _ => continue,
+            };
+            imported.push((name.bound().0.to_string(), kind));
         }
     }
     if imported.is_empty() {
@@ -199,14 +187,12 @@ fn make_apps(program: &mut Program) {
         let ExpressionKind::Name(called) = &callee.kind else {
             continue;
         };
-        if !imported.contains(called) {
+        let Some(kind) = imported
+            .iter()
+            .find(|(bound, _)| bound == called)
+            .map(|(_, kind)| *kind)
+        else {
             continue;
-        }
-        let kind = match called.as_str() {
-            "Server" => AppKind::Server,
-            "Page" => AppKind::Page,
-            "Admin" => AppKind::Admin,
-            _ => AppKind::Router,
         };
         *item = Item::App(App {
             name: name.clone(),
@@ -553,11 +539,12 @@ pub fn load_with(
                     );
                     continue;
                 }
-                if let Some(&earlier) = module.declared.get(&name.name) {
+                let (bound, bound_span) = name.bound();
+                if let Some(&earlier) = module.declared.get(bound) {
                     diagnostics.push(
                         Diagnostic::error(
-                            format!("`{}` is already declared in this file", name.name),
-                            name.span,
+                            format!("`{bound}` is already declared in this file"),
+                            bound_span,
                         )
                         .with_label("imported here")
                         .with_related(earlier, "declared here"),
@@ -565,12 +552,12 @@ pub fn load_with(
                     continue;
                 }
                 let full = target.full_name(&name.name);
-                if let Some(&earlier) = imported.get(&name.name) {
-                    if names.get(&name.name) != Some(&full) {
+                if let Some(&earlier) = imported.get(bound) {
+                    if names.get(bound) != Some(&full) {
                         diagnostics.push(
                             Diagnostic::error(
-                                format!("`{}` is imported twice", name.name),
-                                name.span,
+                                format!("`{bound}` is imported twice"),
+                                bound_span,
                             )
                             .with_label("imported again here")
                             .with_related(earlier, "first imported here"),
@@ -578,8 +565,8 @@ pub fn load_with(
                     }
                     continue;
                 }
-                imported.insert(name.name.clone(), name.span);
-                names.insert(name.name.clone(), full);
+                imported.insert(bound.to_string(), bound_span);
+                names.insert(bound.to_string(), full);
             }
         }
         renames.push(names);

@@ -490,16 +490,32 @@ impl Parser {
                 .with_help("name what to import: `from shapes import Circle, area`"));
         }
         self.advance();
-        let mut names = vec![self.identifier("a name to import")?];
+        let mut names = vec![self.import_name()?];
         while self.eat(&TokenKind::Comma) {
             self.skip_newlines();
-            names.push(self.identifier("a name to import")?);
+            names.push(self.import_name()?);
         }
         Ok(Import {
             level,
             path,
             names,
             span: self.span_from(start),
+        })
+    }
+
+    /// `name`, or `name as other`.
+    fn import_name(&mut self) -> Result<ImportName> {
+        let name = self.identifier("a name to import")?;
+        let alias = if matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "as") {
+            self.advance();
+            Some(self.identifier("the name to import it as")?)
+        } else {
+            None
+        };
+        Ok(ImportName {
+            name: name.name,
+            span: name.span,
+            alias,
         })
     }
 

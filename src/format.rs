@@ -630,7 +630,14 @@ impl Formatter<'_> {
                         path.join(".")
                     )),
                     nest(join(
-                        import.names.iter().map(|name| text(&name.name)).collect(),
+                        import
+                            .names
+                            .iter()
+                            .map(|name| match &name.alias {
+                                Some(alias) => text(format!("{} as {}", name.name, alias.name)),
+                                None => text(&name.name),
+                            })
+                            .collect(),
                         vec![text(","), Doc::Line],
                     )),
                 ]))

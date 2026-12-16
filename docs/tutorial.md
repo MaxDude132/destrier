@@ -982,6 +982,8 @@ print(area(Circle(radius = 2.0)))
 12.0
 ```
 
+`as` imports a name under another one, for two modules that declare the same name: `from i18n import fill as fill_text`.
+
 Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.dst`) makes that import an error until one of them is renamed.
 
 ## Where to go next

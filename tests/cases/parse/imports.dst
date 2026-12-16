@@ -1,5 +1,5 @@
 from geometry.shapes import Circle, area
-from .numbers import double
+from .numbers import double, triple as thrice
 from ..parent.module import first,
     second
 private fun helper() -> Int { 1 }
