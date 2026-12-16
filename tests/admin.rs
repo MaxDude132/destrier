@@ -583,12 +583,12 @@ fn many_to_many_fields_are_lists_of_rows() {
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
-        r#"201 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":1,"label":"Rust"},{"id":2,"label":"Go"}]}}"#,
-        r#"200 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        r#"201 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":1,"label":"Rust"},{"id":2,"label":"Go"}]},"computed":{}}"#,
+        r#"200 {"row":{"id":1,"title":"Site"},"label":"Site","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]},"computed":{}}"#,
         // Left out, the links stay.
-        r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]}}"#,
+        r#"200 {"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{"technologies":[{"id":2,"label":"Go"}]},"computed":{}}"#,
         // Lists leave them out: one query for them per row would be slow.
-        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"title":"Site 2"},"label":"Site 2","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines, expected, "{output}");
@@ -640,7 +640,7 @@ fn translated_columns_take_a_value_per_language() {
         r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"400 {"message":"a post needs its title in en","field":"","code":400}"#,
-        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1}"#,
+        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
         r#"[{"id":2,"label":"news"}]"#,
     ];
     let lines: Vec<&str> = output.lines().collect();

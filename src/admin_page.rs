@@ -117,6 +117,9 @@ fn build(
         return Err(render_all(&problems, server_sources));
     }
     let (text, names) = page_source(spec, &copier);
+    // What the page is built from, for the cache: its entry and the items
+    // copied from the server, without their places in the server's files.
+    let copied = without_spans(&format!("{:?}", copier.items));
     let entry = folder.join(format!("{NAME}_page.dst"));
     std::fs::write(&entry, &text)
         .map_err(|error| format!("error: cannot write the admin's page: {error}\n"))?;
@@ -150,13 +153,44 @@ fn build(
     if only_check {
         return Ok(page_head);
     }
+    // Building the page takes most of a server's build; the same page is
+    // taken from the cache.
+    let cached = format!(
+        "admin-{:016x}.wasm",
+        driver::cache_key(&[text.as_bytes(), copied.as_bytes()])
+    );
+    let wasm = folder.join(format!("{NAME}.wasm"));
+    if let Some(found) = driver::cached_file(&cached)
+        && std::fs::copy(&found, &wasm).is_ok()
+        && std::fs::write(folder.join("destrier.js"), driver::PAGE_SCRIPT).is_ok()
+    {
+        return Ok(page_head);
+    }
     lift::lift(&mut program, &mut checked);
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     };
     driver::build_web(&program, &checked, folder, NAME, reload, &page_head).map_err(shown)?;
+    driver::keep_in_cache(&wasm, &cached);
     Ok(page_head)
+}
+
+/// Debug text with every `Span { start: .., end: .. }` taken out.
+fn without_spans(text: &str) -> String {
+    const SPAN: &str = "Span { start: ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SPAN) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match rest.find('}') {
+            Some(end) => rest = &rest[end + 1..],
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn item_name(item: &Item) -> Option<String> {

@@ -500,8 +500,68 @@ fn compiled_runtime(
     Ok(in_work)
 }
 
-/// Removes the runtime objects unused for 30 days (those of older `dst`
-/// versions and compilers).
+/// A key for what a build made from `parts`, for [`cached_file`] and
+/// [`keep_in_cache`]: it also changes with the `dst` executable itself (its
+/// library and code generation) and the WebAssembly tools' settings.
+pub fn cache_key(parts: &[&[u8]]) -> u64 {
+    let mut key = Fnv::new();
+    key.add(env!("CARGO_PKG_VERSION").as_bytes());
+    if let Ok(metadata) = std::env::current_exe().and_then(std::fs::metadata) {
+        key.add(&metadata.len().to_le_bytes());
+        if let Ok(since) = metadata
+            .modified()
+            .map(|modified| modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
+        {
+            key.add(&since.as_nanos().to_le_bytes());
+        }
+    }
+    for variable in [
+        "DESTRIER_WEB_CC",
+        "DESTRIER_WASI_SYSROOT",
+        "CC",
+        "DESTRIER_FRAME_POINTERS",
+        "DESTRIER_NO_STACK_OBJECTS",
+    ] {
+        key.add(std::env::var(variable).unwrap_or_default().as_bytes());
+    }
+    for part in parts {
+        key.add(part);
+    }
+    key.finish()
+}
+
+/// A file kept by [`keep_in_cache`] under `name`, when there is one.
+pub fn cached_file(name: &str) -> Option<PathBuf> {
+    let found = cache_folder()?.join(name);
+    if !found.is_file() {
+        return None;
+    }
+    // Used now: pruning keeps it.
+    if let Ok(file) = std::fs::File::options().append(true).open(&found) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    Some(found)
+}
+
+/// Keeps a copy of `file` in the cache folder under `name` (nothing when
+/// there is no cache folder).
+pub fn keep_in_cache(file: &Path, name: &str) {
+    let Some(folder) = cache_folder() else {
+        return;
+    };
+    let partial = folder.join(format!("{name}.{}.partial", std::process::id()));
+    if std::fs::create_dir_all(&folder).is_ok()
+        && std::fs::copy(file, &partial).is_ok()
+        && std::fs::rename(&partial, folder.join(name)).is_ok()
+    {
+        prune_cache(&folder);
+    } else {
+        let _ = std::fs::remove_file(&partial);
+    }
+}
+
+/// Removes the runtime objects and admin pages unused for 30 days (those of
+/// older `dst` versions, compilers and programs).
 fn prune_cache(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
@@ -513,7 +573,8 @@ fn prune_cache(folder: &Path) {
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > month));
         let name = entry.file_name();
-        if stale && name.to_string_lossy().starts_with("runtime-") {
+        let name = name.to_string_lossy();
+        if stale && ["runtime-", "admin-", "page-"].iter().any(|kind| name.starts_with(kind)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -781,6 +842,18 @@ pub fn build_web(
             String::from_utf8_lossy(&result.stderr)
         )));
     }
+    write_page_files(folder, name, reload, head, !program.page_paths.is_empty())
+}
+
+/// The files beside a page's `<name>.wasm`: its script and HTML (and
+/// `404.html` when the page has routes).
+pub fn write_page_files(
+    folder: &Path,
+    name: &str,
+    reload: Option<u16>,
+    head: &crate::head::PageHead,
+    routes: bool,
+) -> Result<(), BuildError> {
     let write = |file: &str, text: &str| {
         std::fs::write(folder.join(file), text).map_err(|error| {
             BuildError::Tool(format!(
@@ -791,7 +864,7 @@ pub fn build_web(
     };
     write("destrier.js", PAGE_SCRIPT)?;
     write("index.html", &page_html(name, reload, head, "./", None))?;
-    if !program.page_paths.is_empty() {
+    if routes {
         // Static hosts (GitHub Pages and others) answer a path they have no
         // file for with 404.html: the page, which shows the route's view.
         write("404.html", &page_html(name, reload, head, "/", None))?;

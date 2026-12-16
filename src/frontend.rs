@@ -302,7 +302,26 @@ fn build_from(
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     };
-    driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
+    // The page's files decide what is built: an unchanged page is taken
+    // from the cache (its WebAssembly, and its native renderer).
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for file in &sources.files {
+        parts.push(file.name.as_bytes());
+        parts.push(file.text.as_bytes());
+    }
+    let key = driver::cache_key(&parts);
+    let wasm = folder.join(format!("{name}.wasm"));
+    let cached_wasm = format!("page-{key:016x}.wasm");
+    let routes = !program.page_paths.is_empty();
+    let from_cache = driver::cached_file(&cached_wasm).is_some_and(|found| {
+        std::fs::create_dir_all(folder).is_ok()
+            && std::fs::copy(&found, &wasm).is_ok()
+            && driver::write_page_files(folder, &name, reload, &head, routes).is_ok()
+    });
+    if !from_cache {
+        driver::build_web(&program, &checked, folder, &name, reload, &head).map_err(shown)?;
+        driver::keep_in_cache(&wasm, &cached_wasm);
+    }
     // `dst dev` rebuilds on each save: it skips the native build.
     if reload.is_some() {
         return Ok(Built {
@@ -317,7 +336,13 @@ fn build_from(
     }
     let work = driver::WorkDirectory::new().map_err(shown)?;
     let renderer = work.path.join("renderer");
-    driver::build(&program, &checked, Some(&sources), &renderer).map_err(shown)?;
+    let cached_renderer = format!("page-{key:016x}.renderer");
+    let renderer_cached = driver::cached_file(&cached_renderer)
+        .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
+    if !renderer_cached {
+        driver::build(&program, &checked, Some(&sources), &renderer).map_err(shown)?;
+        driver::keep_in_cache(&renderer, &cached_renderer);
+    }
     let ready = render_paths(&renderer, given, alone)?;
     let notes = Vec::new();
     for page in &ready {
