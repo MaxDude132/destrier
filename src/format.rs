@@ -1345,10 +1345,12 @@ impl Formatter<'_> {
                 when_absent,
                 ..
             } => group(concat(vec![
+                // The test stays on the subject's line: a line may start with
+                // `:` but not with `?` or `!`, which would end the statement.
                 self.expression_at(subject, level::OR),
+                text(format!(" {}", test.symbol())),
                 nest(concat(vec![
                     Doc::Line,
-                    text(format!("{} ", test.symbol())),
                     self.expression_at(when_present, level::OR),
                     Doc::Line,
                     text(": "),

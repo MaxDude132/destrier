@@ -1,0 +1,10 @@
+// A long `value ? a : b` breaks after the test, never before it (issue #94).
+fun describe(first_name_of_the_person: String?, second_name_of_the_person: String) -> List<String> {
+    chosen = first_name_of_the_person ? ["the first name is there and it is {first_name_of_the_person}", second_name_of_the_person] : []
+    count = first_name_of_the_person ? 1 : 2
+    chosen
+}
+
+fun parsed(text_of_the_number_given_by_the_person: String) -> Int {
+    text_of_the_number_given_by_the_person.to_int() ? text_of_the_number_given_by_the_person.length() * 1000 : 0
+}
