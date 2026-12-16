@@ -1037,8 +1037,10 @@ class Page<S, M> {
     head: Head = Head()
     // The paths `dst build --target web` writes ready-made HTML for, so
     // that search engines and link previews see the page's content. The
-    // paths of its routes without `{name}` parts are added.
-    paths: List<String> = ["/"]
+    // paths of its routes without `{name}` parts are added. Unless given,
+    // `/` is built when the page has no routes or one of them matches it,
+    // and never when its server answers `/` with a route of its own.
+    paths: List<String>? = none
     // URLs whose answers list more paths to build: each one, fetched while
     // building from `--api <url>` or `--data <folder>`, answers a JSON
     // array of paths (`["/blog/hello", "/blog/second"]`). For routes with
@@ -1602,13 +1604,24 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     }
     if kind == "paths" {
         // Its `paths`, and the paths of its routes that have no `{name}`.
+        // Unless given, `/` when the page shows it: it has no routes, or
+        // one of them matches `/` (else it would only show `/` as unknown).
+        routes = running.page.routes
+        given = match running.page.paths {
+            none => if routes.is_empty() || !(locate(routes, "/").route.is_empty()) {
+                ["/"]
+            } else {
+                []
+            }
+            paths => paths
+        }
         fun fixed(route: PageRoute<S, M>) -> Bool {
-            !route.path.contains("\{") && !running.page.paths.contains(route.path)
+            !route.path.contains("\{") && !given.contains(route.path)
         }
         fun route_path(route: PageRoute<S, M>) -> String {
             route.path
         }
-        listed = running.page.paths + running.page.routes.filter(fixed).map(route_path)
+        listed = given + routes.filter(fixed).map(route_path)
         base = rest.get(0) ?? ""
         fun from_data(url: String) -> String {
             paths_at(url, base)
