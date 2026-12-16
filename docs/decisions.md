@@ -125,5 +125,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Tables declared in files of their own, listed in their database as `table User`; the database's file is loaded with a table that a program imports | 2026-12-16 | [item 130](spec-questions.md#item-130) |
 | Uploads in S3-compatible buckets: `media` takes `Folder(path)` or a `storage.Bucket` (a shape both fit; `dst fix` rewrites `media = "..."`); `/media/` answered from the bucket through the server | 2026-12-16 | [item 135](spec-questions.md#item-135) |
 | Statements, schemas and migrations built database-neutral, then written per kind of database (`Backend`: SQLite, Postgres) at compile time; `connect(URL)` holds each backend's text and picks by driver; only values, list lengths and chained queries are put together when the program runs | 2026-12-16 | [item 136](spec-questions.md#item-136) |
+| Stores, shared state in memory: `store Visits: Int (limit = 1000)` declared like a database, `get`/`put`/`change`/`forget` by text key with optional expiry; writes held in atomic blocks and handlers (a clash reruns them); optional limit drops the least recently used key | 2026-12-16 | [item 137](spec-questions.md#item-137) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

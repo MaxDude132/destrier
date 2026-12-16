@@ -645,6 +645,19 @@ impl Formatter<'_> {
             }
             Item::Enum(enumeration) => self.enumeration(enumeration, &[]),
             Item::Database(database) => self.database(database),
+            Item::Store(store) => {
+                let mut parts = vec![
+                    self.private(&store.name),
+                    text(format!("store {}: ", store.name.name)),
+                    self.type_expression(&store.value_type),
+                ];
+                if let Some(limit) = &store.limit {
+                    parts.push(text(" (limit = "));
+                    parts.push(self.expression(limit));
+                    parts.push(text(")"));
+                }
+                concat(parts)
+            }
             Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
             Item::Annotated(annotated) => {
@@ -1802,6 +1815,7 @@ fn item_span(item: &Item) -> Span {
         Item::Migration(migration) => migration.span,
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
+        Item::Store(store) => store.span,
     }
 }
 

@@ -593,6 +593,16 @@ impl Server {
                         Vec::new(),
                     ));
                 }
+                Item::Store(store) => {
+                    symbols.push(symbol(
+                        &text,
+                        &store.name.name,
+                        13,
+                        store.span,
+                        store.name.span,
+                        Vec::new(),
+                    ));
+                }
                 Item::Database(database) => {
                     let children = database
                         .members
@@ -821,6 +831,12 @@ impl<'p> Index<'p> {
                     }
                 }
                 Item::Table(table) => index.table(table),
+                Item::Store(store) => {
+                    index
+                        .declarations
+                        .push((store.name.name.clone(), store.name.span, store.span));
+                    index.type_expression(&store.value_type);
+                }
                 Item::App(app) => {
                     index
                         .declarations
