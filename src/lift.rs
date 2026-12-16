@@ -15,6 +15,22 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn lift(program: &mut Program, checked: &mut Checked) {
+    if !checked.explicit_calls.is_empty() {
+        // `first<Int>(...)`: the checker recorded the type arguments; later
+        // phases see an ordinary call.
+        struct Untyped;
+        impl crate::web::visit::Visitor for Untyped {
+            fn expression(&mut self, expression: &mut Expression) {
+                if let ExpressionKind::TypeApplied { name, .. } = &expression.kind {
+                    expression.kind = ExpressionKind::Name(name.name.clone());
+                }
+                crate::web::visit::walk_expression(self, expression);
+            }
+        }
+        for item in &mut program.items {
+            crate::web::visit::walk_item(&mut Untyped, item);
+        }
+    }
     if checked.local_functions.is_empty() {
         return;
     }

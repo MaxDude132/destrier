@@ -1,0 +1,16 @@
+// `for` over a map goes through its entries in key order, as `entries()`.
+fun lines(scores: Map<String, Int>) -> List<String> {
+    (for entry in scores { "{entry.first}: {entry.second}" }).to_list()
+}
+
+ages = Map("Zoé" -> 30, "Ada" -> 36, "Bo" -> 9)
+for entry in ages {
+    print("{entry.first} is {entry.second}")
+}
+print(lines(Map("b" -> 2, "a" -> 1)).join(", "))
+empty: Map<Int, Int> = Map()
+for entry in empty {
+    print(entry.first)
+}
+total = (for entry in ages { entry.second }).to_list().sum()
+print(total)
