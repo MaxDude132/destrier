@@ -7794,30 +7794,12 @@ static size_t process_fields(const char *bytes, size_t length, char ***fields) {
     return count;
 }
 
-// The answer to `process_run`: how it went (`ok`, `exited`, `signal`,
-// `timeout` or `start`), the exit code or signal, what the program wrote
-// on its output and error output, and a message.
-static String *process_answer(const char *status, int code, const ProcessText *output,
-                              const ProcessText *errors, const char *message) {
-    ProcessText answer = {0};
-    process_add(&answer, "", 0);
-    char number[32];
-    snprintf(number, sizeof number, "%d", code);
-    process_field_c(&answer, status);
-    process_field_c(&answer, number);
-    process_field(&answer, output->bytes == NULL ? "" : output->bytes, output->length);
-    process_field(&answer, errors->bytes == NULL ? "" : errors->bytes, errors->length);
-    process_field_c(&answer, message);
-    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
-    free(answer.bytes);
-    return string;
-}
-
 #ifdef DESTRIER_WEB
+// A page cannot run programs: no answers, which `system.dst` reads as
+// failures to start.
 String *destrier_process_run(String *request) {
     (void)request;
-    ProcessText empty = {0};
-    return process_answer("start", 0, &empty, &empty, "a page cannot run programs");
+    return destrier_string_new("", 0);
 }
 #else
 #include <poll.h>
@@ -7876,25 +7858,64 @@ static int64_t process_now_ms(void) {
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-// Runs a program and waits for it. The request's fields: the program, the
-// folder to run it in ("" for this one), its input, the most milliseconds
-// it may take ("" for no limit), how many arguments follow, the arguments,
-// then the names of environment variables to set, then their values.
-String *destrier_process_run(String *request) {
+// One program of a `process_run` request, from its start to its answer.
+typedef struct ProcessJob {
     char **fields;
-    size_t count = process_fields(request->bytes, (size_t)request->length, &fields);
-    ProcessText output = {0};
-    ProcessText errors = {0};
-    String *answer = NULL;
+    size_t count;
+    const char *program;
+    pid_t child;
+    bool running;
+    bool timed_out;
+    int input;
+    int output_pipe;
+    int errors_pipe;
+    const char *input_text;
+    size_t input_length;
+    size_t fed;
+    int64_t limit;
+    int64_t deadline;
+    ProcessText output;
+    ProcessText errors;
+    // The job's answer as fields, once it has one.
+    ProcessText answer;
+} ProcessJob;
+
+static void process_job_answer(ProcessJob *job, const char *status, int code,
+                               const char *message) {
+    ProcessText *answer = &job->answer;
+    answer->length = 0;
+    process_add(answer, "", 0);
+    char number[32];
+    snprintf(number, sizeof number, "%d", code);
+    process_field_c(answer, status);
+    process_field_c(answer, number);
+    process_field(answer, job->output.bytes == NULL ? "" : job->output.bytes, job->output.length);
+    process_field(answer, job->errors.bytes == NULL ? "" : job->errors.bytes, job->errors.length);
+    process_field_c(answer, message);
+}
+
+// Starts a job: on success it is running, with its pipes open; otherwise it
+// has its answer. The request's fields: the program, the folder to run it
+// in ("" for this one), its input, the most milliseconds it may take (""
+// for no limit), how many arguments follow, the arguments, then the names
+// of environment variables to set, then their values.
+static void process_start(ProcessJob *job, const char *request, size_t request_length) {
+    job->input = job->output_pipe = job->errors_pipe = -1;
+    job->count = process_fields(request, request_length, &job->fields);
+    char **fields = job->fields;
+    size_t count = job->count;
     size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
     if (count < 5 || 5 + argument_count > count || (count - 5 - argument_count) % 2 != 0) {
-        answer = process_answer("start", 0, &output, &errors, "malformed request");
-        goto done;
+        job->program = "";
+        process_job_answer(job, "start", 0, "malformed request");
+        return;
     }
     const char *program = fields[0];
     const char *folder = fields[1];
-    const char *input = fields[2];
-    int64_t limit = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
+    job->program = program;
+    job->input_text = fields[2];
+    job->input_length = strlen(fields[2]);
+    job->limit = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
 
     // The environment: this program's, with the variables given replaced
     // or added.
@@ -7952,19 +7973,21 @@ String *destrier_process_run(String *request) {
     if (found == NULL) {
         char message[64 + 256];
         snprintf(message, sizeof message, "%.256s: program not found", program);
-        answer = process_answer("start", 0, &output, &errors, message);
+        process_job_answer(job, "start", 0, message);
         goto free_environment;
     }
     if (pipe(to_child) != 0 || pipe(from_child) != 0 || pipe(errors_from_child) != 0 ||
         pipe(report) != 0) {
         char message[256];
         snprintf(message, sizeof message, "cannot make pipes: %s", strerror(errno));
-        answer = process_answer("start", 0, &output, &errors, message);
+        process_job_answer(job, "start", 0, message);
         goto close_pipes;
     }
-    // Only the child's ends survive `exec`; the report pipe closes on a
-    // successful `exec`, which is how the parent tells it worked.
-    int ends[] = {to_child[1], from_child[0], errors_from_child[0], report[0], report[1]};
+    // Every end closes on `exec`: the child's are copied to 0, 1 and 2
+    // first, and the report pipe closing is how the parent tells that
+    // `exec` worked.
+    int ends[] = {to_child[0], to_child[1], from_child[0], from_child[1],
+                  errors_from_child[0], errors_from_child[1], report[0], report[1]};
     for (size_t index = 0; index < sizeof ends / sizeof ends[0]; index++) {
         fcntl(ends[index], F_SETFD, FD_CLOEXEC);
     }
@@ -7974,7 +7997,7 @@ String *destrier_process_run(String *request) {
     if (child < 0) {
         char message[256];
         snprintf(message, sizeof message, "cannot start a process: %s", strerror(errno));
-        answer = process_answer("start", 0, &output, &errors, message);
+        process_job_answer(job, "start", 0, message);
         goto close_pipes;
     }
     if (child == 0) {
@@ -7998,9 +8021,6 @@ String *destrier_process_run(String *request) {
         (void)!write(report[1], &failure, sizeof failure);
         _exit(127);
     }
-    process_close(&to_child[0]);
-    process_close(&from_child[1]);
-    process_close(&errors_from_child[1]);
     process_close(&report[1]);
     char what = 0;
     int failure = 0;
@@ -8021,121 +8041,23 @@ String *destrier_process_run(String *request) {
             snprintf(message, sizeof message, "cannot run %.256s: %s", program,
                      strerror(failure));
         }
-        answer = process_answer("start", 0, &output, &errors, message);
+        process_job_answer(job, "start", 0, message);
         goto close_pipes;
     }
-
-    // Feed the input and read both outputs at once, so that neither pipe
-    // fills up while the other is waited on.
+    job->child = child;
+    job->running = true;
+    job->input = to_child[1];
+    job->output_pipe = from_child[0];
+    job->errors_pipe = errors_from_child[0];
+    to_child[1] = from_child[0] = errors_from_child[0] = -1;
 #ifdef F_SETNOSIGPIPE
-    fcntl(to_child[1], F_SETNOSIGPIPE, 1);
+    fcntl(job->input, F_SETNOSIGPIPE, 1);
 #endif
-    sigset_t pipe_signal, previous;
-    sigemptyset(&pipe_signal);
-    sigaddset(&pipe_signal, SIGPIPE);
-    pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
-    fcntl(to_child[1], F_SETFL, fcntl(to_child[1], F_GETFL) | O_NONBLOCK);
-    size_t input_length = strlen(input);
-    size_t fed = 0;
-    if (input_length == 0) {
-        process_close(&to_child[1]);
+    fcntl(job->input, F_SETFL, fcntl(job->input, F_GETFL) | O_NONBLOCK);
+    if (job->input_length == 0) {
+        process_close(&job->input);
     }
-    int64_t deadline = limit < 0 ? -1 : process_now_ms() + limit;
-    bool timed_out = false;
-    while (from_child[0] >= 0 || errors_from_child[0] >= 0) {
-        struct pollfd watched[3];
-        int watched_count = 0;
-        int output_at = -1, errors_at = -1, input_at = -1;
-        if (from_child[0] >= 0) {
-            output_at = watched_count;
-            watched[watched_count++] = (struct pollfd){from_child[0], POLLIN, 0};
-        }
-        if (errors_from_child[0] >= 0) {
-            errors_at = watched_count;
-            watched[watched_count++] = (struct pollfd){errors_from_child[0], POLLIN, 0};
-        }
-        if (to_child[1] >= 0) {
-            input_at = watched_count;
-            watched[watched_count++] = (struct pollfd){to_child[1], POLLOUT, 0};
-        }
-        int wait = -1;
-        if (deadline >= 0) {
-            int64_t left = deadline - process_now_ms();
-            if (left <= 0) {
-                timed_out = true;
-                break;
-            }
-            wait = left > 1000000 ? 1000000 : (int)left;
-        }
-        int ready = poll(watched, (nfds_t)watched_count, wait);
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        char buffer[16384];
-        if (output_at >= 0 && watched[output_at].revents != 0) {
-            ssize_t got = read(from_child[0], buffer, sizeof buffer);
-            if (got > 0) {
-                process_add(&output, buffer, (size_t)got);
-            } else if (got == 0 || errno != EINTR) {
-                process_close(&from_child[0]);
-            }
-        }
-        if (errors_at >= 0 && watched[errors_at].revents != 0) {
-            ssize_t got = read(errors_from_child[0], buffer, sizeof buffer);
-            if (got > 0) {
-                process_add(&errors, buffer, (size_t)got);
-            } else if (got == 0 || errno != EINTR) {
-                process_close(&errors_from_child[0]);
-            }
-        }
-        if (input_at >= 0 && watched[input_at].revents != 0) {
-            ssize_t put = write(to_child[1], input + fed, input_length - fed);
-            if (put > 0) {
-                fed += (size_t)put;
-            }
-            // Done, or the program stopped reading: either way, no more.
-            if (fed == input_length || (put < 0 && errno != EAGAIN && errno != EINTR)) {
-                process_close(&to_child[1]);
-            }
-        }
-    }
-    process_close(&to_child[1]);
-#ifndef F_SETNOSIGPIPE
-    // Take back a SIGPIPE the writes above raised, before unblocking it.
-    sigset_t pending;
-    sigpending(&pending);
-    if (sigismember(&pending, SIGPIPE)) {
-        int taken;
-        sigwait(&pipe_signal, &taken);
-    }
-#endif
-    pthread_sigmask(SIG_SETMASK, &previous, NULL);
-    if (timed_out) {
-        kill(child, SIGKILL);
-    }
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (timed_out) {
-        char message[320];
-        snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms", program, limit);
-        answer = process_answer("timeout", 0, &output, &errors, message);
-    } else if (WIFEXITED(status)) {
-        int code = WEXITSTATUS(status);
-        char message[320];
-        snprintf(message, sizeof message, "%.256s exited with code %d", program, code);
-        answer = process_answer(code == 0 ? "ok" : "exited", code, &output, &errors,
-                                code == 0 ? "" : message);
-    } else {
-        int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-        char message[320];
-        snprintf(message, sizeof message, "%.256s was stopped by signal %d", program,
-                 signal_number);
-        answer = process_answer("signal", signal_number, &output, &errors, message);
-    }
+    job->deadline = job->limit < 0 ? -1 : process_now_ms() + job->limit;
 close_pipes:
     for (int index = 0; index < 2; index++) {
         process_close(&to_child[index]);
@@ -8150,14 +8072,162 @@ free_environment:
         free(environment[index]);
     }
     free(environment);
-done:
-    free(output.bytes);
-    free(errors.bytes);
-    for (size_t index = 0; index < count; index++) {
-        free(fields[index]);
+}
+
+// Reads what is ready on one of a job's pipes, closing it at its end.
+static void process_read(int *pipe_end, ProcessText *into) {
+    char buffer[16384];
+    ssize_t got = read(*pipe_end, buffer, sizeof buffer);
+    if (got > 0) {
+        process_add(into, buffer, (size_t)got);
+    } else if (got == 0 || errno != EINTR) {
+        process_close(pipe_end);
     }
-    free(fields);
-    return answer;
+}
+
+// Runs programs together and waits for all of them. The request has one
+// field per program, each a request as `process_start` takes it; the
+// answer has one field per program, in the same order, each the fields
+// `process_job_answer` writes.
+String *destrier_process_run(String *request) {
+    char **requests;
+    size_t job_count = process_fields(request->bytes, (size_t)request->length, &requests);
+    ProcessJob *jobs = allocate_bytes((job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    memset(jobs, 0, (job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    for (size_t index = 0; index < job_count; index++) {
+        process_start(&jobs[index], requests[index], strlen(requests[index]));
+    }
+
+    // Feed the inputs and read every output at once, so that no pipe fills
+    // up while another is waited on.
+    sigset_t pipe_signal, previous;
+    sigemptyset(&pipe_signal);
+    sigaddset(&pipe_signal, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
+    struct pollfd *watched = allocate_bytes((job_count * 3 + 1) * sizeof(struct pollfd));
+    int **owners = allocate_bytes((job_count * 3 + 1) * sizeof(int *));
+    for (;;) {
+        nfds_t watched_count = 0;
+        int64_t now = process_now_ms();
+        int64_t wait = -1;
+        for (size_t index = 0; index < job_count; index++) {
+            ProcessJob *job = &jobs[index];
+            if (!job->running || (job->output_pipe < 0 && job->errors_pipe < 0)) {
+                continue;
+            }
+            if (job->deadline >= 0) {
+                if (now >= job->deadline) {
+                    // Its pipes are closed at once: a program it started
+                    // may still hold them open.
+                    job->timed_out = true;
+                    kill(job->child, SIGKILL);
+                    process_close(&job->input);
+                    process_close(&job->output_pipe);
+                    process_close(&job->errors_pipe);
+                    continue;
+                }
+                int64_t left = job->deadline - now;
+                if (wait < 0 || left < wait) {
+                    wait = left;
+                }
+            }
+            int *ends[] = {&job->output_pipe, &job->errors_pipe, &job->input};
+            short events[] = {POLLIN, POLLIN, POLLOUT};
+            for (int end = 0; end < 3; end++) {
+                if (*ends[end] >= 0) {
+                    owners[watched_count] = ends[end];
+                    watched[watched_count++] = (struct pollfd){*ends[end], events[end], 0};
+                }
+            }
+        }
+        if (watched_count == 0) {
+            break;
+        }
+        int ready = poll(watched, watched_count, wait > 1000000 ? 1000000 : (int)wait);
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+        for (nfds_t slot = 0; ready > 0 && slot < watched_count; slot++) {
+            if (watched[slot].revents == 0) {
+                continue;
+            }
+            for (size_t index = 0; index < job_count; index++) {
+                ProcessJob *job = &jobs[index];
+                if (owners[slot] == &job->output_pipe) {
+                    process_read(&job->output_pipe, &job->output);
+                } else if (owners[slot] == &job->errors_pipe) {
+                    process_read(&job->errors_pipe, &job->errors);
+                } else if (owners[slot] == &job->input) {
+                    ssize_t put = write(job->input, job->input_text + job->fed,
+                                        job->input_length - job->fed);
+                    if (put > 0) {
+                        job->fed += (size_t)put;
+                    }
+                    // Done, or the program stopped reading: either way, no
+                    // more.
+                    if (job->fed == job->input_length ||
+                        (put < 0 && errno != EAGAIN && errno != EINTR)) {
+                        process_close(&job->input);
+                    }
+                }
+            }
+        }
+    }
+    free(watched);
+    free(owners);
+#ifndef F_SETNOSIGPIPE
+    // Take back a SIGPIPE the writes above raised, before unblocking it.
+    sigset_t pending;
+    sigpending(&pending);
+    if (sigismember(&pending, SIGPIPE)) {
+        int taken;
+        sigwait(&pipe_signal, &taken);
+    }
+#endif
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    for (size_t index = 0; index < job_count; index++) {
+        ProcessJob *job = &jobs[index];
+        if (job->running) {
+            process_close(&job->input);
+            int status = 0;
+            while (waitpid(job->child, &status, 0) < 0 && errno == EINTR) {
+            }
+            char message[320];
+            if (job->timed_out) {
+                snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms",
+                         job->program, job->limit);
+                process_job_answer(job, "timeout", 0, message);
+            } else if (WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                snprintf(message, sizeof message, "%.256s exited with code %d", job->program,
+                         code);
+                process_job_answer(job, code == 0 ? "ok" : "exited", code,
+                                   code == 0 ? "" : message);
+            } else {
+                int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+                snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                         job->program, signal_number);
+                process_job_answer(job, "signal", signal_number, message);
+            }
+        }
+        process_field(&answer, job->answer.bytes, job->answer.length);
+        free(job->answer.bytes);
+        free(job->output.bytes);
+        free(job->errors.bytes);
+        for (size_t field = 0; field < job->count; field++) {
+            free(job->fields[field]);
+        }
+        free(job->fields);
+        free(requests[index]);
+    }
+    free(requests);
+    free(jobs);
+    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return string;
 }
 #endif
 

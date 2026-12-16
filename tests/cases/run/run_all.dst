@@ -1,0 +1,31 @@
+// system.run_all (spec-questions item 139): programs run at the same time,
+// outputs in the order given, the first failure in that order, a timeout
+// that stops one program while the others finish. Three programs sleeping
+// 0.4 s each finish well before 1.2 s.
+from system import run_all, Command
+from time import Duration, now
+
+started = now()
+outputs = run_all([
+    Command("sh", ["-c", "sleep 0.4; echo one"]),
+    Command("sh", ["-c", "sleep 0.4; echo two >&2"]),
+    Command("sh", ["-c", "sleep 0.4; cat"], input = "three\n"),
+])!
+took = now().nanoseconds - started.nanoseconds
+print(outputs.map(text_of))
+print(took < 1000000000)
+print(run_all([])!.length())
+
+match run_all([
+    Command("sh", ["-c", "echo fine"]),
+    Command("sh", ["-c", "sleep 0.2; exit 2"]),
+    Command("surely-no-such-program"),
+    Command("sleep", ["5"], timeout = Duration.of_milliseconds(100)),
+]) {
+    Failure(error) => print("{error.message} ({error.code ?? -1})")
+    _ => print("?")
+}
+
+fun text_of(output: system.Output) -> String {
+    (output.output + output.errors).trim_end()
+}

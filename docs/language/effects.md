@@ -13,7 +13,7 @@ An effect is anything observable outside the computation. Every effect acts on a
 | one URL | `get`, `post`, `put`, `delete`, `send` of the `http` module (the exact URL, query included) |
 | one database table | every statement of the `sql` module, through the tables it reads or writes (views, triggers and cascades included) |
 | the clock | `now()`, which also waits for every statement above it in its block |
-| everything above and below | `sleep(duration)`, `run(program)` and `exit(code)` of the `system` module: barriers |
+| everything above and below | `sleep(duration)`, `run(program)`, `run_all(commands)` and `exit(code)` of the `system` module: barriers |
 
 `Random.seeded(seed)` is pure: drawing numbers is computing. `Random.from_system()` reads `/dev/urandom` like a file. `arguments()` and `environment(name)` never change during a run, so they act on nothing.
 

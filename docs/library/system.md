@@ -1,6 +1,6 @@
 # System
 
-`from system import arguments, environment, exit, run, Output, RunError`
+`from system import arguments, environment, exit, run, run_all, Command, Output, RunError`
 
 | Function | Gives | Notes |
 | --- | --- | --- |
@@ -8,6 +8,7 @@
 | `environment(name)` | `String?` | The value of an environment variable; `none` when it is not set (an empty value is `""`) |
 | `exit(code)` | never returns | Stops the program with an exit code from 0 to 255 |
 | `run(program, arguments, ...)` | `Output ! RunError` | Runs another program and waits for it |
+| `run_all(commands)` | `List<Output> ! RunError` | Runs several programs at the same time and waits for all of them |
 
 `eprint(value)`, the error output's `print`, needs no import.
 
@@ -140,6 +141,28 @@ Output is text: bytes that are not UTF-8 become U+FFFD. The program's whole outp
 
 ### Order
 
-A program can read and write any file, URL or database, so the compiler cannot know what it acts on. `run` is a barrier, like `sleep`: everything written before it finishes first, and everything written after it waits for it. Its output is therefore that of a one-thread run, and two `run`s never overlap.
+A program can read and write any file, URL or database, so the compiler cannot know what it acts on. `run` is a barrier, like `sleep`: everything written before it finishes first, and everything written after it waits for it. Its output is therefore that of a one-thread run, and two `run`s never overlap. To run programs at the same time, say so with `run_all`.
+
+## Several programs at once: `run_all`
+
+`run_all(commands)` starts every program of the list at once and waits until all have ended. A `Command` holds what `run` takes, with the same defaults: `Command("make", ["test"], folder = "api")`. It gives the outputs in the order of the list or, when any program failed, the first failure in that order (once all have ended, so none is left running). As a whole, `run_all` is one barrier, like `run`.
+
+```destrier
+from system import run_all, Command
+
+outputs = run_all([
+    Command("sh", ["-c", "sleep 0.2; echo first"]),
+    Command("sh", ["-c", "echo second"]),
+])!
+print(outputs.map(text))
+
+fun text(output: system.Output) -> String {
+    output.output.trim_end()
+}
+```
+
+```text output
+["first", "second"]
+```
 
 Inside an `atomic` block a program runs at once, like a web request: the block cannot take back what it did.
