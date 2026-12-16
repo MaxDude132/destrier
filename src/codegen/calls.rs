@@ -154,6 +154,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.bytes_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -1032,9 +1040,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- Text --------------------------------------------------------------
 
     /// `value.to_string()`, consuming the value.
+    /// What a failed `expect` reports: `file.dst:12:5: expect(total == 42)`.
+    fn expect_place(&self, span: Span) -> String {
+        let Some(source) = self.source else {
+            return "expect".to_string();
+        };
+        let file = source.file(span.start);
+        let (line, column) = file.line_column(span.start);
+        let name = file.name.strip_prefix("./").unwrap_or(&file.name);
+        format!("{name}:{line}:{column}: {}", file.slice(span))
+    }
+
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
+            CType::Bytes => {
+                let text = self.call_runtime_value("destrier_bytes_to_hex", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Int => {
                 let text = self.call_runtime_value("destrier_int_to_string", &[value.value])?;
                 self.release(value.value, &value.ty)?;
@@ -1191,13 +1215,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "arguments"
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
-            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-            | "delete_folder" | "zone_data" => {
+            "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
+            | "create_folder" | "delete_folder" | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "exit" => vec!["code".into()],
+            "expect" => vec!["condition".into()],
+            crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "server_run" => vec![
                 "host".into(),
@@ -1213,6 +1239,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
             "process_run" => vec!["request".into()],
+            "bytes_text" => vec!["bytes".into()],
+            "regex_run" => vec![
+                "pattern".into(),
+                "text".into(),
+                "start".into(),
+                "mode".into(),
+            ],
+            "regex_error" | "regex_names" => vec!["pattern".into()],
             "server_state" | "security_run" | "mail_run" | "log_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1274,6 +1308,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty: CType::Unit,
         };
         Ok(Some(match name {
+            "expect" | crate::expect::COMPARED => {
+                let mut values = values.into_iter();
+                let condition = values.next().expect("a condition");
+                // The two sides of a comparison, as text.
+                let mut shown = Vec::new();
+                for side in values {
+                    // Text is shown in quotes, so that `"1"` and `1` differ.
+                    let quoted = matches!(side.ty, CType::String);
+                    let text = self.text_of(side, span)?;
+                    shown.push(if quoted {
+                        let quoted =
+                            self.call_runtime_value("destrier_string_quote", &[text.value])?;
+                        self.release(text.value, &CType::String)?;
+                        Value {
+                            value: quoted,
+                            ty: CType::String,
+                        }
+                    } else {
+                        text
+                    });
+                }
+                let failed = self.append_block("expect.failed");
+                let after = self.append_block("expect.after");
+                self.builder.build_conditional_branch(
+                    condition.value.into_int_value(),
+                    after,
+                    failed,
+                )?;
+                self.builder.position_at_end(failed);
+                let place = self.string_literal(&self.expect_place(span));
+                let null = self.null();
+                let (left, right) = match shown.as_slice() {
+                    [left, right] => (left.value, right.value),
+                    _ => (null.into(), null.into()),
+                };
+                self.call_runtime("destrier_expect_failed", &[place.into(), left, right])?;
+                self.builder.build_unconditional_branch(after)?;
+                self.builder.position_at_end(after);
+                for text in shown {
+                    self.release(text.value, &CType::String)?;
+                }
+                unit
+            }
             "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
@@ -1305,6 +1382,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "read_bytes" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let contents = self
+                    .call_runtime_value("destrier_read_bytes", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(contents, "")?;
+                self.file_result(path, CType::Bytes, contents.into(), failed, slot, span)?
             }
             "list_folder" => {
                 let path = values[0].clone();
@@ -1387,6 +1473,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
+            "regex_run" => {
+                let [pattern, text, start, mode] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::Int)?;
+                let found = self.call_runtime_value(
+                    "destrier_regex_run",
+                    &[
+                        pattern.value,
+                        text.value,
+                        start.value,
+                        mode.value,
+                        info.into(),
+                    ],
+                )?;
+                self.release(pattern.value, &CType::String)?;
+                self.release(text.value, &CType::String)?;
+                self.release(start.value, &CType::Int)?;
+                self.release(mode.value, &CType::Int)?;
+                Value {
+                    value: found,
+                    ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "regex_error" => {
+                let pattern = values[0].clone();
+                let error = self.call_runtime_value("destrier_regex_error", &[pattern.value])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: error,
+                    ty: CType::String,
+                }
+            }
+            "regex_names" => {
+                let pattern = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let names =
+                    self.call_runtime_value("destrier_regex_names", &[pattern.value, info.into()])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: names,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
             "json_token_position" => {
                 let [text, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let position = self
@@ -1448,6 +1577,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            // The same object, as the server's protocol text.
+            "bytes_text" => Value {
+                value: values[0].value,
+                ty: CType::String,
+            },
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1716,7 +1850,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
             }
             "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
@@ -1744,7 +1878,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                let ty = if name == "browser_fetch" {
+                    CType::String
+                } else {
+                    CType::Bytes
+                };
+                self.file_result(url, ty, answer.into(), failed, slot, span)?
             }
             "arguments" => {
                 let info = self.type_info(&CType::String)?;

@@ -8,7 +8,7 @@
 // waits costs no thread: only requests being answered do.
 //
 // Requests cross to Destrier as text made of fields, each written as its
-// length in characters, `:`, then the text (see library/server.dst): the
+// length in bytes, `:`, then the text (see library/server.dst): the
 // generated `answer` function reads them and gives the response the same
 // way.
 //
@@ -171,13 +171,13 @@ static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
     return length;
 }
 
-// Adds text as a field: its length in characters, `:`, then the text, with
-// each byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs
-// of well-formed text are copied whole.
+// Adds text as a field: its length in bytes, `:`, then the text, with each
+// byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs of
+// well-formed text are copied whole.
 static void web_field(WebText *text, const char *bytes, size_t length) {
     const unsigned char *at = (const unsigned char *)bytes;
     size_t index = 0;
-    // The usual case, well-formed text, is counted and copied at once.
+    // The usual case, well-formed text, is checked and copied at once.
     while (index < length) {
         if (at[index] < 0x80) {
             index++;
@@ -190,13 +190,12 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
         index += sequence;
     }
     if (index == length) {
-        web_add_format(text, "%lld:", (long long)utf8_characters(bytes, (int64_t)length));
+        web_add_format(text, "%zu:", length);
         web_add(text, bytes, length);
         return;
     }
     WebText clean = {0};
     web_add(&clean, bytes, index);
-    size_t characters = (size_t)utf8_characters(bytes, (int64_t)index);
     while (index < length) {
         size_t start = index;
         while (index < length) {
@@ -205,59 +204,24 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
                 break;
             }
             index += sequence;
-            characters++;
         }
         web_add(&clean, bytes + start, index - start);
         if (index < length) {
             web_add(&clean, "\xEF\xBF\xBD", 3);
             index++;
-            characters++;
         }
     }
-    web_add_format(text, "%zu:", characters);
+    web_add_format(text, "%zu:", clean.length);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
     }
     free(clean.bytes);
 }
 
-// The byte just past `characters` characters of UTF-8 from `cursor`, or NULL
-// when the text ends first.
-static const char *web_skip_characters(const char *cursor, const char *end, size_t characters) {
-    // Bytes that do not start a character (a text that is not UTF-8, such
-    // as a picture's bytes) belong to the text before its first character,
-    // as `String.length` counts them.
-    while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-        cursor++;
-    }
-    // Whole words of 8 bytes while the field ends after them.
-    while (characters > 8 && end - cursor >= 16) {
-        uint64_t word;
-        memcpy(&word, cursor, 8);
-        size_t starts = (size_t)starts_in_word(word);
-        if (starts >= characters) {
-            break;
-        }
-        // The word's first byte starts a character (`cursor` always does).
-        // Its last characters may go on past it: they are counted once
-        // the continuation bytes after it are skipped below.
-        characters -= starts;
-        cursor += 8;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-    }
-    while (characters > 0) {
-        if (cursor >= end) {
-            return NULL;
-        }
-        cursor++;
-        while (cursor < end && ((unsigned char)*cursor & 0xC0) == 0x80) {
-            cursor++;
-        }
-        characters--;
-    }
-    return cursor;
+// Adds bytes as a field as they are: a request's body.
+static void web_field_bytes(WebText *text, const char *bytes, size_t length) {
+    web_add_format(text, "%zu:", length);
+    web_add(text, bytes, length);
 }
 
 static void web_field_c(WebText *text, const char *bytes) {
@@ -269,12 +233,12 @@ static void web_field_c(WebText *text, const char *bytes) {
 static bool web_read_field(const char **at, const char *end, const char **bytes,
                            size_t *length) {
     const char *cursor = *at;
-    size_t characters = 0;
+    size_t size = 0;
     if (cursor >= end || !isdigit((unsigned char)*cursor)) {
         return false;
     }
     while (cursor < end && isdigit((unsigned char)*cursor)) {
-        characters = characters * 10 + (size_t)(*cursor - '0');
+        size = size * 10 + (size_t)(*cursor - '0');
         cursor++;
     }
     if (cursor >= end || *cursor != ':') {
@@ -282,10 +246,10 @@ static bool web_read_field(const char **at, const char *end, const char **bytes,
     }
     cursor++;
     const char *start = cursor;
-    cursor = web_skip_characters(cursor, end, characters);
-    if (cursor == NULL) {
+    if ((size_t)(end - cursor) < size) {
         return false;
     }
+    cursor += size;
     *bytes = start;
     *length = (size_t)(cursor - start);
     *at = cursor;
@@ -1416,7 +1380,7 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
     if (multipart) {
         web_field(text, "", 0);
     } else {
-        web_field(text, request->body, request->body_length);
+        web_field_bytes(text, request->body, request->body_length);
     }
     web_field_c(text, connection->address);
     web_field_c(text, web_tls != NULL ? "https" : "http");

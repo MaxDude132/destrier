@@ -1796,8 +1796,18 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "read_line" => {
+                "read_line" | "expect" => {
                     value.effects.insert(Target::Console);
+                    return value;
+                }
+                crate::expect::COMPARED => {
+                    // Shown with `to_string` when the check fails.
+                    value.effects.insert(Target::Console);
+                    for (argument, shown) in arguments.iter().zip(&argument_values).skip(1) {
+                        let implicit =
+                            self.implicit_method(&argument.value, shown, "to_string", &[]);
+                        value.effects.extend(implicit);
+                    }
                     return value;
                 }
                 "now" => {
@@ -1832,7 +1842,10 @@ impl<'a> Analyzer<'a> {
                 | "json_token_position"
                 | "arguments"
                 | "environment"
-                | "server_fields" => {
+                | "server_fields"
+                | "regex_run"
+                | "regex_error"
+                | "regex_names" => {
                     return value;
                 }
                 "sql_run" => {
@@ -2004,14 +2017,18 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                short @ ("read_file" | "write_file" | "append_file" | "delete_file"
-                | "file_exists" | "list_folder" | "create_folder" | "delete_folder") => {
+                short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
+                | "delete_file" | "file_exists" | "list_folder" | "create_folder"
+                | "delete_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let file_use = if matches!(short, "read_file" | "file_exists" | "list_folder") {
+                    let file_use = if matches!(
+                        short,
+                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                    ) {
                         FileUse::Read
                     } else {
                         FileUse::Write

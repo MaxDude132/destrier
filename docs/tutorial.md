@@ -103,7 +103,7 @@ error: `count` is already bound
 
 The basic types are `Int` (whole numbers of any size: they never overflow), `Float`, `Bool`, `String` and `Unit` (no meaningful value). Comments are `// to the end of the line` and `/* between markers */`.
 
-A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
+A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace. A raw string, `r"..."`, keeps its text exactly as written, with no escapes and no interpolation: `r"C:\new\{draft}"` (`r#"..."#` may also hold `"`). It is the way to write [regular expressions](library/regex.md).
 
 ```destrier
 name = "Ada"
@@ -1064,6 +1064,22 @@ print(area(Circle(radius = 2.0)))
 `as` imports a name under another one, for two modules that declare the same name: `from i18n import fill as fill_text`.
 
 Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.dst`) makes that import an error until one of them is renamed.
+
+## Tests
+
+A test is a function marked `@test`, in any file. `expect(condition)` checks something and, when it is false, reports it and lets the test go on; a comparison shows both sides. `dst test` runs every test of the project, each in its own process with fresh databases (see [Testing](tools/testing.md)).
+
+```destrier check
+fun double(value: Int) -> Int {
+    value * 2
+}
+
+@test
+fun doubles() {
+    expect(double(2) == 4)
+    expect(double(-3) == -6)
+}
+```
 
 ## Where to go next
 

@@ -1,0 +1,7 @@
+error: expected `Bool`, found `Int`
+ --> check/expect_not_bool.dst:1:8
+  |
+1 | expect(1)
+  |        ^ argument `condition`
+
+1 error found in check/expect_not_bool.dst

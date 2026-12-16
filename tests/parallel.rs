@@ -123,7 +123,11 @@ fn programs_give_the_same_output_with_any_number_of_threads() {
                 assert_eq!(result.stdout, expected_output, "{context}: output differs");
                 match &expected_errors {
                     Some(errors) => {
-                        assert_eq!(&result.stderr, errors, "{context}: errors differ");
+                        // `expect` names its file as the program was built:
+                        // here by its full path, in `tests/cases` from there.
+                        let cases = format!("{}/", root().join("cases").display());
+                        let stderr = result.stderr.replace(&cases, "");
+                        assert_eq!(&stderr, errors, "{context}: errors differ");
                         assert_ne!(result.code, Some(0), "{context}: should fail");
                     }
                     None => assert_eq!(

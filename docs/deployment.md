@@ -94,7 +94,7 @@ fun health() -> String ! Unavailable {
 }
 
 response = app.test(Request.get("/health"))
-print("{response.status} {response.body}")
+print("{response.status} {response.text()!}")
 ```
 
 ```text output
@@ -133,6 +133,8 @@ cd deploy
 docker compose up --build
 curl -X POST localhost:8000/notes -d '{"text": "hello"}'
 ```
+
+**Postgres settings.** `atomic` blocks and handlers that write run `SERIALIZABLE`, and Postgres keeps a record of what each one read (predicate locks) until the transactions that overlapped it end, in a table of fixed size: `max_pred_locks_per_transaction` (64 by default) times `max_connections`. Handlers that only read take none, so a stock Postgres serves any number of concurrent reads. A write-heavy app with many connections can still fill it; a block that does is run again, but if `out of shared memory` shows up often in the logs, raise the setting (`ALTER SYSTEM SET max_pred_locks_per_transaction = 256`, then restart Postgres; managed services such as Railway take it as a server setting).
 
 ## HTTPS
 

@@ -5,37 +5,39 @@ from time import Duration
 base = read_line() ?? panic("no base URL")
 
 hello = get("{base}/hello")!
-print("{hello.status} {hello.reason}: {hello.body}")
+print("{hello.status} {hello.reason}: {hello.text()!}")
 print(hello.header("X-Twice") ?? "no header")
 print(hello.header("content-type") ?? "no header")
 
 created = post("{base}/items", "pear")!
-print("{created.status}: {created.body}")
-print(put("{base}/items/1", "fig")!.body)
+print("{created.status}: {created.text()!}")
+print(put("{base}/items/1", "fig")!.text()!)
 print(delete("{base}/items/1")!.status)
-print(get("{base}/moved")!.body)
+print(get("{base}/moved")!.text()!)
 
 typed = Request.get("{base}/typed").with_header("Accept", "application/json")
-print(send(typed)!.body)
+print(send(typed)!.text()!)
 accept = Map("Accept" -> "application/json")
-print(get("{base}/typed", headers = accept, timeout = Duration.of_seconds(5))!.body)
-print(post("{base}/typed", "x", headers = accept)!.body)
-patched = send(Request("patch", "{base}/items/2", Map(), "plum", Duration.of_seconds(5)))!
-print(patched.body)
-print(send(Request.head("{base}/hello"))!.body.is_empty())
+print(get("{base}/typed", headers = accept, timeout = Duration.of_seconds(5))!.text()!)
+print(post("{base}/typed", "x", headers = accept)!.text()!)
+patched = send(
+    Request("patch", "{base}/items/2", Map(), "plum".to_bytes(), Duration.of_seconds(5)),
+)!
+print(patched.text()!)
+print(send(Request.head("{base}/hello"))!.text()!.is_empty())
 
 missing = match get("{base}/missing") {
-    Failure(error) => "{error} ({error.status ?? 0}, {error.body ?? "no body"})"
+    Failure(error) => "{error} ({error.status ?? 0}, {(error.body ?? "no body".to_bytes()).to_text()!})"
     response => "unexpected {response.status}"
 }
 print(missing)
 broken = match send(Request.post("{base}/broken", "x")) {
-    Failure(error) => "{error.message}: {error.body ?? "no body"}"
+    Failure(error) => "{error.message}: {(error.body ?? "no body".to_bytes()).to_text()!}"
     response => "unexpected {response.status}"
 }
 print(broken)
 refused = match get("http://127.0.0.1:1/") {
-    Failure(error) => "no answer: {error.status ?? 0}, {error.body ?? "no body"}"
+    Failure(error) => "no answer: {error.status ?? 0}, {(error.body ?? "no body".to_bytes()).to_text()!}"
     response => "unexpected {response.status}"
 }
 print(refused)
@@ -44,4 +46,13 @@ print(refused)
 first = post("{base}/log", "1")!
 second = post("{base}/log", "2")!
 third = post("{base}/log", "3")!
-print("logged {first.body} {second.body} {third.body}")
+print("logged {first.text()!} {second.text()!} {third.text()!}")
+
+// Bytes that are not text, two line breaks among them, there and back.
+blob = Bytes.from_list([0, 128, 10, 10, 255, 13]) ?? panic("bytes")
+echoed = post("{base}/bytes", blob)!
+print("bytes: {echoed.body.length()} {echoed.body.slice(1, 99) == blob} {echoed.body.to_hex()}")
+match echoed.text() {
+    Failure(error) => print(error)
+    text => print(text)
+}

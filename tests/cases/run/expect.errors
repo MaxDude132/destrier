@@ -1,0 +1,13 @@
+expect failed: run/expect.dst:19:1: expect(total([1, 2]) == 4)
+  left:  3
+  right: 4
+expect failed: run/expect.dst:20:1: expect(Money(cents = 3).to_string() != "3 cents")
+  left:  "3 cents"
+  right: "3 cents"
+expect failed: run/expect.dst:21:1: expect("ab".length() >= 3)
+  left:  2
+  right: 3
+expect failed: run/expect.dst:22:1: expect(Money(cents = 3).cents > 2 && total([]) > 0)
+expect failed: run/expect.dst:26:5: expect(total([5]) < 5)
+  left:  5
+  right: 5

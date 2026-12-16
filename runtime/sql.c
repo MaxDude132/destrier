@@ -21,6 +21,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -375,6 +376,8 @@ static Database *database_find(const char *name) {
     return database;
 }
 
+static char *test_database_address(const char *name, int driver, const char *address);
+
 static Database *database_for(const char *name, const char *driver, const char *address) {
     Database *database = database_find(name);
     if (database != NULL) {
@@ -389,7 +392,12 @@ static Database *database_for(const char *name, const char *driver, const char *
         database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES
                            : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
                                                            : DRIVER_INVALID;
+        char *test_address = test_database_address(name, database->driver, address);
+        if (test_address != NULL) {
+            address = test_address;
+        }
         database->address = copy_text(address);
+        free(test_address);
         database->memory =
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
@@ -473,6 +481,8 @@ static void postgres_disconnect(Connection *connection);
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed);
+static const char *postgres_aborted(Connection *connection);
+static void postgres_guard(Connection *connection, bool guard);
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty);
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
@@ -507,6 +517,101 @@ static void connection_close(Connection *connection) {
         postgres_disconnect(connection);
     }
     free(connection);
+}
+
+// ----- Test databases --------------------------------------------------------------
+//
+// Under `dst test` (spec item 148), `DESTRIER_TEST_FOLDER` names a folder
+// of the test's own, and each database the test uses is a fresh one of the
+// kind declared, which the program creates the tables of as it does for
+// any empty database: a SQLite file in that folder (`:memory:` stays as it
+// is, being fresh already), or, for Postgres, a database made on the same
+// server for this process and dropped when it ends.
+
+typedef struct TestDatabase {
+    // The declared URL, through which the database is made and dropped.
+    char *server;
+    char *name;
+    struct TestDatabase *next;
+} TestDatabase;
+
+static TestDatabase *test_databases = NULL;
+
+// Runs one statement on the database the URL names, outside any pool.
+static char *postgres_once(const char *address, const char *statement) {
+    Database database;
+    memset(&database, 0, sizeof(Database));
+    database.driver = DRIVER_POSTGRES;
+    database.address = (char *)address;
+    Connection *connection = allocate_bytes(sizeof(Connection));
+    memset(connection, 0, sizeof(Connection));
+    connection->driver = DRIVER_POSTGRES;
+    char *error = postgres_connect(&database, connection);
+    if (error != NULL) {
+        free(connection);
+        return error;
+    }
+    error = driver_command(connection, statement);
+    connection_close(connection);
+    return error;
+}
+
+static void drop_test_databases(void) {
+    for (TestDatabase *test = test_databases; test != NULL; test = test->next) {
+        char *statement = text_format("DROP DATABASE IF EXISTS \"%s\" WITH (FORCE)", test->name);
+        char *error = postgres_once(test->server, statement);
+        if (error != NULL) {
+            fprintf(stderr, "warning: cannot drop the test database %s: %s\n", test->name, error);
+            free(error);
+        }
+        free(statement);
+    }
+}
+
+// The address a test uses in place of `address`, or NULL outside tests.
+static char *test_database_address(const char *name, int driver, const char *address) {
+    const char *folder = getenv("DESTRIER_TEST_FOLDER");
+    if (folder == NULL || folder[0] == '\0') {
+        return NULL;
+    }
+    if (driver == DRIVER_SQLITE) {
+        if (strcmp(address, ":memory:") == 0) {
+            return NULL;
+        }
+        return text_format("%s/%s.db", folder, name);
+    }
+    if (driver != DRIVER_POSTGRES) {
+        return NULL;
+    }
+    // `dst_test_<process>_<time>_<database>`, in small letters, at most 63.
+    char made[64];
+    int length = snprintf(made, sizeof made, "dst_test_%ld_%ld_", (long)getpid(),
+                          (long)time(NULL) % 100000);
+    for (const char *cursor = name; *cursor != '\0' && length < 63; cursor++) {
+        char character = *cursor;
+        made[length++] = isalnum((unsigned char)character) ? (char)tolower((unsigned char)character)
+                                                           : '_';
+    }
+    made[length] = '\0';
+    char *statement = text_format("CREATE DATABASE \"%s\"", made);
+    char *error = postgres_once(address, statement);
+    free(statement);
+    if (error != NULL) {
+        fflush(stdout);
+        fprintf(stderr, "error: cannot make a test database for %s on its server: %s\n", name,
+                error);
+        free(error);
+        exit(1);
+    }
+    TestDatabase *test = allocate_bytes(sizeof(TestDatabase));
+    test->server = copy_text(address);
+    test->name = copy_text(made);
+    test->next = test_databases;
+    if (test_databases == NULL) {
+        atexit(drop_test_databases);
+    }
+    test_databases = test;
+    return text_format("%s%sdbname=%s", address, strchr(address, '?') != NULL ? "&" : "?", made);
 }
 
 // Takes a connection from the pool, opening one if none is idle, and sets
@@ -743,9 +848,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         // The transaction belongs to the outermost of these groups, whose
         // block holds the others. When it only reads the database, a SQLite
         // transaction is a plain `BEGIN`: it reads one snapshot, as if it
-        // ran alone, and lets others read and write meanwhile.
-        bool reads_only = database->driver == DRIVER_SQLITE &&
-                          group_reads_only(chain[first], database->name);
+        // ran alone, and lets others read and write meanwhile. On Postgres
+        // it is `READ ONLY DEFERRABLE` (below).
+        bool reads_only = group_reads_only(chain[first], database->name);
         bool writer = database->driver == DRIVER_SQLITE && !reads_only;
         bool reader = database->memory && reads_only;
         if (writer) {
@@ -765,9 +870,22 @@ static char *group_connection(Database *database, const char *schema, Connection
         // SQLite lets one writing transaction run at a time; Postgres checks
         // that the transactions running together give what one after the
         // other would, and fails one that does not (it then runs again).
-        const char *begin = database->driver == DRIVER_SQLITE
-                                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
-                                : "BEGIN ISOLATION LEVEL SERIALIZABLE";
+        //
+        // To check, a serializable Postgres transaction keeps a predicate
+        // lock on what it read until every transaction that overlapped it
+        // has ended, in a table of fixed size (`max_pred_locks_per_
+        // transaction` times the connections): under steady load, read-only
+        // handlers alone filled it on a stock server ("out of shared
+        // memory", issue #124). A block that only reads is `READ ONLY
+        // DEFERRABLE` instead: it waits, if need be, for a snapshot no
+        // running writer can make wrong, then reads it with no predicate
+        // lock, and can neither fail nor make others fail. It still sees
+        // what running alone would, as on SQLite.
+        const char *begin =
+            database->driver == DRIVER_SQLITE
+                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
+                : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+                              : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
         // with the others. One running again after a conflict takes the
         // same lock alone before it begins, so that it waits for those
@@ -782,7 +900,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         if (error == NULL) {
             error = driver_command(connection, begin);
         }
-        if (error == NULL && database->driver == DRIVER_POSTGRES) {
+        // A block that only reads cannot conflict, so it need not make way
+        // for one running alone.
+        if (error == NULL && database->driver == DRIVER_POSTGRES && !reads_only) {
             error = driver_command(connection,
                                    "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
         }
@@ -839,9 +959,15 @@ static bool sql_group_commit(Group *group) {
             snprintf(statement, sizeof statement, "COMMIT");
         }
         // After a conflict the transaction can only be rolled back (a
-        // COMMIT would roll it back without an error).
-        char *error = atomic_conflict ? copy_text("conflict")
-                                      : driver_command(transaction->connection, statement);
+        // COMMIT would roll it back without an error). So can a Postgres
+        // transaction that a failed statement ended: its block let the
+        // failure go, but its writes cannot be committed.
+        const char *aborted = transaction->database->driver == DRIVER_POSTGRES
+                                  ? postgres_aborted(transaction->connection)
+                                  : NULL;
+        char *error = atomic_conflict    ? copy_text("conflict")
+                      : aborted != NULL ? copy_text(aborted)
+                                        : driver_command(transaction->connection, statement);
         if (error != NULL && atomic_conflict) {
             // A savepoint of a transaction that failed: the outermost
             // group finds it at its own commit.
@@ -947,15 +1073,39 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         free(failure);
         return NULL;
     }
+    // Postgres ignores every statement of a transaction after one failed,
+    // until it is rolled back: rather than a round trip that can only fail
+    // with "current transaction is aborted", the statement fails at once
+    // with the failure that ended the transaction.
+    const char *aborted = grouped && database->driver == DRIVER_POSTGRES
+                              ? postgres_aborted(connection)
+                              : NULL;
+    if (aborted != NULL) {
+        *error = string_from_c(aborted);
+        return NULL;
+    }
     Expected expected = expected_parse(tables->bytes);
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
+    // A plain `SELECT` writes nothing a failure could take with it, and
+    // rarely fails: it goes without the savepoint, which costs the server
+    // about a tenth of a read-only handler's time. If one fails and the
+    // block lets it go, the transaction is over: later statements fail with
+    // that failure (above), and so does the commit, never silently.
+    bool guard = grouped && database->driver == DRIVER_POSTGRES &&
+                 strncasecmp(statement->bytes, "SELECT", 6) != 0;
+    if (guard) {
+        postgres_guard(connection, true);
+    }
     failure = !grouped && database->driver == DRIVER_SQLITE
                   ? sqlite_execute_gated(connection, statement->bytes, parameters, &expected,
                                          &cells, &columns, &changed, database)
                   : driver_execute(connection, statement->bytes, parameters, &expected, &cells,
                                    &columns, &changed);
+    if (guard) {
+        postgres_guard(connection, false);
+    }
     database_wrote(database, &expected);
     expected_free(&expected);
     if (!grouped) {
@@ -1206,6 +1356,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
         case 't':
         case 'd':  // a date, `YYYY-MM-DD`
         case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
+        case 'u':  // a UUID, lowercase text (spec item 147)
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;
@@ -1567,6 +1718,14 @@ typedef struct Postgres {
     // The messages being written, sent together.
     Text out;
     size_t message_start;
+    // The transaction status of the last ReadyForQuery: 'I' idle, 'T' in a
+    // transaction, 'E' in a transaction that failed.
+    char status;
+    // While `status` is 'E', the failure that ended the transaction.
+    char *aborted;
+    // Each statement runs inside a savepoint of its own (a statement of an
+    // atomic block, see `postgres_execute`).
+    bool guard;
 } Postgres;
 
 // ----- Where: the URL ---------------------------------------------------------------
@@ -1884,9 +2043,12 @@ static char *postgres_error(const unsigned char *body, size_t length, char *code
                 snprintf(code, 6, "%s", value);
             }
             // A serializable transaction that conflicts with another: its
-            // atomic block runs again (runtime.c).
+            // atomic block runs again (runtime.c). So does one that found
+            // the server's table of predicate locks full (53200, "out of
+            // shared memory"): it then runs alone, once the others end.
             if (current_group != NULL &&
-                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0)) {
+                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0 ||
+                 strcmp(value, "53200") == 0)) {
                 atomic_conflict = true;
             }
         }
@@ -2271,6 +2433,7 @@ static void postgres_close(Postgres *postgres) {
     }
     free(postgres->received);
     free(postgres->out.bytes);
+    free(postgres->aborted);
     free(postgres);
 }
 
@@ -2450,6 +2613,7 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             break;
         case 'Z':
             free(tags);
+            postgres->status = length > 0 ? (char)body[0] : 'I';
             if (failure == NULL && code != NULL) {
                 code[0] = '\0';
             }
@@ -2458,6 +2622,29 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             break;
         }
     }
+}
+
+#define STATEMENT_SAVEPOINT "destrier_statement"
+
+// Adds the extended-protocol messages that run `statement`, which has no
+// parameters and gives no rows, without a Sync.
+static void postgres_plain(Postgres *postgres, const char *statement) {
+    message_start(postgres, 'P');
+    out_text(postgres, "");
+    out_text(postgres, statement);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'B');
+    out_text(postgres, "");
+    out_text(postgres, "");
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'E');
+    out_text(postgres, "");
+    out_32(postgres, 0);
+    message_end(postgres);
 }
 
 // Runs the statement once; `typed` gives each parameter the type of its
@@ -2469,9 +2656,22 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     if (parameters == NULL) {
         // A command: the simple protocol, which allows several at once.
         message_start(postgres, 'Q');
-        out_text(postgres, statement);
+        if (postgres->guard) {
+            char *guarded = text_format("SAVEPOINT " STATEMENT_SAVEPOINT ";\n%s;\nRELEASE "
+                                        "SAVEPOINT " STATEMENT_SAVEPOINT,
+                                        statement);
+            out_text(postgres, guarded);
+            free(guarded);
+        } else {
+            out_text(postgres, statement);
+        }
         message_end(postgres);
     } else {
+        // The savepoint, the statement and its release go in one round
+        // trip: after a failure, the server skips to the Sync.
+        if (postgres->guard) {
+            postgres_plain(postgres, "SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'P');
         out_text(postgres, "");
         out_text(postgres, statement);
@@ -2499,6 +2699,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                     break;
                 case 's':
                     type = 1184;  // timestamptz
+                    break;
+                case 'u':
+                    type = 2950;  // uuid
                     break;
                 default:
                     type = 0;
@@ -2549,6 +2752,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         out_text(postgres, "");
         out_32(postgres, 0);
         message_end(postgres);
+        if (postgres->guard) {
+            postgres_plain(postgres, "RELEASE SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'S');
         message_end(postgres);
     }
@@ -2568,6 +2774,34 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     return answer;
 }
 
+// A statement of an atomic block that failed (a unique column, a check)
+// is undone alone, back to its savepoint, so that the transaction goes on:
+// the block may let the failure go (`match`) and its other writes are still
+// committed. Postgres would otherwise end the whole transaction at the
+// first failure and turn the block's COMMIT into a silent ROLLBACK. A
+// conflict (40001, 40P01, 53200) is not undone: the block runs again.
+static void postgres_statement_undo(Connection *connection, const char *failure) {
+    Postgres *postgres = connection->handle;
+    if (failure == NULL || !postgres->guard || connection->broken || postgres->status != 'E' ||
+        atomic_conflict) {
+        return;
+    }
+    postgres->guard = false;
+    Cells ignored = {0};
+    char *error = postgres_run(postgres,
+                               "ROLLBACK TO SAVEPOINT " STATEMENT_SAVEPOINT
+                               ";\nRELEASE SAVEPOINT " STATEMENT_SAVEPOINT,
+                               NULL, false, &ignored, NULL, NULL, NULL, &connection->broken);
+    cells_free(&ignored);
+    free(error);
+    postgres->guard = true;
+}
+
+static void postgres_guard(Connection *connection, bool guard) {
+    Postgres *postgres = connection->handle;
+    postgres->guard = guard;
+}
+
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed) {
@@ -2576,6 +2810,7 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
     char code[6];
     char *failure = postgres_run(postgres, statement, parameters, false, cells, columns, changed,
                                  code, &connection->broken);
+    postgres_statement_undo(connection, failure);
     // A parameter whose type the server cannot infer (`SELECT $1`): again,
     // with the types of the values.
     if (failure != NULL && !connection->broken && strcmp(code, "42P18") == 0) {
@@ -2583,8 +2818,20 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
         cells_free(cells);
         failure = postgres_run(postgres, statement, parameters, true, cells, columns, changed,
                                code, &connection->broken);
+        postgres_statement_undo(connection, failure);
+    }
+    if (postgres->status != 'E') {
+        free(postgres->aborted);
+        postgres->aborted = NULL;
+    } else if (postgres->aborted == NULL && failure != NULL) {
+        postgres->aborted = copy_text(failure);
     }
     return failure;
+}
+
+static const char *postgres_aborted(Connection *connection) {
+    Postgres *postgres = connection->handle;
+    return postgres->status == 'E' ? postgres->aborted : NULL;
 }
 
 // ----- The schema -----------------------------------------------------------------------

@@ -1,0 +1,57 @@
+error: `Bytes` cannot be printed as text
+ --> check/bytes_errors.dst:6:7
+  |
+6 | print(data)
+  |       ^^^^ no `to_string` method
+  = help: show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)
+
+error: `Bytes` cannot be interpolated as text
+ --> check/bytes_errors.dst:7:13
+  |
+7 | print("got {data}")
+  |             ^^^^ no `to_string` method
+  = help: show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)
+
+error: expected `Bytes`, found `String`
+ --> check/bytes_errors.dst:9:39
+  |
+9 | response = Response(200, "OK", Map(), "hello")
+  |                                       ^^^^^^^ field `body`
+  = help: turn text into bytes with `.to_bytes()`; `dst fix` writes it
+
+error: expected `String`, found `Bytes`
+  --> check/bytes_errors.dst:10:17
+   |
+10 | words: String = read_bytes("notes.txt")!
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^ `words` is declared as `String`
+   = help: read bytes as text with `.to_text()` (or a body's `.text()`), which fails with a `TextError` when they are not UTF-8
+
+error: `+` cannot combine `Bytes` and `String`
+  --> check/bytes_errors.dst:12:8
+   |
+12 | both = data + "d"
+   |        ^^^^^^^^^^ incompatible operands
+   = help: bytes join only bytes: turn text into bytes with `.to_bytes()`
+
+error: expected `String`, found `String ! TextError`
+  --> check/bytes_errors.dst:14:16
+   |
+14 | text: String = data.to_text()
+   |                ^^^^^^^^^^^^^^ `text` is declared as `String`
+   = help: the value may be a failure: pass it up with `!`, or handle it with `match` or `value! { } else { }`
+
+error: set items must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `Bytes`
+  --> check/bytes_errors.dst:16:11
+   |
+16 | seen: Set<Bytes> = Set()
+   |           ^^^^^ cannot be a key
+   = help: use a field of it as the key, such as an id or a name
+
+error: `Bytes` has no static method `from_text`
+  --> check/bytes_errors.dst:17:13
+   |
+17 | print(Bytes.from_text("x"))
+   |             ^^^^^^^^^ not found
+   = help: make bytes with `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list` or `text.to_bytes()`
+
+8 errors found in check/bytes_errors.dst

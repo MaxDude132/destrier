@@ -20,6 +20,15 @@ fn main() {
         .define("MI_BUILD_RELEASE", None)
         .define("NDEBUG", None)
         .compile("destrier_alloc");
+    // The regex engine, also in `dst` itself, so that the type checker
+    // reports bad literal patterns with the parser programs use.
+    println!("cargo:rerun-if-changed=runtime/regex.c");
+    cc::Build::new()
+        .file("runtime/regex.c")
+        .opt_level(2)
+        .warnings(false)
+        .define("DESTRIER_REGEX_ENGINE_ONLY", None)
+        .compile("destrier_regex");
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
     println!("cargo:rerun-if-changed=runtime/tls.c");

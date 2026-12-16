@@ -22,7 +22,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<Option<Value<'ctx>>> {
         let value = match (&receiver.ty, name) {
+            (CType::String, "to_bytes") => {
+                self.retain(receiver.value, &CType::String)?;
+                Some(Value {
+                    value: receiver.value,
+                    ty: CType::Bytes,
+                })
+            }
             (CType::String, _) => self.string_method(receiver, name, arguments, span)?,
+            (CType::Bytes, _) => self.bytes_method(receiver, name, arguments, span)?,
             (CType::List(element), "to_set" | "to_map") => {
                 let element = (**element).clone();
                 Some(self.list_to_collection(receiver.value, &element, name, span)?)
@@ -300,6 +308,220 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         "destrier_string_slice",
                         &[string, start.into(), end.into()],
                     )?,
+                    ty: CType::String,
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    /// `Bytes.from_hex(text)`, `Bytes.from_base64(text)` and
+    /// `Bytes.from_list(items)`: the bytes, or none when the argument does
+    /// not hold any.
+    pub(super) fn bytes_static(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let (parameter, hint) = match name {
+            "from_list" => ("items", CType::List(Rc::new(CType::Int))),
+            _ => ("text", CType::String),
+        };
+        let Some(values) = self.arguments_of(&[parameter], &[hint], arguments, span)? else {
+            return Ok(self.never_value());
+        };
+        let function = format!("destrier_bytes_{name}");
+        let made = self
+            .call_runtime_value(&function, &[values[0].value])?
+            .into_pointer_value();
+        self.discard(values[0].clone())?;
+        let present = self.builder.build_is_not_null(made, "")?;
+        let ty = CType::optional(CType::Bytes);
+        Ok(Value {
+            value: self.build_struct(&ty, &[present.into(), made.into()])?,
+            ty,
+        })
+    }
+
+    /// `bytes.to_text()`: the same object as a `String`, or a `TextError`
+    /// at the first byte that starts no UTF-8 character.
+    fn bytes_to_text(&mut self, bytes: BasicValueEnum<'ctx>, span: Span) -> Result<Value<'ctx>> {
+        let class = *self
+            .class_names
+            .get("TextError")
+            .expect("TextError is built in");
+        let instance = self
+            .default_instance(class)
+            .expect("TextError has concrete fields");
+        let ty = CType::fallible(CType::String, CType::Class(instance));
+        let position = self
+            .call_runtime_value("destrier_bytes_text_error", &[bytes])?
+            .into_int_value();
+        let valid = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            position,
+            self.context.i64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("to_text.valid");
+        let bad = self.append_block("to_text.invalid");
+        self.builder.build_conditional_branch(valid, good, bad)?;
+        self.builder.position_at_end(good);
+        self.retain(bytes, &CType::String)?;
+        let good_value = self.success(bytes, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let word = self.int_from_count(position)?;
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: word.into(),
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("to_text.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
+    /// Methods of `Bytes`, whose runtime value is a `String` object.
+    fn bytes_method(
+        &mut self,
+        receiver: &Value<'ctx>,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let bytes = receiver.value;
+        let value = match name {
+            "to_bytes" => {
+                self.retain(bytes, &CType::Bytes)?;
+                Value {
+                    value: bytes,
+                    ty: CType::Bytes,
+                }
+            }
+            "length" => {
+                let length =
+                    self.load_field(self.string_struct(), bytes.into_pointer_value(), 2)?;
+                Value {
+                    value: self.int_from_count(length.into_int_value())?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "is_empty" => {
+                let length =
+                    self.load_field(self.string_struct(), bytes.into_pointer_value(), 2)?;
+                Value {
+                    value: self
+                        .builder
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            length.into_int_value(),
+                            self.context.i64_type().const_zero(),
+                            "",
+                        )?
+                        .into(),
+                    ty: CType::Bool,
+                }
+            }
+            "get" => {
+                let Some(values) = self.arguments_of(&["index"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let index = self.plain_number(&values[0])?;
+                self.discard(values[0].clone())?;
+                let byte = self
+                    .call_runtime_value("destrier_bytes_get", &[bytes, index.into()])?
+                    .into_int_value();
+                self.optional_position(byte)?
+            }
+            "slice" => {
+                let Some(values) = self.arguments_of(
+                    &["start", "end"],
+                    &[CType::Int, CType::Int],
+                    arguments,
+                    span,
+                )?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let start = self.plain_number(&values[0])?;
+                let end = self.plain_number(&values[1])?;
+                for value in values {
+                    self.discard(value)?;
+                }
+                Value {
+                    value: self.call_runtime_value(
+                        "destrier_bytes_slice",
+                        &[bytes, start.into(), end.into()],
+                    )?,
+                    ty: CType::Bytes,
+                }
+            }
+            "contains" | "starts_with" | "ends_with" | "index_of" => {
+                let parameter = match name {
+                    "starts_with" => "prefix",
+                    "ends_with" => "suffix",
+                    _ => "part",
+                };
+                let Some(values) =
+                    self.arguments_of(&[parameter], &[CType::Bytes], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let function = if name == "index_of" {
+                    "destrier_bytes_index_of".to_string()
+                } else {
+                    format!("destrier_string_{name}")
+                };
+                let result = self.call_runtime_value(&function, &[bytes, values[0].value])?;
+                self.discard(values[0].clone())?;
+                if name == "index_of" {
+                    self.optional_position(result.into_int_value())?
+                } else {
+                    Value {
+                        value: result,
+                        ty: CType::Bool,
+                    }
+                }
+            }
+            "to_list" => {
+                let info = self.type_info(&CType::Int)?;
+                Value {
+                    value: self
+                        .call_runtime_value("destrier_bytes_to_list", &[bytes, info.into()])?,
+                    ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "to_text" => self.bytes_to_text(bytes, span)?,
+            "to_hex" => Value {
+                value: self.call_runtime_value("destrier_bytes_to_hex", &[bytes])?,
+                ty: CType::String,
+            },
+            "to_base64" | "to_base64url" => {
+                let url = self
+                    .context
+                    .i64_type()
+                    .const_int(u64::from(name == "to_base64url"), false);
+                Value {
+                    value: self
+                        .call_runtime_value("destrier_bytes_to_base64", &[bytes, url.into()])?,
                     ty: CType::String,
                 }
             }

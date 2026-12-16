@@ -20,7 +20,7 @@ jobs:
       - name: Start Postgres for the sql tests
         run: |
           sudo systemctl start postgresql.service
-          sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret';"
+          sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
       - run: cargo test
         env:

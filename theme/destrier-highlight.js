@@ -19,6 +19,14 @@
             contains: [{ begin: /\\[\\"ntr{]/ }, interpolation],
         };
         interpolation.contains = [string, hljs.C_NUMBER_MODE];
+        // `r"..."` and `r#"..."#`: no escapes, no interpolation.
+        var raw = {
+            className: "string",
+            variants: [
+                { begin: /\br#"/, end: /"#/ },
+                { begin: /\br"/, end: /"/ },
+            ],
+        };
         return {
             name: "Destrier",
             aliases: ["dst"],
@@ -29,12 +37,13 @@
                     "destructive data unique cascade clear restrict",
                 literal: "true false none self",
                 built_in:
-                    "Int Float Bool String Unit List Map Set Pair Generator Never print " +
-                    "read_line panic eprint",
+                    "Int Float Bool String Bytes Unit List Map Set Pair Generator Never print " +
+                    "read_line panic eprint expect",
             },
             contains: [
                 hljs.C_LINE_COMMENT_MODE,
                 hljs.C_BLOCK_COMMENT_MODE,
+                raw,
                 string,
                 { className: "number", begin: /\b\d+(\.\d+)?([eE][+-]?\d+)?\b/ },
                 { className: "meta", begin: /@[A-Za-z_][\w.]*/ },
