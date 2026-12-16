@@ -12,4 +12,4 @@ class Couple {
 
 a = Point(1) == Point(1)
 b = Couple(1) == Couple(2)
-c = [1] == [1]
+c = [Point(1)] == [Point(1)]

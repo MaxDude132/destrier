@@ -79,6 +79,12 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
         }
         Item::Statement(statement) => visitor.statement(statement),
         Item::TypeDeclaration(declaration) => visitor.type_expression(&mut declaration.value),
+        Item::Store(store) => {
+            visitor.type_expression(&mut store.value_type);
+            if let Some(limit) = &mut store.limit {
+                visitor.expression(limit);
+            }
+        }
         Item::Table(table) => {
             for column in &mut table.columns {
                 visitor.type_expression(&mut column.field.type_expression);

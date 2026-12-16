@@ -38,6 +38,8 @@
                 string,
                 { className: "number", begin: /\b\d+(\.\d+)?([eE][+-]?\d+)?\b/ },
                 { className: "meta", begin: /@[A-Za-z_][\w.]*/ },
+                // `store` declares a store only before a name and `:`.
+                { className: "keyword", begin: /\bstore(?=\s+[A-Z]\w*\s*:)/ },
                 // `with name = value {`, not the `.with(...)` copy.
                 { className: "keyword", begin: /\bwith(?=\s+[A-Za-z_]\w*\s*=(?!=))/ },
                 // `foreign "m" {`, `handle Name = "release"` and `pure fun` in it.

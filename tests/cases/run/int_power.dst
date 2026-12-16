@@ -1,0 +1,20 @@
+// `Int.power`: a literal exponent gives an `Int`; any other may be negative,
+// which fails with `NegativeExponent`.
+fun power_of(base: Int, exponent: Int) -> Int ! NegativeExponent {
+    base.power(exponent)!
+}
+
+print(2.power(10))
+print(10.power(0))
+print((-3).power(3))
+print(2.power(100))
+print(power_of(3, 4)!)
+print(match power_of(2, -1) {
+    Failure(error) => "{error} ({error.exponent})"
+    value => "{value}"
+})
+cube = Int.power
+print(match cube(2, 3) {
+    Failure(_) => 0
+    value => value
+})

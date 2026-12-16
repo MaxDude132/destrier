@@ -133,7 +133,8 @@ pub fn resolve(program: &mut Program) {
             | Item::TypeDeclaration(_)
             | Item::Import(_)
             | Item::Migration(_)
-            | Item::Foreign(_) => {}
+            | Item::Foreign(_)
+            | Item::Store(_) => {}
         }
     }
     let mut used: Vec<String> = resolver.constructors.into_inner().into_iter().collect();

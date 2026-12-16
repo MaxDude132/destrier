@@ -73,6 +73,13 @@
           }
         },
         {
+          "match": "\\b(store)\\s+([A-Z][A-Za-z0-9_]*)\\s*(?=:)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.destrier" },
+            "2": { "name": "entity.name.type.destrier" }
+          }
+        },
+        {
           "match": "\\b(trigger)\\s+([a-z_][A-Za-z0-9_]*)\\s+(before|after)\\s+(insert|update|delete)\\s+(on)\\b",
           "captures": {
             "1": { "name": "keyword.declaration.destrier" },

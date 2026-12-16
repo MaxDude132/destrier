@@ -1,0 +1,8 @@
+error: a store has no setting `size`
+ --> errors/store_setting.dst:1:22
+  |
+1 | store Names: String (size = 3)
+  |                      ^^^^ unknown setting
+  = help: the setting of a store is `limit`, the most keys it keeps
+
+1 error found in errors/store_setting.dst

@@ -55,6 +55,7 @@ What a release needs on your machine:
 - **`dst` itself** needs nothing but the system's C library: LLVM, SQLite, Mbed TLS and mimalloc are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer on Apple Silicon; there is no prebuilt `dst` for Intel Macs, which can build it from source.
 - **A C compiler**, which `dst` uses to compile the runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc` on Ubuntu or Debian). `CC` names another one.
 - **The programs `dst` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
+- **Programs calling C libraries** ([`foreign` blocks](docs/language/foreign.md)) also need the shared libraries they name, where they run; libraries given as a C file or a `.a` file are built into the program.
 - **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 To build from source instead, see [Building](#building).
@@ -180,7 +181,7 @@ private fun half_area(radius: Float) -> Float { 1.5 * radius * radius }
 
 ## Editor support
 
-`dst lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods, tables and their columns), and an outline of each file. It knows `database` blocks and migration files: a migration file is checked with the file that declares its database, and so is a file of tables that database lists. Module paths are found from the workspace folder the editor opens.
+`dst lsp` is a language server: errors as you type (in the file and in the files it imports, using unsaved text of open files), formatting, the type of a binding or expression on hover, go to definition (declarations in any file, local bindings and parameters, fields and methods, tables and their columns), completion (members after `.`, tables and columns, names in scope, keywords, imports), find references and rename across the workspace, and an outline of each file. It knows `database` blocks and migration files: a migration file is checked with the file that declares its database, and so is a file of tables that database lists. Module paths are found from the workspace folder the editor opens.
 
 - **VS Code:** the extension in [editors/vscode](editors/vscode) adds syntax colors and starts `dst lsp`; its README says how to build and install it.
 - **Neovim** (0.11 or later), in `init.lua`:

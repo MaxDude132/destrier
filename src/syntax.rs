@@ -27,6 +27,10 @@ pub struct Program {
     /// The `table User` lines of databases, by the table's full name, once
     /// the loader has moved the tables they name into their databases.
     pub listed_tables: Vec<Identifier>,
+    /// Each name written in an import (the imported name, and its `as`
+    /// name), with the span of the declaration's name it stands for: what
+    /// the language server finds, renames and completes. Set by the loader.
+    pub imported_names: Vec<(Span, Span)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +72,21 @@ pub enum Item {
     /// a C library. The module loader turns each into a plain function whose
     /// body calls the C function ([`ExpressionKind::Foreign`]).
     Foreign(Foreign),
+    /// `store Visits: Int (limit = 1000)`: values kept in the program's
+    /// memory by text key, shared by everything that runs. The `stores`
+    /// pass turns it into a class of functions before checking.
+    Store(StoreDeclaration),
+}
+
+/// `store Name: Type`, with settings in parentheses after the type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreDeclaration {
+    pub name: Identifier,
+    pub value_type: TypeExpression,
+    /// `limit = 1000`: the most keys kept; the least recently used key is
+    /// dropped to make room.
+    pub limit: Option<Expression>,
+    pub span: Span,
 }
 
 /// `foreign "library" { declarations }`.
@@ -579,6 +598,8 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDeclaration {
     pub name: Identifier,
+    /// `type Source<T> = ...`: substituted where the type is used.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub value: TypeExpression,
     pub span: Span,
 }
@@ -944,6 +965,14 @@ impl Expression {
 
     /// Whether this is an integer literal other than zero (`2`, `-3`): a
     /// division by it can never fail.
+    /// `0`, `2`, `10`: an exponent `Int.power` cannot fail with.
+    pub fn is_nonnegative_integer_literal(&self) -> bool {
+        matches!(
+            self.kind,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_)
+        )
+    }
+
     pub fn is_nonzero_integer_literal(&self) -> bool {
         match &self.kind {
             ExpressionKind::Integer(value) => *value != 0,

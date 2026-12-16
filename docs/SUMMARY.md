@@ -13,6 +13,7 @@
 - [Generics](language/generics.md)
 - [Default values](language/defaults.md)
 - [Effects and concurrency in depth](language/effects.md)
+- [Calling C libraries](language/foreign.md)
 
 # Standard library
 
@@ -30,6 +31,7 @@
 
 - [Databases and migrations](library/sql.md)
 - [Web servers](library/server.md)
+- [Stores: shared state in memory](library/stores.md)
 - [Pages in the browser](library/browser.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)

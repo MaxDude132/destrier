@@ -9,6 +9,10 @@
 //! - the type of a binding or expression on hover;
 //! - go to definition, for declarations (across files), local bindings and
 //!   parameters, and the fields and methods of a class;
+//! - completion of members, names in scope, keywords, imports and tables
+//!   (see `server/completion.rs`);
+//! - find references and rename, across the files of the workspace (see
+//!   `server/references.rs`);
 //! - an outline of each file's declarations, databases included.
 //!
 //! Every change re-reads and re-checks the edited file with its imports,
@@ -34,6 +38,11 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod completion;
+mod references;
+
+use references::is_identifier;
+
 /// Runs the server until the editor shuts it down.
 pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (connection, io_threads) = Connection::stdio();
@@ -48,6 +57,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "definitionProvider": true,
         "documentSymbolProvider": true,
         "documentFormattingProvider": true,
+        "completionProvider": { "triggerCharacters": ["."] },
+        "referencesProvider": true,
+        "renameProvider": { "prepareProvider": true },
         "codeActionProvider": { "codeActionKinds": ["quickfix"] },
     });
     let parameters = connection.initialize(capabilities)?;
@@ -164,6 +176,22 @@ impl Server {
             "textDocument/definition" => self.definition(&uri, position),
             "textDocument/documentSymbol" => self.symbols(&uri),
             "textDocument/codeAction" => self.code_actions(&uri, parameters),
+            "textDocument/completion" => self.completion(&uri, position),
+            "textDocument/references" => self.references(&uri, position, parameters),
+            "textDocument/prepareRename" => self.prepare_rename(&uri, position),
+            "textDocument/rename" => {
+                let new_name = parameters["newName"].as_str().unwrap_or_default();
+                match self.rename(&uri, position, new_name) {
+                    Ok(edit) => edit,
+                    Err(message) => {
+                        return Response::new_err(
+                            request.id.clone(),
+                            lsp_server::ErrorCode::RequestFailed as i32,
+                            message,
+                        );
+                    }
+                }
+            }
             _ => {
                 return Response::new_err(
                     request.id.clone(),
@@ -187,6 +215,16 @@ impl Server {
     /// database per `atomic` group), which take longer to find: published
     /// errors need them, hover and go to definition do not.
     fn analyze(&self, uri: &str, effects: bool) -> Option<Analysis> {
+        self.analyze_with(uri, effects, None)
+    }
+
+    /// Like [`Server::analyze`], with `text` as the document's text: what
+    /// completion checks while a name is half typed.
+    fn analyze_text(&self, uri: &str, text: String) -> Option<Analysis> {
+        self.analyze_with(uri, false, Some(text))
+    }
+
+    fn analyze_with(&self, uri: &str, effects: bool, typed: Option<String>) -> Option<Analysis> {
         let document = uri_to_path(uri)?;
         // A migration file is checked as part of the program that declares
         // its database.
@@ -194,17 +232,23 @@ impl Server {
             Some(owner) => (path_to_uri(&owner), owner),
             None => (uri.to_string(), document.clone()),
         };
-        let text = self.text(&entry_uri)?;
+        let text = match &typed {
+            Some(typed) if entry_uri == uri => typed.clone(),
+            _ => self.text(&entry_uri)?,
+        };
         let root = match &self.root {
             Some(root) if path.starts_with(root) => root.clone(),
             _ => path.parent().map(Path::to_path_buf).unwrap_or_default(),
         };
         // Open documents win over the files on disk.
-        let open: HashMap<PathBuf, String> = self
+        let mut open: HashMap<PathBuf, String> = self
             .documents
             .iter()
             .filter_map(|(uri, text)| Some((canonical(&uri_to_path(uri)?), text.clone())))
             .collect();
+        if let Some(typed) = typed {
+            open.insert(canonical(&document), typed);
+        }
         let read = |file: &Path| match open.get(&canonical(file)) {
             Some(text) => Ok(text.clone()),
             None => std::fs::read_to_string(file),
@@ -605,6 +649,16 @@ impl Server {
                         Vec::new(),
                     ));
                 }
+                Item::Store(store) => {
+                    symbols.push(symbol(
+                        &text,
+                        &store.name.name,
+                        13,
+                        store.span,
+                        store.name.span,
+                        Vec::new(),
+                    ));
+                }
                 Item::Database(database) => {
                     let children = database
                         .members
@@ -713,6 +767,43 @@ struct Index<'p> {
     fields: Vec<(Span, String, Span)>,
     /// The columns of tables: the span of the name and of the whole column.
     columns: Vec<(Span, Span)>,
+    /// The full names of enums.
+    enums: HashSet<String>,
+    /// The names of class fields and methods where they are declared.
+    members: Vec<Span>,
+    /// The named parameters of functions and methods: the span of the
+    /// function's name, the parameter's name and the span of that name.
+    parameters: Vec<(Span, String, Span)>,
+    /// Named arguments, `area(circle = c)`: the argument's name, and the
+    /// span of the name the call is made through (`area`, or `method` in
+    /// `object.method(...)`).
+    arguments: Vec<(Identifier, Span)>,
+    /// The fields named in `Class { field }` patterns: the field's name,
+    /// the class's full name, and whether it is the shorthand that also
+    /// binds a local of that name.
+    pattern_fields: Vec<(Identifier, String, bool)>,
+    /// Each name written in an import, with the declaration it names.
+    imported: Vec<(Span, Span)>,
+}
+
+/// A name written somewhere, and the name of the declaration it stands
+/// for: what find references and rename work from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Occurrence {
+    span: Span,
+    target: Span,
+    /// How a rename rewrites it.
+    form: Form,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Plain,
+    /// The field of the shorthand pattern `Circle { radius }`, renamed as
+    /// `Circle { new: radius }`.
+    PatternField,
+    /// The local the shorthand binds, renamed as `Circle { radius: new }`.
+    PatternLocal,
 }
 
 impl Analysis {
@@ -758,7 +849,10 @@ impl<'p> Index<'p> {
     }
 
     fn build(program: &'p Program) -> Self {
-        let mut index = Index::default();
+        let mut index = Index {
+            imported: program.imported_names.clone(),
+            ..Index::default()
+        };
         // `table User` in a database: a use of the table declared elsewhere.
         for name in &program.listed_tables {
             index.names.push((name.span, name.name.clone()));
@@ -792,16 +886,19 @@ impl<'p> Index<'p> {
                         .push((class.name.name.clone(), class.name.span, class.span));
                     index.classes.insert(class.name.name.clone(), class);
                     for field in &class.fields {
+                        index.members.push(field.name.span);
                         index.type_expression(&field.type_expression);
                         if let Some(default) = &field.default {
                             index.expression(default, class.span);
                         }
                     }
                     for method in &class.methods {
+                        index.members.push(method.name.span);
                         index.function(method, method.span);
                     }
                 }
                 Item::Enum(enumeration) => {
+                    index.enums.insert(enumeration.name.name.clone());
                     index.declarations.push((
                         enumeration.name.name.clone(),
                         enumeration.name.span,
@@ -833,6 +930,12 @@ impl<'p> Index<'p> {
                     }
                 }
                 Item::Table(table) => index.table(table),
+                Item::Store(store) => {
+                    index
+                        .declarations
+                        .push((store.name.name.clone(), store.name.span, store.span));
+                    index.type_expression(&store.value_type);
+                }
                 Item::App(app) => {
                     index
                         .declarations
@@ -864,6 +967,8 @@ impl<'p> Index<'p> {
                 }
                 if name.name != "self" {
                     self.local(&name.name, name.span, scope);
+                    self.parameters
+                        .push((function.name.span, name.name.clone(), name.span));
                 }
                 self.type_expression(type_expression);
             }
@@ -960,6 +1065,11 @@ impl<'p> Index<'p> {
             PatternKind::Destructure { class, fields, .. } => {
                 self.type_names.push((class.span, class.name.clone()));
                 for field in fields {
+                    self.pattern_fields.push((
+                        field.name.clone(),
+                        class.name.clone(),
+                        field.pattern.is_none(),
+                    ));
                     match &field.pattern {
                         Some(inner) => self.pattern(inner, scope),
                         None => self.local(&field.name.name, field.name.span, scope),
@@ -1015,7 +1125,16 @@ impl<'p> Index<'p> {
             }
             ExpressionKind::Call { callee, arguments } => {
                 self.expression(callee, scope);
+                let through = match &callee.kind {
+                    ExpressionKind::Name(_) => Some(callee.span),
+                    ExpressionKind::TypeApplied { name, .. } => Some(name.span),
+                    ExpressionKind::Field { field, .. } => Some(field.span),
+                    _ => None,
+                };
                 for argument in arguments {
+                    if let (Some(name), Some(through)) = (&argument.name, through) {
+                        self.arguments.push((name.clone(), through));
+                    }
                     self.expression(&argument.value, scope);
                 }
             }
@@ -1134,71 +1253,233 @@ impl<'p> Index<'p> {
     /// Where the name at `offset` is declared.
     fn definition(&self, offset: usize, checked: &Checked) -> Option<Span> {
         let within = |span: &Span| span.start <= offset && offset <= span.end;
-        // A plain name: the nearest earlier local of that name in the same
-        // declaration, else a top-level declaration.
         if let Some((span, name)) = self.names.iter().find(|(span, _)| within(span)) {
-            let in_declaration = self
-                .declarations
-                .iter()
-                .any(|(_, _, declaration)| within(declaration));
-            let local = self
-                .locals
-                .iter()
-                .filter(|(local, definition, scope)| {
-                    let visible = if *scope == TOP_LEVEL {
-                        !in_declaration
-                    } else {
-                        within(scope)
-                    };
-                    local == name && visible && definition.start <= span.start
-                })
-                .max_by_key(|(_, definition, _)| definition.start);
-            if let Some((_, definition, _)) = local {
-                return Some(*definition);
-            }
-            return self.declaration(name);
+            return self.resolve_name(*span, name);
         }
-        // A field or method: look in the class of the object.
         if let Some((_, field, object)) = self.fields.iter().find(|(span, _, _)| within(span)) {
-            // `User.age` in a filter: a column of the table named.
-            if let Some(name) = self.name_at(*object)
-                && let Some(table) = self.tables.get(name)
-            {
-                return table_column(table, field);
-            }
-            let ty = checked.expression_types.get(object)?;
-            let class = match ty {
-                Type::Class(id) => {
-                    let info = &checked.types.classes[*id];
-                    match &info.instance_of {
-                        Some((template, _)) => checked.types.classes[*template].name.clone(),
-                        None => info.name.clone(),
-                    }
-                }
-                _ => return None,
-            };
-            if let Some(table) = self.tables.get(&class) {
-                return table_column(table, field);
-            }
-            let class = self.classes.get(&class)?;
-            if let Some(found) = class
-                .fields
-                .iter()
-                .find(|candidate| &candidate.name.name == field)
-            {
-                return Some(found.name.span);
-            }
-            return class
-                .methods
-                .iter()
-                .find(|method| &method.name.name == field)
-                .map(|method| method.name.span);
+            return self.resolve_field(field, *object, checked);
+        }
+        if let Some((name, through)) = self.arguments.iter().find(|(name, _)| within(&name.span)) {
+            return self.resolve_argument(&name.name, *through, checked);
+        }
+        if let Some((field, class, _)) = self
+            .pattern_fields
+            .iter()
+            .find(|(field, _, shorthand)| !shorthand && within(&field.span))
+        {
+            return self.member_of(class, &field.name);
         }
         // A type name in an annotation or a pattern.
         if let Some((_, name)) = self.type_names.iter().find(|(span, _)| within(span)) {
             return self.declaration(name);
         }
-        None
+        // A name in an import.
+        self.imported
+            .iter()
+            .find(|(span, _)| within(span))
+            .map(|(_, target)| *target)
+    }
+
+    /// The declaration a name used at `span` stands for: the nearest
+    /// earlier local of that name in the same declaration, else a
+    /// top-level declaration.
+    fn resolve_name(&self, span: Span, name: &str) -> Option<Span> {
+        let within = |outer: &Span| outer.start <= span.start && span.start <= outer.end;
+        let in_declaration = self
+            .declarations
+            .iter()
+            .any(|(_, _, declaration)| within(declaration));
+        let local = self
+            .locals
+            .iter()
+            .filter(|(local, definition, scope)| {
+                let visible = if *scope == TOP_LEVEL {
+                    !in_declaration
+                } else {
+                    within(scope)
+                };
+                local == name && visible && definition.start <= span.start
+            })
+            .max_by_key(|(_, definition, _)| definition.start);
+        if let Some((_, definition, _)) = local {
+            return Some(*definition);
+        }
+        self.declaration(name)
+    }
+
+    /// The field or method `object.field` names: in the class of the
+    /// object, or a column of the table, a variant or function of the enum
+    /// named.
+    fn resolve_field(&self, field: &str, object: Span, checked: &Checked) -> Option<Span> {
+        if let Some(name) = self.name_at(object) {
+            // `User.age` in a filter: a column of the table named.
+            if let Some(table) = self.tables.get(name) {
+                return table_column(table, field);
+            }
+            // `Shape.Circle`, `Shape.make()`.
+            if self.enums.contains(name) {
+                return self.declaration(&format!("{name}.{field}"));
+            }
+        }
+        let class = match checked.expression_types.get(&object)? {
+            Type::Class(id) => {
+                let info = &checked.types.classes[*id];
+                match &info.instance_of {
+                    Some((template, _)) => checked.types.classes[*template].name.clone(),
+                    None => info.name.clone(),
+                }
+            }
+            Type::Enum(id) => {
+                let template = checked.types.enum_template(*id);
+                let name = &checked.types.enums[template].name;
+                return self.declaration(&format!("{name}.{field}"));
+            }
+            _ => return None,
+        };
+        self.member_of(&class, field)
+    }
+
+    /// A field or method of the class (or column of the table) with that
+    /// full name.
+    fn member_of(&self, class: &str, field: &str) -> Option<Span> {
+        if let Some(table) = self.tables.get(class) {
+            return table_column(table, field);
+        }
+        let class = self.classes.get(class)?;
+        if let Some(found) = class
+            .fields
+            .iter()
+            .find(|candidate| candidate.name.name == field)
+        {
+            return Some(found.name.span);
+        }
+        class
+            .methods
+            .iter()
+            .find(|method| method.name.name == field)
+            .map(|method| method.name.span)
+    }
+
+    /// The parameter (or field, for a constructor; column, for the methods
+    /// a table writes) a named argument of a call through `through` names.
+    fn resolve_argument(&self, name: &str, through: Span, checked: &Checked) -> Option<Span> {
+        let callee =
+            if let Some((span, called)) = self.names.iter().find(|(span, _)| *span == through) {
+                self.resolve_name(*span, called)
+            } else if let Some((_, method, object)) =
+                self.fields.iter().find(|(span, _, _)| *span == through)
+            {
+                match self.resolve_field(method, *object, checked) {
+                    Some(found) => Some(found),
+                    // `User.create(name = ...)`, `user.with(age = ...)`: the
+                    // methods a table has take its columns.
+                    None => {
+                        let table = match self.name_at(*object) {
+                            Some(name) if self.tables.contains_key(name) => name.to_string(),
+                            _ => match checked.expression_types.get(object)? {
+                                Type::Class(id) => checked.types.classes[*id].name.clone(),
+                                _ => return None,
+                            },
+                        };
+                        return self
+                            .tables
+                            .get(&table)
+                            .and_then(|table| table_column(table, name));
+                    }
+                }
+            } else {
+                None
+            }?;
+        if let Some((_, _, parameter)) = self
+            .parameters
+            .iter()
+            .find(|(function, parameter, _)| *function == callee && parameter == name)
+        {
+            return Some(*parameter);
+        }
+        // A constructor: the class's field, or the table's column.
+        let (class, _, _) = self
+            .declarations
+            .iter()
+            .find(|(_, span, _)| *span == callee)?;
+        self.member_of(class, name)
+    }
+
+    /// Every name of the program and the declaration it stands for,
+    /// declarations included (each stands for itself).
+    fn occurrences(&self, checked: &Checked) -> Vec<Occurrence> {
+        let mut found = Vec::new();
+        let mut add = |span: Span, target: Option<Span>, form: Form| {
+            if let Some(target) = target {
+                found.push(Occurrence { span, target, form });
+            }
+        };
+        for (_, span, _) in &self.declarations {
+            add(*span, Some(*span), Form::Plain);
+        }
+        for span in &self.members {
+            add(*span, Some(*span), Form::Plain);
+        }
+        for (name, _) in &self.columns {
+            add(*name, Some(*name), Form::Plain);
+        }
+        let shorthands: HashSet<Span> = self
+            .pattern_fields
+            .iter()
+            .filter(|(_, _, shorthand)| *shorthand)
+            .map(|(field, _, _)| field.span)
+            .collect();
+        for (_, span, _) in &self.locals {
+            let form = if shorthands.contains(span) {
+                Form::PatternLocal
+            } else {
+                Form::Plain
+            };
+            add(*span, Some(*span), form);
+        }
+        for (span, name) in &self.names {
+            add(*span, self.resolve_name(*span, name), Form::Plain);
+            // `Shape.Circle`: `Shape` is the enum.
+            if let Some((owner, _)) = name.rsplit_once('.')
+                && self.enums.contains(owner)
+            {
+                add(*span, self.declaration(owner), Form::Plain);
+            }
+        }
+        for (span, field, object) in &self.fields {
+            add(
+                *span,
+                self.resolve_field(field, *object, checked),
+                Form::Plain,
+            );
+        }
+        for (name, through) in &self.arguments {
+            add(
+                name.span,
+                self.resolve_argument(&name.name, *through, checked),
+                Form::Plain,
+            );
+        }
+        for (field, class, shorthand) in &self.pattern_fields {
+            let form = if *shorthand {
+                Form::PatternField
+            } else {
+                Form::Plain
+            };
+            add(field.span, self.member_of(class, &field.name), form);
+        }
+        for (span, name) in &self.type_names {
+            add(*span, self.declaration(name), Form::Plain);
+            if let Some((owner, _)) = name.rsplit_once('.')
+                && self.enums.contains(owner)
+            {
+                add(*span, self.declaration(owner), Form::Plain);
+            }
+        }
+        for (span, target) in &self.imported {
+            add(*span, Some(*target), Form::Plain);
+        }
+        found
     }
 }
 
