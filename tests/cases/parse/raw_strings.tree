@@ -1,0 +1,12 @@
+Binding pattern
+  String "(\\d{4})-\\w+"
+Binding path
+  String "C:\\new\\{draft}"
+Binding quoted
+  String "say \"hi\""
+Binding more
+  String "a \"# inside"
+Binding empty
+  String ""
+Binding r
+  Integer 1
