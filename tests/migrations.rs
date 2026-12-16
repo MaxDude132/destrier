@@ -1,6 +1,8 @@
 //! Tests of migrations: `dst migrations make`, `dst migrate` and `migrate on
 //! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
-//! Postgres (whose database they empty first, like `tests/sql.rs`).
+//! Postgres (whose database they empty first, like `tests/sql.rs`); the
+//! same on MySQL and MariaDB with `DESTRIER_MYSQL_URL` and
+//! `DESTRIER_MARIADB_URL`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -678,7 +680,10 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrations", "make", "site.dst"], "y\nn\n");
     let backfill = "migrations/Site/0006_rename_article_and_more_backfill.dst";
     let text = read(work, backfill);
-    assert!(text.contains("CAST({TODO_body} AS TEXT)"), "{text}");
+    assert!(
+        text.contains("SET \\\"body\\\" = {TODO_body} WHERE"),
+        "{text}"
+    );
     write(work, backfill, &text.replace("TODO_body", "\"(empty)\""));
     script(
         "app.dst",
@@ -852,4 +857,120 @@ fn postgres() {
     ] {
         let _ = std::fs::remove_dir_all(&work);
     }
+}
+
+/// A migration failing after it changed the schema, on MySQL or MariaDB:
+/// the change stays (it cannot be undone there), and the failure says so.
+fn failing_migration_kept(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    let declaration = |columns: &str| {
+        program(
+            &format!(
+                "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                 database Shop on LOCATION {{\n    table User {{\n        name: String\n{columns}    }}\n}}\n\n\
+                 fun run() -> Unit ! SqlError {{\n    print(User.count()!)\n}}\n\nrun()!\n"
+            ),
+            function,
+            location,
+        )
+    };
+    clear();
+    write(work, "app.dst", &declaration(""));
+    write(
+        work,
+        "migrations/Shop/0001_initial.dst",
+        "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
+         User.create(\"Ana\")!\n    }\n}\n",
+    );
+    assert_eq!(
+        succeeds(work, &["migrate", "app.dst"], ""),
+        "Shop: applied 0001_initial\n"
+    );
+    write(work, "app.dst", &declaration("        age: Int?\n"));
+    write(
+        work,
+        "migrations/Shop/0002_age.dst",
+        "migration Shop {\n    add User.age: Int?\n    data {\n        \
+         User.create(\"Ben\", age = 3)!\n        User.get(User.name == \"nobody\")!\n    }\n}\n",
+    );
+    let errors = fails(work, &["migrate", "app.dst"]);
+    assert!(errors.contains("Shop: no user matches"), "{errors}");
+    assert!(
+        errors.contains("the migration 0002_age failed after changing the schema"),
+        "{errors}"
+    );
+    assert!(errors.contains("ADD COLUMN \"age\" BIGINT"), "{errors}");
+    // Taken out of the migration, it applies; Ben was rolled back.
+    write(
+        work,
+        "migrations/Shop/0002_age.dst",
+        "migration Shop {\n    add User.age: Int?\n}\n",
+    );
+    let errors = fails(work, &["migrate", "app.dst"]);
+    assert!(errors.contains("Duplicate column name"), "{errors}");
+    assert!(
+        errors.contains("nothing of this migration was applied"),
+        "{errors}"
+    );
+}
+
+/// Every migration test on the MySQL or MariaDB server of `variable`.
+fn mysql_like(variable: &str, function: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test {function}");
+        return;
+    };
+    let location = format!("{function}({url:?})");
+    let name = url
+        .rsplit('/')
+        .next()
+        .and_then(|last| last.split('?').next())
+        .expect("the URL names a database")
+        .to_string();
+    let reset_work = work(&format!("{function}-reset"));
+    write(
+        &reset_work,
+        "reset.dst",
+        &format!(
+            "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
+             Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        succeeds(&reset_work, &["run", "reset.dst"], "");
+    };
+    let folders: Vec<PathBuf> = [
+        "history",
+        "failing",
+        "open",
+        "dates",
+        "translated",
+        "relations",
+        "files",
+    ]
+    .iter()
+    .map(|part| work(&format!("{function}-{part}")))
+    .collect();
+    history(&folders[0], function, &location, &clear);
+    failing_migration_kept(&folders[1], function, &location, &clear);
+    on_open(&folders[2], function, &location, &clear, true);
+    dates(&folders[3], function, &location, &clear);
+    translated(&folders[4], function, &location, &clear);
+    relations(&folders[5], function, &location, &clear);
+    table_files(&folders[6], function, &location, &clear);
+    clear();
+    let _ = std::fs::remove_dir_all(&reset_work);
+    for folder in folders {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[test]
+fn mysql() {
+    mysql_like("DESTRIER_MYSQL_URL", "mysql");
+}
+
+#[test]
+fn mariadb() {
+    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
 }

@@ -1,13 +1,15 @@
 //! The kinds of database, each a [`Backend`] writing its own text for the
 //! database-neutral statements of [`super::query`], for the schemas of
 //! [`super::schema`] and for the migrations of [`super::migrate`]: SQLite
-//! ([`Sqlite`]) and Postgres ([`Postgres`]). A new kind of database is one
+//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]). A new kind of database is one
 //! more backend here, listed in [`BACKENDS`], with its driver in the runtime
 //! (`runtime/sql.c`).
 
+mod mysql;
 mod postgres;
 mod sqlite;
 
+pub use mysql::{EACH, MARIADB, MYSQL, Mysql, THEN};
 pub use postgres::Postgres;
 pub use sqlite::Sqlite;
 
@@ -168,103 +170,11 @@ pub trait Backend: Sync {
     }
 
     fn value(&self, value: &Value) -> String {
-        match value {
-            Value::Column { table: None, name } => quote(name),
-            Value::Column {
-                table: Some(table),
-                name,
-            } => format!("{}.{}", quote(table), quote(name)),
-            Value::Parameter => "?".to_string(),
-            Value::Numbered(number) => format!("${number}"),
-            Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
-            Value::Integer(number) => number.to_string(),
-            Value::True => "TRUE".to_string(),
-            Value::Operation {
-                left,
-                operator,
-                right,
-            } => {
-                let symbol = match operator {
-                    Arithmetic::Add => "+",
-                    Arithmetic::Subtract => "-",
-                    Arithmetic::Multiply => "*",
-                    Arithmetic::Divide => "/",
-                    Arithmetic::Concatenate => "||",
-                };
-                format!("({} {symbol} {})", self.value(left), self.value(right))
-            }
-            Value::Negate(value) => format!("(-{})", self.value(value)),
-            Value::Coalesce(values) => format!("COALESCE({})", self.values(values)),
-            Value::Minimum(value) => format!("MIN({})", self.value(value)),
-            Value::CountAll => "COUNT(*)".to_string(),
-            Value::Select(select) => format!("({})", self.select(select)),
-            Value::Excluded(name) => format!("excluded.{}", quote(name)),
-            Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
-        }
+        value_text(self, value)
     }
 
     fn condition(&self, condition: &Condition) -> String {
-        match condition {
-            Condition::And(left, right) => {
-                format!("({} AND {})", self.condition(left), self.condition(right))
-            }
-            Condition::Or(left, right) => {
-                format!("({} OR {})", self.condition(left), self.condition(right))
-            }
-            Condition::Not(inner) => format!("NOT ({})", self.condition(inner)),
-            Condition::Compare {
-                left,
-                comparison,
-                right,
-            } => {
-                let symbol = match comparison {
-                    Comparison::Equal => "=",
-                    Comparison::NotEqual => "<>",
-                    Comparison::Less => "<",
-                    Comparison::LessOrEqual => "<=",
-                    Comparison::Greater => ">",
-                    Comparison::GreaterOrEqual => ">=",
-                };
-                format!("{} {symbol} {}", self.value(left), self.value(right))
-            }
-            Condition::IsNull { value, negated } => format!(
-                "{} IS {}NULL",
-                self.value(value),
-                if *negated { "NOT " } else { "" }
-            ),
-            Condition::Like {
-                value,
-                pattern,
-                ignore_case,
-            } => self.like(value, pattern, *ignore_case),
-            Condition::InList { value, list } => {
-                format!(
-                    "COALESCE({} IN ({}), FALSE)",
-                    self.value(value),
-                    self.value(list)
-                )
-            }
-            Condition::In {
-                value,
-                values,
-                negated,
-            } => format!(
-                "{} {}IN ({})",
-                self.value(value),
-                if *negated { "NOT " } else { "" },
-                self.values(values)
-            ),
-            Condition::InSelect { value, select } => {
-                format!("{} IN ({})", self.value(value), self.select(select))
-            }
-            Condition::Exists { select, negated } => format!(
-                "{}EXISTS ({})",
-                if *negated { "NOT " } else { "" },
-                self.select(select)
-            ),
-            Condition::IsTrue(value) => format!("{} = TRUE", self.value(value)),
-            Condition::Holds(value) => self.value(value),
-        }
+        condition_text(self, condition)
     }
 
     /// A `LIKE` pattern match. Ignoring case, both sides are put in
@@ -423,6 +333,132 @@ pub trait Backend: Sync {
 
     /// The statements that apply one migration file's change to the schema.
     fn migration(&self, change: &Change) -> Vec<String>;
+
+    /// How the runtime compares an existing database with the schema: a
+    /// query describing it and the description the schema gives. None
+    /// where the runtime reads the database's own text (SQLite).
+    fn catalog_check(&self, schema: &Schema) -> Option<(String, String)> {
+        let _ = schema;
+        None
+    }
+}
+
+/// The spelling of a value the backends share; each part is written by
+/// `backend`, which may write some values its own way.
+pub fn value_text<B: Backend + ?Sized>(backend: &B, value: &Value) -> String {
+    match value {
+        Value::Column { table: None, name } => quote(name),
+        Value::Column {
+            table: Some(table),
+            name,
+        } => format!("{}.{}", quote(table), quote(name)),
+        Value::Parameter => "?".to_string(),
+        Value::Numbered(number) => format!("${number}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Integer(number) => number.to_string(),
+        Value::True => "TRUE".to_string(),
+        Value::Operation {
+            left,
+            operator,
+            right,
+        } => {
+            let symbol = match operator {
+                Arithmetic::Add => "+",
+                Arithmetic::Subtract => "-",
+                Arithmetic::Multiply => "*",
+                Arithmetic::Divide => "/",
+                Arithmetic::Concatenate => "||",
+            };
+            format!(
+                "({} {symbol} {})",
+                backend.value(left),
+                backend.value(right)
+            )
+        }
+        Value::Negate(value) => format!("(-{})", backend.value(value)),
+        Value::Coalesce(values) => format!("COALESCE({})", backend.values(values)),
+        Value::Minimum(value) => format!("MIN({})", backend.value(value)),
+        Value::CountAll => "COUNT(*)".to_string(),
+        Value::Select(select) => format!("({})", backend.select(select)),
+        Value::Excluded(name) => format!("excluded.{}", quote(name)),
+        Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
+    }
+}
+
+/// The spelling of a condition the backends share, as [`value_text`].
+pub fn condition_text<B: Backend + ?Sized>(backend: &B, condition: &Condition) -> String {
+    match condition {
+        Condition::And(left, right) => {
+            format!(
+                "({} AND {})",
+                backend.condition(left),
+                backend.condition(right)
+            )
+        }
+        Condition::Or(left, right) => {
+            format!(
+                "({} OR {})",
+                backend.condition(left),
+                backend.condition(right)
+            )
+        }
+        Condition::Not(inner) => format!("NOT ({})", backend.condition(inner)),
+        Condition::Compare {
+            left,
+            comparison,
+            right,
+        } => {
+            let symbol = match comparison {
+                Comparison::Equal => "=",
+                Comparison::NotEqual => "<>",
+                Comparison::Less => "<",
+                Comparison::LessOrEqual => "<=",
+                Comparison::Greater => ">",
+                Comparison::GreaterOrEqual => ">=",
+            };
+            format!("{} {symbol} {}", backend.value(left), backend.value(right))
+        }
+        Condition::IsNull { value, negated } => format!(
+            "{} IS {}NULL",
+            backend.value(value),
+            if *negated { "NOT " } else { "" }
+        ),
+        Condition::Like {
+            value,
+            pattern,
+            ignore_case,
+        } => backend.like(value, pattern, *ignore_case),
+        Condition::InList { value, list } => {
+            format!(
+                "COALESCE({} IN ({}), FALSE)",
+                backend.value(value),
+                backend.value(list)
+            )
+        }
+        Condition::In {
+            value,
+            values,
+            negated,
+        } => format!(
+            "{} {}IN ({})",
+            backend.value(value),
+            if *negated { "NOT " } else { "" },
+            backend.values(values)
+        ),
+        Condition::InRows { value, rows } => {
+            format!("{} IN ({})", backend.value(value), backend.value(rows))
+        }
+        Condition::InSelect { value, select } => {
+            format!("{} IN ({})", backend.value(value), backend.select(select))
+        }
+        Condition::Exists { select, negated } => format!(
+            "{}EXISTS ({})",
+            if *negated { "NOT " } else { "" },
+            backend.select(select)
+        ),
+        Condition::IsTrue(value) => format!("{} = TRUE", backend.value(value)),
+        Condition::Holds(value) => backend.value(value),
+    }
 }
 
 /// The action of `ON DELETE`.
@@ -458,7 +494,7 @@ fn trigger_timing(schema: &Schema, trigger: usize) -> (&'static str, &'static st
 /// Every backend, in the order of the runtime's sections for them (the
 /// creation statements, the statements of a migration) and the order the
 /// generated code tries them.
-pub static BACKENDS: [&dyn Backend; 2] = [&Sqlite, &Postgres];
+pub static BACKENDS: [&dyn Backend; 4] = [&Sqlite, &Postgres, &MYSQL, &MARIADB];
 
 /// The backend of a driver.
 pub fn backend(driver: &str) -> Option<&'static dyn Backend> {

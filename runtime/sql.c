@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <strings.h>
 #include <sys/un.h>
 
 // ----- SQLite's interface, as far as it is used -------------------------------
@@ -308,8 +309,25 @@ static char *unexpected_message(Expected *expected) {
 
 // ----- Connections and pools ------------------------------------------------------
 
-// DRIVER_INVALID: a `connect` URL of no known kind; every use fails.
-enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_INVALID };
+// The kinds of database, in the order of the compiler's backends
+// (src/sql/backend/mod.rs, BACKENDS), which is the order of their sections
+// in a schema's text. DRIVER_INVALID: a `connect` URL of no known kind;
+// every use fails.
+enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_INVALID };
+#define DRIVER_COUNT 4
+
+// The sections of a schema's text (src/sql/schema.rs, `sections`): each
+// driver's statements creating it, then each driver's query describing an
+// existing database and the description expected, then the history of
+// migrations, then each driver's statements adding the admin's accounts.
+#define SECTION_CHECK(driver) (DRIVER_COUNT + 2 * (driver))
+#define SECTION_EXPECTED(driver) (DRIVER_COUNT + 2 * (driver) + 1)
+#define SECTION_HISTORY (3 * DRIVER_COUNT)
+#define SECTION_ADDED(driver) (3 * DRIVER_COUNT + 1 + (driver))
+
+static bool driver_is_mysql(int driver) {
+    return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
+}
 
 typedef struct Connection {
     int driver;
@@ -359,6 +377,10 @@ typedef struct Database {
     pthread_mutex_t migration_lock;
     // `dst migrate` prints what it does.
     bool report;
+    // MySQL, MariaDB: the migration being applied, and the changes of the
+    // schema it made, which its failure does not undo (said at exit).
+    char *migrating;
+    char *changed_schema;
     int applied;
     struct Database *next;
 } Database;
@@ -389,9 +411,11 @@ static Database *database_for(const char *name, const char *driver, const char *
         database = allocate_bytes(sizeof(Database));
         memset(database, 0, sizeof(Database));
         database->name = copy_text(name);
-        database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES
-                           : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
-                                                           : DRIVER_INVALID;
+        database->driver = strcmp(driver, "postgres") == 0  ? DRIVER_POSTGRES
+                           : strcmp(driver, "sqlite") == 0  ? DRIVER_SQLITE
+                           : strcmp(driver, "mysql") == 0   ? DRIVER_MYSQL
+                           : strcmp(driver, "mariadb") == 0 ? DRIVER_MARIADB
+                                                            : DRIVER_INVALID;
         char *test_address = test_database_address(name, database->driver, address);
         if (test_address != NULL) {
             address = test_address;
@@ -487,6 +511,15 @@ static char *postgres_compare(Connection *connection, const char *schema, const 
                               bool *empty);
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
                              const char *also);
+static char *mysql_connect(Database *database, Connection *connection);
+static void mysql_disconnect(Connection *connection);
+static char *mysql_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns,
+                           int64_t *changed);
+static char *mysql_compare(Connection *connection, const char *schema, const char *name,
+                           bool *empty);
+static char *mysql_create(Connection *connection, const char *schema, const char *name,
+                          const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
@@ -495,6 +528,10 @@ static char *driver_execute(Connection *connection, const char *statement, List 
     if (connection->driver == DRIVER_SQLITE) {
         return sqlite_execute(connection, statement, parameters, expected, cells, columns,
                               changed);
+    }
+    if (driver_is_mysql(connection->driver)) {
+        return mysql_execute(connection, statement, parameters, expected, cells, columns,
+                             changed);
     }
     return postgres_execute(connection, statement, parameters, expected, cells, columns,
                             changed);
@@ -513,6 +550,8 @@ static char *driver_command(Connection *connection, const char *statement) {
 static void connection_close(Connection *connection) {
     if (connection->driver == DRIVER_SQLITE) {
         sqlite_disconnect(connection);
+    } else if (driver_is_mysql(connection->driver)) {
+        mysql_disconnect(connection);
     } else {
         postgres_disconnect(connection);
     }
@@ -637,9 +676,11 @@ static char *connection_take(Database *database, const char *schema, Connection 
         connection->driver = database->driver;
         error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
+                : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
                                                       : text_format(
                                                             "unknown database URL `%s`: it starts "
-                                                            "with sqlite: or postgres://",
+                                                            "with sqlite:, postgres://, mysql:// "
+                                                            "or mariadb://",
                                                             database->address);
         if (error != NULL) {
             free(connection);
@@ -756,6 +797,8 @@ typedef struct Transaction {
     struct Transaction *next;
     // Holds the session lock that makes a try again run alone.
     bool alone;
+    // MySQL, MariaDB: holds named locks (see `group_connection`).
+    bool named;
     // Holds the database's turn to write (SQLite, see `writer_take`).
     bool writer;
     // Holds a turn to read (a `:memory:` SQLite database, `reader_take`).
@@ -767,7 +810,9 @@ typedef struct Transaction {
 // Ends a transaction's connection: gives back the lock it ran alone with,
 // and its turn to write.
 static void transaction_unlock(Transaction *transaction) {
-    if (transaction->alone) {
+    if (transaction->named) {
+        free(driver_command(transaction->connection, "DO RELEASE_ALL_LOCKS()"));
+    } else if (transaction->alone) {
         free(driver_command(transaction->connection,
                             "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
     }
@@ -782,6 +827,38 @@ static void transaction_unlock(Transaction *transaction) {
 }
 
 static _Atomic int savepoint_count = 0;
+
+#define MYSQL_ATOMIC_SLOTS 16
+
+static char mysql_every_slot[MYSQL_ATOMIC_SLOTS * 48 + 8];
+
+static void mysql_every_slot_make(void) {
+    Text text = {0};
+    text_add_c(&text, "DO ");
+    for (int slot = 0; slot < MYSQL_ATOMIC_SLOTS; slot++) {
+        char part[48];
+        snprintf(part, sizeof part, "%sGET_LOCK('destrier_atomic_%d', 60)", slot > 0 ? ", " : "",
+                 slot);
+        text_add_c(&text, part);
+    }
+    snprintf(mysql_every_slot, sizeof mysql_every_slot, "%s", text.bytes);
+    free(text.bytes);
+}
+
+// The statement taking an atomic transaction's named locks on MySQL: one
+// of the slots, or all of them for a transaction running again.
+static const char *mysql_atomic_lock(bool all) {
+    static pthread_once_t made = PTHREAD_ONCE_INIT;
+    static _Atomic unsigned next_slot = 0;
+    static _Thread_local char one[64];
+    if (all) {
+        pthread_once(&made, mysql_every_slot_make);
+        return mysql_every_slot;
+    }
+    snprintf(one, sizeof one, "DO GET_LOCK('destrier_atomic_%u', 60)",
+             atomic_fetch_add(&next_slot, 1) % MYSQL_ATOMIC_SLOTS);
+    return one;
+}
 
 // `DESTRIER_SQL_LOG=1` prints each statement to stderr as it runs, and the
 // statement that begins each atomic block's transaction.
@@ -880,10 +957,13 @@ static char *group_connection(Database *database, const char *schema, Connection
         // DEFERRABLE` instead: it waits, if need be, for a snapshot no
         // running writer can make wrong, then reads it with no predicate
         // lock, and can neither fail nor make others fail. It still sees
-        // what running alone would, as on SQLite.
+        // what running alone would, as on SQLite. MySQL and MariaDB lock
+        // what a serializable transaction reads, and fail one of two
+        // transactions that would wait for each other.
         const char *begin =
-            database->driver == DRIVER_SQLITE
-                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
+            database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
+            : driver_is_mysql(database->driver)
+                ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
                 : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
                               : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
@@ -894,6 +974,13 @@ static char *group_connection(Database *database, const char *schema, Connection
         bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
         error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
                       : NULL;
+        // MySQL and MariaDB have no shared named lock: every atomic
+        // transaction takes one of MYSQL_ATOMIC_SLOTS named locks, and one
+        // running again takes them all, which does the same.
+        bool named = driver_is_mysql(database->driver);
+        if (named) {
+            error = driver_command(connection, mysql_atomic_lock(atomic_retrying));
+        }
         if (sql_log()) {
             fprintf(stderr, "sql %s: %s\n", database->name, begin);
         }
@@ -917,7 +1004,7 @@ static char *group_connection(Database *database, const char *schema, Connection
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
         *transaction = (Transaction){database, connection, 0, chain[first]->transactions,
-                                     alone, writer, reader};
+                                     alone, named, writer, reader};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -934,6 +1021,7 @@ static char *group_connection(Database *database, const char *schema, Connection
                                      connection,
                                      number,
                                      chain[index]->transactions,
+                                     false,
                                      false,
                                      false,
                                      false};
@@ -2848,7 +2936,7 @@ static bool has_line(char **lines, size_t count, const char *line) {
 
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
                              const char *also) {
-    char *creation = schema_section(schema, 1);
+    char *creation = schema_section(schema, DRIVER_POSTGRES);
     Text script = {0};
     text_add_c(&script, "BEGIN;\n");
     char **statements = NULL;
@@ -2879,8 +2967,8 @@ static char *postgres_create(Connection *connection, const char *schema, const c
 
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty) {
-    char *check = schema_section(schema, 2);
-    char *expected = schema_section(schema, 3);
+    char *check = schema_section(schema, SECTION_CHECK(DRIVER_POSTGRES));
+    char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_POSTGRES));
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
@@ -2944,13 +3032,17 @@ static char *postgres_compare(Connection *connection, const char *schema, const 
 static char *driver_compare(Connection *connection, const char *schema, const char *name,
                             bool *empty) {
     return connection->driver == DRIVER_SQLITE ? sqlite_compare(connection, schema, name, empty)
-                                               : postgres_compare(connection, schema, name, empty);
+           : driver_is_mysql(connection->driver)
+               ? mysql_compare(connection, schema, name, empty)
+               : postgres_compare(connection, schema, name, empty);
 }
 
 static char *driver_create(Connection *connection, const char *schema, const char *name,
                            const char *also) {
     return connection->driver == DRIVER_SQLITE ? sqlite_create(connection, schema, name, also)
-                                               : postgres_create(connection, schema, name, also);
+           : driver_is_mysql(connection->driver)
+               ? mysql_create(connection, schema, name, also)
+               : postgres_create(connection, schema, name, also);
 }
 
 // `text` as a SQL string literal.
@@ -2975,7 +3067,13 @@ static char *driver_query(Connection *connection, const char *statement, Cells *
     return driver_execute(connection, statement, &none, NULL, cells, columns, &changed);
 }
 
-static const char *migration_table_statement(void) {
+// MySQL keys only text of a known length.
+static const char *migration_table_statement(int driver) {
+    if (driver_is_mysql(driver)) {
+        return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" VARCHAR(255) NOT "
+               "NULL, \"name\" VARCHAR(255) NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY "
+               "(\"database\", \"name\")) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+    }
     return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" TEXT NOT NULL, "
            "\"name\" TEXT NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY (\"database\", "
            "\"name\"))";
@@ -2988,7 +3086,9 @@ static char *migration_record(Connection *connection, const char *database,
     char *quoted_name = sql_text(migration);
     char *statement = text_format(
         "INSERT INTO " MIGRATION_TABLE " VALUES (%s, %s, %s)", quoted_database, quoted_name,
-        connection->driver == DRIVER_SQLITE ? "datetime('now')" : "now()::text");
+        connection->driver == DRIVER_SQLITE   ? "datetime('now')"
+        : driver_is_mysql(connection->driver) ? "CAST(UTC_TIMESTAMP() AS CHAR)"
+                                              : "now()::text");
     free(quoted_database);
     free(quoted_name);
     return statement;
@@ -3003,6 +3103,9 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
         connection->driver == DRIVER_SQLITE
             ? "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = "
               "'destrier_migration'"
+        : driver_is_mysql(connection->driver)
+            ? "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
+              "TABLE_NAME = 'destrier_migration'"
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
               "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
     char *failure = driver_query(connection, exists, &cells, &columns);
@@ -3051,7 +3154,7 @@ static const char *migration_unknown(Cells *applied, char **names, size_t count)
 // existing one must have had exactly those migrations.
 static char *schema_ready(Database *database, Connection *connection, const char *schema) {
     const char *name = database->name;
-    char *history = schema_section(schema, 4);
+    char *history = schema_section(schema, SECTION_HISTORY);
     bool empty = false;
     char *failure = driver_compare(connection, schema, name, &empty);
     if (history[0] == '\0') {
@@ -3061,7 +3164,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
         }
         // A table the program adds when the database has the others: the
         // admin's accounts, in a database another program made.
-        char *added = schema_section(schema, connection->driver == DRIVER_SQLITE ? 5 : 6);
+        char *added = schema_section(schema, SECTION_ADDED(connection->driver));
         if (failure != NULL && !empty && added[0] != '\0') {
             char *error = driver_command(connection, added);
             free(error);
@@ -3086,7 +3189,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
         if (failure == NULL && empty) {
             // A new database: as declared, with every migration recorded.
             Text also = {0};
-            text_add_c(&also, migration_table_statement());
+            text_add_c(&also, migration_table_statement(connection->driver));
             text_add_c(&also, ";\n");
             for (size_t index = 0; index < name_count; index++) {
                 char *record = migration_record(connection, short_name, names[index]);
@@ -3175,23 +3278,100 @@ static List *migration_statement(Database *database, const char *tables, const c
     return cells_list(&cells, columns, changed, info);
 }
 
-// Runs the statements of `script`, separated by \x1f, one by one.
+// Runs one statement of a script. On MySQL, one starting with \x1c is a
+// query whose rows are statements, each run in turn: what Postgres does in
+// a `DO` block (dropping a key whose name the server chose).
+static char *run_one(Connection *connection, const char *statement) {
+    if (statement[0] != '\x1c') {
+        return driver_command(connection, statement);
+    }
+    Cells rows = {0};
+    int64_t columns = 0;
+    char *failure = driver_query(connection, statement + 1, &rows, &columns);
+    for (size_t index = 0; failure == NULL && index < rows.count; index++) {
+        if (rows.items[index]->bytes[0] != 'n') {
+            failure = driver_command(connection, rows.items[index]->bytes + 1);
+        }
+    }
+    cells_free(&rows);
+    return failure;
+}
+
+// Runs the statements of `script`, separated by \x1f, one by one. MySQL
+// and MariaDB commit each change of the schema at once: when one fails,
+// the message says which of the script's were applied, which a run again
+// does not undo.
 static char *run_each(Connection *connection, const char *script) {
     char *copy = copy_text(script);
     char **statements = NULL;
     size_t count = split_in_place(copy, '\x1f', &statements);
     char *failure = NULL;
-    for (size_t index = 0; index < count && failure == NULL; index++) {
-        failure = driver_command(connection, statements[index]);
+    size_t index = 0;
+    for (; index < count && failure == NULL; index++) {
+        failure = run_one(connection, statements[index]);
         if (failure != NULL) {
-            char *message = text_format("%s (in `%s`)", failure, statements[index]);
+            const char *shown = statements[index][0] == '\x1c' ? statements[index] + 1
+                                                                : statements[index];
+            char *message = text_format("%s (in `%s`)", failure, shown);
             free(failure);
             failure = message;
+            if (driver_is_mysql(connection->driver)) {
+                Text applied = {0};
+                for (size_t done = 0; done < index; done++) {
+                    const char *text = statements[done][0] == '\x1c' ? "a key dropped"
+                                                                     : statements[done];
+                    text_add_c(&applied, "\n  ");
+                    text_add_c(&applied, text);
+                }
+                char *more = applied.length == 0
+                                 ? text_format("%s; nothing of this migration was applied, and it is "
+                                               "not recorded: fix it and run `dst migrate` again",
+                                               failure)
+                                 : text_format("%s\nthe database cannot undo a change of its "
+                                               "schema, and these of this migration were applied:%s"
+                                               "\nthe migration is not recorded: undo them, or "
+                                               "take them out of the migration, then run `dst "
+                                               "migrate` again",
+                                               failure, applied.bytes);
+                free(applied.bytes);
+                free(failure);
+                failure = more;
+            }
         }
     }
     free(statements);
     free(copy);
     return failure;
+}
+
+// At exit: the migrations that changed a MySQL or MariaDB schema and then
+// failed (in their `data` block, or recording), whose changes stay.
+static void mysql_changes_said(void) {
+    for (Database *database = atomic_load_explicit(&databases, memory_order_acquire);
+         database != NULL; database = database->next) {
+        if (database->changed_schema == NULL) {
+            continue;
+        }
+        fprintf(stderr,
+                "%s: the migration %s failed after changing the schema, which the database "
+                "cannot undo; it is not recorded. These changes were applied:\n",
+                database->name, database->migrating != NULL ? database->migrating : "?");
+        char *copy = copy_text(database->changed_schema);
+        char **statements = NULL;
+        size_t count = split_in_place(copy, '\x1f', &statements);
+        for (size_t index = 0; index < count; index++) {
+            fprintf(stderr, "  %s\n",
+                    statements[index][0] == '\x1c' ? "(a key dropped)" : statements[index]);
+        }
+        fprintf(stderr, "Undo them, or take them out of the migration, then run `dst migrate` "
+                        "again.\n");
+        free(statements);
+        free(copy);
+    }
+}
+
+static void mysql_changes_said_at_exit(void) {
+    atexit(mysql_changes_said);
 }
 
 // The steps of applying migrations, which the code written for a database
@@ -3204,7 +3384,8 @@ static char *run_each(Connection *connection, const char *script) {
 //   recorded.
 // - `begin` (a migration's name): begins its transaction; the number of
 //   rows changed is 1 when it is to be applied, 0 when it was already.
-// - `ddl` (its statements for SQLite, for Postgres): changes the schema.
+// - `ddl` (its statements for each driver, in the order of the drivers):
+//   changes the schema.
 // - `end` (its name): records it and commits.
 // - `finish`: gives the connection back and checks the schema.
 static List *migration_command(Database *database, const char *schema, const char *command,
@@ -3221,6 +3402,21 @@ static List *migration_command(Database *database, const char *schema, const cha
         const char *short_name = parts[0];
         Connection *connection = NULL;
         char *failure = connection_take(database, NULL, &connection);
+        if (failure == NULL && driver_is_mysql(database->driver)) {
+            // One program applies migrations at a time (until `finish`).
+            Cells locked = {0};
+            int64_t columns = 0;
+            failure = driver_query(connection, "SELECT GET_LOCK('destrier_migrate', 3600)", &locked,
+                                   &columns);
+            if (failure == NULL && (locked.count != 1 || strcmp(locked.items[0]->bytes, "i1") != 0)) {
+                failure = copy_text("another program has been applying migrations for an hour");
+            }
+            cells_free(&locked);
+            if (failure != NULL) {
+                connection_give_back(database, connection, true);
+                connection = NULL;
+            }
+        }
         if (failure == NULL) {
             database->migration = connection;
             Cells applied = {0};
@@ -3245,7 +3441,7 @@ static List *migration_command(Database *database, const char *schema, const cha
                     failure = message;
                 } else if (!empty) {
                     char *record = migration_record(connection, short_name, parts[1]);
-                    failure = driver_command(connection, migration_table_statement());
+                    failure = driver_command(connection, migration_table_statement(connection->driver));
                     if (failure == NULL) {
                         failure = driver_command(connection, record);
                     }
@@ -3258,7 +3454,7 @@ static List *migration_command(Database *database, const char *schema, const cha
                 }
             }
             if (failure == NULL) {
-                failure = driver_command(connection, migration_table_statement());
+                failure = driver_command(connection, migration_table_statement(connection->driver));
             }
             cells_free(&applied);
         }
@@ -3275,12 +3471,19 @@ static List *migration_command(Database *database, const char *schema, const cha
     }
     if (strcmp(command, "begin") == 0) {
         const char *migration = parameter_text(parameters, 0);
+        free(database->migrating);
+        database->migrating = copy_text(migration);
         char *failure = NULL;
         if (sqlite) {
             failure = driver_command(connection, "PRAGMA foreign_keys = OFF");
             if (failure == NULL) {
                 failure = driver_command(connection, "BEGIN IMMEDIATE");
             }
+        } else if (driver_is_mysql(database->driver)) {
+            // Changes of the schema commit by themselves: the transaction
+            // only holds a `data` block's statements and the record. The
+            // lock taken at the start keeps other programs out.
+            failure = driver_command(connection, "START TRANSACTION");
         } else {
             failure = driver_command(connection, "BEGIN");
             // One program applies migrations at a time.
@@ -3293,7 +3496,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         }
         Cells applied = {0};
         Text query = {0};
-        char *history = schema_section(schema, 4);
+        char *history = schema_section(schema, SECTION_HISTORY);
         char *separator = strchr(history, '\x1f');
         if (separator != NULL) {
             *separator = '\0';
@@ -3328,15 +3531,22 @@ static List *migration_command(Database *database, const char *schema, const cha
         return migration_done(1, info);
     }
     if (strcmp(command, "ddl") == 0) {
-        char *failure = run_each(connection, parameter_text(parameters, sqlite ? 0 : 1));
+        const char *script = parameter_text(parameters, database->driver);
+        char *failure = run_each(connection, script);
         if (failure != NULL) {
             return migration_failed(error, failure);
+        }
+        if (driver_is_mysql(database->driver)) {
+            free(database->changed_schema);
+            database->changed_schema = copy_text(script);
+            static pthread_once_t registered = PTHREAD_ONCE_INIT;
+            pthread_once(&registered, mysql_changes_said_at_exit);
         }
         return migration_done(0, info);
     }
     if (strcmp(command, "end") == 0) {
         const char *migration = parameter_text(parameters, 0);
-        char *history = schema_section(schema, 4);
+        char *history = schema_section(schema, SECTION_HISTORY);
         char *separator = strchr(history, '\x1f');
         if (separator != NULL) {
             *separator = '\0';
@@ -3366,6 +3576,8 @@ static List *migration_command(Database *database, const char *schema, const cha
             failure = driver_command(connection, "PRAGMA foreign_keys = ON");
         }
         if (failure == NULL) {
+            free(database->changed_schema);
+            database->changed_schema = NULL;
             database->applied++;
             if (database->report) {
                 printf("%s: applied %s\n", history, migration);
@@ -3380,6 +3592,9 @@ static List *migration_command(Database *database, const char *schema, const cha
     }
     if (strcmp(command, "finish") == 0) {
         database->migration = NULL;
+        if (driver_is_mysql(database->driver)) {
+            free(driver_command(connection, "DO RELEASE_LOCK('destrier_migrate')"));
+        }
         connection_give_back(database, connection, false);
         // The schema must now be the declared one.
         Connection *checked = NULL;
@@ -3389,7 +3604,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         }
         connection_give_back(database, checked, false);
         if (database->report && database->applied == 0) {
-            char *history = schema_section(schema, 4);
+            char *history = schema_section(schema, SECTION_HISTORY);
             char *separator = strchr(history, '\x1f');
             if (separator != NULL) {
                 *separator = '\0';
@@ -3402,3 +3617,5 @@ static List *migration_command(Database *database, const char *schema, const cha
     }
     return migration_failed(error, text_format("unknown migration step %s", command));
 }
+
+#include "mysql.c"

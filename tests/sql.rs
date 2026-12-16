@@ -6,6 +6,10 @@
 //! `DESTRIER_POSTGRES_URL` (`postgres://user:password@localhost/name`); they
 //! are skipped when it is not set. They drop everything the user owns in
 //! that database first, so give them a database of their own.
+//!
+//! The MySQL and MariaDB tests do the same with `DESTRIER_MYSQL_URL`
+//! (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL`
+//! (`mariadb://...`); they drop and create again the database named.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -265,6 +269,126 @@ fn postgres() {
     race(&work, &url);
     clear();
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The `run/sql_*` cases, the schema check, and atomic blocks racing, on
+/// the MySQL or MariaDB server of `variable`'s URL (`kind` is `mysql` or
+/// `mariadb`, the function making the location).
+fn mysql_like(variable: &str, kind: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test {kind}");
+        return;
+    };
+    let work = work(kind);
+    let location = format!("{kind}({url:?})");
+    let name = url
+        .rsplit('/')
+        .next()
+        .and_then(|last| last.split('?').next())
+        .expect("the URL names a database")
+        .to_string();
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
+             Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for case_name in [
+        "sql_models",
+        "sql_references",
+        "sql_atomic",
+        "sql_raw",
+        "sql_query_functions",
+        "sql_update_order",
+        "sql_translated",
+        "sql_translated_relations",
+        "sql_relations",
+        "sql_case",
+        "sql_dates",
+        "sql_enums",
+        "sql_column_names",
+    ] {
+        let (source, expected) = case(case_name);
+        let source = source
+            .replace("sqlite(\":memory:\")", &location)
+            .replace(
+                "from sql import sqlite, ",
+                &format!("from sql import {kind}, "),
+            )
+            // A statement of no table, which they have no VACUUM for.
+            .replace("\"VACUUM\"", "\"DO 0\"");
+        let program = build(&work, case_name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{case_name} on {kind} with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{case_name} on {kind}");
+        }
+    }
+
+    // The schema is checked against the database's catalog.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", &format!("import {kind},")),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", &format!("import {kind},")),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("it has no column user.age bigint not null"),
+        "{errors}"
+    );
+    clear();
+    race(&work, &url);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn mysql() {
+    mysql_like("DESTRIER_MYSQL_URL", "mysql");
+}
+
+#[test]
+fn mariadb() {
+    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
 }
 
 /// Programs that each add 1 to one row many times at once, reading it

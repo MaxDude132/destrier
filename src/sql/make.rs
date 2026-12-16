@@ -442,33 +442,25 @@ pub fn plan(
                     let optional = translated_now
                         .is_some_and(|inner| matches!(inner.kind, TypeKind::Optional(_)));
                     if !optional {
+                        // Written so that every database runs it: each
+                        // row gets a translation row in the default
+                        // language when it has none, then the value.
                         let sql = snake_case(table);
-                        let statement = format!(
-                            "INSERT INTO {} (\"row_id\", \"language\", {}) SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\", ",
-                            quote(&format!("{sql}_translation")),
-                            quote(name),
-                        );
-                        let rest = format!(
-                            " AS {} FROM {} WHERE true ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {} = excluded.{}",
-                            quote(name),
-                            quote(&sql),
-                            quote(name),
-                            quote(name)
-                        );
-                        let text = string_literal(&statement);
-                        let rest = string_literal(&rest);
-                        // The value is a bound parameter: SQL needs its type.
-                        let sql_type = match translated_now.and_then(base_type_name) {
-                            Some("Int") => "BIGINT",
-                            Some("Float") => "DOUBLE PRECISION",
-                            Some("Bool") => "BOOLEAN",
-                            _ => "TEXT",
-                        };
+                        let translation = quote(&format!("{sql}_translation"));
+                        let main = quote(&sql);
+                        let column = quote(name);
+                        let insert = string_literal(&format!(
+                            "INSERT INTO {translation} (\"row_id\", \"language\") SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\" FROM {main} WHERE NOT EXISTS (SELECT \"t\".\"id\" FROM {translation} AS \"t\" WHERE \"t\".\"row_id\" = {main}.\"id\" AND \"t\".\"language\" = '{default_language}')"
+                        ));
+                        let update =
+                            string_literal(&format!("UPDATE {translation} SET {column} = "));
+                        let update_rest =
+                            string_literal(&format!(" WHERE \"language\" = '{default_language}'"));
                         plan.backfill.push(format!(
                             "// Every {table} row that exists needs its {name} in {default_language}.\n\
-                             {database}.execute({}CAST({{TODO_{name}}} AS {sql_type}){})!",
-                            &text[..text.len() - 1],
-                            &rest[1..]
+                             {database}.execute({insert})!\n{database}.execute({}{{TODO_{name}}}{})!",
+                            &update[..update.len() - 1],
+                            &update_rest[1..]
                         ));
                         plan.todo = true;
                     }
@@ -492,8 +484,10 @@ pub fn plan(
                             "add {table}.{} after {name}",
                             column_text(column, &temporary, None)
                         ));
+                        // Every database runs it: rows with a translation
+                        // already get the value, the others a new row.
                         format!(
-                            "INSERT INTO {translation} (\"row_id\", \"language\", {new}) SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\", {old} AS {new} FROM {main} WHERE {old} IS NOT NULL ON CONFLICT (\"row_id\", \"language\") DO UPDATE SET {new} = excluded.{new}",
+                            "UPDATE {translation} SET {new} = (SELECT \"m\".{old} FROM {main} AS \"m\" WHERE \"m\".\"id\" = {translation}.\"row_id\") WHERE \"language\" = '{default_language}'\x1fINSERT INTO {translation} (\"row_id\", \"language\", {new}) SELECT \"id\" AS \"row_id\", '{default_language}' AS \"language\", {old} AS {new} FROM {main} WHERE {old} IS NOT NULL AND NOT EXISTS (SELECT \"t\".\"id\" FROM {translation} AS \"t\" WHERE \"t\".\"row_id\" = {main}.\"id\" AND \"t\".\"language\" = '{default_language}')",
                             new = quote(&temporary),
                             old = quote(name),
                         )
@@ -518,10 +512,12 @@ pub fn plan(
                     } else {
                         format!("Gives each {table} row its {name} in {default_language}.")
                     };
-                    plan.backfill.push(format!(
-                        "// {what}\n{database}.execute({})!",
-                        string_literal(&statement)
-                    ));
+                    let calls: Vec<String> = statement
+                        .split('\u{1f}')
+                        .map(|part| format!("{database}.execute({})!", string_literal(part)))
+                        .collect();
+                    plan.backfill
+                        .push(format!("// {what}\n{}", calls.join("\n")));
                     plan.contract
                         .push(format!("destructive drop {table}.{name}"));
                     plan.contract
