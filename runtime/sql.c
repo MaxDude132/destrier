@@ -2753,6 +2753,16 @@ static char *schema_ready(Database *database, Connection *connection, const char
         if (failure == NULL && empty) {
             failure = driver_create(connection, schema, name, NULL);
         }
+        // A table the program adds when the database has the others: the
+        // admin's accounts, in a database another program made.
+        char *added = schema_section(schema, connection->driver == DRIVER_SQLITE ? 5 : 6);
+        if (failure != NULL && !empty && added[0] != '\0') {
+            char *error = driver_command(connection, added);
+            free(error);
+            free(failure);
+            failure = driver_compare(connection, schema, name, &empty);
+        }
+        free(added);
         return failure;
     }
     char **parts = NULL;

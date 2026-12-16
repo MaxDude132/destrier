@@ -1,0 +1,17 @@
+error: `shown` is imported twice
+ --> check/errors/import_alias_clash.dst:2:46
+  |
+2 | from modules.library.other import visible as shown
+  |                                              ^^^^^ imported again here
+1 | from modules.library.tools import visible as shown
+  |                                              ^^^^^ first imported here
+
+error: `used` is already declared in this file
+ --> check/errors/import_alias_clash.dst:7:46
+  |
+7 | from modules.library.tools import visible as used
+  |                                              ^^^^ imported here
+4 | fun used() -> Int {
+  |     ^^^^ declared here
+
+2 errors found in check/errors/import_alias_clash.dst

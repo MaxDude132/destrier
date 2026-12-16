@@ -102,7 +102,14 @@ impl Printer {
             Item::Statement(statement) => self.statement(statement),
             Item::Import(import) => {
                 let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
-                let names: Vec<&str> = import.names.iter().map(|name| name.name.as_str()).collect();
+                let names: Vec<String> = import
+                    .names
+                    .iter()
+                    .map(|name| match &name.alias {
+                        Some(alias) => format!("{} as {}", name.name, alias.name),
+                        None => name.name.clone(),
+                    })
+                    .collect();
                 self.line(format!(
                     "Import {} from {}{}",
                     names.join(", "),

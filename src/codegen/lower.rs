@@ -25,9 +25,70 @@ pub(super) type Ownership = Vec<Vec<bool>>;
 /// exits: `if user is none { return 0 }`.
 pub(super) struct ExitNarrowing {
     pub span: Span,
+    pub names: Vec<NarrowedName>,
+}
+
+/// A name known to be there (`none`) or not to have failed (`failure`).
+#[derive(Clone)]
+pub(super) struct NarrowedName {
     pub name: String,
     pub none: bool,
     pub failure: bool,
+}
+
+/// What a condition tells of names when it is `outcome`, as the checker
+/// reads it: `x is none` false gives `x` there, `x is Failure(_)` false
+/// gives `x` without its failure, `!` swaps, `||` false and `&&` true give
+/// what both sides give. Paths of fields are narrowed where they are read.
+pub(super) fn condition_names(
+    condition: &Expression,
+    outcome: bool,
+    names: &mut Vec<NarrowedName>,
+) {
+    match &condition.kind {
+        ExpressionKind::Is { value, pattern } if !outcome => {
+            let ExpressionKind::Name(name) = &value.kind else {
+                return;
+            };
+            let (none, failure) = match &pattern.kind {
+                PatternKind::None => (true, false),
+                PatternKind::Failure(_) => (false, true),
+                _ => return,
+            };
+            match names.iter_mut().find(|known| known.name == *name) {
+                Some(known) => {
+                    known.none |= none;
+                    known.failure |= failure;
+                }
+                None => names.push(NarrowedName {
+                    name: name.clone(),
+                    none,
+                    failure,
+                }),
+            }
+        }
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            operand,
+        } => condition_names(operand, !outcome, names),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left,
+            right,
+        } if !outcome => {
+            condition_names(left, false, names);
+            condition_names(right, false, names);
+        }
+        ExpressionKind::Binary {
+            operator: BinaryOperator::And,
+            left,
+            right,
+        } if outcome => {
+            condition_names(left, true, names);
+            condition_names(right, true, names);
+        }
+        _ => {}
+    }
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -214,11 +275,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if expression.span != narrowing.span {
             return Ok(());
         }
-        let Some(local) = self.lookup(&narrowing.name).cloned() else {
-            return Ok(());
-        };
-        let narrowed = self.strip(local.value, &local.ty, narrowing.none, narrowing.failure)?;
-        self.bind(&narrowing.name, narrowed.value, narrowed.ty, false);
+        self.narrow_names(&narrowing.names)
+    }
+
+    /// Binds each name again with the narrowed type.
+    pub(super) fn narrow_names(&mut self, names: &[NarrowedName]) -> Result<()> {
+        for narrowed in names {
+            let Some(local) = self.lookup(&narrowed.name).cloned() else {
+                continue;
+            };
+            let value = self.strip(local.value, &local.ty, narrowed.none, narrowed.failure)?;
+            self.bind(&narrowed.name, value.value, value.ty, false);
+        }
         Ok(())
     }
 
@@ -2134,9 +2202,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             self.exit_narrowing = Some(super::lower::ExitNarrowing {
                 span,
-                name: name.clone(),
-                none,
-                failure,
+                names: vec![NarrowedName {
+                    name: name.clone(),
+                    none,
+                    failure,
+                }],
             });
         }
         branches.push(Branch {
@@ -2248,12 +2318,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.push_scope();
         let then_start = self.append_block("if.then");
         let else_start = self.append_block("if.else");
-        let mut narrowing = None;
+        let mut when_true = Vec::new();
+        condition_names(condition, true, &mut when_true);
+        let mut when_false = Vec::new();
+        condition_names(condition, false, &mut when_false);
         let start_ownership;
         if let ExpressionKind::Is { value, pattern } = &condition.kind {
             // `if value is Pattern { }`: the pattern's bindings are visible in
             // the body.
-            let (subject, name) = self.subject(value)?;
+            let (subject, _) = self.subject(value)?;
             let mut bindings = Vec::new();
             self.test_pattern(
                 subject.value,
@@ -2270,13 +2343,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             for (binding, value) in bindings {
                 self.bind(&binding, value.value, value.ty, false);
             }
-            if let Some(name) = name {
-                narrowing = match &pattern.kind {
-                    PatternKind::None if subject.ty.can_be_none() => Some((name, true, false)),
-                    PatternKind::Failure(_) if subject.ty.can_fail() => Some((name, false, true)),
-                    _ => None,
-                };
-            }
         } else {
             match self.condition(condition)? {
                 Some(test) => {
@@ -2292,6 +2358,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.push_scope();
         }
 
+        self.narrow_names(&when_true)?;
         self.state().tail = tail && else_branch.is_some();
         self.enter_branch(then_block.span)?;
         let then_value = self.lower_block(then_block, used)?;
@@ -2314,7 +2381,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.enter_branch(branch.span)?;
                 }
                 self.state().tail = tail;
-                self.lower_expression(branch, used)?
+                self.push_scope();
+                self.narrow_names(&when_false)?;
+                let value = self.lower_expression(branch, used)?;
+                self.pop_scope()?;
+                value
             }
             None => Value {
                 value: self.unit_value(),
@@ -2336,13 +2407,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Unit,
                 };
             }
-            if let Some((name, none, failure)) = narrowing {
+            if !when_false.is_empty() {
                 self.pop_scope()?;
                 self.exit_narrowing = Some(ExitNarrowing {
                     span,
-                    name,
-                    none,
-                    failure,
+                    names: when_false,
                 });
                 return Ok(result);
             }

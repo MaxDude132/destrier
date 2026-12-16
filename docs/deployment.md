@@ -243,6 +243,14 @@ Run it as a release step of your platform (a Kubernetes Job, a CI step before th
 
 Either way, the old version keeps running while the migration runs, and until the new version replaces it, so each migration must leave a schema the old version still works with. `dst migrations make` [splits a change](library/sql.md#migrations) that would break it into expand, backfill and contract steps: deploy them one release at a time. A program that starts against a database with a migration it does not know refuses to use it, so rolling back to an older version after a migration does not write to a schema it does not expect; a mistake is fixed by a new migration, not by undoing one.
 
+## The first admin account
+
+An app with an [admin](library/admin.md) adds its accounts itself, so the running image needs nothing more: the program takes `admin user add`, reads the password from `DESTRIER_ADMIN_PASSWORD` (or asks for it twice on a terminal) and adds the account to the database it uses, without starting the server:
+
+```sh
+docker run --rm -it -v notes-data:/data -e DATABASE_URL=sqlite:/data/notes.db notes /app/server admin user add max
+```
+
 ## Without containers
 
 Build the program where `dst` is installed, for the machine it will run on (the same processor, and a C library at least as new; a program built on Ubuntu 22.04 runs on any newer Linux):

@@ -630,7 +630,14 @@ impl Formatter<'_> {
                         path.join(".")
                     )),
                     nest(join(
-                        import.names.iter().map(|name| text(&name.name)).collect(),
+                        import
+                            .names
+                            .iter()
+                            .map(|name| match &name.alias {
+                                Some(alias) => text(format!("{} as {}", name.name, alias.name)),
+                                None => text(&name.name),
+                            })
+                            .collect(),
                         vec![text(","), Doc::Line],
                     )),
                 ]))
@@ -1338,10 +1345,12 @@ impl Formatter<'_> {
                 when_absent,
                 ..
             } => group(concat(vec![
+                // The test stays on the subject's line: a line may start with
+                // `:` but not with `?` or `!`, which would end the statement.
                 self.expression_at(subject, level::OR),
+                text(format!(" {}", test.symbol())),
                 nest(concat(vec![
                     Doc::Line,
-                    text(format!("{} ", test.symbol())),
                     self.expression_at(when_present, level::OR),
                     Doc::Line,
                     text(": "),
@@ -1652,6 +1661,7 @@ impl Formatter<'_> {
                             '\n' if spans_lines => escaped.push('\n'),
                             '\n' => escaped.push_str("\\n"),
                             '\t' => escaped.push_str("\\t"),
+                            '\r' => escaped.push_str("\\r"),
                             '"' => escaped.push_str("\\\""),
                             '\\' => escaped.push_str("\\\\"),
                             '{' => escaped.push_str("\\{"),

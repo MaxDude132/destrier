@@ -803,7 +803,7 @@ fn a_page_sets_its_head() {
     assert_eq!(
         shown[3],
         "title: Renamed head: <meta name=\"description\" content=\"changed\"></meta>\
-         <meta property=\"og:image\" content=\"/a.png\"></meta>",
+         <meta property=\"og:image\" content=\"/a.png\"></meta> lang: nb",
         "{shown:?}"
     );
 }
@@ -1328,6 +1328,241 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     assert!(String::from_utf8_lossy(&body).contains("detail"));
     let (status, _, _) = get(port, "/!routes");
     assert!(status.contains("404"), "{status}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Starts a built server in `work` and gives it with its port.
+fn start_server(work: &Path, program: &str) -> (std::process::Child, u16) {
+    let mut child = Command::new(work.join(program))
+        .current_dir(work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    (child, port)
+}
+
+#[test]
+fn a_server_route_at_the_root_comes_before_its_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("root-route");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, h1, text
+
+enum Msg {
+    Nothing
+}
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    Step(shown)
+}
+
+Page("page", view, update).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+from http import Response
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/")
+fun root() -> Response {
+    Response(302, "Found", Map("location" -> "/en"), "")
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    // The server's route answers `/`, whatever the request accepts.
+    let (status, head, _) = get(port, "/");
+    assert!(status.contains("302"), "{status}");
+    assert!(head.contains("location: /en"), "{head}");
+    let (status, _) = get_html(port, "/");
+    assert!(status.contains("302"), "{status}");
+    // The page still answers the paths no route takes, and its files load.
+    let (status, body) = get_html(port, "/index.html");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<h1>page</h1>"));
+    let (status, _, body) = get(port, "/app.wasm");
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(&body[..4], b"\0asm");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn a_render_runs_a_steps_commands_before_its_fetches_answers() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-order");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, language
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+app = Page("loading", view, update, opened = Msg.Opened)
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => Step(shown, [fetch("/api/name", Msg.Loaded), title("Loading")])
+        Msg.Loaded { reply } => Step(reply.body, [title(reply.body), language("fr")])
+    }
+}
+
+app.start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/api/name")
+fun name() -> String {
+    "Ada"
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (status, body) = get_html(port, "/");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains("200"), "{status}");
+    // The title the fetch's answer sets wins over the one written after
+    // the fetch in the same step, as in the browser.
+    assert!(page.contains("<title>Ada</title>"), "{page}");
+    assert!(page.contains("<h1>Ada</h1>"), "{page}");
+    // `language(...)` sets `<html lang>` in the render too (issue #98).
+    assert!(page.contains("<html lang=\"fr\">"), "{page}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A GET asking for HTML with more header lines (each ending in `\r\n`):
+/// the whole head and the body.
+fn get_html_with(port: u16, path: &str, headers: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\naccept: text/html\r\n{headers}connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_render_fetches_in_the_visitors_language() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-language");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, p, text, fetch
+
+enum Msg {
+    Loaded { reply: Fetched }
+}
+
+fun view(shown: String) -> Html<Msg> {
+    p([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { reply } => Step(reply.body)
+    }
+}
+
+Page("...", view, update, run = [fetch("/api/hello", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server, Language, languages
+
+app = Server(frontend = "web/app.dst", middleware = [languages(supported = ["en", "fr"])])
+
+@app.get("/api/hello")
+fun hello(lang: Language) -> String {
+    if lang == "fr" { "Bonjour" } else { "Hello" }
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (head, body) = get_html_with(port, "/", "accept-language: fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    assert!(head.contains("vary: accept-language, cookie"), "{head}");
+    let (_, body) = get_html_with(port, "/", "cookie: session=abc; language=fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    let (_, body) = get_html_with(port, "/", "");
+    assert!(body.contains("<p>Hello</p>"), "{body}");
     let _ = child.kill();
     let _ = child.wait();
 }

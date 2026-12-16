@@ -1,0 +1,8 @@
+class Point {
+    x: Int
+}
+enum Shape {
+    At { point: Point }
+    Empty
+}
+print(Shape.Empty == Shape.Empty)

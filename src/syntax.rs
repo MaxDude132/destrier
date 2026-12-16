@@ -21,6 +21,9 @@ pub struct Program {
     /// `@app.route("/blog/{slug}")`), once the apps are expanded: a server
     /// that builds the page in serves it at these paths.
     pub page_paths: Vec<String>,
+    /// The full names of the accounts tables (`AdminUser`) an admin added
+    /// to its database, once the admin is expanded.
+    pub admin_accounts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,7 +266,8 @@ impl StepKind {
 
 /// `from path.to.module import a, b`: brings the declarations `a` and `b`
 /// of the file `path/to/module.dst` in as plain names. `from .module` is
-/// relative to the importing file.
+/// relative to the importing file. `import a as c` binds `a` under the
+/// name `c`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Import {
     /// The dots before the path: 0 looks from the entry script's folder, 1
@@ -273,8 +277,28 @@ pub struct Import {
     /// The parts of the module path: `geometry`, `shapes`.
     pub path: Vec<Identifier>,
     /// The imported names, in order.
-    pub names: Vec<Identifier>,
+    pub names: Vec<ImportName>,
     pub span: Span,
+}
+
+/// One name of an [`Import`]: `fill`, or `fill as fill_text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportName {
+    /// The name the module declares.
+    pub name: String,
+    pub span: Span,
+    /// The name it is bound to in the importing file, when written with `as`.
+    pub alias: Option<Identifier>,
+}
+
+impl ImportName {
+    /// The name the importing file uses, and where it is written.
+    pub fn bound(&self) -> (&str, Span) {
+        match &self.alias {
+            Some(alias) => (&alias.name, alias.span),
+            None => (&self.name, self.span),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

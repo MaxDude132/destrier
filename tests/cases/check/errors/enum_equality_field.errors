@@ -1,0 +1,8 @@
+error: `==` cannot compare `Shape.Empty` with `Shape.Empty`
+ --> check/errors/enum_equality_field.dst:8:7
+  |
+8 | print(Shape.Empty == Shape.Empty)
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
+  = help: `==` compares two `Shape` values field by field, but the field `point` of `Shape.At` is `Point`, which `==` cannot compare
+
+1 error found in check/errors/enum_equality_field.dst

@@ -234,6 +234,8 @@ globalThis.document = {
   body: null,
   head: null,
   title: "",
+  // `<html>`, for its `lang`.
+  documentElement: { lang: "" },
 };
 
 // The page's URL and history: `history` changes `location` without loading;
@@ -383,7 +385,8 @@ for (const step of JSON.parse(stepsText)) {
     all(root, "form")[step.submit].dispatch("submit");
   } else if (step.head !== undefined) {
     // The title and the head's tags, instead of the page.
-    console.log(`title: ${document.title} head: ${document.head.childNodes.map((child) => child.html).join("")}`);
+    const lang = document.documentElement.lang ? ` lang: ${document.documentElement.lang}` : "";
+    console.log(`title: ${document.title} head: ${document.head.childNodes.map((child) => child.html).join("")}${lang}`);
     continue;
   } else if (step.link !== undefined) {
     const link = all(root, "a").find((each) => each.textContent === step.link);

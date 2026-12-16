@@ -1,0 +1,59 @@
+// What `is none` and `is Failure(_)` tests tell, combined with `||`, `&&` and `!`.
+fun both(first: String?, second: String?) -> String {
+    if first is none || second is none {
+        "missing"
+    } else {
+        first + second
+    }
+}
+
+fun early(first: String?, second: String?) -> String {
+    if first is none || second is none {
+        return "early"
+    }
+    first + second
+}
+
+fun present(first: String?, second: Int ! String) -> String {
+    if !(first is none) && !(second is Failure(_)) {
+        "{first.length() + second}"
+    } else {
+        "no"
+    }
+}
+
+fun one(first: String?) -> String {
+    if first is none {
+        "missing"
+    } else {
+        first + "!"
+    }
+}
+
+fun number(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number"
+}
+
+class Item {
+    name: String
+    supplier: String?
+    maker: String?
+}
+
+fun line(item: Item) -> String {
+    if item.supplier is none || item.maker is none {
+        return item.name
+    }
+    "{item.name} from {item.supplier.length()} {item.maker.length()}"
+}
+
+print(both("a", "b"))
+print(both("a", none))
+print(early(none, "b"))
+print(early("c", "d"))
+print(present("abc", number("2")))
+print(present("abc", number("x")))
+print(one("x"))
+print(one(none))
+print(line(Item("cheese", "Ferme", "Duval")))
+print(line(Item("bread", none, "x")))

@@ -102,7 +102,7 @@ error: `count` is already bound
 
 The basic types are `Int` (whole numbers of any size: they never overflow), `Float`, `Bool`, `String` and `Unit` (no meaningful value). Comments are `// to the end of the line` and `/* between markers */`.
 
-A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
+A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
 
 ```destrier
 name = "Ada"
@@ -387,6 +387,8 @@ for shape in shapes {
 
 A `match` on a `Shape` must cover every variant; leaving one out is a compile error that names it.
 
+`==` compares two values of an enum: they are equal when they are the same variant with equal fields. `Shape.Empty == Shape.Empty` is `true`, and `Shape.Circle(radius = 1.0) == Shape.Circle(radius = 2.0)` is `false`. This needs every field of every variant to compare with `==` itself; an enum with an `equals` method of its own uses that instead.
+
 Enums are JSON (see the [json module](library/json.md)) and database columns (see [sql](library/sql.md)): a variant is written as its name, `"Open"`, when no variant of the enum has fields, and otherwise as an object naming it under `"type"`, `{"type": "Circle", "radius": 1.0}`.
 
 ## Match
@@ -505,7 +507,7 @@ false
 true
 ```
 
-The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. Paths of fields narrow the same way, since nothing can change between two reads:
+The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. The `else` branch of `if user is none` narrows it the same way, and tests combine: after `if first is none || second is none { return ... }`, and in its `else`, both are there; in the body of `if !(first is none) && !(second is none)`, too. Paths of fields narrow the same way, since nothing can change between two reads:
 
 ```destrier
 class Item {
@@ -981,6 +983,8 @@ print(area(Circle(radius = 2.0)))
 ```text output
 12.0
 ```
+
+`as` imports a name under another one, for two modules that declare the same name: `from i18n import fill as fill_text`.
 
 Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.dst`) makes that import an error until one of them is renamed.
 

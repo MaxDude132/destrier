@@ -55,6 +55,21 @@ const MODEL_NAMES: [&str; 15] = [
     "create", "save", "delete", "update", "query",
 ];
 
+/// The creation of a migrated schema without the admin's accounts table,
+/// when it has one.
+fn without_accounts(state: &Database) -> Option<String> {
+    let accounts = crate::web::admin::ACCOUNTS;
+    let mut state = state.clone();
+    let before = state.members.len();
+    state.members.retain(
+        |member| !matches!(member, DatabaseMember::Table(table) if table.name.name == accounts),
+    );
+    if state.members.len() == before {
+        return None;
+    }
+    schema::read(&state).ok()?.creation().ok()
+}
+
 /// Expands the program's `database` items and the calls that use them.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
     // The code of migration files is needed only by a program that applies
@@ -262,6 +277,15 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         if found.files.is_empty() {
             continue;
         }
+        // A program without the admin (a seed script) may leave out the
+        // accounts table its migrations make; the database it creates
+        // still has it, as the migrations do.
+        if !migrate::same_schema(&creations[index], &found.last)
+            && without_accounts(&found.state)
+                .is_some_and(|creation| migrate::same_schema(&creations[index], &creation))
+        {
+            creations[index] = found.last.clone();
+        }
         if !migrate::same_schema(&creations[index], &found.last) {
             errors.push(migrate::difference(
                 &creations[index],
@@ -279,6 +303,29 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     }
     if !errors.is_empty() {
         return errors;
+    }
+    // Without migrations, a database the program's admin shows gets the
+    // accounts table when it already has the others (made by a program
+    // without the admin): the runtime makes these statements, sections
+    // 5 (SQLite) and 6 (Postgres), when the database differs.
+    for (index, schema) in schemas.iter().enumerate() {
+        if histories[index].is_some() {
+            continue;
+        }
+        let Some(table) = schema
+            .tables
+            .iter()
+            .position(|table| program.admin_accounts.contains(&table.class))
+        else {
+            continue;
+        };
+        if creations[index].split('\x1e').count() < 5 {
+            creations[index].push('\x1e');
+        }
+        creations[index].push('\x1e');
+        creations[index].push_str(&schema.create_table(table, false));
+        creations[index].push('\x1e');
+        creations[index].push_str(&schema.create_table(table, true));
     }
 
     let mut generator = Generator {
@@ -675,14 +722,14 @@ impl Generator<'_> {
                         .any(|table| table.class == row && !table.translated.is_empty());
                     let read = if translated {
                         format!(
-                            "found = {row_type}.read_all#(rows, 0, empty)!\n        {row_type}.translate_all#(found, none)"
+                            "found# = {row_type}.read_all#(rows#, 0, empty#)!\n        {row_type}.translate_all#(found#, none)"
                         )
                     } else {
-                        format!("{row_type}.read_all#(rows, 0, empty)")
+                        format!("{row_type}.read_all#(rows#, 0, empty#)")
                     };
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
+                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows# = {call}!\n        empty#: List<{row_type}> = []\n        {read}\n    }}\n",
                         declared.join(", ")
                     );
                     rows_classes.push(row);
@@ -690,7 +737,7 @@ impl Generator<'_> {
                 None => {
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n",
+                        "    fun {function}({}) -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n",
                         declared.join(", ")
                     );
                 }
@@ -914,17 +961,17 @@ impl Generator<'_> {
         let values: Vec<String> = names
             .iter()
             .map(|name| {
-                format!("        values_{name} = {sql}.translated_values({name}, {default_text})")
+                format!("        {name}#values = {sql}.translated_values({name}, {default_text})")
             })
             .collect();
         let keys: Vec<String> = names
             .iter()
-            .map(|name| format!("values_{name}.keys()"))
+            .map(|name| format!("{name}#values.keys()"))
             .collect();
-        let maps: Vec<String> = names.iter().map(|name| format!("values_{name}")).collect();
+        let maps: Vec<String> = names.iter().map(|name| format!("{name}#values")).collect();
         let _ = writeln!(
             out,
-            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty: List<String> = []\n        languages = empty.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages, 0, {})\n    }}\n",
+            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty#: List<String> = []\n        languages# = empty#.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages#, 0, {})\n    }}\n",
             declared.join(", "),
             values.join("\n"),
             keys.join(").append_all("),
@@ -954,7 +1001,11 @@ impl Generator<'_> {
             out,
             "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)!\n        {call}!\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
             map_parameters.join(", "),
-            maps.join(", ")
+            names
+                .iter()
+                .map(|name| format!("values_{name}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         out
     }
@@ -1167,7 +1218,7 @@ impl Generator<'_> {
         if table.translated.is_empty() {
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        rows# = {call}!\n        {class}.read#(rows#, 0)\n    }}\n",
                 parameters.join(", ")
             );
         } else {
@@ -1179,7 +1230,7 @@ impl Generator<'_> {
             let names = names.join(", ");
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows = {call}!\n        created = {class}.read#(rows, 0)!\n        {class}.write_translations#(created.id, {names})!\n        {class}.by_id#(created.id)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows# = {call}!\n        created# = {class}.read#(rows#, 0)!\n        {class}.write_translations#(created#.id, {names})!\n        {class}.by_id#(created#.id)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -1297,7 +1348,7 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun delete() -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n"
+            "    fun delete() -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n"
         );
 
         // One language of the row's translated columns.

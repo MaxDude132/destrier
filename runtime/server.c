@@ -2295,7 +2295,29 @@ static bool web_renderer_ready(const WebEmbedded *renderer) {
 
 // Runs the renderer for `path`; its output, or NULL when it failed or took
 // too long.
-static char *web_render(const char *path, size_t *length) {
+// The `language` cookie's `name=value` in a `cookie` header, or NULL.
+static const char *web_language_cookie(const char *cookies, size_t *length) {
+    for (const char *at = cookies; at != NULL && *at != '\0';) {
+        while (*at == ' ' || *at == ';') {
+            at++;
+        }
+        const char *end = strchr(at, ';');
+        size_t size = end == NULL ? strlen(at) : (size_t)(end - at);
+        if (size > 9 && strncmp(at, "language=", 9) == 0) {
+            *length = size;
+            return at;
+        }
+        at = end;
+    }
+    return NULL;
+}
+
+// Runs the renderer for `path`, as `request` asked for it; its output, or
+// NULL when it failed or took too long. The page's fetches to this server
+// carry the request's `accept-language` and `language` cookie, which the
+// `languages()` middleware reads, so the render comes in the visitor's
+// language. Other cookies (a session's) stay out: the render is anonymous.
+static char *web_render(const char *path, WebRequest *request, size_t *length) {
     const WebEmbedded *renderer = web_embedded("!renderer");
     if (renderer == NULL || web_base[0] == '\0' || !web_renderer_ready(renderer)) {
         return NULL;
@@ -2304,7 +2326,7 @@ static char *web_render(const char *path, size_t *length) {
     while (environ[count] != NULL) {
         count++;
     }
-    char **environment = calloc(count + 3, sizeof(char *));
+    char **environment = calloc(count + 4, sizeof(char *));
     size_t used = 0;
     for (size_t index = 0; index < count; index++) {
         if (strncmp(environ[index], "DESTRIER_PAGE_", 12) != 0) {
@@ -2318,12 +2340,26 @@ static char *web_render(const char *path, size_t *length) {
     snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
     environment[used++] = wanted;
     environment[used++] = base;
+    WebText forwarded = {0};
+    web_add_format(&forwarded, "DESTRIER_PAGE_HEADERS=");
+    const char *accept_language = web_header(request, "accept-language");
+    if (accept_language != NULL) {
+        web_add_format(&forwarded, "accept-language: %s\n", accept_language);
+    }
+    size_t cookie_length = 0;
+    const char *cookie = web_language_cookie(web_header(request, "cookie"), &cookie_length);
+    if (cookie != NULL) {
+        web_add_format(&forwarded, "cookie: %.*s\n", (int)cookie_length, cookie);
+    }
+    web_add(&forwarded, "", 1);
+    environment[used++] = forwarded.bytes;
     environment[used] = NULL;
 
     int ends[2];
     if (pipe(ends) != 0) {
         free(environment);
         free(wanted);
+        free(forwarded.bytes);
         return NULL;
     }
     posix_spawn_file_actions_t actions;
@@ -2338,6 +2374,7 @@ static char *web_render(const char *path, size_t *length) {
     posix_spawn_file_actions_destroy(&actions);
     free(environment);
     free(wanted);
+    free(forwarded.bytes);
     close(ends[1]);
     if (spawned != 0) {
         close(ends[0]);
@@ -2466,14 +2503,14 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     }
     web_add(&wanted, "", 1);
     size_t length = 0;
-    char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, &length);
+    char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, request, &length);
     free(wanted.bytes);
     if (rendered == NULL && !connection->head_only) {
         return 0;
     }
     // A line with the number of the head's lines, the status the page set
-    // (0 for none) and where it redirects (empty for nowhere); the head,
-    // then the view.
+    // (0 for none), its `<html lang>` and where it redirects (empty for
+    // nowhere); the head, then the view.
     const char *text = rendered != NULL ? rendered : "0\n";
     size_t text_length = rendered != NULL ? length : 2;
     const char *end = text + text_length;
@@ -2484,6 +2521,21 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     long set = after < head && *after == ' ' ? strtol(after + 1, &after, 10) : 0;
     if (set >= 200 && set <= 599) {
         status = (int)set;
+    }
+    // The `<html lang>` (escaped by the page), up to the next space.
+    const char *language = "en";
+    size_t language_length = 2;
+    if (after < head - 1 && *after == ' ') {
+        const char *from = after + 1;
+        const char *to = from;
+        while (to < head - 1 && *to != ' ' && (unsigned char)*to >= 0x20 && *to != 0x7f) {
+            to++;
+        }
+        if (to > from) {
+            language = from;
+            language_length = (size_t)(to - from);
+        }
+        after = (char *)to;
     }
     WebText location = {0};
     if (status >= 300 && status < 400 && after < head - 1 && *after == ' ') {
@@ -2519,6 +2571,8 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
             web_add(&body, head, head_length);
         } else if (byte == 2) {
             web_add(&body, view, view_length);
+        } else if (byte == 3) {
+            web_add(&body, language, language_length);
         } else {
             web_add(&body, (const char *)&page->bytes[at], 1);
         }
@@ -2535,6 +2589,8 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
         web_add(&reply, "\r\n", 2);
     }
     free(location.bytes);
+    // The render follows the visitor's language (see web_render).
+    web_add(&reply, "vary: accept-language, cookie\r\n", 31);
     web_add_common_headers(&reply, keep_alive);
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
@@ -2632,14 +2688,17 @@ static int web_response_status(String *response) {
 }
 #endif
 
-// Serves a file from a folder given in `files`, when the path is under one
-// and the file exists. Otherwise the app answers.
-static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
-                       int *status) {
-    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
-        return false;
-    }
 #ifdef DESTRIER_FRONTEND
+// A file of the frontend built from `Server(frontend = ...)` at the
+// request's path: its pages (`/`, or one of its `paths`) when `pages`, else
+// its other files (script, WebAssembly, styles). Gives the status sent, or
+// 0. Pages are served only after the app's own routes did not answer, so
+// that a route at `/` comes first.
+static int web_frontend_file(WebConnection *connection, WebRequest *request, bool keep_alive,
+                             bool pages) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return 0;
+    }
     // The page built from `Server(frontend = ...)`, kept in the program. A
     // path of the page (`/`, or one of its `paths`) is rendered for each
     // request when the page's renderer works, or else served as rendered
@@ -2669,10 +2728,12 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
         const char *slash = strrchr(embedded->path, '/');
         bool page = strcmp(embedded->path, "/index.html") == 0 || strchr(slash, '.') == NULL;
+        if (page != pages) {
+            return 0;
+        }
         int rendered = page ? web_page(connection, request, keep_alive, 200) : 0;
         if (rendered != 0) {
-            *status = rendered;
-            return true;
+            return rendered;
         }
         WebText head = {0};
         web_add_format(&head,
@@ -2687,7 +2748,23 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         if (sent && !connection->head_only) {
             web_send(connection, (const char *)embedded->bytes, embedded->length);
         }
-        *status = 200;
+        return 200;
+    }
+    return 0;
+}
+#endif
+
+// Serves a file from a folder given in `files`, when the path is under one
+// and the file exists. Otherwise the app answers.
+static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
+                       int *status) {
+    if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
+        return false;
+    }
+#ifdef DESTRIER_FRONTEND
+    int file_status = web_frontend_file(connection, request, keep_alive, false);
+    if (file_status != 0) {
+        *status = file_status;
         return true;
     }
 #endif
@@ -3291,6 +3368,9 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
 #ifdef DESTRIER_FRONTEND
         int page_status = 0;
         if (web_response_status(response) == 404) {
+            page_status = web_frontend_file(connection, request, *keep_alive, true);
+        }
+        if (page_status == 0 && web_response_status(response) == 404) {
             page_status = web_page_route(connection, request, *keep_alive);
         }
         if (page_status != 0) {

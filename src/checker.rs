@@ -46,6 +46,10 @@ pub struct Checked {
     /// The calls `parse<T>(text)` and `to_json(value)` of the `json` module,
     /// for which code is generated (see [`crate::json`]).
     pub json_requests: Vec<JsonRequest>,
+    /// The enums compared with `==` that have no `equals` method, and every
+    /// enum their fields compare, for which `equals` is generated (see
+    /// [`crate::equality`]).
+    pub equality_requests: Vec<EnumId>,
     /// The calls that leave out arguments with default values, for which
     /// helper functions are generated (see [`crate::defaults`]).
     pub default_requests: Vec<DefaultRequest>,
@@ -143,6 +147,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
         json_requests: std::mem::take(&mut checker.json_requests),
+        equality_requests: std::mem::take(&mut checker.equality_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         value_requests: std::mem::take(&mut checker.value_requests),
         failure_requests: std::mem::take(&mut checker.failure_requests),
@@ -440,10 +445,11 @@ struct Checker {
     script_bindings: Vec<(String, Type)>,
     /// Set by an `if` or presence block whose absent or failing branch always
     /// exits: after that statement, the name keeps its narrowed type.
-    exit_narrowing: Option<(Span, String, Type)>,
+    exit_narrowing: Option<(Span, Vec<(String, Type)>)>,
     annotations: HashMap<Span, Type>,
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
+    equality_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     failure_requests: Vec<FailureRequest>,
@@ -2194,6 +2200,76 @@ impl Checker {
         }
     }
 
+    /// The narrowed types a condition gives names and paths when it is
+    /// `outcome`: `x is none` false gives `x` without `none`, `x is
+    /// Failure(_)` false without the failure, `!` swaps, `||` false and `&&`
+    /// true give what both sides give.
+    fn condition_facts(
+        &self,
+        condition: &Expression,
+        outcome: bool,
+        facts: &mut Vec<(String, Type)>,
+    ) {
+        match &condition.kind {
+            ExpressionKind::Is { value, pattern } if !outcome => {
+                let Some(name) = self.path_key(value) else {
+                    return;
+                };
+                let Some(ty) = self.expression_types.get(&value.span) else {
+                    return;
+                };
+                let Parts {
+                    success,
+                    optional,
+                    error,
+                } = parts(ty);
+                let narrowed = match &pattern.kind {
+                    PatternKind::None if optional => rebuild(&success, false, error.as_ref()),
+                    PatternKind::Failure(_) if error.is_some() => rebuild(&success, optional, None),
+                    _ => return,
+                };
+                match facts.iter_mut().find(|(known, _)| *known == name) {
+                    // `x is none || x is Failure(_)`: neither.
+                    Some((_, known)) => {
+                        let both = parts(known);
+                        let this = parts(&narrowed);
+                        *known = rebuild(
+                            &both.success,
+                            both.optional && this.optional,
+                            if this.error.is_some() {
+                                both.error.as_ref()
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    None => facts.push((name, narrowed)),
+                }
+            }
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Not,
+                operand,
+            } => self.condition_facts(operand, !outcome, facts),
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Or,
+                left,
+                right,
+            } if !outcome => {
+                self.condition_facts(left, false, facts);
+                self.condition_facts(right, false, facts);
+            }
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left,
+                right,
+            } if outcome => {
+                self.condition_facts(left, true, facts);
+                self.condition_facts(right, true, facts);
+            }
+            _ => {}
+        }
+    }
+
     /// What a presence check narrows: a name, or a path of fields from a
     /// name or `self` (`item.supplier`, `self.owner.email`).
     fn path_key(&self, expression: &Expression) -> Option<String> {
@@ -2322,13 +2398,15 @@ impl Checker {
     /// After `if user is none { return 0 }` or `user? { } else { fail error }`,
     /// `user` is known to be present for the rest of the block.
     fn narrow_after(&mut self, statement: &Statement) {
-        let Some((span, name, ty)) = self.exit_narrowing.take() else {
+        let Some((span, narrowed)) = self.exit_narrowing.take() else {
             return;
         };
         if let Statement::Expression(expression) = statement
             && expression.span == span
         {
-            self.narrow(&name, ty);
+            for (name, ty) in narrowed {
+                self.narrow(&name, ty);
+            }
         }
     }
 
@@ -2634,7 +2712,7 @@ impl Checker {
                             && let Some(name) = subject_key
                             && !success_type.is_error()
                         {
-                            self.exit_narrowing = Some((span, name, success_type));
+                            self.exit_narrowing = Some((span, vec![(name, success_type)]));
                         }
                         self.join_branches(&then_type, &else_type, else_block.span, used)
                     }
@@ -2684,8 +2762,6 @@ impl Checker {
                 else_branch,
             } => {
                 self.push_scope();
-                // `if name is none { exit }` narrows `name` afterwards.
-                let mut narrowed_after_exit = None;
                 if let ExpressionKind::Is { value, pattern } = &condition.kind {
                     let value_type = self.expression(value, true);
                     let mut bindings = Vec::new();
@@ -2693,40 +2769,38 @@ impl Checker {
                     for (name, ty, span) in bindings {
                         self.bind(&name, ty, span);
                     }
-                    if let Some(name) = self.path_key(value) {
-                        let Parts {
-                            success,
-                            optional,
-                            error,
-                        } = parts(&value_type);
-                        narrowed_after_exit = match &pattern.kind {
-                            PatternKind::None if optional => {
-                                Some((name.clone(), rebuild(&success, false, error.as_ref())))
-                            }
-                            PatternKind::Failure(_) if error.is_some() => {
-                                Some((name.clone(), rebuild(&success, optional, None)))
-                            }
-                            _ => None,
-                        };
-                    }
                 } else {
                     let condition_type = self.expression(condition, true);
                     self.require_condition(&condition_type, condition.span);
+                }
+                // What the condition tells of names and paths in each branch:
+                // in `if a is none || b is none { } else { }`, the else branch
+                // has both, and so has the rest of the block when the then
+                // branch always exits.
+                let mut when_true = Vec::new();
+                self.condition_facts(condition, true, &mut when_true);
+                let mut when_false = Vec::new();
+                self.condition_facts(condition, false, &mut when_false);
+                for (name, ty) in &when_true {
+                    self.narrow(name, ty.clone());
                 }
                 let before = self.consumed.clone();
                 let mut done = HashMap::new();
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
                 self.next_branch(&before, &mut done);
-                let else_type = else_branch
-                    .as_ref()
-                    .map(|else_branch| self.expression(else_branch, used));
+                let else_type = else_branch.as_ref().map(|else_branch| {
+                    self.push_scope();
+                    for (name, ty) in &when_false {
+                        self.narrow(name, ty.clone());
+                    }
+                    let else_type = self.expression(else_branch, used);
+                    self.pop_scope();
+                    else_type
+                });
                 self.end_branches(done);
-                if else_branch.is_none()
-                    && then_type == Type::Never
-                    && let Some((name, ty)) = narrowed_after_exit
-                {
-                    self.exit_narrowing = Some((span, name, ty));
+                if else_branch.is_none() && then_type == Type::Never && !when_false.is_empty() {
+                    self.exit_narrowing = Some((span, when_false));
                 }
                 match else_branch {
                     Some(else_branch) => {
@@ -3192,6 +3266,59 @@ impl Checker {
             },
         );
     }
+    /// Whether `==` can compare two values of an enum with no `equals`
+    /// method: every field of every variant compares with `==`. Fills
+    /// `enums` with it and the enums its fields compare the same way; the
+    /// error is a help line naming a field that does not compare.
+    fn enum_comparable(&self, enumeration: EnumId, enums: &mut Vec<EnumId>) -> Result<(), String> {
+        if enums.contains(&enumeration) {
+            return Ok(());
+        }
+        let info = &self.types.enums[enumeration];
+        if !info.type_parameters.is_empty() || info.instance_of.is_some() {
+            return Err(format!(
+                "`==` compares the values of an enum without type parameters; give `{}` a `fun equals(other: {}) -> Bool` method",
+                info.name, info.name
+            ));
+        }
+        enums.push(enumeration);
+        for &variant in &info.variants {
+            for (field, ty) in &self.types.classes[variant].fields {
+                if !self.field_comparable(ty, enums) {
+                    return Err(format!(
+                        "`==` compares two `{}` values field by field, but the field `{field}` of `{}` is `{}`, which `==` cannot compare",
+                        info.name,
+                        self.types.classes[variant].name,
+                        self.display(ty)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `==` compares two values of a field's type.
+    fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit => true,
+            Type::Optional(inner) => self.field_comparable(inner, enums),
+            _ => {
+                let equals = self
+                    .types
+                    .members(ty)
+                    .and_then(|members| members.method("equals").cloned());
+                if let Some(equals) = equals {
+                    return equals.parameters.len() == 1
+                        && equals.return_type == Type::Bool
+                        && self.types.fits(ty, &equals.parameters[0].1);
+                }
+                match self.types.enum_of(ty) {
+                    Some(enumeration) => self.enum_comparable(enumeration, enums).is_ok(),
+                    None => false,
+                }
+            }
+        }
+    }
 
     fn binary(
         &mut self,
@@ -3314,6 +3441,27 @@ impl Checker {
                         && equals.return_type == Type::Bool
                         && self.types.fits(&right_type, &equals.parameters[0].1)
                 });
+                // Two values of one enum compare variant and fields, when
+                // every field compares with `==`.
+                let mut enum_problem = None;
+                if !(basic || opted_in)
+                    && equals.is_none()
+                    && let Some(enumeration) = self.types.enum_of(&left_type)
+                    && self.types.enum_of(&right_type) == Some(enumeration)
+                {
+                    let mut enums = Vec::new();
+                    match self.enum_comparable(enumeration, &mut enums) {
+                        Ok(()) => {
+                            for enumeration in enums {
+                                if !self.equality_requests.contains(&enumeration) {
+                                    self.equality_requests.push(enumeration);
+                                }
+                            }
+                            return Type::Bool;
+                        }
+                        Err(problem) => enum_problem = Some(problem),
+                    }
+                }
                 if !(basic || opted_in) {
                     let mut diagnostic = Diagnostic::error(
                         format!(
@@ -3331,6 +3479,8 @@ impl Checker {
                         diagnostic = diagnostic.with_help(
                             "to test for absence, use `value is none` or `value ? a : b`",
                         );
+                    } else if let Some(problem) = enum_problem {
+                        diagnostic = diagnostic.with_help(problem);
                     } else if let Some(equals) = &equals {
                         diagnostic = diagnostic.with_help(format!(
                             "`==` calls `equals`, but `{}` is not `fun equals(other: {}) -> Bool`",
@@ -5251,23 +5401,38 @@ impl Checker {
         }
     }
 
-    /// Whether `==` works on two values of this type: basic types, and
-    /// values with a fitting `equals` method.
-    fn supports_equality(&self, ty: &Type) -> bool {
+    /// Whether `==` works on two values of this type: basic types, values
+    /// with a fitting `equals` method, and enums whose fields all compare
+    /// (recorded, for their `equals` to be generated).
+    fn supports_equality(&mut self, ty: &Type) -> bool {
         if matches!(
             ty,
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
         ) {
             return true;
         }
-        self.types
+        let equals = self
+            .types
             .members(ty)
-            .and_then(|members| members.method("equals").cloned())
-            .is_some_and(|equals| {
-                equals.parameters.len() == 1
-                    && equals.return_type == Type::Bool
-                    && self.types.fits(ty, &equals.parameters[0].1)
-            })
+            .and_then(|members| members.method("equals").cloned());
+        if let Some(equals) = equals {
+            return equals.parameters.len() == 1
+                && equals.return_type == Type::Bool
+                && self.types.fits(ty, &equals.parameters[0].1);
+        }
+        let Some(enumeration) = self.types.enum_of(ty) else {
+            return false;
+        };
+        let mut enums = Vec::new();
+        if self.enum_comparable(enumeration, &mut enums).is_err() {
+            return false;
+        }
+        for enumeration in enums {
+            if !self.equality_requests.contains(&enumeration) {
+                self.equality_requests.push(enumeration);
+            }
+        }
+        true
     }
 
     /// List methods that need something of the items: `contains` and

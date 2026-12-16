@@ -3,6 +3,8 @@ from modules.geometry.shapes import Circle, Shape, Square, area, describe
 from modules.geometry.shapes import count_shapes
 from modules.geometry.numbers import unit_side
 from modules.greeting import Box, first, greet
+from modules.geometry.shapes import area as shape_area, Circle as Round
+from i18n import fill as fill_text
 
 circle = Circle(radius = 2.0)
 print(area(circle))
@@ -25,3 +27,7 @@ fun local_names() -> String {
     greet
 }
 print(local_names())
+
+// `as` binds a name under another one.
+print(shape_area(Round(radius = 1.0)))
+print(fill_text("Hello, %(name)s", ["name" -> "Ada"]))

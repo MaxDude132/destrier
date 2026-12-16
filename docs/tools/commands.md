@@ -81,4 +81,4 @@ For `dst` itself:
 | Variable | Effect |
 | --- | --- |
 | `CC` | The C compiler used to link programs |
-| `DESTRIER_CACHE=path` | Where `dst` keeps the compiled runtime between builds (default: `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, `~/.cache/destrier`); `off` compiles it for every build |
+| `DESTRIER_CACHE=path` | Where `dst` keeps what it reuses between builds (default: `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, `~/.cache/destrier`): the compiled runtime, and a server's admin page and frontend (its WebAssembly and its renderer), rebuilt only when their files, the admin's tables and `@admin.table` classes, or `dst` itself change. Unused for 30 days, they are deleted. `off` builds everything every time |
