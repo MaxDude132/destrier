@@ -1483,7 +1483,10 @@ impl Renamer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.rename(&mut declaration.name);
-                self.type_expression(&mut declaration.value);
+                let value = &mut declaration.value;
+                self.with_type_parameters(&mut declaration.type_parameters, |renamer| {
+                    renamer.type_expression(value);
+                });
             }
             Item::Statement(statement) => {
                 // Top-level bindings of the entry script are not visible in

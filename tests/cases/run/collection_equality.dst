@@ -1,0 +1,41 @@
+// `==` on lists, maps and sets: item by item, keys and values.
+class Point {
+    x: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x }
+}
+
+enum Color {
+    Red
+    Green
+}
+
+print([1, 2] == [1, 2])
+print([1, 2] == [1, 3])
+print([1, 2] != [1])
+print([[1], [2, 3]] == [[1], [2, 3]])
+print(["x", "y"] == "x y".split(" "))
+optional: List<Int?> = [1, none]
+print(optional == [1, none])
+print([Point(1)] == [Point(1)])
+print([Point(1)] == [Point(2)])
+print([Color.Red] == [Color.Red])
+colors: List<Color> = [Color.Red]
+print(colors == [Color.Red])
+print([Color.Green] == colors)
+
+// An empty literal compares with any list or map.
+empty: List<Int> = []
+print(empty == [])
+print([1] == [])
+
+print(Map("a" -> 1) == Map("a" -> 1))
+print(Map("a" -> 1) == Map("a" -> 2))
+print(Map("a" -> 1) == Map("b" -> 1))
+print(Map("a" -> 1, "b" -> 2) == Map("b" -> 2).with("a", 1))
+print(Map("a" -> [1]) == Map("a" -> [1]))
+ages = Map("Ada" -> 36)
+print(ages == ages)
+print(ages != Map())
+print(Set(1, 2) == Set(2, 1))
+print(Set("a") == Set("a", "b"))
