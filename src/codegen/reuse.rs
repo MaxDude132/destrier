@@ -40,6 +40,10 @@ impl Live {
 /// The spans of the `Name` expressions in a function body that read their
 /// binding for the last time.
 pub fn last_uses(body: &Block, found: &mut HashSet<Span>) {
+    // Under the debugger a value is never taken over: it shows them all.
+    if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
+        return;
+    }
     block(body, &Live::default(), found);
 }
 

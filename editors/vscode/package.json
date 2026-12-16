@@ -1,7 +1,7 @@
 {
   "name": "destrier",
   "displayName": "Destrier",
-  "description": "Destrier language support: syntax colors, errors as you type, formatting, hover types and go to definition",
+  "description": "Destrier language support: syntax colors, errors as you type, formatting, hover types, go to definition and the debugger",
   "version": "1.0.1",
   "publisher": "destrier",
   "license": "UNLICENSED",
@@ -9,7 +9,7 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Programming Languages", "Formatters"],
+  "categories": ["Programming Languages", "Formatters", "Debuggers"],
   "main": "./extension.js",
   "activationEvents": [],
   "contributes": {
@@ -28,13 +28,76 @@
         "path": "./syntaxes/destrier.tmLanguage.json"
       }
     ],
+    "breakpoints": [{ "language": "destrier" }],
+    "debuggers": [
+      {
+        "type": "destrier",
+        "label": "Destrier",
+        "languages": ["destrier"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .dst file to run (the entry script).",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Arguments for the program (`arguments()`).",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The folder the program runs in.",
+                "default": "${workspaceFolder}"
+              },
+              "env": {
+                "type": "object",
+                "description": "Environment variables for the program.",
+                "default": {}
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop at the first line of code.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "destrier",
+            "request": "launch",
+            "name": "Debug the current file",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Destrier: debug a file",
+            "description": "Run a .dst file under the debugger",
+            "body": {
+              "type": "destrier",
+              "request": "launch",
+              "name": "Debug ${1:app.dst}",
+              "program": "^\"\\${workspaceFolder}/${1:app.dst}\"",
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          }
+        ]
+      }
+    ],
     "configuration": {
       "title": "Destrier",
       "properties": {
         "destrier.path": {
           "type": "string",
           "default": "dst",
-          "description": "The `dst` command that runs the language server (`dst lsp`). A full path if `dst` is not on your PATH."
+          "description": "The `dst` command that runs the language server (`dst lsp`) and the debugger (`dst debug`). A full path if `dst` is not on your PATH."
         }
       }
     }

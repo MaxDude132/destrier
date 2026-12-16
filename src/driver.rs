@@ -151,6 +151,24 @@ fn optimized_module<'ctx>(
         codegen::generate_for(context, program, checked, source, threads).map_err(program_error)?;
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
+    // The debugger's stack has a frame per call: nothing is inlined.
+    if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
+        use inkwell::attributes::{Attribute, AttributeLoc};
+        let never = Attribute::get_named_enum_kind_id("noinline");
+        let always = Attribute::get_named_enum_kind_id("alwaysinline");
+        for function in module.get_functions() {
+            if function.count_basic_blocks() > 0
+                && function
+                    .get_enum_attribute(AttributeLoc::Function, always)
+                    .is_none()
+            {
+                function.add_attribute(
+                    AttributeLoc::Function,
+                    context.create_enum_attribute(never, 0),
+                );
+            }
+        }
+    }
     module
         .run_passes("default<O2>", machine, PassBuilderOptions::create())
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
