@@ -2790,6 +2790,30 @@ int64_t destrier_int_absolute(int64_t word) {
     return word;
 }
 
+// `base` to the power `exponent` (both borrowed), by squaring; `exponent`
+// is not negative.
+int64_t destrier_int_power(int64_t base, int64_t exponent) {
+    int64_t count = destrier_int_clamp(exponent);
+    int64_t result = small_word(1);
+    int64_t square = base;
+    destrier_int_retain(square);
+    while (count > 0) {
+        if (count & 1) {
+            int64_t next = destrier_int_multiply(result, square);
+            destrier_int_release(result);
+            result = next;
+        }
+        count >>= 1;
+        if (count > 0) {
+            int64_t next = destrier_int_multiply(square, square);
+            destrier_int_release(square);
+            square = next;
+        }
+    }
+    destrier_int_release(square);
+    return result;
+}
+
 // The larger (`want_larger`) or smaller of two numbers, retained.
 int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
     int64_t order = destrier_int_compare(a, b);
@@ -4376,6 +4400,19 @@ int64_t destrier_list_index_of(List *list, void *item, EqualFunction equal) {
     return -1;
 }
 
+// `==` on two lists (borrowed): the same length and equal items in order.
+bool destrier_list_equal(List *left, List *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    for (int64_t index = 0; index < left->length; index++) {
+        if (!equal(element_at(left, index), element_at(right, index))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Calls a test on each element in order. `mode` 0: the position of the first
 // element that passes, 1: of the first that does not (-1 for none), 2: how
 // many pass.
@@ -5216,6 +5253,46 @@ List *destrier_map_list(Map *map, int64_t keys) {
     list->length = 0;
     collect_entries(map, map->root, list, keys != 0);
     return list;
+}
+
+// The entries of a tree in key order, into `out` (pointers to the entries).
+static void map_entry_pointers(const MapNode *node, char **out, int64_t *count) {
+    if (node == NULL) {
+        return;
+    }
+    map_entry_pointers(node->left, out, count);
+    out[(*count)++] = (char *)node->entry;
+    map_entry_pointers(node->right, out, count);
+}
+
+// `==` on two maps or sets (borrowed): the same keys, and equal values for
+// the same key (`equal` is NULL for a set). Two maps sharing their tree are
+// equal at once.
+bool destrier_map_equal(Map *left, Map *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    if (left->root == right->root) {
+        return true;
+    }
+    char **entries = malloc(sizeof(char *) * (size_t)(2 * left->length + 1));
+    int64_t left_count = 0;
+    int64_t right_count = 0;
+    map_entry_pointers(left->root, entries, &left_count);
+    map_entry_pointers(right->root, entries + left->length, &right_count);
+    bool same = true;
+    int64_t offset = value_offset(left->key_type);
+    for (int64_t index = 0; index < left->length && same; index++) {
+        char *a = entries[index];
+        char *b = entries[left->length + index];
+        if (compare_keys(left, a, b) != 0) {
+            same = false;
+        } else if (equal != NULL && !equal(a + offset, b + offset)) {
+            same = false;
+        }
+    }
+    free(entries);
+    return same;
 }
 
 // ----- Library: showing lists, maps and sets as text -------------------------
