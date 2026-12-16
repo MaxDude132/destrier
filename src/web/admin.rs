@@ -572,12 +572,14 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     Kind::Bool => "bool",
                     Kind::Date => "date",
                     Kind::Instant => "instant",
+                    Kind::Uuid => "uuid",
                 }
             };
             let base = match (&enumeration, column.kind) {
                 (Some((name, _)), _) => name.clone(),
                 (None, Kind::Date) => "time.Date".to_string(),
                 (None, Kind::Instant) => "time.Instant".to_string(),
+                (None, Kind::Uuid) => "uuid.Uuid".to_string(),
                 (None, kind) => kind.destrier().to_string(),
             };
             // A reference to the accounts table is shown as its number.

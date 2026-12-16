@@ -1,0 +1,36 @@
+// Uuid in a server (spec item 139): read from the path, the query and JSON
+// bodies, written in answers, described in the OpenAPI document.
+from server import Server, Query
+from http import Request
+from uuid import Uuid
+
+app = Server(title = "Orders")
+
+class Order {
+    id: Uuid
+    name: String
+}
+
+@app.get("/orders/{id}")
+fun show(id: Uuid) -> Order {
+    Order(id, "lamp")
+}
+
+@app.get("/orders")
+fun pick(ids: Query<List<Uuid>>, after: Query<Uuid?>) -> String {
+    "{ids.length()} ids, after {after ? after.text : "none"}"
+}
+
+@app.post("/orders")
+fun add(order: Order) -> Order {
+    order
+}
+
+print(app.test(Request.get("/orders/0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F")).body)
+print(app.test(Request.get("/orders/12")).body)
+print(app.test(Request.post("/orders", "\{\"id\": \"0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f\", \"name\": \"desk\"}")).body)
+print(app.test(Request.post("/orders", "\{\"id\": \"x\", \"name\": \"desk\"}")).body)
+print(app.test(Request.get("/orders?ids=0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f&ids=0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e10")).body)
+print(app.test(Request.get("/orders?after=nope")).body)
+document = app.test(Request.get("/openapi.json")).body
+print(document.contains("\"format\":\"uuid\""))

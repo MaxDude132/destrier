@@ -171,7 +171,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 }
                 let known = matches!(
                     name.name.as_str(),
-                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant"
+                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid"
                         | "Translated" | "sql.Translated"
                 )
                     || database.members.iter().any(|other| {
@@ -181,7 +181,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 if !known {
                     errors.push(
                         Diagnostic::error(
-                            "a column holds an Int, Float, String, Bool, Date, Instant or enum, or refers to a table",
+                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid or enum, or refers to a table",
                             base.span,
                         )
                         .with_label("not a column type")
@@ -508,6 +508,7 @@ fn encoder(kind: Kind, optional: bool) -> String {
         Kind::Bool => "bool",
         Kind::Date => "date",
         Kind::Instant => "instant",
+        Kind::Uuid => "uuid",
     };
     if optional {
         format!("encode_optional_{base}")
@@ -524,6 +525,7 @@ fn reader(kind: Kind, optional: bool) -> String {
         Kind::Bool => "bool",
         Kind::Date => "date",
         Kind::Instant => "instant",
+        Kind::Uuid => "uuid",
     };
     if optional {
         format!("optional_{base}")
@@ -548,6 +550,7 @@ impl Generator<'_> {
         let base = match kind {
             Kind::Date => self.name("time.Date"),
             Kind::Instant => self.name("time.Instant"),
+            Kind::Uuid => self.name("uuid.Uuid"),
             other => other.destrier().to_string(),
         };
         if optional { format!("{base}?") } else { base }

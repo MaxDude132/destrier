@@ -33,6 +33,7 @@ impl Backend for Postgres {
             Kind::Bool => "BOOLEAN",
             Kind::Date => "DATE",
             Kind::Instant => "TIMESTAMPTZ",
+            Kind::Uuid => "UUID",
         }
     }
 
@@ -395,6 +396,7 @@ impl Postgres {
                     Kind::Bool => "boolean",
                     Kind::Date => "date",
                     Kind::Instant => "timestamp with time zone",
+                    Kind::Uuid => "uuid",
                 };
                 let not_null = if column.optional { "" } else { " not null" };
                 lines.push(format!(

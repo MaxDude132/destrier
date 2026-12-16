@@ -1,6 +1,6 @@
 // The hashing and uuid modules (spec item 139).
 from hashing import sha256, sha224, sha384, sha512, sha3_256, sha3_512, sha1, md5, hmac_sha256, hmac_sha512, hmac_sha1
-from uuid import uuid4, uuid7, is_uuid, uuid_version
+from uuid import Uuid
 
 print(sha256("abc"))
 print(sha256(""))
@@ -17,13 +17,19 @@ print(hmac_sha256(fox, "key"))
 print(hmac_sha512(fox, "key"))
 print(hmac_sha1(fox, "key"))
 
-random = uuid4()
-ordered = uuid7()
-print(is_uuid(random) && is_uuid(ordered))
-print(uuid_version(random) ?? 0)
-print(uuid_version(ordered) ?? 0)
-print(random.length())
-print(random != uuid4())
-print(is_uuid("0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F"))
-print(is_uuid("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0"))
-print(uuid_version("not a uuid") is none)
+random = Uuid.random()
+ordered = Uuid.time_ordered()
+print(random.version())
+print(ordered.version())
+print(random.text.length())
+print(random != Uuid.random())
+print(random == Uuid.parse(random.text.uppercase())!)
+made = ordered.made_at()
+print(made ? "made at a time" : "no time")
+print(random.made_at() is none)
+print(Uuid.parse("0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F")!)
+print(Uuid.nil())
+match Uuid.parse("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0") {
+    Failure(error) => print(error)
+    found => print(found)
+}
