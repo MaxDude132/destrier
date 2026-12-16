@@ -732,14 +732,13 @@ fn translated_column(
             "Bool" => Some(Kind::Bool),
             "Date" | "time.Date" => Some(Kind::Date),
             "Instant" | "time.Instant" => Some(Kind::Instant),
-            "Uuid" | "uuid.Uuid" => Some(Kind::Uuid),
             _ => None,
         },
         _ => None,
     };
     let Some(kind) = kind else {
         return Err(Diagnostic::error(
-            "a translated column holds an Int, Float, String, Bool, Date, Instant or Uuid",
+            "a translated column holds an Int, Float, String, Bool, Date or Instant",
             base.span,
         )
         .with_label("not a translatable type"));
