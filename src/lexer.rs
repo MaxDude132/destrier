@@ -364,6 +364,7 @@ impl<'a> Lexer<'a> {
                     self.comments.push(Span::new(start, self.position));
                 }
                 '"' => self.string(),
+                'r' if self.raw_string_hashes().is_some() => self.raw_string(),
                 '0'..='9' => self.number(),
                 'a'..='z' | 'A'..='Z' | '_' => self.identifier(),
                 '}' if self.interpolation && self.open_brackets.is_empty() => {
@@ -606,6 +607,48 @@ impl<'a> Lexer<'a> {
         }
         self.space_before = space_before;
         self.push(TokenKind::String(pieces), start);
+    }
+
+    /// At `r"` or `r#"` (any number of `#`): the number of `#`.
+    fn raw_string_hashes(&self) -> Option<usize> {
+        let mut hashes = 0;
+        loop {
+            match self.peek_at(1 + hashes) {
+                Some('#') => hashes += 1,
+                Some('"') => return Some(hashes),
+                _ => return None,
+            }
+        }
+    }
+
+    /// A raw string, `r"..."` (spec item 137): its text as written, without
+    /// escapes or interpolation. `r#"..."#` may hold `"`; it ends at `"`
+    /// followed by as many `#` as it starts with.
+    fn raw_string(&mut self) {
+        let start = self.position;
+        let space_before = self.space_before;
+        let hashes = self.raw_string_hashes().unwrap_or(0);
+        self.position += 2 + hashes; // `r`, the `#`s and the quote
+        let closing = format!("\"{}", "#".repeat(hashes));
+        let text = match self.text[self.position..].find(&closing) {
+            Some(offset) => {
+                let text = self.text[self.position..self.position + offset].to_string();
+                self.position += offset + closing.len();
+                text
+            }
+            None => {
+                self.error(
+                    Diagnostic::error("unterminated raw string", Span::new(start, start + 2 + hashes))
+                        .with_label("this raw string is never closed")
+                        .with_help(format!("close it with `{closing}`")),
+                );
+                let text = self.text[self.position..].to_string();
+                self.position = self.text.len();
+                text
+            }
+        };
+        self.space_before = space_before;
+        self.push(TokenKind::String(vec![StringPiece::Text(text)]), start);
     }
 
     fn unterminated_string(&mut self, start: usize) {
