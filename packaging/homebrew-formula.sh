@@ -32,14 +32,15 @@ cat <<FORMULA
 class Destrier < Formula
   desc "Compiler for Destrier, a language with implicit dataflow concurrency"
   homepage "https://maxdude132.github.io/destrier/"
-  version "$version"
 
   on_macos do
     # There is no prebuilt dst for Intel Macs.
     depends_on arch: :arm64
 
-    url "$base/dst-$version-macos-arm64.tar.gz"
-    sha256 "$macos_arm64"
+    on_arm do
+      url "$base/dst-$version-macos-arm64.tar.gz"
+      sha256 "$macos_arm64"
+    end
   end
 
   on_linux do
