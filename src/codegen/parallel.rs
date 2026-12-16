@@ -147,8 +147,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         used: bool,
     ) -> Result<Option<Value<'ctx>>> {
-        // Working out a return type compiles into a scratch function.
-        if matches!(self.state().returns.base(), Returns::Inferring(_)) {
+        // Working out a return type compiles into a scratch function, and
+        // the debugger runs statements in order.
+        if self.debugging() || matches!(self.state().returns.base(), Returns::Inferring(_)) {
             return Ok(None);
         }
         let Some(plan) = self.plans.get(&span).cloned() else {
@@ -479,6 +480,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     this.bind(name, value, ty.clone(), false);
                 }
                 this.narrow_names(&narrowed)?;
+                this.probe(statement_span(statement).start)?;
                 let made = match statement {
                     Statement::Binding { .. } => {
                         let value = this.lower_binding_value(statement)?;
@@ -1222,7 +1224,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 }
 
-fn statement_span(statement: &Statement) -> Span {
+pub(super) fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,

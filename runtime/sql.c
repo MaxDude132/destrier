@@ -518,7 +518,7 @@ static void connection_close(Connection *connection) {
 
 // ----- Test databases --------------------------------------------------------------
 //
-// Under `dst test` (spec item 143), `DESTRIER_TEST_FOLDER` names a folder
+// Under `dst test` (spec item 144), `DESTRIER_TEST_FOLDER` names a folder
 // of the test's own, and each database the test uses is a fresh one of the
 // kind declared, which the program creates the tables of as it does for
 // any empty database: a SQLite file in that folder (`:memory:` stays as it
