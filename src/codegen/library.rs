@@ -333,6 +333,59 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// `bytes.to_text()`: the same object as a `String`, or a `TextError`
+    /// at the first byte that starts no UTF-8 character.
+    fn bytes_to_text(&mut self, bytes: BasicValueEnum<'ctx>, span: Span) -> Result<Value<'ctx>> {
+        let class = *self
+            .class_names
+            .get("TextError")
+            .expect("TextError is built in");
+        let instance = self
+            .default_instance(class)
+            .expect("TextError has concrete fields");
+        let ty = CType::fallible(CType::String, CType::Class(instance));
+        let position = self
+            .call_runtime_value("destrier_bytes_text_error", &[bytes])?
+            .into_int_value();
+        let valid = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            position,
+            self.context.i64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("to_text.valid");
+        let bad = self.append_block("to_text.invalid");
+        self.builder.build_conditional_branch(valid, good, bad)?;
+        self.builder.position_at_end(good);
+        self.retain(bytes, &CType::String)?;
+        let good_value = self.success(bytes, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        let word = self.int_from_count(position)?;
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: word.into(),
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("to_text.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
     /// Methods of `Bytes`, whose runtime value is a `String` object.
     fn bytes_method(
         &mut self,
@@ -444,21 +497,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::Int)),
                 }
             }
-            "to_text" => {
-                let found = self
-                    .call_runtime_value("destrier_bytes_to_text", &[bytes])?
-                    .into_pointer_value();
-                let present = self.builder.build_is_not_null(found, "")?;
-                let ty = CType::optional(CType::String);
-                Value {
-                    value: self.build_struct(&ty, &[present.into(), found.into()])?,
-                    ty,
-                }
-            }
-            "to_text_lossy" => Value {
-                value: self.call_runtime_value("destrier_bytes_to_text_lossy", &[bytes])?,
-                ty: CType::String,
-            },
+            "to_text" => self.bytes_to_text(bytes, span)?,
             "to_hex" | "to_string" => Value {
                 value: self.call_runtime_value("destrier_bytes_to_hex", &[bytes])?,
                 ty: CType::String,

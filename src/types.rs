@@ -298,6 +298,18 @@ impl Types {
         }
     }
 
+    /// `String ! TextError`, what `Bytes.to_text()` gives.
+    pub fn to_text_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "TextError")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::String), Box::new(Type::Class(id))),
+            None => Type::String,
+        }
+    }
+
     pub fn members(&self, ty: &Type) -> Option<Members> {
         let methods = match ty {
             Type::Int => vec![
@@ -341,8 +353,7 @@ impl Types {
                     Type::optional(Type::Int),
                 ),
                 method("to_list", Type::List(Box::new(Type::Int))),
-                method("to_text", Type::optional(Type::String)),
-                method("to_text_lossy", Type::String),
+                method("to_text", self.to_text_type()),
                 method("to_hex", Type::String),
                 method("to_base64", Type::String),
                 method("to_base64url", Type::String),

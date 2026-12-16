@@ -6,8 +6,7 @@
 68c3a9
 6c6f
 héllo
-not text
-h�
+not UTF-8 text at byte 1 (1)
 aMOpbGxv
 aGk_Pg
 3
@@ -19,6 +18,7 @@ true
 true
 [104, 195, 169, 108, 108, 111]
 true
+true
 ff00a1
 true
 true
@@ -28,8 +28,8 @@ true
 00ff10
 true
 true
-80: not text �
-c0af: not text �
-eda080: not text �
-f4908080: not text �
+80: not UTF-8 text at byte 2
+c0af: not UTF-8 text at byte 2
+eda080: not UTF-8 text at byte 2
+f4908080: not UTF-8 text at byte 2
 2

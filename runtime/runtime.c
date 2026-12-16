@@ -2872,46 +2872,18 @@ static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t len
     return size;
 }
 
-// The bytes as text, or NULL when they are not UTF-8.
-String *destrier_bytes_to_text(String *bytes) {
+// The position of the first byte that starts no UTF-8 character, or -1
+// when the bytes are all UTF-8 text.
+int64_t destrier_bytes_text_error(String *bytes) {
     const unsigned char *data = (const unsigned char *)bytes->bytes;
     for (int64_t at = 0; at < bytes->length;) {
         int64_t size = utf8_sequence(data, at, bytes->length);
         if (size == 0) {
-            return NULL;
+            return at;
         }
         at += size;
     }
-    return string_retained(bytes);
-}
-
-// The bytes as text, each sequence that is not UTF-8 replaced by U+FFFD.
-String *destrier_bytes_to_text_lossy(String *bytes) {
-    String *valid = destrier_bytes_to_text(bytes);
-    if (valid != NULL) {
-        return valid;
-    }
-    const unsigned char *data = (const unsigned char *)bytes->bytes;
-    char *buffer = allocate_bytes((size_t)bytes->length * 3 + 1);
-    int64_t written = 0;
-    for (int64_t at = 0; at < bytes->length;) {
-        int64_t size = utf8_sequence(data, at, bytes->length);
-        if (size == 0) {
-            memcpy(buffer + written, "\xEF\xBF\xBD", 3);
-            written += 3;
-            at++;
-            while (at < bytes->length && (data[at] & 0xC0) == 0x80) {
-                at++;
-            }
-            continue;
-        }
-        memcpy(buffer + written, data + at, (size_t)size);
-        written += size;
-        at += size;
-    }
-    String *text = destrier_string_new(buffer, written);
-    free(buffer);
-    return text;
+    return -1;
 }
 
 // Two lowercase hexadecimal digits per byte.

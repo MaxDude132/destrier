@@ -26,13 +26,25 @@ use std::path::{Path, PathBuf};
 
 /// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
-pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n";
+pub const BUILT_IN: &str = "class Pair<A, B> {
+    first: A
+    second: B
+}
+
+class TextError {
+    position: Int
+
+    fun to_string() -> String {
+        \"not UTF-8 text at byte {self.position}\"
+    }
+}
+";
 
 /// The name shown for the file of built-in declarations.
 pub const BUILT_IN_FILE: &str = "<built-in>";
 
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
-pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
+pub const BUILT_IN_NAMES: [&str; 2] = ["Pair", "TextError"];
 
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that

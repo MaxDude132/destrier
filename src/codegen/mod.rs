@@ -1367,6 +1367,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_float_error_text" => pointer_return.fn_type(&[f64_type], false),
             "destrier_key_error_text" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_text_error" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_bytes_get" => self.context.i64_type().fn_type(&[pointer, i64_type], false),
             "destrier_bytes_slice" => pointer_return.fn_type(&[pointer, i64_type, i64_type], false),
             "destrier_bytes_index_of" => {
@@ -1374,8 +1375,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_bytes_to_list" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_bytes_to_base64" => pointer_return.fn_type(&[pointer, i64_type], false),
-            "destrier_bytes_to_text"
-            | "destrier_bytes_to_text_lossy"
             | "destrier_bytes_to_hex"
             | "destrier_bytes_from_hex"
             | "destrier_bytes_from_base64"
