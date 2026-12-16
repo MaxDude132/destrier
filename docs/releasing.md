@@ -20,6 +20,8 @@ Each archive holds a folder `dst-<version>-<platform>/` with `dst` and `README.m
    git push origin v1.1.0
    ```
 
+Without a terminal, make the release on GitHub instead: on the Releases page, choose "Draft a new release", type `v0.2.0` as a new tag on `main`, and publish it. That creates the tag, which runs the workflow the same way; it then adds the archives to the release you made rather than creating one. Starting the workflow by hand on the `v0.2.0` tag (Actions tab, "Run workflow", pick the tag) does the same.
+
 The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v1.1.0`, titled "Destrier 1.1.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `dst --version` prints `dst 1.1.0`.
 
 ## Nightly builds
@@ -28,7 +30,7 @@ Every push to `main` deletes the `nightly` prerelease and its tag, and publishes
 
 ## Trying the workflow without publishing
 
-A pull request that changes the workflow, the scripts below, `install.sh`, `build.rs`, `Cargo.toml` or `Cargo.lock` runs every build and check but publishes nothing; so does starting the workflow by hand from the Actions tab on any branch.
+A pull request that changes the workflow, the scripts below, `install.sh`, `build.rs`, `Cargo.toml` or `Cargo.lock` runs every build and check but publishes nothing; so does starting the workflow by hand from the Actions tab on any branch (on a `v*` tag, a manual run publishes that release).
 
 Intel Macs (`macos-x86_64`) were dropped before 1.0.0: building LLVM on GitHub's Intel macOS runners took too long, and `install.sh` stops with a message on them.
 
