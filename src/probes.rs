@@ -225,11 +225,6 @@ fn expression_positions(expression: &Expression, found: &mut Found) {
                 expression_positions(&argument.value, found);
             }
         }
-        ExpressionKind::Foreign(call) => {
-            for argument in &call.arguments {
-                expression_positions(argument, found);
-            }
-        }
         ExpressionKind::Field { object, .. } => expression_positions(object, found),
         ExpressionKind::Index { object, index } => {
             expression_positions(object, found);
