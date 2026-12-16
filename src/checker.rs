@@ -6379,21 +6379,6 @@ fn is_ordered(ty: &Type) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edit_distance_counts_changes() {
-        assert_eq!(edit_distance("name", "name"), 0);
-        assert_eq!(edit_distance("nme", "name"), 1);
-        assert_eq!(edit_distance("greting", "greeting"), 1);
-        assert_eq!(closest("nmae", ["name", "age"]), None);
-        assert_eq!(closest("nme", ["name", "age"]), Some("name"));
-        assert_eq!(closest("zzz", ["name", "age"]), None);
-    }
-}
-
 /// Whether a value of type `ty` can hold a `resource`: it is one, or a list,
 /// optional, failure, map, set or class field of `ty` holds one.
 fn type_holds(types: &Types, ty: &Type, resource: &Type, seen: &mut Vec<ClassId>) -> bool {
@@ -6423,5 +6408,20 @@ fn type_holds(types: &Types, ty: &Type, resource: &Type, seen: &mut Vec<ClassId>
             })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_distance_counts_changes() {
+        assert_eq!(edit_distance("name", "name"), 0);
+        assert_eq!(edit_distance("nme", "name"), 1);
+        assert_eq!(edit_distance("greting", "greeting"), 1);
+        assert_eq!(closest("nmae", ["name", "age"]), None);
+        assert_eq!(closest("nme", ["name", "age"]), Some("name"));
+        assert_eq!(closest("zzz", ["name", "age"]), None);
     }
 }
