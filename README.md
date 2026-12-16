@@ -57,6 +57,27 @@ What a release needs on your machine:
 - **The programs `dst` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
 - **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
+### With Homebrew
+
+On macOS (Apple Silicon) or Linux:
+
+```sh
+brew install maxdude132/tap/destrier
+dst --version
+```
+
+`brew upgrade destrier` moves to each new release.
+
+### With Docker
+
+The `maxdude132/destrier` image on Docker Hub holds `dst` and the C compiler it links with, for `linux/amd64` and `linux/arm64`. Tags name a release (`1.0.0`, `1.0`, `1`) or the newest one (`latest`):
+
+```sh
+docker run --rm -v "$PWD:/src" maxdude132/destrier run hello.dst
+```
+
+It also works as the build stage of an app's own image (`FROM maxdude132/destrier:1.0.0 AS build`); see [docs/deployment.md](docs/deployment.md) for a complete Dockerfile.
+
 To build from source instead, see [Building](#building).
 
 ## Getting started
