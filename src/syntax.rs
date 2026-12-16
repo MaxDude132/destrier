@@ -401,6 +401,8 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDeclaration {
     pub name: Identifier,
+    /// `type Source<T> = ...`: substituted where the type is used.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub value: TypeExpression,
     pub span: Span,
 }

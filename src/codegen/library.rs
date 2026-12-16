@@ -876,7 +876,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `bool equal(ptr left, ptr right)` for values of a type, comparing two
     /// borrowed values in memory as `==` does.
-    fn equality_function(&mut self, ty: &CType, span: Span) -> Result<FunctionValue<'ctx>> {
+    pub(super) fn equality_function(
+        &mut self,
+        ty: &CType,
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
         if let Some(function) = self.equality_helpers.get(ty) {
             return Ok(*function);
         }

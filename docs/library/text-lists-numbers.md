@@ -107,11 +107,13 @@ A list whose items can be printed prints the way it is written: `print([1, 2])` 
 | `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
 | `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
 
+Two lists are `==` when they have the same length and their items are `==` in order; this needs items `==` works on, as `contains` does.
+
 Some methods only exist for some items:
 
 | Method | Items | Gives |
 | --- | --- | --- |
-| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, or classes with `equals`) | `Bool`, `Int?` |
+| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, classes with `equals`, enums, lists and maps of these) | `Bool`, `Int?` |
 | `sorted()` | `Int`, `Float` or `String` | `List<T>`, stable |
 | `minimum()`, `maximum()` | `Int`, `Float` or `String` | `T?`, the first of equal items |
 | `sum()` | `Int` or `Float` | `T` (0 for an empty list) |

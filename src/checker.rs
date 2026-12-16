@@ -68,6 +68,15 @@ pub struct Checked {
     /// leave the function (`?`, `!`, `return`, `fail`), by span. They run as a
     /// loop in place instead of as a generator.
     pub eager_fors: HashSet<Span>,
+    /// `==` and `!=` between lists, maps or sets of two different types
+    /// (`[Color.Red] == colors`), by the comparison's span: the type both
+    /// sides are compared as: `true` for the left side's, `false` for the
+    /// right's.
+    pub comparison_types: HashMap<Span, bool>,
+    /// Calls writing their type arguments (`first<Int>([])`), by the call's
+    /// span: the type of each parameter with them filled in. The type
+    /// arguments are then taken off the call (see [`crate::lift`]).
+    pub explicit_calls: HashMap<Span, Vec<Type>>,
     /// Reads of a reference of a database row (`order.user`), by the span
     /// of the field's name: the generated method that fetches the row
     /// (`fetch#user`). See [`crate::sql::fetch`].
@@ -99,6 +108,9 @@ pub struct ValueRequest {
     pub receiver: Option<Type>,
     pub parameters: Vec<(String, Type)>,
     pub return_type: Type,
+    /// A method taken from its type rather than from a value
+    /// (`Int.to_string`): a function taking the value first.
+    pub unbound: bool,
 }
 
 /// The full name of the `sql` module's class of translated values.
@@ -118,6 +130,9 @@ pub enum FailureRequest {
     /// becomes the default language's value.
     /// Whether its `T` is optional.
     Translated(Span, bool),
+    /// Not a failure, but rewritten the same way: the map a `for` goes
+    /// through, by its span. It becomes `map.entries()`.
+    Entries(Span),
 }
 
 /// One call needing JSON code generated for a type.
@@ -153,6 +168,8 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         failure_requests: std::mem::take(&mut checker.failure_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
+        comparison_types: std::mem::take(&mut checker.comparison_types),
+        explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
         match_covers: std::mem::take(&mut checker.match_covers),
     };
@@ -433,6 +450,15 @@ struct Checker {
     /// Indexed like the program's type declarations.
     type_declarations: Vec<(String, Span)>,
     type_resolutions: Vec<Resolution>,
+    /// A generic type declaration's parameters (`type Source<T> = ...`),
+    /// indexed like `type_declarations`: how many at first, their bounds
+    /// once the declaration is resolved.
+    type_declaration_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    /// Each top-level function's type parameters in declaration order,
+    /// indexed like `functions`, for calls that write them (`first<Int>(...)`).
+    function_type_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    /// The type parameters of the last signature resolved.
+    last_type_parameters: Vec<Rc<TypeParameter>>,
     /// Signatures of top-level functions, indexed like `functions`.
     functions: Vec<Rc<Signature>>,
     /// Class name spans, for messages.
@@ -471,6 +497,8 @@ struct Checker {
     /// body may leave the function.
     consumed_fors: HashSet<Span>,
     eager_fors: HashSet<Span>,
+    comparison_types: HashMap<Span, bool>,
+    explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
 }
 
@@ -507,6 +535,18 @@ impl Checker {
                     self.type_declarations
                         .push((declaration.name.name.clone(), declaration.name.span));
                     self.type_resolutions.push(Resolution::Unresolved);
+                    self.type_declaration_parameters.push(
+                        declaration
+                            .type_parameters
+                            .iter()
+                            .map(|parameter| {
+                                Rc::new(TypeParameter {
+                                    name: parameter.name.name.clone(),
+                                    bound: None,
+                                })
+                            })
+                            .collect(),
+                    );
                     (
                         &declaration.name,
                         Declaration::Type(self.type_declarations.len() - 1),
@@ -912,6 +952,12 @@ impl Checker {
                 Item::Function(function) => {
                     let (signature, _) = self.signature(function, &declarations, None);
                     self.functions[function_index] = Rc::new(signature);
+                    if self.function_type_parameters.len() <= function_index {
+                        self.function_type_parameters
+                            .resize(function_index + 1, Vec::new());
+                    }
+                    self.function_type_parameters[function_index] =
+                        std::mem::take(&mut self.last_type_parameters);
                     function_index += 1;
                 }
                 _ => {}
@@ -1133,7 +1179,13 @@ impl Checker {
         }
         self.type_resolutions[index] = Resolution::Resolving;
         let declaration = declarations[index];
+        // The declaration sees only its own type parameters, never those of
+        // the function or class where it is first used.
+        let outer = std::mem::take(&mut self.type_parameters);
+        self.push_type_parameters(&declaration.type_parameters, declarations);
+        self.type_declaration_parameters[index] = self.type_parameters.clone();
         let mut ty = self.resolve_type(&declaration.value, declarations);
+        self.type_parameters = outer;
         if let Type::Shape(shape) = &ty {
             let mut named = (**shape).clone();
             named.name = Some(declaration.name.name.clone());
@@ -1278,6 +1330,8 @@ impl Checker {
             Some(ty) => self.resolve_type(ty, declarations),
             None => Type::Unit,
         };
+        self.last_type_parameters =
+            self.type_parameters[self.type_parameters.len() - pushed..].to_vec();
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
         let required = function
@@ -1588,6 +1642,15 @@ impl Checker {
         {
             return self.generic_class_type(generic, name, arguments, span, declarations);
         }
+        if let Some(Declaration::Type(index)) = self.declarations.get(&name.name).copied()
+            && !self.type_declaration_parameters[index].is_empty()
+            && !self
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter.name == name.name)
+        {
+            return self.generic_declaration_type(index, name, arguments, span, declarations);
+        }
         let expected_arguments = match name.name.as_str() {
             "Map" => 2,
             _ => usize::from(generic),
@@ -1810,6 +1873,61 @@ impl Checker {
             Generic::Enum(enumeration) => {
                 Type::Enum(self.types.instantiate_enum(enumeration, resolved))
             }
+        }
+    }
+
+    /// `Source<Int>` for `type Source<T> = { fun next() -> T? }`: the
+    /// declaration with its parameters replaced by the arguments.
+    fn generic_declaration_type(
+        &mut self,
+        index: usize,
+        name: &Identifier,
+        arguments: &[TypeExpression],
+        span: Span,
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        let count = self.type_declaration_parameters[index].len();
+        if arguments.len() != count {
+            let names: Vec<String> = self.type_declaration_parameters[index]
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect();
+            let noun = if count == 1 {
+                "type argument"
+            } else {
+                "type arguments"
+            };
+            self.error(
+                Diagnostic::error(format!("`{}` needs {count} {noun}", name.name), span)
+                    .with_label(format!("given {}", arguments.len()))
+                    .with_help(format!("write `{}<{}>`", name.name, names.join(", "))),
+            );
+            return Type::Error;
+        }
+        let body = self.resolve_type_declaration(index, declarations);
+        let resolved: Vec<Type> = arguments
+            .iter()
+            .map(|argument| self.resolve_type(argument, declarations))
+            .collect();
+        if matches!(body, Type::Error) || resolved.iter().any(|ty| matches!(ty, Type::Error)) {
+            return Type::Error;
+        }
+        let parameters = self.type_declaration_parameters[index].clone();
+        let bindings: Vec<(String, Type)> = parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(resolved.iter().cloned())
+            .collect();
+        self.check_bounds(&parameters, &bindings, span);
+        let ty = self.types.substitute(&body, &bindings);
+        match ty {
+            Type::Shape(shape) => {
+                let shown: Vec<String> = resolved.iter().map(|ty| self.display(ty)).collect();
+                let mut named = (*shape).clone();
+                named.name = Some(format!("{}<{}>", name.name, shown.join(", ")));
+                Type::Shape(Rc::new(named))
+            }
+            other => other,
         }
     }
 
@@ -2991,15 +3109,22 @@ impl Checker {
                 let iterable_type = self.expression(iterable, true);
                 let element = match iterable_type {
                     Type::List(element) | Type::Generator(element) => *element,
+                    // A map's entries in key order, as `.entries()` gives
+                    // them; the loop is rewritten to go through it.
+                    Type::Map(key, value) => {
+                        self.failure_requests
+                            .push(FailureRequest::Entries(iterable.span));
+                        self.pair_type(*key, *value)
+                    }
                     Type::Error | Type::Never => Type::Error,
                     other => {
                         let message =
                             format!("`for` cannot go through a `{}`", self.display(&other));
                         self.error(
                             Diagnostic::error(message, iterable.span)
-                                .with_label("not a list or a generator")
+                                .with_label("not a list, a map or a generator")
                                 .with_help(
-                                    "loop over a list, a range such as `1..=10`, or another `for`",
+                                    "loop over a list, a map, a range such as `1..=10`, or another `for`",
                                 ),
                         );
                         Type::Error
@@ -3218,6 +3343,7 @@ impl Checker {
                     receiver: None,
                     parameters: parameters.clone(),
                     return_type: return_type.clone(),
+                    unbound: false,
                 });
                 Type::Function(Rc::new(Signature {
                     defaults: None,
@@ -3607,6 +3733,39 @@ impl Checker {
                         left_type,
                         Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
                     );
+                // Lists, maps and sets compare item by item when their items
+                // (a map's values) do; an empty literal compares with any.
+                let collections = match (&left_type, &right_type) {
+                    (Type::List(_), Type::List(_))
+                    | (Type::Map(..), Type::Map(..))
+                    | (Type::Set(_), Type::Set(_)) => {
+                        let joined = self.types.join_mut(&left_type, &right_type);
+                        let common = if let Some(joined) =
+                            joined.filter(|joined| *joined == left_type || *joined == right_type)
+                        {
+                            Some(joined)
+                        } else if self.types.fits(&right_type, &left_type) {
+                            Some(left_type.clone())
+                        } else if self.types.fits(&left_type, &right_type) {
+                            Some(right_type.clone())
+                        } else {
+                            None
+                        };
+                        match common {
+                            Some(common) if self.supports_equality(&common) => {
+                                if left_type != right_type {
+                                    self.comparison_types.insert(span, common == left_type);
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if collections {
+                    return Type::Bool;
+                }
                 // Other values opt in with `fun equals(other: T) -> Bool`.
                 let equals = self
                     .types
@@ -3654,6 +3813,15 @@ impl Checker {
                     {
                         diagnostic = diagnostic.with_help(
                             "to test for absence, use `value is none` or `value ? a : b`",
+                        );
+                    } else if matches!(
+                        (&left_type, &right_type),
+                        (Type::List(_), Type::List(_))
+                            | (Type::Map(..), Type::Map(..))
+                            | (Type::Set(_), Type::Set(_))
+                    ) {
+                        diagnostic = diagnostic.with_help(
+                            "lists, maps and sets compare item by item: their items (a map's values) must compare with `==`, and both sides must hold the same type",
                         );
                     } else if let Some(problem) = enum_problem {
                         diagnostic = diagnostic.with_help(problem);
@@ -4370,6 +4538,40 @@ impl Checker {
             self.error(diagnostic);
             return Type::Error;
         }
+        // `Int.to_string`: a method of a basic type taken from the type is a
+        // function taking the value first, `(Int) -> String`.
+        if let ExpressionKind::Name(name) = &object.kind
+            && self.lookup(name).is_none()
+            && !self.declarations.contains_key(name.as_str())
+            && let Some(receiver) = match name.as_str() {
+                "Int" => Some(Type::Int),
+                "Float" => Some(Type::Float),
+                "String" => Some(Type::String),
+                "Bool" => Some(Type::Bool),
+                _ => None,
+            }
+        {
+            self.expression_types.insert(object.span, receiver.clone());
+            let Some(Member::Method(signature)) = self.member(&receiver, field, object.span) else {
+                return Type::Error;
+            };
+            self.value_requests.push(ValueRequest {
+                span,
+                name: field.name.clone(),
+                receiver: Some(receiver.clone()),
+                parameters: signature.parameters.clone(),
+                return_type: signature.return_type.clone(),
+                unbound: true,
+            });
+            let mut parameters = vec![("value".to_string(), receiver)];
+            parameters.extend(signature.parameters);
+            return Type::Function(Rc::new(Signature {
+                defaults: None,
+                name: "call".to_string(),
+                parameters,
+                return_type: signature.return_type,
+            }));
+        }
         let object_type = self.expression(object, true);
         // `order.user` on a database row fetches the row it refers to.
         if let Some(members) = self.types.members(&object_type)
@@ -4397,6 +4599,7 @@ impl Checker {
                     receiver: Some(object_type.clone()),
                     parameters: signature.parameters.clone(),
                     return_type: signature.return_type.clone(),
+                    unbound: false,
                 });
                 Type::Function(Rc::new(Signature {
                     defaults: None,
@@ -4880,8 +5083,60 @@ impl Checker {
         Type::Class(class)
     }
 
+    /// `first<Int>([])`: a generic function called with its type arguments
+    /// written, which are used as they are instead of being worked out from
+    /// the arguments.
+    fn explicit_call(
+        &mut self,
+        index: usize,
+        name: &Identifier,
+        types: &[TypeExpression],
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let declared = self.function_type_parameters[index].clone();
+        if types.len() != declared.len() {
+            let names: Vec<&str> = declared.iter().map(|p| p.name.as_str()).collect();
+            let count = declared.len();
+            let noun = if count == 1 {
+                "type argument"
+            } else {
+                "type arguments"
+            };
+            self.error(
+                Diagnostic::error(format!("`{}` takes {count} {noun}", name.name), name.span)
+                    .with_label(format!("given {}", types.len()))
+                    .with_help(format!("write `{}<{}>(...)`", name.name, names.join(", "))),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let resolved: Vec<Type> = types.iter().map(|ty| self.resolve_type(ty, &[])).collect();
+        if resolved.iter().any(|ty| matches!(ty, Type::Error)) {
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let bindings: Vec<(String, Type)> = declared
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(resolved)
+            .collect();
+        self.check_bounds(&declared, &bindings, span);
+        let signature = self.functions[index].clone();
+        let signature = self.types.substitute_signature(&signature, &bindings);
+        self.explicit_calls.insert(
+            span,
+            signature
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .collect(),
+        );
+        self.call_signature(&signature, arguments, span, &format!("`{}`", name.name))
+    }
+
     /// `print`, `read_line`, `panic`, and the functions of `files`.
-    /// `parse<User>(text)`: the only call that takes type arguments.
+    /// `parse<User>(text)`: the only built-in call that takes type arguments.
     fn type_applied_call(
         &mut self,
         name: &Identifier,
@@ -4889,6 +5144,16 @@ impl Checker {
         arguments: &[Argument],
         span: Span,
     ) -> Type {
+        if name.name != "json.parse"
+            && self.lookup(&name.name).is_none()
+            && let Some(Declaration::Function(index)) = self.declarations.get(&name.name).copied()
+            && self
+                .function_type_parameters
+                .get(index)
+                .is_some_and(|parameters| !parameters.is_empty())
+        {
+            return self.explicit_call(index, name, types, arguments, span);
+        }
         if name.name != "json.parse" || self.lookup(&name.name).is_some() {
             self.error(
                 Diagnostic::error(
@@ -4896,7 +5161,9 @@ impl Checker {
                     name.span,
                 )
                 .with_label("type arguments given here")
-                .with_help("only `parse` of the `json` module takes one: `parse<User>(text)`"),
+                .with_help(
+                    "only generic functions (`fun first<T>(...)`) and `parse` of the `json` module take them",
+                ),
             );
             self.skip_arguments(arguments);
             return Type::Error;
@@ -5617,9 +5884,21 @@ impl Checker {
     fn supports_equality(&mut self, ty: &Type) -> bool {
         if matches!(
             ty,
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::String
+                | Type::Unit
+                | Type::Error
+                | Type::Never
+                | Type::Set(_)
         ) {
             return true;
+        }
+        match ty {
+            Type::List(item) | Type::Optional(item) => return self.supports_equality(item),
+            Type::Map(_, value) => return self.supports_equality(value),
+            _ => {}
         }
         let equals = self
             .types
@@ -6232,7 +6511,17 @@ impl Checker {
                         Type::Shape(shape) => self.types.display_shape(shape),
                         other => self.display(other),
                     };
-                    writeln!(out, "type {} = {shown}", declaration.name.name).unwrap();
+                    let parameters: Vec<&str> = declaration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.name.as_str())
+                        .collect();
+                    let parameters = if parameters.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", parameters.join(", "))
+                    };
+                    writeln!(out, "type {}{parameters} = {shown}", declaration.name.name).unwrap();
                     type_index += 1;
                 }
                 Item::Enum(enumeration) => {

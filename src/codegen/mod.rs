@@ -1556,6 +1556,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .f64_type()
                 .fn_type(&[f64_type, f64_type, i64_type], false),
             "destrier_list_reversed" => pointer_return.fn_type(&[pointer], false),
+            "destrier_list_equal" | "destrier_map_equal" => {
+                bool_type.fn_type(&[pointer, pointer, pointer], false)
+            }
             "destrier_list_index_of" => self
                 .context
                 .i64_type()

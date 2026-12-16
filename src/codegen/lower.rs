@@ -1434,6 +1434,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .call_runtime_value("destrier_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
+            CType::List(_) | CType::Map(..) | CType::Set(_) => {
+                return self.equal_collections(left, right, left_owned, right_owned, span);
+            }
             CType::Class(_) | CType::Dynamic(_)
                 if self.enum_method(&left.ty, "equals").is_some() =>
             {
@@ -1491,6 +1494,97 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let copy = self.own(value.clone(), false)?;
         Ok((self.convert(copy, list_type, span)?, true))
+    }
+
+    /// `==` on two lists, maps or sets: the same length and equal items (or
+    /// keys and values) in order. An empty literal (`[]`, `Map()`) compares
+    /// with any list or map.
+    fn equal_collections(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        let holds_nothing = |ty: &CType| match ty {
+            CType::List(inner) | CType::Set(inner) => matches!(**inner, CType::Never),
+            CType::Map(key, _) => matches!(**key, CType::Never),
+            _ => false,
+        };
+        // Two different types (`[Color.Red] == colors`) are both converted
+        // to the one the checker compares them as.
+        if !holds_nothing(&left.ty)
+            && !holds_nothing(&right.ty)
+            && left.ty != right.ty
+            && let Some(left_side) = self.checked.comparison_types.get(&span).copied()
+        {
+            let target = if left_side {
+                left.ty.clone()
+            } else {
+                right.ty.clone()
+            };
+            let mut converted = Vec::new();
+            for (side, owned) in [(left, left_owned), (right, right_owned)] {
+                let value = if side.ty == target {
+                    self.own(side.clone(), owned)?
+                } else {
+                    let copy = self.own(side.clone(), owned)?;
+                    let value = self.convert(copy, &target, span)?;
+                    Value {
+                        value,
+                        ty: target.clone(),
+                    }
+                };
+                converted.push(value);
+            }
+            return self.equal_collections(&converted[0], &converted[1], true, true, span);
+        }
+        // The type the comparison is made at: the side that holds something.
+        let ty = if holds_nothing(&left.ty) {
+            right.ty.clone()
+        } else {
+            left.ty.clone()
+        };
+        let result = if holds_nothing(&ty) {
+            self.context.bool_type().const_int(1, false)
+        } else if holds_nothing(&left.ty) || holds_nothing(&right.ty) {
+            // One side is an empty literal: equal when the other is empty.
+            let other = if holds_nothing(&left.ty) { right } else { left };
+            let length = match &other.ty {
+                CType::List(_) => self.list_length(other.value.into_pointer_value())?,
+                _ => self
+                    .call_runtime_value("destrier_map_length", &[other.value])?
+                    .into_int_value(),
+            };
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                length,
+                self.context.i64_type().const_zero(),
+                "",
+            )?
+        } else {
+            let (function, equal) = match &ty {
+                CType::List(element) => (
+                    "destrier_list_equal",
+                    self.equality_function(element, span)?
+                        .as_global_value()
+                        .as_pointer_value(),
+                ),
+                CType::Map(_, value) => (
+                    "destrier_map_equal",
+                    self.equality_function(value, span)?
+                        .as_global_value()
+                        .as_pointer_value(),
+                ),
+                _ => ("destrier_map_equal", self.null()),
+            };
+            self.call_runtime_value(function, &[left.value, right.value, equal.into()])?
+                .into_int_value()
+        };
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        Ok(result)
     }
 
     /// `==` with an optional on either side: two present values compare as

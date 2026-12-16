@@ -151,7 +151,7 @@ negative
 
 `if` is an expression, and so are `match`, `for` and blocks. Calls may name their arguments; positional ones come first.
 
-Functions are values. Pass one by name where a function type such as `(Int) -> Int` is expected. Built-in functions and methods are values too: `[1, 2].map(print)`, `words.filter("destrier".contains)`. There are no anonymous lambdas: declare a small function inside the body instead. A local function can read the bindings around it, so it works as a closure.
+Functions are values. Pass one by name where a function type such as `(Int) -> Int` is expected. Built-in functions and methods are values too: `[1, 2].map(print)`, `words.filter("destrier".contains)`, and a method of a basic type taken from the type is a function taking the value first: `numbers.map(Int.to_string)`. There are no anonymous lambdas: declare a small function inside the body instead. A local function can read the bindings around it, so it works as a closure.
 
 ```destrier
 fun square(number: Int) -> Int {
@@ -212,7 +212,7 @@ pear and fig
 ["header", "row 1", "row 2"]
 ```
 
-There is no `while` loop, since without mutation its condition could never change. Loop with `for` over a list or a range, with list methods, or with recursion. A `for` statement runs at once; a `for` used as a value is a lazy `Generator` that runs when something consumes it, here `.to_list()`:
+There is no `while` loop, since without mutation its condition could never change. Loop with `for` over a list, a map or a range, with list methods, or with recursion. A `for` statement runs at once; a `for` used as a value is a lazy `Generator` that runs when something consumes it, here `.to_list()`:
 
 ```destrier
 fun text(number: Int) -> String { "{number}" }
@@ -230,6 +230,20 @@ print(squares.to_list().map(text).join(" "))
 2 squared is 4
 3 squared is 9
 1 4 9 16 25
+```
+
+A `for` over a map goes through its entries in key order, each a `Pair` of the key (`first`) and the value (`second`), as `entries()` gives them:
+
+```destrier
+ages = Map("Bo" -> 9, "Ada" -> 36)
+for entry in ages {
+    print("{entry.first} is {entry.second}")
+}
+```
+
+```text output
+Ada is 36
+Bo is 9
 ```
 
 A list item is read with `items[index]`, which can fail (see [Failures](#failures-t--e)), or with `items.get(index)`, which gives a `T?` (see [Missing values](#missing-values-t)). The [text, lists and numbers reference](library/text-lists-numbers.md) lists every method.
@@ -306,6 +320,8 @@ This is Rex
 
 Passing a value without a `name` field, such as `describe(42)`, is a compile error that says what is missing. A class name used as a type means its shape too, so any value with a `User`'s fields and methods fits `User`.
 
+A shape can take type parameters, given where it is used: with `type Source<T> = { fun next() -> T? }`, a `Source<Int>` is anything with a `next()` giving an `Int?` (see [generics](language/generics.md#generic-shapes)).
+
 A few methods have a special meaning. `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, and `to_bool()` lets a value be an `if` condition.
 
 ```destrier
@@ -328,6 +344,8 @@ print(origin == Point(0, 0))
 moved to (3, 0)
 true
 ```
+
+Lists, maps and sets compare with `==` item by item, when their items (a map's values) compare with `==`: `[Point(0, 0)] == [origin]` is `true`, and `Map("a" -> 1) == Map("a" -> 2)` is `false`.
 
 `expose` makes the fields and methods of a field part of the class itself, which gives composition the convenience of inheritance:
 
