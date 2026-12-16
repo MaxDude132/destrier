@@ -9794,22 +9794,25 @@ static int admin_command(int32_t argument_count, char **arguments) {
 //
 // `dst coverage` and `dst debug` compile a probe before each line of code of
 // the program's own files (src/probes.rs). The compiler defines
-// `destrier_probe_count`, the number of lines of code, and for coverage
-// `destrier_coverage_counts`, a counter per line; programs built without
-// probes have neither, hence the weak references.
+// `destrier_probe_mode` (0 none, 1 coverage, 2 debug), `destrier_probe_count`,
+// the number of lines of code, and `destrier_coverage_counts`, a counter per
+// line. Every native program defines all three, probes or not
+// (src/codegen/probes.rs): weak references would do for ELF, where an
+// undefined weak symbol is null, but the macOS linker refuses them.
 
 #ifndef DESTRIER_WEB
 #include <sys/socket.h>
 #include <sys/un.h>
 
-extern const int64_t destrier_probe_count __attribute__((weak));
-extern int64_t destrier_coverage_counts[] __attribute__((weak));
+extern const int32_t destrier_probe_mode;
+extern const int64_t destrier_probe_count;
+extern int64_t destrier_coverage_counts[];
 
 // Writes the counters, one line each, to DESTRIER_COVERAGE_FILE, at exit
 // (a failure, a panic and `exit` included: all leave through `exit`).
 static void write_coverage(void) {
     const char *path = getenv("DESTRIER_COVERAGE_FILE");
-    if (path == NULL || destrier_coverage_counts == NULL || &destrier_probe_count == NULL) {
+    if (path == NULL || destrier_probe_mode != 1) {
         return;
     }
     FILE *file = fopen(path, "w");
@@ -9977,7 +9980,7 @@ static void *debug_listener(void *argument) {
 // in a program without probes, does nothing.
 static void start_debugger(void) {
     const char *path = getenv("DESTRIER_DEBUG");
-    if (path == NULL || &destrier_probe_count == NULL || destrier_coverage_counts != NULL) {
+    if (path == NULL || destrier_probe_mode != 2) {
         return;
     }
     int connection = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -10149,7 +10152,7 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
 #ifndef DESTRIER_WEB
-    if (destrier_coverage_counts != NULL) {
+    if (destrier_probe_mode == 1) {
         atexit(write_coverage);
     }
     start_debugger();
