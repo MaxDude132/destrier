@@ -1,0 +1,13 @@
+top level
+  effects: console, store Visits (read), store Visits
+  3: Visits.put("a", 1)
+     effects: store Visits
+  4: x = Visits.get("a") ?? 0
+     effects: store Visits (read)
+     after: 3 (store Visits (read))
+  5: y = Visits.get("b") ?? 0
+     effects: store Visits (read)
+     after: 3 (store Visits (read))
+  6: print(x + y)
+     effects: console
+     after: 4 (x), 5 (y)
