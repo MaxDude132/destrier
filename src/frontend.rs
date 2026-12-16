@@ -44,6 +44,9 @@ pub struct ReadyPage {
     pub location: Option<String>,
     /// The paths (`/api/posts/hello`) its fetches asked for.
     pub fetched: Vec<String>,
+    /// The `<html lang>`: the page's `language(...)` command's, or its
+    /// head's, escaped.
+    pub language: String,
 }
 
 /// How `dst build --target web` builds a site of static files.
@@ -348,6 +351,7 @@ fn build_from(
                 Some(&driver::Ready {
                     head: &page.head,
                     view: &page.view,
+                    language: Some(&page.language),
                 }),
             ),
         };
@@ -435,11 +439,13 @@ fn render_paths(
         }
         let answer = run(&path)?.unwrap_or_default();
         // A line with the number of the head's lines, the status the page
-        // set (0 for none) and where it redirects; the head, then the view.
+        // set (0 for none), its `<html lang>` and where it redirects; the
+        // head, then the view.
         let (first, rest) = answer.split_once('\n').unwrap_or((&answer, ""));
-        let mut parts = first.splitn(3, ' ');
+        let mut parts = first.splitn(4, ' ');
         let count: usize = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
         let status: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+        let language = parts.next().unwrap_or("").trim().to_string();
         let location = parts
             .next()
             .map(str::trim)
@@ -464,6 +470,7 @@ fn render_paths(
             status,
             location,
             fetched,
+            language,
         });
     }
     Ok(ready)
@@ -787,6 +794,7 @@ pub fn embedded_files(
                 Some(&driver::Ready {
                     head: &ready.head,
                     view: &ready.view,
+                    language: Some(&ready.language),
                 }),
             );
             let served = if ready.path == "/" {
@@ -800,6 +808,7 @@ pub fn embedded_files(
             let room = driver::Ready {
                 head: "\u{1}",
                 view: "\u{2}",
+                language: Some("\u{3}"),
             };
             files.push((
                 "!page".to_string(),

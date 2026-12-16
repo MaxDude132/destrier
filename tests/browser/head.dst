@@ -9,6 +9,7 @@ from browser import Page,
     on_click,
     title,
     set_meta,
+    language,
     meta,
     meta_property,
     stylesheet,
@@ -55,6 +56,7 @@ fun update(count: Int, message: Msg) -> Step<Int, Msg> {
             title("Renamed"),
             set_meta("description", "changed"),
             set_meta("og:image", "/a.png"),
+            language("nb"),
         ],
     )
 }

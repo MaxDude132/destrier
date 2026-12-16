@@ -604,6 +604,8 @@ pub const NOT_IN_BROWSER: [&str; 7] = [
 pub struct Ready<'a> {
     pub head: &'a str,
     pub view: &'a str,
+    /// The `<html lang>` the render gave, escaped; the head's when none.
+    pub language: Option<&'a str>,
 }
 
 /// The page that loads a program built for the browser. `reload` adds the
@@ -629,7 +631,10 @@ pub fn page_html(
         ),
         None => String::new(),
     };
-    let language = crate::head::escape(head.language());
+    let language = match ready.and_then(|ready| ready.language) {
+        Some(language) => language.to_string(),
+        None => crate::head::escape(head.language()),
+    };
     let default_title = format!(
         "    <title>{}</title>\n",
         crate::head::escape(if head.title.is_empty() {

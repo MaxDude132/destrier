@@ -803,7 +803,7 @@ fn a_page_sets_its_head() {
     assert_eq!(
         shown[3],
         "title: Renamed head: <meta name=\"description\" content=\"changed\"></meta>\
-         <meta property=\"og:image\" content=\"/a.png\"></meta>",
+         <meta property=\"og:image\" content=\"/a.png\"></meta> lang: nb",
         "{shown:?}"
     );
 }
@@ -1427,7 +1427,7 @@ fn a_render_runs_a_steps_commands_before_its_fetches_answers() {
     std::fs::create_dir_all(work.join("web")).unwrap();
     std::fs::write(
         work.join("web/app.dst"),
-        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title
+        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, language
 
 enum Msg {
     Opened { at: Location }
@@ -1443,7 +1443,7 @@ fun view(shown: String) -> Html<Msg> {
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
     match message {
         Msg.Opened { at } => Step(shown, [fetch("/api/name", Msg.Loaded), title("Loading")])
-        Msg.Loaded { reply } => Step(reply.body, [title(reply.body)])
+        Msg.Loaded { reply } => Step(reply.body, [title(reply.body), language("fr")])
     }
 }
 
@@ -1480,6 +1480,8 @@ app.serve(port = 0)!
     // the fetch in the same step, as in the browser.
     assert!(page.contains("<title>Ada</title>"), "{page}");
     assert!(page.contains("<h1>Ada</h1>"), "{page}");
+    // `language(...)` sets `<html lang>` in the render too (issue #98).
+    assert!(page.contains("<html lang=\"fr\">"), "{page}");
     let _ = child.kill();
     let _ = child.wait();
 }

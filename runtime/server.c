@@ -2472,8 +2472,8 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
         return 0;
     }
     // A line with the number of the head's lines, the status the page set
-    // (0 for none) and where it redirects (empty for nowhere); the head,
-    // then the view.
+    // (0 for none), its `<html lang>` and where it redirects (empty for
+    // nowhere); the head, then the view.
     const char *text = rendered != NULL ? rendered : "0\n";
     size_t text_length = rendered != NULL ? length : 2;
     const char *end = text + text_length;
@@ -2484,6 +2484,21 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     long set = after < head && *after == ' ' ? strtol(after + 1, &after, 10) : 0;
     if (set >= 200 && set <= 599) {
         status = (int)set;
+    }
+    // The `<html lang>` (escaped by the page), up to the next space.
+    const char *language = "en";
+    size_t language_length = 2;
+    if (after < head - 1 && *after == ' ') {
+        const char *from = after + 1;
+        const char *to = from;
+        while (to < head - 1 && *to != ' ' && (unsigned char)*to >= 0x20 && *to != 0x7f) {
+            to++;
+        }
+        if (to > from) {
+            language = from;
+            language_length = (size_t)(to - from);
+        }
+        after = (char *)to;
     }
     WebText location = {0};
     if (status >= 300 && status < 400 && after < head - 1 && *after == ' ') {
@@ -2519,6 +2534,8 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
             web_add(&body, head, head_length);
         } else if (byte == 2) {
             web_add(&body, view, view_length);
+        } else if (byte == 3) {
+            web_add(&body, language, language_length);
         } else {
             web_add(&body, (const char *)&page->bytes[at], 1);
         }

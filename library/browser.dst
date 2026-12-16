@@ -910,6 +910,7 @@ enum Command<M> {
     Back
     Meta { name: String, content: String }
     Status { code: Int }
+    Language { code: String }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -962,6 +963,14 @@ fun remove<M>(key: String) -> Command<M> {
 // Sets the page's title.
 fun title<M>(text: String) -> Command<M> {
     Command.Title(text)
+}
+
+// Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), in the
+// browser and in the HTML a server or the build renders ahead: for a site
+// whose URLs name the language (`/fr/...`). Without it, the page keeps its
+// `Head`'s `language`.
+fun language<M>(code: String) -> Command<M> {
+    Command.Language(code)
 }
 
 // Opens another page of the site: the URL becomes `url` (a new entry in
@@ -1826,6 +1835,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Status { code } => object(
             ["do" -> text_json("status"), "code" -> number_json(code.to_float())],
         )
+        Command.Language { code } => object(["do" -> text_json("language"), "code" -> text_json(code)])
     }
 }
 
@@ -1878,6 +1888,8 @@ private class Settled<S> {
     location: String = ""
     // Whether a fetch answered 404.
     missing: Bool = false
+    // The `<html lang>` the last `language` command set; empty when none did.
+    language: String = ""
 }
 
 // At most this many fetches are made for one rendering.
@@ -1930,9 +1942,12 @@ private fun ready_made<S, M>(page: Page<S, M>, path: String, base: String) -> St
         0
     }
     // The first line: the head's line count, the status (0 for the
-    // server's own) and the redirect's URL.
+    // server's own), the `<html lang>` and the redirect's URL.
     shown = if moved { location } else { "" }
-    "{head_lines} {code} {shown}\n{head}{html_text(page_view(page, settled.state, at))}{replay}"
+    chosen = if settled.language.is_empty() { page.head.language } else { settled.language }
+    cleaned = escape(chosen).replace(" ", "").replace("\n", "")
+    language = if cleaned.is_empty() { "en" } else { cleaned }
+    "{head_lines} {code} {language} {shown}\n{head}{html_text(page_view(page, settled.state, at))}{replay}"
 }
 
 // `tags` with the `<meta>` tag named `meta.first` (a name, or a property
@@ -1985,6 +2000,7 @@ private fun settle<S, M>(
                 metas = found.metas.append(name -> content),
             )
             Command.Status { code } => found.with(status = code)
+            Command.Language { code } => found.with(language = code)
             Command.Go { url } => found.with(location = url)
             Command.Replace { url } => found.with(location = url)
             Command.Fetch { method, url, body, headers, done } => {

@@ -998,3 +998,8 @@ Build step 5 (the thread pool) needed these.
     - A program that wrote `x ?? fallback` where `x` is now known to be there gets the existing "always present" error; `library/i18n.dst` had one such line.
     - Not done: narrowing inside the right side of `&&` and `||` by the left side (`x is none || x.length() == 0`); write two tests or a `?` there.
 
+123. **`language(code)`: the page's `<html lang>` (issue #98).** `Head(language = ...)` is read when the page is built, so a site with `/en/...` and `/fr/...` sent `<html lang="en">` on its French pages. Built on 2026-12-16:
+    - A new command of the `browser` module, `language(code)`, beside `title(text)` and `set_meta(name, content)`: in the browser it sets `document.documentElement.lang`; in the HTML a server renders for each request, and in what `dst build --target web` writes, the last one the first steps gave becomes `<html lang>`. Without it, the `Head`'s `language` stays.
+    - The renderer's answer gains a field for it on its first line (head lines, status, language, redirect); a server fills it into the page where the build left a mark for it.
+    - The name is the issue's; it does not clash with `i18n.languages()` (a server middleware) or `Head`'s field.
+
