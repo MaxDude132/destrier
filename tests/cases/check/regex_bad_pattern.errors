@@ -1,0 +1,15 @@
+error: not a valid pattern: a `(` is not closed by `)` (at character 8)
+ --> check/regex_bad_pattern.dst:4:15
+  |
+4 | dates = Regex(r"(\d{4})-(\d{2}")
+  |               ^^^^^^^^^^^^^^^^^ this pattern
+  = help: patterns use the syntax of RE2, Go and Rust (see the regex module's page)
+
+error: not a valid pattern: lookbehind is not supported: it would make matching slower than linear time (at character 0)
+ --> check/regex_bad_pattern.dst:5:15
+  |
+5 | words = Regex(r"(?<=\s)\w+")
+  |               ^^^^^^^^^^^^^ this pattern
+  = help: patterns use the syntax of RE2, Go and Rust (see the regex module's page)
+
+2 errors found in check/regex_bad_pattern.dst

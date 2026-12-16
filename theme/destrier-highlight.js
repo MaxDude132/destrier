@@ -19,6 +19,14 @@
             contains: [{ begin: /\\[\\"ntr{]/ }, interpolation],
         };
         interpolation.contains = [string, hljs.C_NUMBER_MODE];
+        // `r"..."` and `r#"..."#`: no escapes, no interpolation.
+        var raw = {
+            className: "string",
+            variants: [
+                { begin: /\br#"/, end: /"#/ },
+                { begin: /\br"/, end: /"/ },
+            ],
+        };
         return {
             name: "Destrier",
             aliases: ["dst"],
@@ -35,6 +43,7 @@
             contains: [
                 hljs.C_LINE_COMMENT_MODE,
                 hljs.C_BLOCK_COMMENT_MODE,
+                raw,
                 string,
                 { className: "number", begin: /\b\d+(\.\d+)?([eE][+-]?\d+)?\b/ },
                 { className: "meta", begin: /@[A-Za-z_][\w.]*/ },

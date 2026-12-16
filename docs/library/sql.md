@@ -62,7 +62,8 @@ database Name on location {
 | `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
 | `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` |
 | `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` |
-| `Translated<T>`, `T` one of the above but an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same |
+| `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` |
+| `Translated<T>`, `T` one of the above but a `Uuid` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
 

@@ -1227,6 +1227,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_fields" => vec!["text".into()],
             "process_run" => vec!["request".into()],
             "bytes_text" => vec!["bytes".into()],
+            "regex_run" => vec![
+                "pattern".into(),
+                "text".into(),
+                "start".into(),
+                "mode".into(),
+            ],
+            "regex_error" | "regex_names" => vec!["pattern".into()],
             "server_state" | "security_run" | "mail_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1407,6 +1414,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(text.value, &CType::String)?;
                 Value {
                     value: tokens,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "regex_run" => {
+                let [pattern, text, start, mode] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::Int)?;
+                let found = self.call_runtime_value(
+                    "destrier_regex_run",
+                    &[
+                        pattern.value,
+                        text.value,
+                        start.value,
+                        mode.value,
+                        info.into(),
+                    ],
+                )?;
+                self.release(pattern.value, &CType::String)?;
+                self.release(text.value, &CType::String)?;
+                self.release(start.value, &CType::Int)?;
+                self.release(mode.value, &CType::Int)?;
+                Value {
+                    value: found,
+                    ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "regex_error" => {
+                let pattern = values[0].clone();
+                let error = self.call_runtime_value("destrier_regex_error", &[pattern.value])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: error,
+                    ty: CType::String,
+                }
+            }
+            "regex_names" => {
+                let pattern = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let names =
+                    self.call_runtime_value("destrier_regex_names", &[pattern.value, info.into()])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: names,
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }

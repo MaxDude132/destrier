@@ -1254,6 +1254,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
         case 't':
         case 'd':  // a date, `YYYY-MM-DD`
         case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
+        case 'u':  // a UUID, lowercase text (spec item 147)
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;
@@ -2596,6 +2597,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                     break;
                 case 's':
                     type = 1184;  // timestamptz
+                    break;
+                case 'u':
+                    type = 2950;  // uuid
                     break;
                 default:
                     type = 0;

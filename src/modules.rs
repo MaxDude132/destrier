@@ -40,10 +40,11 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 16] = [
+const LIBRARY: [(&str, &str); 19] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
+    ("hashing", include_str!("../library/hashing.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
@@ -51,18 +52,20 @@ const LIBRARY: [(&str, &str); 16] = [
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("random", include_str!("../library/random.dst")),
+    ("regex", include_str!("../library/regex.dst")),
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("uuid", include_str!("../library/uuid.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 18] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 21] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
@@ -107,9 +110,12 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 18] = [
     ("system", &SYSTEM_FUNCTIONS, false),
     ("system", &["process_run"], true),
     ("random", &["system_seed"], true),
+    ("regex", &["regex_run", "regex_error", "regex_names"], true),
     ("security", &["security_run"], true),
     ("storage", &["security_run", "bytes_text"], true),
     ("oauth", &["security_run"], true),
+    ("hashing", &["security_run", "bytes_text"], true),
+    ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),

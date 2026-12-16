@@ -156,6 +156,7 @@ fn sqlite_pool_and_threads() {
         "sql_update_order",
         "sql_dates",
         "sql_relations",
+        "sql_uuids",
     ] {
         let (source, expected) = case(name);
         let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));
@@ -212,6 +213,7 @@ fn postgres() {
         "sql_translated_relations",
         "sql_relations",
         "sql_case",
+        "sql_uuids",
     ] {
         let (source, expected) = case(name);
         let source = source

@@ -1156,3 +1156,54 @@ print("accounts: {AdminUser.count()!}")
     let normal = run(&[], None, b"");
     assert_eq!(text(&normal).trim(), "accounts: 2", "{}", text(&normal));
 }
+
+/// A `Uuid` column (spec item 147): the API writes it as text and reads it
+/// with `Uuid.parse`, refusing a text that is not one.
+#[test]
+fn uuid_columns_are_text_in_the_api() {
+    let work = work("uuids");
+    let source = r#"from sql import sqlite, SqlError
+from time import now
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from admin import Admin
+from uuid import Uuid
+
+database Shop on sqlite(":memory:") {
+    table Order {
+        key: Uuid
+        parent: Uuid?
+    }
+}
+
+admin = Admin(Shop)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+made = app.test(Request.post("/admin/api/order", "\{\"key\": \"0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F\", \"parent\": null}").with(headers = headers))
+made_body = made.text()!
+print("made {made.status} {made_body}")
+bad = app.test(Request.post("/admin/api/order", "\{\"key\": \"nope\"}").with(headers = headers))
+print("bad {bad.status}")
+listed = app.test(Request.get("/admin/api/order").with(headers = headers))
+listed_body = listed.text()!
+print("listed {listed_body.contains("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f")}")
+"#;
+    std::fs::write(work.join("shop.dst"), source).unwrap();
+    let ran = dst(&work, &["run", "shop.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    assert!(
+        output.contains(
+            r#"made 201 {"row":{"id":1,"key":"0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f","parent":null}"#
+        ),
+        "{output}"
+    );
+    assert!(output.contains("bad 422"), "{output}");
+    assert!(output.contains("listed true"), "{output}");
+    let _ = std::fs::remove_dir_all(&work);
+}

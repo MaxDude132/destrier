@@ -38,7 +38,7 @@ The global functions are here too:
 | `pad_start(width, fill = " ")`, `pad_end(width, fill = " ")` | `String` | Adds characters of `fill`, repeated and cut as needed, before or after the text until it is `width` characters long |
 | `slice(start, end)` | `String` | From `start` up to, not including, `end`; bounds are clamped |
 
-Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\t`, `\"`, `\\` and `\{`.
+Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\r`, `\t`, `\"`, `\\` and `\{`; a raw string, `r"..."` or `r#"..."#`, has none and no interpolation. Patterns are in the [`regex` module](regex.md).
 
 ```destrier
 line = "  Hello, Wörld!  "

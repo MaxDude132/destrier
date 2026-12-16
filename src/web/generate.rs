@@ -891,7 +891,7 @@ impl Generator {
                     },
                     _ => {
                         self.error(
-                            Diagnostic::error(format!("the path part `{}` must be an Int, a Float, a String or a Bool", name.name), name.span)
+                            Diagnostic::error(format!("the path part `{}` must be an Int, a Float, a String, a Bool or a Uuid", name.name), name.span)
                                 .with_label("not a basic type"),
                         );
                         continue;
@@ -1777,8 +1777,8 @@ impl Generator {
     }
 }
 
-/// `Int`, `Float`, `String` or `Bool` (as `int`...), optional, or a list of
-/// one: (kind, optional, list).
+/// `Int`, `Float`, `String`, `Bool` or `uuid.Uuid` (as `int`...), optional,
+/// or a list of one: (kind, optional, list).
 pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static str, bool, bool)> {
     let simple = |type_expression: &TypeExpression| match &type_expression.kind {
         TypeKind::Named { name, arguments } if arguments.is_empty() => match name.name.as_str() {
@@ -1786,6 +1786,8 @@ pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static s
             "Float" => Some("float"),
             "String" => Some("string"),
             "Bool" => Some("bool"),
+            // Read with `Uuid.parse` (spec item 147).
+            "uuid.Uuid" => Some("uuid"),
             _ => None,
         },
         _ => None,
