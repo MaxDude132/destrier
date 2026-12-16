@@ -735,7 +735,7 @@ fn prune_cache(folder: &Path) {
     // [`CACHE_FILES`] of a kind, the least recently used go.
     for mut files in kept {
         if files.len() > CACHE_FILES {
-            files.sort_by(|a, b| b.0.cmp(&a.0));
+            files.sort_by_key(|file| std::cmp::Reverse(file.0));
             for (_, path) in &files[CACHE_FILES..] {
                 let _ = std::fs::remove_file(path);
             }

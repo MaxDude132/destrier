@@ -1408,6 +1408,8 @@ app.serve(port = 0)!
     let (status, _) = get_html(port, "/");
     assert!(status.contains("302"), "{status}");
     // The page still answers the paths no route takes, and its files load.
+    // `/` is the server's, so the page is not rendered there ahead; it is
+    // rendered for the request instead.
     let (status, body) = get_html(port, "/index.html");
     assert!(status.contains("200"), "{status}");
     assert!(String::from_utf8_lossy(&body).contains("<h1>page</h1>"));
@@ -1416,6 +1418,136 @@ app.serve(port = 0)!
     assert_eq!(&body[..4], b"\0asm");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A page with routes for `/{lang}` that answers unknown URLs with a 404.
+const LANGUAGE_PAGE: &str = r#"from browser import Page, Html, Step, Location, h1, text, status
+
+enum Msg {
+    Opened { at: Location }
+}
+
+app = Page("", missing, update, opened = Msg.Opened)
+
+@app.route("/{lang}")
+fun home(shown: String, lang: String) -> Html<Msg> {
+    h1([], [text("Home in {lang}")])
+}
+
+fun missing(shown: String) -> Html<Msg> {
+    h1([], [text("Not found")])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => if at.route.is_empty() {
+            Step(shown, [status(404)])
+        } else {
+            Step(shown)
+        }
+    }
+}
+
+app.start()
+"#;
+
+#[test]
+fn a_server_route_at_the_root_is_not_rendered_by_its_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("root-route-404");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(work.join("web/app.dst"), LANGUAGE_PAGE).unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+from http import Response
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/")
+fun root() -> Response {
+    Response(302, "Found", Map("location" -> "/en"), "")
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    // Without `paths = []`: `/` is the server's, and no route of the page
+    // matches it, so it is not built (its 404 would fail the build).
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (status, _) = get_html(port, "/");
+    assert!(status.contains("302"), "{status}");
+    let (status, body) = get_html(port, "/fr");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("Home in fr"));
+    let (status, body) = get_html(port, "/fr/nowhere");
+    assert!(status.contains("404"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("Not found"));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn slash_is_built_only_when_the_page_shows_it() {
+    if !tools() {
+        return;
+    }
+    // No route matches `/`: it is not built, and the site still has the
+    // page without content at its root.
+    let work = work("slash-unrouted");
+    std::fs::write(work.join("app.dst"), LANGUAGE_PAGE).unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    assert!(
+        index.contains("app.wasm") && !index.contains("Not found"),
+        "{index}"
+    );
+    // Asked for by name, it is built, and its 404 is still refused.
+    std::fs::write(
+        work.join("app.dst"),
+        LANGUAGE_PAGE.replace(
+            "opened = Msg.Opened)",
+            "opened = Msg.Opened, paths = [\"/\"])",
+        ),
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    let said = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        !built.status.success() && said.contains("the page at `/` answers with status 404"),
+        "{said}"
+    );
+    // A route at `/` builds it, as a page without routes does.
+    std::fs::write(
+        work.join("app.dst"),
+        LANGUAGE_PAGE.replace(
+            "@app.route(\"/{lang}\")",
+            "@app.route(\"/\")\nfun root(shown: String) -> Html<Msg> {\n    h1([], [text(\"Root\")])\n}\n\n@app.route(\"/{lang}\")",
+        ),
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "app.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    assert!(index.contains("<h1>Root</h1>"), "{index}");
 }
 
 #[test]
