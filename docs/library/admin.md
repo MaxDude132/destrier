@@ -46,7 +46,7 @@ The admin's routes are left out of the server's [API documents](server.md) (`/op
 
 ## Accounts
 
-The admin keeps its own accounts: it adds a table `AdminUser` (`name`, `password` hashed with Argon2, `joined`) to the database, and a migration file for it is written like for any table ([migrations](sql.md)). Accounts are added from the command line:
+The admin keeps its own accounts: it adds a table `AdminUser` (`name`, `password` hashed with Argon2, `joined`) to the database, and `dst migrations make` on the program that holds the admin writes it into the migrations like any table ([migrations](sql.md)). Another program of the project that imports the database without its admin (a seed script, a one-off task) works on the same database: with migrations it accepts the accounts table they make, and the database it creates has it; without migrations, the program with the admin adds the table to a database that has every other declared table. Accounts are added from the command line:
 
 ```sh
 dst admin user add blog.dst max

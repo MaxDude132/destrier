@@ -374,6 +374,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             .members
             .push(DatabaseMember::Table(accounts_table(&accounts, app.span)));
     }
+    program.admin_accounts.push(accounts.clone());
 
     // The server that names it.
     let mut server = None;
@@ -1008,6 +1009,31 @@ fn pairs(
         }
     }
     found
+}
+
+/// The database the program's admin shows (`Blog` in `Admin(Blog)`), as
+/// named in the program, before the admin is expanded.
+pub fn admin_database(program: &Program) -> Option<String> {
+    program.items.iter().find_map(|item| match item {
+        Item::App(app) if app.kind == AppKind::Admin => match &app.arguments.first()?.value.kind {
+            ExpressionKind::Name(name) => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Adds the admin's accounts table to a database declared as written
+/// (short names), unless it has one: what `dst migrations make` diffs.
+pub fn add_accounts(database: &mut Database) {
+    let taken = database.members.iter().any(
+        |member| matches!(member, DatabaseMember::Table(table) if table.name.name == ACCOUNTS),
+    );
+    if !taken {
+        database
+            .members
+            .push(DatabaseMember::Table(accounts_table(ACCOUNTS, database.name.span)));
+    }
 }
 
 /// The accounts table: `table AdminUser { name: String unique  password:

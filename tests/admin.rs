@@ -656,3 +656,76 @@ print("{missing.status} {missing.body}")
 print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).body)
 print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).body)
 "#;
+
+/// A schema in its own file, an admin program and a seed script without
+/// the admin, as in issues #96 and #97.
+fn schema_and_programs(work: &Path, migrated: bool) {
+    let migrate = if migrated { "    migrate on open\n" } else { "" };
+    std::fs::write(
+        work.join("schema.dst"),
+        format!(
+            "from sql import sqlite\n\ndatabase Blog on sqlite(\"blog.db\") {{\n{migrate}    table Post {{\n        title: String\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("app.dst"),
+        r#"from server import Server, sessions
+from http import Request
+from admin import Admin
+from schema import Blog, Post
+
+admin = Admin(Blog)
+app = Server(admin = admin, middleware = [sessions("change this secret, 32 characters or more")])
+
+@app.get("/count")
+fun count() -> String {
+    match Post.count() {
+        Failure(error) => error.to_string()
+        found => "{found}"
+    }
+}
+
+print(app.test(Request.get("/count")).body)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("seed.dst"),
+        "from schema import Post\n\nPost.create(\"Hello\")!\nprint(Post.count()!)\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn migrations_make_the_admins_accounts_table() {
+    let work = work("migrations");
+    schema_and_programs(&work, true);
+    let made = dst(&work, &["migrations", "make", "app.dst"]);
+    assert!(made.status.success(), "{}", text(&made));
+    let first = std::fs::read_to_string(work.join("migrations/Blog/0001_initial.dst")).unwrap();
+    assert!(first.contains("AdminUser"), "{first}");
+    let checked = dst(&work, &["check", "app.dst"]);
+    assert!(checked.status.success(), "{}", text(&checked));
+    let again = dst(&work, &["migrations", "make", "app.dst"]);
+    assert!(text(&again).contains("no changes"), "{}", text(&again));
+    // A program without the admin accepts the migrations, and the database
+    // it creates has the accounts table, which the admin then finds.
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "1", "{}", text(&seeded));
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), "1", "{}", text(&served));
+}
+
+#[test]
+fn a_database_made_without_the_admin_gets_its_accounts_table() {
+    let work = work("seeded");
+    schema_and_programs(&work, false);
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "1", "{}", text(&seeded));
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), "1", "{}", text(&served));
+    // And the seed script still accepts the database, now with the table.
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "2", "{}", text(&seeded));
+}

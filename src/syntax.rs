@@ -21,6 +21,9 @@ pub struct Program {
     /// `@app.route("/blog/{slug}")`), once the apps are expanded: a server
     /// that builds the page in serves it at these paths.
     pub page_paths: Vec<String>,
+    /// The full names of the accounts tables (`AdminUser`) an admin added
+    /// to its database, once the admin is expanded.
+    pub admin_accounts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

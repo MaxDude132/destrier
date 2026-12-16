@@ -1984,8 +1984,7 @@ fun field_input(
         }
     }
     custom = if column.custom && !(panel.row is none) {
-        row = panel.row
-        row? { state.views.cell(table.slug, field, row.values) } else { none }
+        state.views.cell(table.slug, field, panel.row.values)
     } else {
         none
     }

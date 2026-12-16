@@ -621,6 +621,7 @@ pub fn load_with(
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),
+            admin_accounts: Vec::new(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);

@@ -1008,3 +1008,8 @@ Build step 5 (the thread pool) needed these.
     - Other cookies are not passed on: a session cookie would put one visitor's private data into HTML that shared caches may hold (`cache-control: no-cache` allows keeping it). A `languages(cookie = "...")` with another name is not followed in the render; the `Accept-Language` header still is.
     - Fetches to other hosts get nothing added.
 
+125. **The admin's accounts table in other programs and in migrations (issues #96, #97).** `Admin(Blog)` adds `AdminUser` to `Blog`, but only in the program that holds the admin: `dst migrations make` did not write it (so a program with an admin could not have migrations), and a seed script importing the tables made a database the admin's server then refused. Built on 2026-12-16:
+    - `dst migrations make` adds the accounts table to the declaration it diffs when the program holds an admin of that database.
+    - A program without the admin whose migrations make `AdminUser` accepts them when the declaration is otherwise theirs, and a database it creates is the migrations' (accounts table included), so the admin's server accepts it later.
+    - Without migrations, a program with the admin opening a database that differs from its schema first creates the accounts table there (made by a program without the admin), then compares again. Any other difference is still an error. A program without the admin already accepted the extra table.
+

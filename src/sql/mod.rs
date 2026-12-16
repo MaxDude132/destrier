@@ -55,6 +55,21 @@ const MODEL_NAMES: [&str; 15] = [
     "create", "save", "delete", "update", "query",
 ];
 
+/// The creation of a migrated schema without the admin's accounts table,
+/// when it has one.
+fn without_accounts(state: &Database) -> Option<String> {
+    let accounts = crate::web::admin::ACCOUNTS;
+    let mut state = state.clone();
+    let before = state.members.len();
+    state.members.retain(
+        |member| !matches!(member, DatabaseMember::Table(table) if table.name.name == accounts),
+    );
+    if state.members.len() == before {
+        return None;
+    }
+    schema::read(&state).ok()?.creation().ok()
+}
+
 /// Expands the program's `database` items and the calls that use them.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
     // The code of migration files is needed only by a program that applies
@@ -262,6 +277,15 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         if found.files.is_empty() {
             continue;
         }
+        // A program without the admin (a seed script) may leave out the
+        // accounts table its migrations make; the database it creates
+        // still has it, as the migrations do.
+        if !migrate::same_schema(&creations[index], &found.last)
+            && without_accounts(&found.state)
+                .is_some_and(|creation| migrate::same_schema(&creations[index], &creation))
+        {
+            creations[index] = found.last.clone();
+        }
         if !migrate::same_schema(&creations[index], &found.last) {
             errors.push(migrate::difference(
                 &creations[index],
@@ -279,6 +303,29 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     }
     if !errors.is_empty() {
         return errors;
+    }
+    // Without migrations, a database the program's admin shows gets the
+    // accounts table when it already has the others (made by a program
+    // without the admin): the runtime makes these statements, sections
+    // 5 (SQLite) and 6 (Postgres), when the database differs.
+    for (index, schema) in schemas.iter().enumerate() {
+        if histories[index].is_some() {
+            continue;
+        }
+        let Some(table) = schema
+            .tables
+            .iter()
+            .position(|table| program.admin_accounts.contains(&table.class))
+        else {
+            continue;
+        };
+        if creations[index].split('\x1e').count() < 5 {
+            creations[index].push('\x1e');
+        }
+        creations[index].push('\x1e');
+        creations[index].push_str(&schema.create_table(table, false));
+        creations[index].push('\x1e');
+        creations[index].push_str(&schema.create_table(table, true));
     }
 
     let mut generator = Generator {

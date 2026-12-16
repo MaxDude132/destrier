@@ -701,13 +701,22 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let program = match modules::load(&path, text) {
+    let mut program = match modules::load(&path, text) {
         Ok(loaded) => loaded.program,
         Err((diagnostics, sources)) => {
             eprint!("{}", render_all(&diagnostics, &sources));
             return ExitCode::FAILURE;
         }
     };
+    // The admin adds its accounts table to the database it shows, which the
+    // migrations then make like any table.
+    if let Some(admin) = destrier::web::admin::admin_database(&program) {
+        for migrations in &mut program.migrations {
+            if migrations.database == admin {
+                destrier::web::admin::add_accounts(&mut migrations.declared);
+            }
+        }
+    }
     if program.migrations.is_empty() {
         println!("`{path}` declares no database");
         return ExitCode::SUCCESS;
