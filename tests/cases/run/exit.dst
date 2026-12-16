@@ -1,4 +1,4 @@
-// exit(code) and eprint (spec-questions item 141). Effects written before
+// exit(code) and eprint (spec-questions item 142). Effects written before
 // an exit happen, nothing written after it starts, and an atomic block it
 // leaves is dropped with what it printed. eprint keeps its place among
 // prints.
