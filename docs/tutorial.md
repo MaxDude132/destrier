@@ -885,7 +885,7 @@ top level
 
 Some details worth knowing:
 
-- When a statement leaves early (a `!` that fails, a `?` on `none`, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after it may already have run.
+- When a statement leaves early (a `!` that fails, a `?` on `none`, `return`, `fail`), the effects written before it still happen, and those written after it that have not started are cancelled. Effects on other targets written after a `!` or `?` may already have run; effects written after a `return` or `fail` (a guard clause such as `if done { return () }`) always wait for it, so they never run once the function has left there.
 - Loops use the pool too: `map` and `filter` with a function that has no effects compute many items at once, and the output is still that of a one-thread run.
 - The items of `map` and of a `for` statement over a list also run together when they have effects on different targets. `urls.map(fetch)` sends every request at once when the URLs differ, and `for path in paths { append_file(path, "!") ?? () }` changes different files at the same time, while two items that name the same file keep their order. A body that prints runs its items one after the other, since every item shares the console.
 - `DESTRIER_THREADS=1` runs a program on one thread; by default there is one thread per core. `DESTRIER_STATS=1` prints how much ran in parallel.
