@@ -1,4 +1,4 @@
-// The hashing and uuid modules (spec item 137).
+// The hashing and uuid modules (spec item 139).
 from hashing import sha256, sha224, sha384, sha512, sha3_256, sha3_512, sha1, md5, hmac_sha256, hmac_sha512, hmac_sha1
 from uuid import uuid4, uuid7, is_uuid, uuid_version
 

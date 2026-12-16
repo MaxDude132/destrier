@@ -182,6 +182,11 @@ impl TokenKind {
     }
 }
 
+/// Whether a word is reserved, so that it cannot be a name.
+pub fn is_keyword(word: &str) -> bool {
+    keyword(word).is_some()
+}
+
 fn keyword(word: &str) -> Option<TokenKind> {
     Some(match word {
         "fun" => TokenKind::Fun,
@@ -621,7 +626,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// A raw string, `r"..."` (spec item 137): its text as written, without
+    /// A raw string, `r"..."` (spec item 139): its text as written, without
     /// escapes or interpolation. `r#"..."#` may hold `"`; it ends at `"`
     /// followed by as many `#` as it starts with.
     fn raw_string(&mut self) {

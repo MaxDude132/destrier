@@ -1,0 +1,20 @@
+// A generic function's type arguments written at the call.
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+fun nothing<T>() -> List<T> {
+    []
+}
+
+fun pair_of<A, B>(first: A, second: B) -> Pair<A, B> {
+    first -> second
+}
+
+print(first<Int>([]) ?? 5)
+print(first<String>(["a", "b"]) ?? "none")
+numbers = nothing<Int>()
+print((numbers + [3, 4]).sum())
+print(numbers.length())
+pair = pair_of<Int, String?>(1, none)
+print(pair.second ?? "absent")

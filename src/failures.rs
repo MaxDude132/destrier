@@ -87,6 +87,12 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
                     Replacement::Wrapped(helper.to_string(), [span(), span()]),
                 );
             }
+            FailureRequest::Entries(at) => {
+                replacements.insert(
+                    *at,
+                    Replacement::Method("entries".to_string(), [span(), span()]),
+                );
+            }
             FailureRequest::Convert(at, class) => {
                 replacements.insert(
                     *at,

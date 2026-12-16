@@ -1,0 +1,50 @@
+// Generic shapes: `type Name<T> = { ... }`, filled in where they are used.
+type Source<T> = {
+    fun next() -> T?
+}
+
+type Keyed<K, V: { name: String }> = {
+    key: K
+    value: V
+}
+
+class Countdown {
+    from: Int
+
+    fun next() -> Int? {
+        if self.from > 0 { self.from }
+    }
+}
+
+class Greeting {
+    fun next() -> String? { "hello" }
+}
+
+class Named {
+    name: String
+}
+
+class Entry {
+    key: Int
+    value: Named
+}
+
+fun take<T>(source: Source<T>) -> T? {
+    source.next()
+}
+
+fun loud(source: Source<String>) -> String {
+    (source.next() ?? "nothing").uppercase()
+}
+
+fun describe(entry: Keyed<Int, Named>) -> String {
+    "{entry.key}={entry.value.name}"
+}
+
+print(take(Countdown(3)) ?? 0)
+print(take(Countdown(0)) ?? 0)
+print(take(Greeting()) ?? "")
+print(loud(Greeting()))
+print(describe(Entry(1, Named("one"))))
+sources: List<Source<Int>> = [Countdown(1), Countdown(2)]
+print(sources.length())
