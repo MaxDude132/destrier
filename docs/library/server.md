@@ -1009,9 +1009,11 @@ The folders given in `files` are served as they are: `Server(files = Map("/asset
 
 ## Handlers are atomic
 
-Each handler runs as an [atomic block](../tutorial.md#atomic-blocks): when it fails or panics, its database changes are rolled back, the files it wrote are left as they were, what it printed is dropped and its publishes are not sent. When it succeeds, all of them happen. `atomic = false` on the route turns this off, for a handler that should keep what it did before failing, or that uses two databases (an atomic group may touch only one).
+Each handler runs as an [atomic block](../tutorial.md#atomic-blocks): when it fails or panics, its database changes are rolled back, the files it wrote are left as they were, its writes to [stores](stores.md) are dropped, what it printed is dropped and its publishes are not sent. When it succeeds, all of them happen. `atomic = false` on the route turns this off, for a handler that should keep what it did before failing, or that uses two databases (an atomic group may touch only one).
 
 Requests run at the same time, on the server's threads; inside one request, the handler's statements run in order. Two requests that write the same file take turns, in the order they arrived: the later one waits for the earlier one to finish, so an `append_file` from each is never lost. When the earlier request comes second to a file the later one already wrote, the later one gives way: it is undone and runs again. Databases order the requests' writes to a table with their own transactions.
+
+State that requests share without a database (a cache, a counter) goes in a [store](stores.md): `store Visits: Int` at the top level, then `Visits.change(page, bump)` in a handler. A handler that read a key another request changed before it finished runs again, so no update is lost.
 
 ## Testing
 

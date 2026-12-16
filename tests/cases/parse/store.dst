@@ -1,0 +1,2 @@
+store Visits: Int
+private store Pages: List<String> (limit = 1000)

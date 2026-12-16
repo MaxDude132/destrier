@@ -1,0 +1,14 @@
+fun show(key: String) -> List<String>
+class Visits
+  fun get(key: String) -> List<String>?
+    found: Visits#Entry
+  fun put(key: String, value: List<String>, expires: time.Duration?)
+    nanoseconds: Int
+  fun change(key: String, step: (List<String>?) -> List<String>, expires: time.Duration?) -> List<String>
+    old: Visits#Entry?
+    current: List<String>?
+    new: Visits#Entry
+    nanoseconds: Int
+  fun forget(key: String)
+class Visits#Entry
+  value: List<String>
