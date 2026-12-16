@@ -79,7 +79,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Releases for four platforms, nightly builds, install script | 2026-12-14 | [Releasing](releasing.md) |
 | Intel Macs dropped from releases; three platforms | 2026-12-16 | [Releasing](releasing.md) |
 | Documentation site built with mdBook, published on GitHub Pages | 2026-12-14 | [Writing these docs](contributing/docs.md) |
-| Packages from git repositories by URL: `destrier.toml`, Go-style minimal versions, `destrier.lock` checksums, allowed effects, `dst add` | 2026-12-16 | [item 141](spec-questions.md#item-141) |
+| Packages from git repositories by URL: `destrier.toml`, Go-style minimal versions, `destrier.lock` checksums, allowed effects, `dst add` | 2026-12-16 | [item 142](spec-questions.md#item-142) |
 
 ## Standard library
 
@@ -129,5 +129,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Generic shapes (`type Source<T>`); `==` on lists, maps and sets; `for` over a map gives `Pair`s in key order; `Int.power` fails with `NegativeExponent` unless the exponent is a literal; `first<Int>([])`; `Int.to_string` as a function | 2026-12-16 | [item 137](spec-questions.md#item-137) |
 | Classes as map keys, set items and sorted items when they have `equals` and `compare(other) -> Int`; maps order by `compare` | 2026-12-16 | [item 139](spec-questions.md#item-139) |
 | Stores, shared state in memory: `store Visits: Int (limit = 1000)` declared like a database, `get`/`put`/`change`/`forget` by text key with optional expiry; writes held in atomic blocks and handlers (a clash reruns them); optional limit drops the least recently used key | 2026-12-16 | [item 140](spec-questions.md#item-140) |
+| OAuth sign-in: an `oauth([google(), github(), oidc(name, issuer)], secret)` middleware handles state, PKCE and the code exchange, and the app's own callback handler gets `who: OAuthUser` and answers `SignIn`; the app links identities to its users; websockets read `SignedIn` (upgrades go through the middleware) | 2026-12-16 | [item 141](spec-questions.md#item-141) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
