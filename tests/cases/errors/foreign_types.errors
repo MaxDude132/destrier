@@ -1,0 +1,28 @@
+error: `Text` is not a C type a foreign function can use
+ --> errors/foreign_types.dst:2:22
+  |
+2 |     fun length(text: Text) -> Size = "strlen"
+  |                      ^^^^ unknown C type
+  = help: use one of Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Size, Float32, Float, Bool, String, Pointer, or a handle declared in a foreign block of this file: `handle Text = "release_function"`
+
+error: a C `Int32` can't be absent
+ --> errors/foreign_types.dst:3:25
+  |
+3 |     fun absolute(value: Int32?) -> Int32 = "abs"
+  |                         ^^^^^^ only pointers can be null
+  = help: `?` goes after String, Pointer or a handle
+
+error: `not-a-name` is not a C function's name
+ --> errors/foreign_types.dst:4:41
+  |
+4 |     fun broken(value: Int32) -> Int32 = "not-a-name"
+  |                                         ^^^^^^^^^^^^ C names are letters, digits and `_`
+  = help: give the C name after `=`: `fun name(...) -> Int32 = "c_name"`
+
+error: `Int32` is a C type already
+ --> errors/foreign_types.dst:5:12
+  |
+5 |     handle Int32 = "free"
+  |            ^^^^^ pick another name for the handle
+
+4 errors found in errors/foreign_types.dst

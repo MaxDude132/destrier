@@ -1,0 +1,10 @@
+1.0
+2.0
+42
+65
+6
+not set
+toupper: 99999999999 does not fit in a C Int32
+open failed with errno true
+true
+3

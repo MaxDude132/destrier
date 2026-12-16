@@ -55,6 +55,7 @@ What a release needs on your machine:
 - **`dst` itself** needs nothing but the system's C library: LLVM, SQLite, Mbed TLS and mimalloc are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer on Apple Silicon; there is no prebuilt `dst` for Intel Macs, which can build it from source.
 - **A C compiler**, which `dst` uses to compile the runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc` on Ubuntu or Debian). `CC` names another one.
 - **The programs `dst` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
+- **Programs calling C libraries** ([`foreign` blocks](docs/language/foreign.md)) also need the shared libraries they name, where they run; libraries given as a C file or a `.a` file are built into the program.
 - **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 To build from source instead, see [Building](#building).

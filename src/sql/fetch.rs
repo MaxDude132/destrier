@@ -334,6 +334,11 @@ impl Fetcher<'_> {
                 }
                 self.block(body);
             }
+            ExpressionKind::Foreign(call) => {
+                for value in &mut call.arguments {
+                    self.expression(value);
+                }
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value);

@@ -797,6 +797,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Partial { function, captured } => {
                 self.lower_partial(function, captured, None, span)
             }
+            ExpressionKind::Foreign(call) => self.lower_foreign(call, span),
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
             ExpressionKind::Spread(_) => unreachable!("the annotation pass expands spreads"),
@@ -3115,6 +3116,10 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         ExpressionKind::Partial { captured, .. } => {
             captured.iter().for_each(|item| collect_names(item, names))
         }
+        ExpressionKind::Foreign(call) => call
+            .arguments
+            .iter()
+            .for_each(|item| collect_names(item, names)),
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);
