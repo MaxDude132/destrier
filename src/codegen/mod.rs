@@ -167,8 +167,8 @@ pub fn generate_for<'ctx, 'program>(
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
     }
-    if let (Some(mode), Some(lines)) = (mode, lines) {
-        generator.start_probes(mode, lines);
+    if threads {
+        generator.define_probe_globals(mode.zip(lines));
     }
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
