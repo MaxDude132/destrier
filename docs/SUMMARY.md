@@ -35,6 +35,7 @@
 - [Pages in the browser](library/browser.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)
+- [Signing in with Google, GitHub and others](library/oauth.md)
 - [Sending email](library/mail.md)
 - [Buckets](library/storage.md)
 - [Deploying a web app](deployment.md)
