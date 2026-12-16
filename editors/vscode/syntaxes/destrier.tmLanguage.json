@@ -25,7 +25,7 @@
       "begin": "\"",
       "end": "\"",
       "patterns": [
-        { "name": "constant.character.escape.destrier", "match": "\\\\[nt\"\\\\{]" },
+        { "name": "constant.character.escape.destrier", "match": "\\\\[nrt\"\\\\{]" },
         {
           "name": "meta.interpolation.destrier",
           "begin": "\\{",

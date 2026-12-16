@@ -533,6 +533,7 @@ impl<'a> Lexer<'a> {
                     match self.bump() {
                         Some('n') => text.push('\n'),
                         Some('t') => text.push('\t'),
+                        Some('r') => text.push('\r'),
                         Some('"') => text.push('"'),
                         Some('\\') => text.push('\\'),
                         Some('{') => text.push('{'),
@@ -548,7 +549,7 @@ impl<'a> Lexer<'a> {
                                 )
                                 .with_label("not a valid escape")
                                 .with_help(
-                                    "the escapes are \\n, \\t, \\\", \\\\ and \\{ (a literal brace)",
+                                    "the escapes are \\n, \\r, \\t, \\\", \\\\ and \\{ (a literal brace)",
                                 ),
                             );
                         }

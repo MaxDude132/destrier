@@ -102,7 +102,7 @@ error: `count` is already bound
 
 The basic types are `Int` (whole numbers of any size: they never overflow), `Float`, `Bool`, `String` and `Unit` (no meaningful value). Comments are `// to the end of the line` and `/* between markers */`.
 
-A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
+A string may span lines: it holds its line breaks and indentation as written. Inside one, `\n` is a line break, `\r` a carriage return, `\t` a tab, `\"` a quote, `\\` a backslash and `\{` a brace.
 
 ```destrier
 name = "Ada"

@@ -3,6 +3,6 @@ error: unknown escape sequence `\q`
   |
 1 | path = "C:\\Users\\max\q"
   |                       ^^ not a valid escape
-  = help: the escapes are \n, \t, \", \\ and \{ (a literal brace)
+  = help: the escapes are \n, \r, \t, \", \\ and \{ (a literal brace)
 
 1 error found in errors/unknown_escape.dst

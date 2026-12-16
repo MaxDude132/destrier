@@ -1652,6 +1652,7 @@ impl Formatter<'_> {
                             '\n' if spans_lines => escaped.push('\n'),
                             '\n' => escaped.push_str("\\n"),
                             '\t' => escaped.push_str("\\t"),
+                            '\r' => escaped.push_str("\\r"),
                             '"' => escaped.push_str("\\\""),
                             '\\' => escaped.push_str("\\\\"),
                             '{' => escaped.push_str("\\{"),
