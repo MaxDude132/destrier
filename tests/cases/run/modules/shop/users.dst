@@ -1,0 +1,6 @@
+from .teams import Team
+
+table User {
+    name: String
+    teams: List<Team> back users
+}

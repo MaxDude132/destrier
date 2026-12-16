@@ -24,6 +24,9 @@ pub struct Program {
     /// The full names of the accounts tables (`AdminUser`) an admin added
     /// to its database, once the admin is expanded.
     pub admin_accounts: Vec<String>,
+    /// The `table User` lines of databases, by the table's full name, once
+    /// the loader has moved the tables they name into their databases.
+    pub listed_tables: Vec<Identifier>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +47,10 @@ pub enum Item {
     /// `database Shop on sqlite("app.db") { table User { ... } ... }`. The
     /// `sql` pass turns it into classes and functions before checking.
     Database(Database),
+    /// `table User { ... }` at the top level of a file: a table declared
+    /// outside its database, which lists it as `table User`. The module
+    /// loader moves it into that database.
+    Table(Table),
     /// `migration Shop { steps }`: one step of a database's schema history,
     /// the only item of a file in `migrations/Shop/`. The module loader
     /// replays these and removes them before checking.
@@ -118,6 +125,10 @@ pub struct Database {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DatabaseMember {
     Table(Table),
+    /// `table User`, with no body: a table declared at the top level of a
+    /// file (this one or an imported one). The module loader replaces it
+    /// with that table.
+    Listed(Identifier),
     View(View),
     Trigger(Trigger),
 }

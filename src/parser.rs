@@ -333,6 +333,7 @@ impl Parser {
                         Item::Enum(enumeration) => Some(&enumeration.name),
                         Item::TypeDeclaration(declaration) => Some(&declaration.name),
                         Item::Database(database) => Some(&database.name),
+                        Item::Table(table) => Some(&table.name),
                         Item::Annotated(annotated) => match annotated.item.as_ref() {
                             Item::Function(function) => Some(&function.name),
                             Item::Class(class) => Some(&class.name),
@@ -362,6 +363,7 @@ impl Parser {
             openapi: Vec::new(),
             page_paths: Vec::new(),
             admin_accounts: Vec::new(),
+            listed_tables: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -413,6 +415,13 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
             {
                 Ok(Item::Migration(self.migration()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "table"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
+            {
+                Ok(Item::Table(self.table()?))
             }
             TokenKind::Identifier(word)
                 if word == "from"
@@ -974,6 +983,13 @@ impl Parser {
             }
             let member =
                 match word.as_str() {
+                    "table"
+                        if matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                            && !matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
+                    {
+                        self.advance();
+                        self.identifier("a table name").map(DatabaseMember::Listed)
+                    }
                     "table" => self.table().map(DatabaseMember::Table),
                     "view" => self.view().map(DatabaseMember::View),
                     "trigger" => self.trigger().map(DatabaseMember::Trigger),

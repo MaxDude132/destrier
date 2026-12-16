@@ -1,0 +1,16 @@
+Import User from .users
+Table Order
+  Column user: User on delete cascade
+  Column total: Float
+    Default
+      Float 0.0
+Database Shop
+  Location
+    Call
+      Name sqlite
+      Argument
+        String "shop.db"
+  Listed table User
+  Listed table Order
+  Table Note
+    Column text: String

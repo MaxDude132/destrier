@@ -1,0 +1,13 @@
+from sql import sqlite
+from .users import User
+from .teams import Team, Membership
+
+database Shop on sqlite(":memory:") {
+    table User
+    table Team
+    table Membership
+    table Note {
+        user: User on delete cascade
+        text: String
+    }
+}

@@ -1,0 +1,18 @@
+from sql import sqlite
+from modules.tables.lonely import Lonely as Alone
+
+class Helper {
+    name: String
+}
+
+table Thing {
+    name: String
+}
+
+database Shop on sqlite(":memory:") {
+    table Thing
+    table Missing
+    table Helper
+    table Thing
+    table Alone
+}

@@ -86,6 +86,13 @@ pub fn resolve(program: &mut Program) {
                 }
             }
             Item::Statement(statement) => resolver.statement(statement),
+            Item::Table(table) => {
+                for column in &mut table.columns {
+                    if let Some(default) = &mut column.field.default {
+                        resolver.expression(default);
+                    }
+                }
+            }
             Item::Database(database) => {
                 resolver.expression(&mut database.location);
                 for member in &mut database.members {
