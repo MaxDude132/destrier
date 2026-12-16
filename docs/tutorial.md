@@ -16,8 +16,9 @@ Destrier's ideas in one paragraph: code reads top to bottom, but it runs in para
 10. [Failures: `T ! E`](#failures-t--e)
 11. [Automatic concurrency](#automatic-concurrency)
 12. [Atomic blocks](#atomic-blocks)
-13. [Modules](#modules)
-14. [Where to go next](#where-to-go-next)
+13. [Resources: `with`](#resources-with)
+14. [Modules](#modules)
+15. [Where to go next](#where-to-go-next)
 
 ## Install the compiler
 
@@ -912,6 +913,62 @@ saved both
 ```
 
 The first call wrote `one.txt` inside the block, but the block failed, so the write never happened. A block is cancelled when a `!`, `?` or `fail` inside it leaves the function, when the block's value is a failure, or when the program stops. Reads inside a block see its own writes. Web requests are the exception: a server has already seen a request, so a failed block cannot take it back. Email is held instead: a message is delivered only when the block succeeds (see [Mail](library/mail.md#in-atomic-blocks-and-server-handlers)).
+
+## Resources: `with`
+
+Some values hold something that must be given back when the program is done with them: a connection, a lock, a temporary folder. A `with` block binds such a value for the block and calls its `close()` method once the block is done.
+
+```destrier
+class Connection {
+    name: String
+
+    fun query(text: String) -> String {
+        "{self.name} answered {text}"
+    }
+
+    fun close() -> Unit {
+        print("closed {self.name}")
+    }
+}
+
+fun connect(name: String) -> Connection ! String {
+    if name == "" {
+        fail "no server name"
+    }
+    print("opened {name}")
+    Connection(name)
+}
+
+fun ask(server: String) -> String ! String {
+    with connection = connect(server)! {
+        connection.query("ping")
+    }
+}
+
+print(ask("primary")!)
+match ask("") {
+    Failure(message) => print("failed: {message}")
+    answer => print(answer)
+}
+```
+
+```text output
+opened primary
+closed primary
+primary answered ping
+failed: no server name
+```
+
+Any value with a `close()` method can be used, as with every shape in Destrier; there is no interface to declare. The block's value is the value of `with`, so `ask` gives the answer, and the connection is already closed when it is printed.
+
+- **Close waits for the block, nothing else does.** The lines of the block still run as soon as their inputs exist, in parallel when they can. Only `close()` waits, until every line of the block is done.
+- **Early exits close too.** When a `!`, `?`, `return` or `fail` leaves the function from inside the block, the resources are closed first, then the function leaves.
+- **A resource that fails to open never enters the block.** Open it with `!` (or `?`): `with connection = connect(server)!`. A value that may be absent or a failure is refused, so the block never sees a half-open resource.
+- **Several resources** are written `with a = open_a()!, b = open_b(a)! { ... }`. They open left to right and close in the reverse order. When `b` fails to open, `a` is still closed.
+- **When closing can fail**, `close()` returns `Unit ! E` and the `with` gives `T ! E`: pass it up with `!` (`with c = connect()! { ... }!`) or match it. When the block itself fails, its failure is the one you get. (On an early exit the exit wins, and a failure of `close()` is dropped.)
+- **A resource stays in its block.** The block's value, a `return` or a `fail` that could carry the resource out (directly, in a list, or in a field of an object) is a compile error: give back what you read from it instead.
+
+In an `atomic` block, closing is one more effect of the block.
 
 ## Annotations
 

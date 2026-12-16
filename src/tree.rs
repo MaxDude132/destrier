@@ -501,6 +501,16 @@ impl Printer {
             }
             ExpressionKind::Block(block) => self.block("Block", block),
             ExpressionKind::Atomic(block) => self.block("Atomic", block),
+            ExpressionKind::With { bindings, body } => {
+                self.line("With");
+                self.nested(|printer| {
+                    for binding in bindings {
+                        printer
+                            .labelled(&format!("Resource {}", binding.name.name), &binding.value);
+                    }
+                    printer.block("Body", body);
+                });
+            }
             ExpressionKind::Partial { function, captured } => {
                 self.line(format!("Partial {function}"));
                 self.nested(|printer| {

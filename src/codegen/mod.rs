@@ -282,6 +282,10 @@ struct FunctionState<'ctx> {
         PointerValue<'ctx>,
         usize,
     )>,
+    /// The `close()` calls of the `with` blocks open at this point, the
+    /// outermost first, each with the number of `atomic` blocks around it in
+    /// this function: an early exit runs them before leaving.
+    closing: Vec<(crate::syntax::Expression, usize)>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -688,6 +692,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             lent: Vec::new(),
             atomic_depth: 0,
             atomic_retry: None,
+            closing: Vec::new(),
         });
     }
 

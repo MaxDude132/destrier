@@ -1,0 +1,48 @@
+from files import read_file, write_file
+class Resource {
+    name: String
+
+    fun close() -> Unit {
+        print("close {self.name}")
+    }
+}
+
+fun open(name: String) -> Resource ! String {
+    if name == "" {
+        fail "no name"
+    }
+    print("open {name}")
+    Resource(name)
+}
+
+fun slow(n: Int) -> Int {
+    if n < 2 { n } else { slow(n - 1) + slow(n - 2) }
+}
+
+fun second_fails() -> Unit ! String {
+    with a = open("first")!, b = open("")! {
+        print("never")
+    }
+}
+
+fun parallel() -> Unit ! String {
+    with r = open("par")! {
+        x = slow(24)
+        y = slow(23)
+        print("z {slow(22)}")
+        print("sum {x + y}")
+    }
+    print("after")
+}
+
+match second_fails() {
+    Failure(message) => print("failed: {message}")
+    _ => print("ok")
+}
+parallel()!
+atomic {
+    with r = open("atomic")! {
+        write_file("/tmp/destrier-with-atomic.txt", "hi")!
+    }
+}
+print(read_file("/tmp/destrier-with-atomic.txt")!)

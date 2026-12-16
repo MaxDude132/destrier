@@ -538,3 +538,36 @@ fun double(text: String) -> Int ! String {
     );
     assert_eq!(none, json!([]));
 }
+
+const RESOURCES: &str = "\
+class Connection {
+    name: String
+
+    fun close() -> Unit {
+        print(\"closed\")
+    }
+}
+
+with connection = Connection(\"main\") {
+    print(connection.name)
+}
+";
+
+#[test]
+fn resources_of_with() {
+    let root = project("resources", &[("main.dst", RESOURCES)]);
+    let mut client = Client::start(&root);
+    let main = path_to_uri(&root.join("main.dst"));
+    client.open(&main, RESOURCES);
+    client.diagnostics_for(&main);
+    // Hover on the use of the resource.
+    assert_eq!(
+        hover_text(&mut client, 9, 10, &main),
+        "```destrier\nconnection: Connection\n```"
+    );
+    // Its definition is the name after `with`.
+    assert_eq!(
+        definition_start(&mut client, 9, 10, &main),
+        json!({ "line": 8, "character": 5 })
+    );
+}

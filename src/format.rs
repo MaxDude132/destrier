@@ -401,6 +401,7 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::For { .. }
         | ExpressionKind::Block(_)
         | ExpressionKind::Atomic(_)
+        | ExpressionKind::With { .. }
         | ExpressionKind::Return(_)
         | ExpressionKind::Fail(_) => level::STATEMENT,
         ExpressionKind::Spread(_) => level::UNARY,
@@ -1413,6 +1414,19 @@ impl Formatter<'_> {
             ]),
             ExpressionKind::Block(block) => self.block(block),
             ExpressionKind::Atomic(block) => concat(vec![text("atomic "), self.block(block)]),
+            ExpressionKind::With { bindings, body } => {
+                let mut parts = vec![text("with ")];
+                for (index, binding) in bindings.iter().enumerate() {
+                    if index > 0 {
+                        parts.push(text(", "));
+                    }
+                    parts.push(text(format!("{} = ", binding.name.name)));
+                    parts.push(self.head(&binding.value));
+                }
+                parts.push(text(" "));
+                parts.push(self.block(body));
+                concat(parts)
+            }
             ExpressionKind::Return(value) => match value {
                 Some(value) => concat(vec![text("return "), self.expression(value)]),
                 None => text("return"),

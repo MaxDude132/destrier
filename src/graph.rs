@@ -1444,6 +1444,25 @@ impl<'a> Analyzer<'a> {
                 self.add_child(Label::Atomic, graph);
                 value = result;
             }
+            ExpressionKind::With { bindings, body } => {
+                self.scopes.push(HashMap::new());
+                for binding in bindings {
+                    let opened = self.expression(&binding.value, true);
+                    value.effects.extend(opened.effects);
+                    self.declare(&binding.name.name, opened.value);
+                }
+                let (graph, result) = self.block(body, used);
+                self.add_child(Label::Block, graph);
+                value.effects.extend(result.effects);
+                value.value = result.value;
+                // The resources are closed after the block, the last first.
+                for binding in bindings.iter().rev() {
+                    let closed = self.expression(&binding.close, false);
+                    value.effects.extend(closed.effects);
+                }
+                let scope = self.scopes.pop().expect("with scope");
+                value = forget_scope(value, &scope);
+            }
             ExpressionKind::Return(returned) => {
                 if let Some(returned) = returned {
                     let result = self.expression(returned, true);
@@ -2910,6 +2929,12 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
             block_names(body, names);
         }
         ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => block_names(block, names),
+        ExpressionKind::With { bindings, body } => {
+            for binding in bindings {
+                expression_names(&binding.value, names);
+            }
+            block_names(body, names);
+        }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 expression_names(value, names);

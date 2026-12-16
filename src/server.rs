@@ -1066,6 +1066,13 @@ impl<'p> Index<'p> {
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => {
                 self.block(block, scope)
             }
+            ExpressionKind::With { bindings, body } => {
+                for binding in bindings {
+                    self.expression(&binding.value, scope);
+                    self.local(&binding.name.name, binding.name.span, scope);
+                }
+                self.block(body, scope);
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value, scope);

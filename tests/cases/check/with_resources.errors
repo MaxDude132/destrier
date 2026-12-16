@@ -1,0 +1,43 @@
+error: the block's value could carry a `Resource` out of its `with` block
+  --> check/with_resources.dst:34:9
+   |
+34 |         r
+   |         ^ it is closed when the block ends
+   = help: keep a resource inside its block: give back what you read from it instead
+
+error: `return` could carry a `Resource` out of its `with` block
+  --> check/with_resources.dst:40:16
+   |
+40 |         return Holder(r)
+   |                ^^^^^^^^^ it is closed when the block ends
+   = help: keep a resource inside its block: give back what you read from it instead
+
+error: `Plain` has no `close()` method
+  --> check/with_resources.dst:44:10
+   |
+44 | with p = Plain("a") {
+   |          ^^^^^^^^^^ a resource of `with` is closed with `close()` after the block
+   = help: give the class a method `fun close() -> Unit` (or `-> Unit ! SomeError`)
+
+error: a resource of `with` may be absent
+  --> check/with_resources.dst:47:10
+   |
+47 | with r = maybe() {
+   |          ^^^^^^^ this is `Resource?`
+   = help: pass absence up with `?`, or give a default with `??`: the block only runs with a value
+
+error: the `close` method of `Odd` takes arguments
+  --> check/with_resources.dst:50:10
+   |
+50 | with o = Odd() {
+   |          ^^^^^ `with` calls `close()` with none
+   = help: give every parameter of `close` a default value, or write a `close()` without parameters
+
+error: the `close` method of `Strange` gives `Int`
+  --> check/with_resources.dst:52:10
+   |
+52 | with s = Strange() {
+   |          ^^^^^^^^^ `close()` must give `Unit`, or `Unit ! SomeError`
+   = help: make `close()` return `Unit`, or `Unit ! SomeError` when closing can fail
+
+6 errors found in check/with_resources.dst

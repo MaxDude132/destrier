@@ -344,6 +344,14 @@ pub fn walk_expression<V: Visitor + ?Sized>(visitor: &mut V, expression: &mut Ex
             visitor.block(body);
         }
         ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => visitor.block(block),
+        ExpressionKind::With { bindings, body } => {
+            for binding in bindings {
+                visitor.identifier(&mut binding.name);
+                visitor.expression(&mut binding.value);
+                visitor.expression(&mut binding.close);
+            }
+            visitor.block(body);
+        }
         ExpressionKind::Return(value) => {
             if let Some(value) = value {
                 visitor.expression(value);

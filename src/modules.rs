@@ -1431,6 +1431,16 @@ impl Renamer {
                 });
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
+            ExpressionKind::With { bindings, body } => {
+                self.scoped(|renamer| {
+                    for binding in bindings.iter_mut() {
+                        renamer.expression(&mut binding.value);
+                        renamer.bind(&binding.name.name);
+                        renamer.expression(&mut binding.close);
+                    }
+                    renamer.block_statements(body);
+                });
+            }
             ExpressionKind::Return(value) => {
                 if let Some(value) = value {
                     self.expression(value);

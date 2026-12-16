@@ -1,0 +1,11 @@
+open first
+close first
+failed: no name
+open par
+z 17711
+sum 75025
+close par
+after
+open atomic
+close atomic
+hi

@@ -1,0 +1,35 @@
+With
+  Resource file
+    PassUp !
+      Call
+        Name open
+        Argument
+          String "a"
+  Resource other
+    PassUp !
+      Call
+        Name open
+        Argument
+          Field .name
+            Name file
+  Body
+    Call
+      Name print
+      Argument
+        Field .name
+          Name file
+Binding total
+  With
+    Resource connection
+      Call
+        Name connect
+    Body
+      Call
+        Field .count
+          Name connection
+Binding copy
+  Call
+    Field .with
+      Name person
+    Argument name
+      String "Ann"

@@ -1,0 +1,53 @@
+class Plain {
+    name: String
+}
+
+class Resource {
+    name: String
+
+    fun close() -> Unit {
+        print("close")
+    }
+}
+
+class Holder {
+    resource: Resource
+}
+
+class Odd {
+    fun close(force: Bool) -> Unit {
+    }
+}
+
+class Strange {
+    fun close() -> Int {
+        1
+    }
+}
+
+fun maybe() -> Resource? {
+    none
+}
+
+fun keep() -> Resource {
+    with r = Resource("x") {
+        r
+    }
+}
+
+fun keep_inside() -> Holder {
+    with r = Resource("x") {
+        return Holder(r)
+    }
+}
+
+with p = Plain("a") {
+    print(p.name)
+}
+with r = maybe() {
+    print(r.name)
+}
+with o = Odd() {
+}
+with s = Strange() {
+}

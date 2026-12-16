@@ -1,0 +1,6 @@
+fun main() -> Unit ! String {
+    with   a = open("a")!,b=open("b")!   {
+        print(a.name)
+    }
+    value = with c = open("c")! { 1 }
+}
