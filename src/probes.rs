@@ -201,8 +201,7 @@ fn expression_positions(expression: &Expression, found: &mut Found) {
         | ExpressionKind::Unit
         | ExpressionKind::Name(_)
         | ExpressionKind::SelfValue
-        | ExpressionKind::TypeApplied { .. }
-        | ExpressionKind::Foreign(_) => {}
+        | ExpressionKind::TypeApplied { .. } => {}
         ExpressionKind::String(parts) => {
             for part in parts {
                 if let StringPart::Interpolation(inner) = part {
