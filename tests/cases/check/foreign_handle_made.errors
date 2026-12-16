@@ -1,0 +1,8 @@
+error: `Memory` is a handle of a C library
+ --> check/foreign_handle_made.dst:4:10
+  |
+4 | memory = Memory("not a pointer")
+  |          ^^^^^^^^^^^^^^^^^^^^^^^ it can't be made here
+  = help: a handle comes from a foreign function that gives it
+
+1 error found in check/foreign_handle_made.dst

@@ -855,7 +855,8 @@ impl<'a> Analyzer<'a> {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_) | Item::Foreign(_)
+                | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}
             }
@@ -1240,9 +1241,11 @@ impl<'a> Analyzer<'a> {
                     value.effects.extend(result.effects);
                 }
                 // Calls into one C library run in the order written, and
-                // alongside every other target.
-                let path = FilePath::Literal(format!("<foreign {}>", call.library));
-                value.effects.insert(Target::File(path, FileUse::Write));
+                // alongside every other target; `pure` ones need no order.
+                if !call.pure {
+                    let path = FilePath::Literal(format!("<foreign {}>", call.library));
+                    value.effects.insert(Target::File(path, FileUse::Write));
+                }
             }
             ExpressionKind::Partial { function, captured } => {
                 // A local function used as a value: calling it later runs
@@ -3196,7 +3199,13 @@ impl Printer<'_> {
             Target::Pause => "pause".to_string(),
             Target::File(path, file_use) => {
                 let file = match path {
-                    FilePath::Literal(path) => format!("file {path:?}"),
+                    FilePath::Literal(path) => match path
+                        .strip_prefix("<foreign ")
+                        .and_then(|rest| rest.strip_suffix('>'))
+                    {
+                        Some(library) => format!("C library {library:?}"),
+                        None => format!("file {path:?}"),
+                    },
                     FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("file <{name}>"),
                     FilePath::Computed => "file <computed>".to_string(),

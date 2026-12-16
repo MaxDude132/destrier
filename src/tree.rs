@@ -201,6 +201,12 @@ impl Printer {
             Item::Foreign(foreign) => {
                 self.line(format!("Foreign {:?}", foreign.library));
                 self.nested(|printer| {
+                    for handle in &foreign.handles {
+                        printer.line(format!(
+                            "Handle {} = {:?}",
+                            handle.name.name, handle.release
+                        ));
+                    }
                     for function in &foreign.functions {
                         let parameters: Vec<String> = function
                             .parameters
@@ -218,7 +224,8 @@ impl Printer {
                             .map(|symbol| format!(" = {symbol:?}"))
                             .unwrap_or_default();
                         printer.line(format!(
-                            "Fun {}({}){result}{symbol}",
+                            "{}Fun {}({}){result}{symbol}",
+                            if function.pure { "Pure " } else { "" },
                             function.name.name,
                             parameters.join(", ")
                         ));

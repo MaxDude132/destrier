@@ -134,6 +134,9 @@
       "patterns": [
         { "name": "keyword.control.destrier", "match": "\\b(if|else|match|for|in|return|fail|is|atomic)\\b" },
         { "name": "keyword.control.destrier", "match": "\\bwith\\b(?=\\s+[A-Za-z_][A-Za-z0-9_]*\\s*=(?!=))" },
+        { "name": "keyword.declaration.destrier", "match": "^\\s*foreign\\b(?=\\s*\")" },
+        { "name": "keyword.declaration.destrier", "match": "^\\s*handle\\b(?=\\s+[A-Za-z_][A-Za-z0-9_]*\\s*=)" },
+        { "name": "storage.modifier.destrier", "match": "^\\s*pure\\b(?=\\s+fun\\b)" },
         { "name": "storage.modifier.destrier", "match": "\\b(private|expose)\\b" },
         { "name": "keyword.declaration.destrier", "match": "\\b(fun|class|enum|type)\\b" },
         { "name": "constant.language.destrier", "match": "\\b(true|false|none)\\b" },

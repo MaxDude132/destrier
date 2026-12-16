@@ -129,7 +129,11 @@ pub fn resolve(program: &mut Program) {
                     resolver.expression(&mut argument.value);
                 }
             }
-            Item::Enum(_) | Item::TypeDeclaration(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
+            Item::Enum(_)
+            | Item::TypeDeclaration(_)
+            | Item::Import(_)
+            | Item::Migration(_)
+            | Item::Foreign(_) => {}
         }
     }
     let mut used: Vec<String> = resolver.constructors.into_inner().into_iter().collect();

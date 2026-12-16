@@ -211,6 +211,44 @@ fn named_type(name: &str, span: Span) -> TypeExpression {
     }
 }
 
+/// Whether a foreign block's library is a file (`"./native/blur.c"`,
+/// `"lib/libx.a"`) rather than a library name (`"m"`).
+pub fn is_library_path(library: &str) -> bool {
+    library.contains('/')
+        || [".c", ".a", ".so", ".dylib", ".o"]
+            .iter()
+            .any(|extension| library.ends_with(extension))
+}
+
+/// Makes the file a foreign block names relative to the file declaring it.
+fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
+    for item in items {
+        let functions: Vec<&mut Function> = match item {
+            Item::Function(function) => vec![function],
+            Item::Class(class) => class.methods.iter_mut().collect(),
+            _ => continue,
+        };
+        for function in functions {
+            let [Statement::Expression(expression)] = function.body.statements.as_mut_slice()
+            else {
+                continue;
+            };
+            let span = expression.span;
+            let ExpressionKind::Foreign(call) = &mut expression.kind else {
+                continue;
+            };
+            if !is_library_path(&call.library) || Path::new(&call.library).is_absolute() {
+                continue;
+            }
+            let file = Path::new(&sources.file(span.start).name);
+            let folder = file.parent().unwrap_or(Path::new(""));
+            let joined = folder.join(&call.library);
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            call.library = resolved.display().to_string();
+        }
+    }
+}
+
 /// The Destrier type a C type is seen as.
 pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
     let name = match (ty.ty, &ty.handle) {
@@ -251,6 +289,7 @@ fn handle_class(library: &str, handle: &ForeignHandle) -> Class {
             span,
         }],
         closes: true,
+        pure: false,
     };
     let close = Function {
         name: Identifier {
@@ -317,10 +356,15 @@ fn foreign_function(library: &str, function: ForeignFunction) -> Function {
             .symbol
             .clone()
             .unwrap_or_else(|| function.name.name.clone()),
-        parameters: function.parameters.iter().map(|(_, ty)| ty.clone()).collect(),
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect(),
         result: function.result.clone(),
         arguments,
         closes: false,
+        pure: function.pure,
     };
     let body = Block {
         statements: vec![Statement::Expression(Expression {
@@ -890,6 +934,7 @@ pub fn load_with(
         .files
         .push(SourceFile::new(BUILT_IN_FILE, BUILT_IN.to_string()).at(base));
     items.extend(built_in.items);
+    resolve_foreign_paths(&mut items, &sources);
     let mut program = Program {
         items,
         private,
@@ -937,7 +982,9 @@ impl Module {
                     }
                     &database.name
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {
+                    continue;
+                }
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
             if !name.name.contains('.') {

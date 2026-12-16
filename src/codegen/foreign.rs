@@ -65,7 +65,8 @@ impl<'ctx> Generator<'ctx, '_> {
         let CType::Fallible(success_type, error_type) = &result_type else {
             return Err(foreign_type_error(span));
         };
-        let (success_type, error_type) = (success_type.as_ref().clone(), error_type.as_ref().clone());
+        let (success_type, error_type) =
+            (success_type.as_ref().clone(), error_type.as_ref().clone());
         let CType::Class(error_instance) = error_type else {
             return Err(foreign_type_error(span));
         };
@@ -81,9 +82,7 @@ impl<'ctx> Generator<'ctx, '_> {
 
         self.builder.position_at_end(good);
         let success = match (&call.result, returned) {
-            (Some(ty), Some(returned)) => {
-                self.foreign_result(returned, ty, &success_type, span)?
-            }
+            (Some(ty), Some(returned)) => self.foreign_result(returned, ty, &success_type, span)?,
             _ => self.unit_value(),
         };
         let good_value = self.success(success, &result_type)?;

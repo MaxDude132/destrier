@@ -573,12 +573,7 @@ pub fn link_program(
         }
         objects.push(glue_object);
     }
-    let libraries: Vec<String> = compiled
-        .foreign
-        .libraries
-        .iter()
-        .map(|library| format!("-l{library}"))
-        .collect();
+    let libraries = foreign_libraries(&compiler, &compiled.foreign.libraries, work)?;
     let result = Command::new(&compiler)
         .arg("-O2")
         .arg("-o")
@@ -604,6 +599,69 @@ pub fn link_program(
     }
     timed("program: linked", started);
     Ok(())
+}
+
+/// What the linker is given for the libraries of foreign blocks: `-lm` for
+/// a name, the file for a path (a C file compiled first), and the folders
+/// of `DESTRIER_LIBRARY_PATH` to search, also when the program runs.
+fn foreign_libraries(
+    compiler: &str,
+    libraries: &[String],
+    work: &WorkDirectory,
+) -> Result<Vec<std::ffi::OsString>, BuildError> {
+    let mut arguments: Vec<std::ffi::OsString> = Vec::new();
+    if libraries.is_empty() {
+        return Ok(arguments);
+    }
+    let mut folders: Vec<PathBuf> = std::env::var_os("DESTRIER_LIBRARY_PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    for (index, library) in libraries.iter().enumerate() {
+        if !crate::modules::is_library_path(library) {
+            arguments.push(format!("-l{library}").into());
+            continue;
+        }
+        let path = PathBuf::from(library);
+        if !path.is_file() {
+            return Err(BuildError::Tool(format!(
+                "the foreign block's library `{library}` does not exist"
+            )));
+        }
+        if library.ends_with(".c") {
+            let object = work.path.join(format!("foreign-{index}.o"));
+            let result = Command::new(compiler)
+                .args(["-O2", "-fPIC", "-c", "-o"])
+                .arg(&object)
+                .arg(&path)
+                .output()
+                .map_err(|error| {
+                    BuildError::Tool(format!("cannot run the C compiler `{compiler}`: {error}"))
+                })?;
+            if !result.status.success() {
+                return Err(BuildError::Tool(format!(
+                    "compiling `{library}` with `{compiler}` failed:\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                )));
+            }
+            arguments.push(object.into_os_string());
+        } else {
+            if (library.ends_with(".so") || library.ends_with(".dylib"))
+                && let Some(folder) = path.parent()
+            {
+                folders.push(folder.to_path_buf());
+            }
+            arguments.push(path.into_os_string());
+        }
+    }
+    for folder in folders {
+        let mut search = std::ffi::OsString::from("-L");
+        search.push(&folder);
+        arguments.insert(0, search);
+        let mut run = std::ffi::OsString::from("-Wl,-rpath,");
+        run.push(&folder);
+        arguments.push(run);
+    }
+    Ok(arguments)
 }
 
 /// The runtime compiled to an object file: `runtime.c` in `work` (`source`,
@@ -1011,6 +1069,12 @@ pub fn build_web(
     reload: Option<u16>,
     head: &crate::head::PageHead,
 ) -> Result<(), BuildError> {
+    if let Some(call) = crate::foreign::calls(program).first() {
+        return Err(BuildError::Tool(format!(
+            "a page in the browser cannot call C libraries: `{}` of the foreign block `{}` is in its code (keep foreign blocks in files only the server imports)",
+            call.symbol, call.library
+        )));
+    }
     let machine = web_machine()?;
     let context = Context::create();
     let module = optimized_module(&context, program, checked, None, &machine)?;

@@ -341,7 +341,10 @@ impl Parser {
                             _ => None,
                         },
                         Item::App(app) => Some(&app.name),
-                        Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => None,
+                        Item::Statement(_)
+                        | Item::Import(_)
+                        | Item::Migration(_)
+                        | Item::Foreign(_) => None,
                     };
                     private.extend(name.cloned());
                 }
@@ -495,13 +498,17 @@ impl Parser {
         let start = self.advance().span.start;
         let name = self.identifier("the handle's name")?;
         if !self.eat(&TokenKind::Equal) {
-            return Err(self.expected("`=` and the C function releasing it").with_help(format!(
-                "name the function that frees a {0}: `handle {0} = \"{1}_free\"`",
-                name.name,
-                name.name.to_lowercase()
-            )));
+            return Err(self
+                .expected("`=` and the C function releasing it")
+                .with_help(format!(
+                    "name the function that frees a {0}: `handle {0} = \"{1}_free\"`",
+                    name.name,
+                    name.name.to_lowercase()
+                )));
         }
+        let span = self.peek().span;
         let release = self.plain_string("the release function's name")?;
+        check_c_name(&release, span)?;
         Ok(ForeignHandle {
             name,
             release,
@@ -511,12 +518,18 @@ impl Parser {
 
     /// `fun name(parameter: CType, ...) -> CType = "symbol"` in a foreign block.
     fn foreign_function(&mut self) -> Result<ForeignFunction> {
+        let start = self.peek().span.start;
+        let pure = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "pure")
+            && self.nth_kind(1) == &TokenKind::Fun;
+        if pure {
+            self.advance();
+        }
         if !self.at(&TokenKind::Fun) {
             return Err(self.expected("`fun` in the foreign block").with_help(
                 "a foreign block declares C functions: `fun cosine(x: Float) -> Float = \"cos\"`",
             ));
         }
-        let start = self.advance().span.start;
+        self.advance();
         let name = self.identifier("a function name")?;
         self.expect(
             &TokenKind::LeftParenthesis,
@@ -531,7 +544,10 @@ impl Parser {
                     parameter.span,
                 )
                 .with_label("missing type")
-                .with_help(format!("write `{}: Int32` or another C type", parameter.name)));
+                .with_help(format!(
+                    "write `{}: Int32` or another C type",
+                    parameter.name
+                )));
             }
             let ty = self.foreign_type()?;
             parameters.push((parameter, ty));
@@ -550,8 +566,12 @@ impl Parser {
             None
         };
         let symbol = if self.eat(&TokenKind::Equal) {
-            Some(self.plain_string("the C function's name")?)
+            let span = self.peek().span;
+            let symbol = self.plain_string("the C function's name")?;
+            check_c_name(&symbol, span)?;
+            Some(symbol)
         } else {
+            check_c_name(&name.name, name.span)?;
             None
         };
         if self.at(&TokenKind::LeftBrace) {
@@ -564,6 +584,7 @@ impl Parser {
             parameters,
             result,
             symbol,
+            pure,
             span: self.span_from(start),
         })
     }
@@ -575,7 +596,10 @@ impl Parser {
         let name = self.identifier("a C type")?;
         let (ty, handle) = match ForeignType::from_name(&name.name) {
             Some(ty) => (ty, None),
-            None => (ForeignType::Handle, Some((name.name.clone(), String::new()))),
+            None => (
+                ForeignType::Handle,
+                Some((name.name.clone(), String::new())),
+            ),
         };
         let optional = self.eat(&TokenKind::Question);
         Ok(ForeignTypeExpression {
@@ -2850,6 +2874,26 @@ static NEXT_CLOSE_SPAN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1 << 42);
 
 /// `name.close()` for a resource of `with`, with spans of its own.
+/// Fails unless `name` can name a C function.
+fn check_c_name(name: &str, span: Span) -> Result<()> {
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(
+            Diagnostic::error(format!("`{name}` is not a C function's name"), span)
+                .with_label("C names are letters, digits and `_`")
+                .with_help("give the C name after `=`: `fun name(...) -> Int32 = \"c_name\"`"),
+        )
+    }
+}
+
 /// Gives each handle named in the foreign blocks of a file its release
 /// function, and checks what a foreign function may take and give.
 fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {

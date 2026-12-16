@@ -58,7 +58,11 @@ fn type_key(ty: &ForeignTypeExpression) -> String {
         .as_ref()
         .map(|(_, release)| release.as_str())
         .unwrap_or("");
-    format!("{}{}{release}", ty.ty.name(), if ty.optional { "?" } else { "" })
+    format!(
+        "{}{}{release}",
+        ty.ty.name(),
+        if ty.optional { "?" } else { "" }
+    )
 }
 
 /// How a value crosses between generated code and the C function written
@@ -303,8 +307,11 @@ fn write_shim(out: &mut String, call: &ForeignCall) {
         .expect("write to a String");
         return;
     };
-    writeln!(out, "    {c_result} result = {invocation};\n    int error = errno;")
-        .expect("write to a String");
+    writeln!(
+        out,
+        "    {c_result} result = {invocation};\n    int error = errno;"
+    )
+    .expect("write to a String");
     // A handle given with `errno` set is released: the call failed.
     let release = match (&ty.handle, ty.ty) {
         (Some((_, release)), ForeignType::Handle) => format!(

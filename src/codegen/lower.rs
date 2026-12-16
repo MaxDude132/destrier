@@ -2948,9 +2948,10 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         ExpressionKind::Partial { captured, .. } => {
             captured.iter().for_each(|item| collect_names(item, names))
         }
-        ExpressionKind::Foreign(call) => {
-            call.arguments.iter().for_each(|item| collect_names(item, names))
-        }
+        ExpressionKind::Foreign(call) => call
+            .arguments
+            .iter()
+            .for_each(|item| collect_names(item, names)),
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);

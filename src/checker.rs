@@ -573,7 +573,8 @@ impl Checker {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_) | Item::Foreign(_)
+                | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {
                     continue;
@@ -6345,7 +6346,8 @@ impl Checker {
                 | Item::Import(_)
                 | Item::Database(_)
                 | Item::Table(_)
-                | Item::Migration(_) | Item::Foreign(_)
+                | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_) => {}
             }

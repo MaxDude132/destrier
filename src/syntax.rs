@@ -101,6 +101,9 @@ pub struct ForeignFunction {
     pub result: Option<ForeignTypeExpression>,
     /// The C function's name, when it differs from `name`.
     pub symbol: Option<String>,
+    /// `pure fun`: the C function has no effects, so its calls are ordered
+    /// with nothing.
+    pub pure: bool,
     pub span: Span,
 }
 
@@ -237,6 +240,8 @@ pub struct ForeignCall {
     /// The `close()` method of a handle: gives the pointer to its release
     /// function now (`symbol`), and leaves the handle closed.
     pub closes: bool,
+    /// Declared `pure fun`: no effects.
+    pub pure: bool,
 }
 
 /// Annotations before a declaration, outermost first.

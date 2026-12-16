@@ -65,7 +65,8 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::Import(_)
             | Item::Database(_)
             | Item::Table(_)
-            | Item::Migration(_) | Item::Foreign(_)
+            | Item::Migration(_)
+            | Item::Foreign(_)
             | Item::Annotated(_)
             | Item::App(_) => {}
         }

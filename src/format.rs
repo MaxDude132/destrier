@@ -806,26 +806,43 @@ impl Formatter<'_> {
     }
 
     fn foreign(&self, foreign: &Foreign) -> Doc {
-        let entries: Vec<&ForeignFunction> = foreign.functions.iter().collect();
+        // Handles and functions, in the order written.
+        let mut entries: Vec<(Span, String)> = foreign
+            .handles
+            .iter()
+            .map(|handle| {
+                (
+                    handle.span,
+                    format!("handle {} = {}", handle.name.name, quoted(&handle.release)),
+                )
+            })
+            .collect();
+        for function in &foreign.functions {
+            let parameters: Vec<String> = function
+                .parameters
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                .collect();
+            let mut line = format!(
+                "{}fun {}({})",
+                if function.pure { "pure " } else { "" },
+                function.name.name,
+                parameters.join(", ")
+            );
+            if let Some(result) = &function.result {
+                line.push_str(&format!(" -> {}", result.written()));
+            }
+            if let Some(symbol) = &function.symbol {
+                line.push_str(&format!(" = {}", quoted(symbol)));
+            }
+            entries.push((function.span, line));
+        }
+        entries.sort_by_key(|(span, _)| span.start);
         let opening = self.opening_comment(foreign.span.start);
         let lines = self.lines(
             &entries,
-            |function| function.span,
-            |function| {
-                let parameters: Vec<String> = function
-                    .parameters
-                    .iter()
-                    .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
-                    .collect();
-                let mut line = format!("fun {}({})", function.name.name, parameters.join(", "));
-                if let Some(result) = &function.result {
-                    line.push_str(&format!(" -> {}", result.written()));
-                }
-                if let Some(symbol) = &function.symbol {
-                    line.push_str(&format!(" = {}", quoted(symbol)));
-                }
-                text(line)
-            },
+            |(span, _)| *span,
+            |(_, line)| text(line.clone()),
             foreign.span.end,
         );
         concat(vec![
