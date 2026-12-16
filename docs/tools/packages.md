@@ -69,7 +69,7 @@ That happens when someone moved the tag to other code, or the download was chang
 
 ## What a package may do
 
-Every effect of Destrier goes through the library: printing, files, HTTP, databases, mail, the environment. So the compiler can tell what a package is able to do, and a package may only do what the project allows it. Without `allow`, a package can only compute:
+Every effect of Destrier goes through the library (printing, files, HTTP, databases, mail, the environment) or through a `foreign` block calling C. So the compiler can tell what a package is able to do, and a package may only do what the project allows it. Without `allow`, a package can only compute:
 
 ```text
 error: the package `markdown` (https://github.com/someone/markdown 1.4.0) may not use the network
@@ -94,6 +94,7 @@ feeds = { git = "github.com/someone/feeds", version = "0.3.1", allow = ["network
 | `database` | `connect`, `sqlite`, `postgres` of `sql`, and `Admin` |
 | `mail` | `Mailer` and `MailSession` of `mail` |
 | `environment` | `arguments` and `environment` of `system` |
+| `foreign` | [`foreign` blocks](../language/foreign.md): C code, which can do anything, so allow it only to a package you trust as much as your own code |
 
 The check is on what a package's files name: a package handed a connection, a mailer or a function by your code may use it, since you gave it. A package's own packages get no more than it has: when `feeds` lets its `http_tools` use the network, `http_tools` may only do so if your project allows `feeds` the network too.
 

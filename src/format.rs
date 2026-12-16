@@ -394,7 +394,8 @@ fn expression_level(expression: &Expression) -> u8 {
         | ExpressionKind::Field { .. }
         | ExpressionKind::Index { .. }
         | ExpressionKind::PassUp(_, _)
-        | ExpressionKind::Partial { .. } => level::POSTFIX,
+        | ExpressionKind::Partial { .. }
+        | ExpressionKind::Foreign(_) => level::POSTFIX,
         ExpressionKind::Presence { .. }
         | ExpressionKind::If { .. }
         | ExpressionKind::Match { .. }
@@ -662,6 +663,7 @@ impl Formatter<'_> {
             }
             Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
+            Item::Foreign(foreign) => self.foreign(foreign),
             Item::Annotated(annotated) => {
                 let mut parts = Vec::new();
                 for annotation in &annotated.annotations {
@@ -815,6 +817,52 @@ impl Formatter<'_> {
         concat(vec![
             text(format!("migration {} ", migration.database.name)),
             self.body(migration.span, 2, opening, lines),
+        ])
+    }
+
+    fn foreign(&self, foreign: &Foreign) -> Doc {
+        // Handles and functions, in the order written.
+        let mut entries: Vec<(Span, String)> = foreign
+            .handles
+            .iter()
+            .map(|handle| {
+                (
+                    handle.span,
+                    format!("handle {} = {}", handle.name.name, quoted(&handle.release)),
+                )
+            })
+            .collect();
+        for function in &foreign.functions {
+            let parameters: Vec<String> = function
+                .parameters
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                .collect();
+            let mut line = format!(
+                "{}fun {}({})",
+                if function.pure { "pure " } else { "" },
+                function.name.name,
+                parameters.join(", ")
+            );
+            if let Some(result) = &function.result {
+                line.push_str(&format!(" -> {}", result.written()));
+            }
+            if let Some(symbol) = &function.symbol {
+                line.push_str(&format!(" = {}", quoted(symbol)));
+            }
+            entries.push((function.span, line));
+        }
+        entries.sort_by_key(|(span, _)| span.start);
+        let opening = self.opening_comment(foreign.span.start);
+        let lines = self.lines(
+            &entries,
+            |(span, _)| *span,
+            |(_, line)| text(line.clone()),
+            foreign.span.end,
+        );
+        concat(vec![
+            text(format!("foreign {} ", quoted(&foreign.library))),
+            self.body(foreign.span, entries.len(), opening, lines),
         ])
     }
 
@@ -1451,6 +1499,7 @@ impl Formatter<'_> {
             ExpressionKind::Fail(value) => concat(vec![text("fail "), self.expression(value)]),
             ExpressionKind::Spread(value) => concat(vec![text("..."), self.expression(value)]),
             ExpressionKind::Partial { function, .. } => text(function),
+            ExpressionKind::Foreign(call) => text(&call.symbol),
         }
     }
 
@@ -1804,6 +1853,24 @@ fn variant_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
+/// A plain string literal holding `value`.
+fn quoted(value: &str) -> String {
+    let mut out = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn item_span(item: &Item) -> Span {
     match item {
         Item::Function(function) => function.span,
@@ -1815,6 +1882,7 @@ fn item_span(item: &Item) -> Span {
         Item::Database(database) => database.span,
         Item::Table(table) => table.span,
         Item::Migration(migration) => migration.span,
+        Item::Foreign(foreign) => foreign.span,
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
         Item::Store(store) => store.span,

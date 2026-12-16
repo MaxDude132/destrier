@@ -1,4 +1,4 @@
-//! Packages: libraries shared between projects (spec item 142).
+//! Packages: libraries shared between projects (spec item 143).
 //!
 //! A project lists the packages it uses in `destrier.toml`, beside its entry
 //! script (or in a folder above it):
@@ -27,7 +27,8 @@
 //! A package may only reach the console, files, the network, databases, mail
 //! or the environment when the project allows it (`allow = ["network"]`):
 //! every effect of Destrier goes through a library module, so the loader
-//! checks what each package file imports from them.
+//! checks what each package file imports from them. A `foreign` block, which
+//! calls C code that can do anything, needs `allow = ["foreign"]`.
 
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
@@ -67,16 +68,19 @@ pub enum Effect {
     Database,
     Mail,
     Environment,
+    /// `foreign` blocks: C code, which can do anything.
+    Foreign,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 6] = [
+    pub const ALL: [Effect; 7] = [
         Effect::Console,
         Effect::Files,
         Effect::Network,
         Effect::Database,
         Effect::Mail,
         Effect::Environment,
+        Effect::Foreign,
     ];
 
     /// The word written in `allow = [...]`.
@@ -88,6 +92,7 @@ impl Effect {
             Effect::Database => "database",
             Effect::Mail => "mail",
             Effect::Environment => "environment",
+            Effect::Foreign => "foreign",
         }
     }
 
@@ -103,6 +108,7 @@ impl Effect {
             Effect::Database => "databases",
             Effect::Mail => "mail",
             Effect::Environment => "the environment (variables and arguments)",
+            Effect::Foreign => "C code (`foreign` blocks), which can do anything",
         }
     }
 }

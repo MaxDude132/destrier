@@ -1,5 +1,5 @@
 //! `dst add`, `dst remove` and `dst update`: editing the project's
-//! `destrier.toml` and bringing `destrier.lock` up to date (spec item 142).
+//! `destrier.toml` and bringing `destrier.lock` up to date (spec item 143).
 
 use destrier::diagnostic::render_all;
 use destrier::packages::{self, Effect, MANIFEST, Version};
@@ -11,7 +11,7 @@ use toml_edit::{DocumentMut, InlineTable, Item, Value};
 const ADD_USAGE: &str = "\
 Usage: dst add <git URL>[@version] [--name name] [--allow effect,...]
        dst add --path <folder> [--name name] [--allow effect,...]
-Effects: console, files, network, database, mail, environment";
+Effects: console, files, network, database, mail, environment, foreign";
 
 /// The project folder: the nearest folder with a `destrier.toml` at or
 /// above the current one, or the current one.

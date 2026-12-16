@@ -1,0 +1,7 @@
+foreign   "c" {
+  // memory from C
+  handle Memory="free"
+  pure fun   cosine(x:Float)->Float="cos" // trailing
+
+  fun environment(name: String) -> String? = "getenv"
+}

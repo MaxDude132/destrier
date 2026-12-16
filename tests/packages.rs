@@ -1,4 +1,4 @@
-//! Packages (spec item 142): `destrier.toml`, git repositories with version
+//! Packages (spec item 143): `destrier.toml`, git repositories with version
 //! tags, minimal version selection, `destrier.lock`, allowed effects and the
 //! `dst add`, `dst remove` and `dst update` commands. Each test makes its own
 //! git repositories in a temporary folder and runs the `dst` binary.
@@ -421,4 +421,34 @@ fn the_language_server_does_not_download() {
         "{diagnostics:?}"
     );
     assert!(!place.app().join("destrier.lock").exists());
+}
+
+#[test]
+fn foreign_blocks_need_to_be_allowed() {
+    let place = Place::new("foreign");
+    let url = place.release(
+        "maths",
+        "v1.0.0",
+        &[(
+            "lib.dst",
+            "foreign \"m\" {\n    pure fun cosine(x: Float) -> Float = \"cos\"\n}\n",
+        )],
+    );
+    place.write(
+        "app/destrier.toml",
+        &format!("[dependencies]\nmaths = \"{url}@1.0.0\"\n"),
+    );
+    place.write(
+        "app/main.dst",
+        "from maths import cosine\n\nprint(cosine(0.0)!)\n",
+    );
+    let errors = fails(place.dst(&["check", "main.dst"]));
+    assert!(errors.contains("may not use C code"), "{errors}");
+    assert!(errors.contains("allow = [\"foreign\"]"), "{errors}");
+    place.write(
+        "app/destrier.toml",
+        &format!("[dependencies]\nmaths = {{ git = \"{url}\", version = \"1.0.0\", allow = [\"foreign\"] }}\n"),
+    );
+    let output = succeeds(place.dst(&["run", "main.dst"]));
+    assert!(output.contains('1'), "{output}");
 }

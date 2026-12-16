@@ -59,7 +59,7 @@ Commands:
   add      Add a package to the project's destrier.toml: a git repository
            (its newest version tag, or the version given) or a folder;
            --allow lets it use the console, files, network, database,
-           mail or environment
+           mail, environment or foreign (C code)
   remove   Remove packages from destrier.toml
   update   Move packages (all, or those named) to their newest version with
            the same first number

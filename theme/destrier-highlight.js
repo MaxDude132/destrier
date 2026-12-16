@@ -42,6 +42,10 @@
                 { className: "keyword", begin: /\bstore(?=\s+[A-Z]\w*\s*:)/ },
                 // `with name = value {`, not the `.with(...)` copy.
                 { className: "keyword", begin: /\bwith(?=\s+[A-Za-z_]\w*\s*=(?!=))/ },
+                // `foreign "m" {`, `handle Name = "release"` and `pure fun` in it.
+                { className: "keyword", begin: /^\s*foreign(?=\s*")/m },
+                { className: "keyword", begin: /^\s*handle(?=\s+[A-Za-z_]\w*\s*=)/m },
+                { className: "keyword", begin: /^\s*pure(?=\s+fun\b)/m },
                 { className: "title", begin: /\b[A-Z][A-Za-z0-9]*\b/, relevance: 0 },
                 { className: "operator", begin: /\?\?|->|=>|\.\.=?|\.\.\./, relevance: 0 },
             ],
