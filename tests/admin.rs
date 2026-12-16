@@ -221,6 +221,42 @@ fn the_api_lists_searches_filters_and_changes_rows() {
     assert!(!docs.contains("/admin"), "{docs}");
 }
 
+/// The blog's tables in a file of their own, listed by the database: the
+/// admin works the same.
+#[test]
+fn tables_declared_in_another_file() {
+    let work = work("table-files");
+    let single = blog(":memory:", API);
+    let start = single.find("database Blog").unwrap();
+    let enumeration = "enum Status {\n    Draft\n    Live\n}\n";
+    let end = single.find(enumeration).unwrap() + enumeration.len();
+    let tables = format!(
+        "from time import Date\n\n{}\n",
+        single[start..end]
+            .replace("database Blog on sqlite(\":memory:\") {\n", "")
+            .replace("\n    }\n}\n", "\n    }\n")
+            .lines()
+            .map(|line| line.strip_prefix("    ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let split = format!(
+        "{}from tables import Author, Post, Status\n\n\
+         database Blog on sqlite(\":memory:\") {{\n    table Author\n    table Post\n}}\n{}",
+        &single[..start],
+        &single[end..]
+    );
+    std::fs::write(work.join("tables.dst"), &tables).unwrap();
+    std::fs::write(work.join("split.dst"), split).unwrap();
+    std::fs::write(work.join("single.dst"), &single).unwrap();
+    let ran = dst(&work, &["run", "split.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{tables}\n{output}");
+    let expected = text(&dst(&work, &["run", "single.dst"]));
+    assert_eq!(output, expected);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[test]
 fn mistakes_in_the_settings_are_reported() {
     let cases = [

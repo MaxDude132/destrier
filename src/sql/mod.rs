@@ -93,6 +93,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 Item::Enum(enumeration) => &enumeration.name.name,
                 Item::TypeDeclaration(declaration) => &declaration.name.name,
                 Item::Database(database) => &database.name.name,
+                Item::Table(table) => &table.name.name,
                 Item::Statement(_)
                 | Item::Import(_)
                 | Item::Migration(_)

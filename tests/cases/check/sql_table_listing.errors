@@ -1,0 +1,38 @@
+error: there is no table `Missing` to list
+  --> check/sql_table_listing.dst:14:11
+   |
+14 |     table Missing
+   |           ^^^^^^^ not declared or imported in this file
+   = help: declare it at the top level of a file as `table Missing { ... }`, and import it here
+
+error: there is no table `Helper` to list
+  --> check/sql_table_listing.dst:15:11
+   |
+15 |     table Helper
+   |           ^^^^^^ declared, but not as a table outside a database
+   = help: declare it at the top level of a file as `table Helper { ... }`, and import it here
+
+error: the table `Thing` is listed twice
+  --> check/sql_table_listing.dst:16:11
+   |
+16 |     table Thing
+   |           ^^^^^ listed again here
+13 |     table Thing
+   |           ^^^^^ first listed here
+   = help: a table belongs to one database
+
+error: a database lists a table by its own name
+ --> check/sql_table_listing.dst:2:45
+  |
+2 | from modules.tables.lonely import Lonely as Alone
+  |                                             ^^^^^ imported under another name
+  = help: import it as `Lonely`
+
+error: the table `Lonely` is in no database
+ --> check/modules/tables/lonely.dst:1:7
+  |
+1 | table Lonely {
+  |       ^^^^^^ not listed
+  = help: import it in the file declaring its database, and list it there as `table Lonely`
+
+5 errors found in check/sql_table_listing.dst, check/modules/tables/lonely.dst

@@ -1,0 +1,32 @@
+from sql import SqlError
+from modules.shop.users import User
+from modules.shop.teams import Team, Membership, team_named
+from modules.shop.database import Note
+
+fun run() -> Unit ! SqlError {
+    alice = User.create("Alice")!
+    bob = User.create("Bob")!
+    red = Team.create("Red")!
+    blue = Team.create("Blue")!
+    alice.teams.add(red)!
+    alice.teams.add(blue)!
+    bob.teams.add(red)!
+    Membership.create(red.id, alice.id, "lead")!
+    Note.create(bob.id, "hello")!
+    for team in alice.teams.all()! {
+        print("alice in {team.name}")
+    }
+    print("red has {red.users.count()!} users")
+    found = team_named("Blue")!
+    found? {
+        print("found {found.name}")
+    }
+    for membership in Membership.all()! {
+        print("{membership.user!.name} is {membership.role} of {membership.team!.name}")
+    }
+    for note in Note.filter(Note.user.name == "Bob").all()! {
+        print("note: {note.text}")
+    }
+}
+
+run()!

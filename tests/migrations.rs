@@ -532,6 +532,75 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
+/// Tables declared in files of their own, listed by a database in a file
+/// of its own: migrations are made from and kept beside that file.
+fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    clear();
+    std::fs::create_dir_all(work.join("shop")).expect("a folder");
+    write(
+        work,
+        "shop/database.dst",
+        &program(
+            "from sql import LOCATION_FUNCTION\nfrom .users import User\nfrom .orders import Order\n\n\
+             database Shop on LOCATION {\n    table User\n    table Order\n}\n",
+            function,
+            location,
+        ),
+    );
+    write(
+        work,
+        "shop/orders.dst",
+        "from .users import User\n\n\
+         table Order {\n    user: User on delete cascade\n    total: Float\n}\n",
+    );
+    let users = |columns: &str| {
+        write(
+            work,
+            "shop/users.dst",
+            &format!(
+                "enum Status {{ Active, Gone }}\n\n\
+                 table User {{\n    name: String\n    status: Status = Status.Active\n{columns}}}\n"
+            ),
+        );
+    };
+    users("");
+    // The script imports the tables only: the database comes with them.
+    write(
+        work,
+        "app.dst",
+        "from sql import SqlError\nfrom shop.users import User\nfrom shop.orders import Order\n\n\
+         fun run() -> Unit ! SqlError {\n    ada = User.create(\"Ada\")!\n    \
+         Order.create(ada.id, 2.5)!\n    \
+         print(Order.filter(Order.user.name == \"Ada\").count()!)\n}\n\nrun()!\n",
+    );
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "shop/migrations/Shop/0001_initial.dst");
+    assert!(text.contains("create table User"), "{text}");
+    assert!(text.contains("create table Order"), "{text}");
+    succeeds(work, &["migrate", "app.dst"], "");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
+
+    // A column added in the table's own file.
+    users("    email: String = \"\"\n");
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "shop/migrations/Shop/0002_add_user_email.dst");
+    assert!(text.contains("add User.email: String"), "{text}");
+    // Not migrated yet: the program refuses the old schema.
+    assert!(fails(work, &["run", "app.dst"]).contains("0002_add_user_email"));
+    succeeds(work, &["migrate", "app.dst"], "");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n");
+
+    // A `data` block sees the tables, and the enum of the table's file.
+    write(
+        work,
+        "shop/migrations/Shop/0003_retire.dst",
+        "migration Shop {\n    data {\n        \
+         for user in User.all()! {\n            user.with(status = Status.Gone).save()!\n        }\n        \
+         print(\"orders: {Order.count()!}\")\n    }\n}\n",
+    );
+    assert!(succeeds(work, &["migrate", "app.dst"], "").contains("orders: 2"));
+}
+
 /// Steps that throw data away must say so.
 /// Columns becoming translated, a new translated column, a renamed table
 /// with a translation table, and a column no longer translated.
@@ -716,10 +785,23 @@ fn sqlite() {
     relations(&related, "sqlite", "sqlite(\"shop.db\")", &|| {
         let _ = std::fs::remove_file(related.join("shop.db"));
     });
+    let files = self::work("sqlite-table-files");
+    table_files(&files, "sqlite", "sqlite(\"shop.db\")", &|| {
+        let _ = std::fs::remove_file(files.join("shop.db"));
+    });
     // A database in memory is new each run.
     let memory = self::work("sqlite-memory");
     on_open(&memory, "sqlite", "sqlite(\":memory:\")", &|| {}, false);
-    for work in [work, failing, open, memory, dated, translations, related] {
+    for work in [
+        work,
+        failing,
+        open,
+        memory,
+        dated,
+        translations,
+        related,
+        files,
+    ] {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
@@ -755,6 +837,8 @@ fn postgres() {
     translated(&translations, "postgres", &location, &clear);
     let related = self::work("postgres-relations");
     relations(&related, "postgres", &location, &clear);
+    let files = self::work("postgres-table-files");
+    table_files(&files, "postgres", &location, &clear);
     clear();
     for work in [
         reset_work,
@@ -764,6 +848,7 @@ fn postgres() {
         dated,
         translations,
         related,
+        files,
     ] {
         let _ = std::fs::remove_dir_all(&work);
     }
