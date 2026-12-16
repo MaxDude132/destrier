@@ -20,4 +20,6 @@ made at a time
 true
 0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f
 00000000-0000-0000-0000-000000000000
+true
+first
 not a UUID: "0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0"

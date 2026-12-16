@@ -10,6 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// The tests that empty the Postgres database (`DROP OWNED BY
+/// CURRENT_USER`) take turns, since the test runner runs them at once.
+static POSTGRES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn cases() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/run")
 }
@@ -174,6 +178,9 @@ fn postgres() {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
     };
+    let _only_user = POSTGRES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let work = work("postgres");
     let location = format!("postgres({url:?})");
     let reset = build(
@@ -691,6 +698,9 @@ fn statements_are_written_per_backend() {
         let _ = std::fs::remove_dir_all(&work);
         return;
     };
+    let _only_user = POSTGRES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for program in [&either, &postgres_only] {
         // Each run starts from an empty table.
         let clear = build(
