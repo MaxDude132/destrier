@@ -18,6 +18,7 @@
 
 - [Overview](library/README.md)
   - [Text, lists and numbers](library/text-lists-numbers.md)
+  - [Regular expressions](library/regex.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)
   - [Files and paths](library/files-and-paths.md)
   - [Random numbers and time](library/random-and-time.md)
