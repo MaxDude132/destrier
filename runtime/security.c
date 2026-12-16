@@ -392,7 +392,7 @@ String *destrier_security_run(String *operation, String *arguments) {
     } else if (strcmp(name, "digest") == 0 || strcmp(name, "hmac") == 0) {
         // The digest of the last field with the algorithm named by the
         // first (and, for `hmac`, the secret in the second), in lowercase
-        // hex (spec item 139).
+        // hex (spec item 141).
         bool keyed = name[0] == 'h';
         char algorithm[16] = {0};
         memcpy(algorithm, starts[0], lengths[0] < 15 ? lengths[0] : 15);

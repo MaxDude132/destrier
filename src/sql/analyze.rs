@@ -24,7 +24,7 @@ pub enum Kind {
     /// `YYYY-MM-DD HH:MM:SS.ffffff` in SQLite.
     Instant,
     /// A `uuid.Uuid`: `UUID` in Postgres, lowercase text in SQLite (spec
-    /// item 139).
+    /// item 141).
     Uuid,
 }
 

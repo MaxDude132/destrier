@@ -1,6 +1,6 @@
 // Regular expressions: a parser and a Pike virtual machine, so that matching
 // takes time linear in the text whatever the pattern (no backtracking, so no
-// backreferences or lookaround). Spec item 139.
+// backreferences or lookaround). Spec item 141.
 //
 // The engine part (up to "Runtime glue") stands alone: `build.rs` compiles it
 // into `dst` with `DESTRIER_REGEX_ENGINE_ONLY`, so that the type checker

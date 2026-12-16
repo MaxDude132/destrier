@@ -22,7 +22,7 @@ use std::sync::Once;
 const RUNTIME: &str = concat!(
     include_str!("../runtime/runtime.c"),
     "\n",
-    // Regular expressions (spec item 139), in every program and page.
+    // Regular expressions (spec item 141), in every program and page.
     include_str!("../runtime/regex.c")
 );
 

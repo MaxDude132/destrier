@@ -626,7 +626,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// A raw string, `r"..."` (spec item 139): its text as written, without
+    /// A raw string, `r"..."` (spec item 141): its text as written, without
     /// escapes or interpolation. `r#"..."#` may hold `"`; it ends at `"`
     /// followed by as many `#` as it starts with.
     fn raw_string(&mut self) {

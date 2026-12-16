@@ -50,6 +50,7 @@ The `uuid` module's `Uuid` is an id made without asking anyone, unique everywher
 | `version()` | `Int` | 4 for `random`, 7 for `time_ordered` |
 | `made_at()` | `Instant?` | When a time-ordered UUID was made, to the millisecond; `none` for other versions |
 | `==` | `Bool` | The same UUID, whatever the case it was written in |
+| `compare(other)` | `Int` | Orders UUIDs as their text, so time-ordered ones by time: a `Uuid` can be a map key, a set item, and be sorted |
 
 ```destrier
 from uuid import Uuid, UuidError

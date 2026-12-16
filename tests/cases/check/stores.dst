@@ -1,0 +1,6 @@
+store Visits: List<String>
+
+fun show(key: String) -> List<String> {
+    Visits.put(key, ["a"])
+    Visits.get(key) ?? []
+}

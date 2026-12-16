@@ -1,0 +1,30 @@
+// Classes with `equals` and `compare` as map keys, set items and sorted items.
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+    fun compare(other: Point) -> Int {
+        if self.x != other.x { self.x - other.x } else { self.y - other.y }
+    }
+    fun to_string() -> String { "({self.x}, {self.y})" }
+}
+names = Map(Point(2, 1) -> "b", Point(1, 5) -> "a", Point(1, 2) -> "c")
+print(names)
+print(names[Point(1, 5)]!)
+print(names.get(Point(9, 9)) ?? "none")
+print(names.contains_key(Point(1, 2)))
+print(names.with(Point(1, 5), "z").without(Point(2, 1)))
+for entry in names {
+    print("{entry.first} {entry.second}")
+}
+seen = Set(Point(3, 3), Point(0, 1), Point(3, 3))
+print(seen.length())
+print(seen.to_list())
+points = [Point(5, 0), Point(1, 1), Point(3, 2)]
+print(points.sorted())
+print(points.minimum() ?? Point(0, 0))
+print(points.maximum() ?? Point(0, 0))
+print(points.to_set().contains(Point(1, 1)))
+print([Point(1, 1) -> 1].to_map().length())
+print(names == Map(Point(1, 2) -> "c", Point(1, 5) -> "a", Point(2, 1) -> "b"))

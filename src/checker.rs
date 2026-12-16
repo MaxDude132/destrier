@@ -506,7 +506,7 @@ struct Checker {
 
 impl Checker {
     /// Reports a pattern written as a literal in `Regex(...)` that is not
-    /// a valid one, with the parser the program uses (spec item 139).
+    /// a valid one, with the parser the program uses (spec item 141).
     fn check_regex_literal(&mut self, arguments: &[Argument]) {
         let pattern = arguments
             .iter()
@@ -655,7 +655,8 @@ impl Checker {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {
+                | Item::App(_)
+                | Item::Store(_) => {
                     continue;
                 }
             };
@@ -938,19 +939,58 @@ impl Checker {
 
     /// Map keys and set items must be ordered basic values.
     fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
-        if !is_key(ty) {
+        if !self.is_key_type(ty) {
+            let help = if matches!(ty, Type::Class(_)) {
+                format!(
+                    "give `{0}` the methods `fun equals(other: {0}) -> Bool` and `fun compare(other: {0}) -> Int`, or use a field of it as the key, such as an id or a name",
+                    self.display(ty)
+                )
+            } else {
+                "use a field of it as the key, such as an id or a name".to_string()
+            };
             self.error(
                 Diagnostic::error(
                     format!(
-                        "{what} must be `Int`, `Float`, `String` or `Bool`, not `{}`",
+                        "{what} must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `{}`",
                         self.display(ty)
                     ),
                     span,
                 )
                 .with_label("cannot be a key")
-                .with_help("use a field of it as the key, such as an id or a name"),
+                .with_help(help),
             );
         }
+    }
+
+    /// Map keys and set items: basic values, or a class ordered by its
+    /// `compare` method (spec-questions item 139).
+    fn is_key_type(&mut self, ty: &Type) -> bool {
+        is_key(ty) || self.ordered_class(ty)
+    }
+
+    /// What `sorted`, `minimum` and `maximum` order.
+    fn is_ordered_type(&mut self, ty: &Type) -> bool {
+        is_ordered(ty) || self.ordered_class(ty)
+    }
+
+    /// A class with `fun equals(other: C) -> Bool` and
+    /// `fun compare(other: C) -> Int`: a negative number when `self` comes
+    /// first, zero when the two are the same key, a positive one otherwise.
+    fn ordered_class(&mut self, ty: &Type) -> bool {
+        if !matches!(ty, Type::Class(_)) {
+            return false;
+        }
+        let compare = self
+            .types
+            .members(ty)
+            .and_then(|members| members.method("compare").cloned());
+        let Some(compare) = compare else {
+            return false;
+        };
+        compare.parameters.len() == 1
+            && compare.return_type == Type::Int
+            && self.types.fits(ty, &compare.parameters[0].1)
+            && self.supports_equality(ty)
     }
 
     fn index_error(&self) -> Type {
@@ -5355,6 +5395,68 @@ impl Checker {
         }
     }
 
+    /// The runtime functions of stores (written only by the `stores` pass):
+    /// the first argument names the store, whose entry class the others
+    /// take and give.
+    fn store_call(&mut self, name: &str, short: &str, arguments: &[Argument], span: Span) -> Type {
+        let store = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let entry = store.and_then(|store| {
+            match self
+                .declarations
+                .get(&format!("{store}{}", crate::stores::ENTRY))
+            {
+                Some(Declaration::Class(id)) => Some(Type::Class(*id)),
+                _ => None,
+            }
+        });
+        let Some(entry) = entry else {
+            self.error(
+                Diagnostic::error(format!("internal error: `{name}` names no store"), span)
+                    .with_label("here"),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        };
+        let mut parameters = vec![
+            ("store".to_string(), Type::String),
+            ("limit".to_string(), Type::Int),
+            ("key".to_string(), Type::String),
+        ];
+        let return_type = match short {
+            "store_get" => Type::Optional(Box::new(entry)),
+            "store_put" => {
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Unit
+            }
+            "store_swap" => {
+                parameters.push((
+                    "expected".to_string(),
+                    Type::Optional(Box::new(entry.clone())),
+                ));
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Bool
+            }
+            _ => Type::Unit,
+        };
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`{name}`"))
+    }
+
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
         if short == "to_json" {
@@ -5375,6 +5477,9 @@ impl Checker {
                 }
             }
             return Some(Type::String);
+        }
+        if crate::stores::FUNCTIONS.contains(&short) {
+            return Some(self.store_call(name, short, arguments, span));
         }
         let (parameters, return_type) = self.built_in_signature(short)?;
         if short == "print" {
@@ -6048,16 +6153,16 @@ impl Checker {
                     } else {
                         Type::optional(item.clone())
                     },
-                    is_ordered(&item),
-                    "`Int`, `Float` or `String` items",
-                    "to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
+                    self.is_ordered_type(&item),
+                    "`Int`, `Float` or `String` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
                 ),
                 "to_set" => (
                     Vec::new(),
                     Type::Set(Box::new(item.clone())),
-                    is_key(&item),
-                    "`Int`, `Float`, `String` or `Bool` items",
-                    "sets hold basic values; use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
+                    self.is_key_type(&item),
+                    "`Int`, `Float`, `String` or `Bool` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
                     vec![("separator".to_string(), Type::String)],
@@ -6703,7 +6808,8 @@ impl Checker {
                 | Item::Table(_)
                 | Item::Migration(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

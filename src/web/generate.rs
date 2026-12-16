@@ -1782,7 +1782,7 @@ pub(crate) fn basic_kind(type_expression: &TypeExpression) -> Option<(&'static s
             "Float" => Some("float"),
             "String" => Some("string"),
             "Bool" => Some("bool"),
-            // Read with `Uuid.parse` (spec item 139).
+            // Read with `Uuid.parse` (spec item 141).
             "uuid.Uuid" => Some("uuid"),
             _ => None,
         },

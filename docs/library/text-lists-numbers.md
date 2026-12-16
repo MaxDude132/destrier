@@ -114,11 +114,11 @@ Some methods only exist for some items:
 | Method | Items | Gives |
 | --- | --- | --- |
 | `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, classes with `equals`, enums, lists and maps of these) | `Bool`, `Int?` |
-| `sorted()` | `Int`, `Float` or `String` | `List<T>`, stable |
-| `minimum()`, `maximum()` | `Int`, `Float` or `String` | `T?`, the first of equal items |
+| `sorted()` | `Int`, `Float` or `String`, or a class with `equals` and `compare` ([classes as keys](maps-sets-pairs.md#classes-as-keys)) | `List<T>`, stable |
+| `minimum()`, `maximum()` | The same as `sorted()` | `T?`, the first of equal items |
 | `sum()` | `Int` or `Float` | `T` (0 for an empty list) |
 | `join(separator)` | `String` | `String` |
-| `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)) | `Set<T>` |
+| `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)), classes with `equals` and `compare` included | `Set<T>` |
 | `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
 | `present()` | `T?` | `List<T>`: the items that are there |
 | `all_or_failure()` | `T ! E` | `List<T> ! E`: every item, or the first failure |
