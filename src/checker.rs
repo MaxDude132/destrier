@@ -900,19 +900,58 @@ impl Checker {
 
     /// Map keys and set items must be ordered basic values.
     fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
-        if !is_key(ty) {
+        if !self.is_key_type(ty) {
+            let help = if matches!(ty, Type::Class(_)) {
+                format!(
+                    "give `{0}` the methods `fun equals(other: {0}) -> Bool` and `fun compare(other: {0}) -> Int`, or use a field of it as the key, such as an id or a name",
+                    self.display(ty)
+                )
+            } else {
+                "use a field of it as the key, such as an id or a name".to_string()
+            };
             self.error(
                 Diagnostic::error(
                     format!(
-                        "{what} must be `Int`, `Float`, `String` or `Bool`, not `{}`",
+                        "{what} must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `{}`",
                         self.display(ty)
                     ),
                     span,
                 )
                 .with_label("cannot be a key")
-                .with_help("use a field of it as the key, such as an id or a name"),
+                .with_help(help),
             );
         }
+    }
+
+    /// Map keys and set items: basic values, or a class ordered by its
+    /// `compare` method (spec-questions item 139).
+    fn is_key_type(&mut self, ty: &Type) -> bool {
+        is_key(ty) || self.ordered_class(ty)
+    }
+
+    /// What `sorted`, `minimum` and `maximum` order.
+    fn is_ordered_type(&mut self, ty: &Type) -> bool {
+        is_ordered(ty) || self.ordered_class(ty)
+    }
+
+    /// A class with `fun equals(other: C) -> Bool` and
+    /// `fun compare(other: C) -> Int`: a negative number when `self` comes
+    /// first, zero when the two are the same key, a positive one otherwise.
+    fn ordered_class(&mut self, ty: &Type) -> bool {
+        if !matches!(ty, Type::Class(_)) {
+            return false;
+        }
+        let compare = self
+            .types
+            .members(ty)
+            .and_then(|members| members.method("compare").cloned());
+        let Some(compare) = compare else {
+            return false;
+        };
+        compare.parameters.len() == 1
+            && compare.return_type == Type::Int
+            && self.types.fits(ty, &compare.parameters[0].1)
+            && self.supports_equality(ty)
     }
 
     fn index_error(&self) -> Type {
@@ -5991,16 +6030,16 @@ impl Checker {
                     } else {
                         Type::optional(item.clone())
                     },
-                    is_ordered(&item),
-                    "`Int`, `Float` or `String` items",
-                    "to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
+                    self.is_ordered_type(&item),
+                    "`Int`, `Float` or `String` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
                 ),
                 "to_set" => (
                     Vec::new(),
                     Type::Set(Box::new(item.clone())),
-                    is_key(&item),
-                    "`Int`, `Float`, `String` or `Bool` items",
-                    "sets hold basic values; use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
+                    self.is_key_type(&item),
+                    "`Int`, `Float`, `String` or `Bool` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
                     vec![("separator".to_string(), Type::String)],

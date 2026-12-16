@@ -322,7 +322,7 @@ Passing a value without a `name` field, such as `describe(42)`, is a compile err
 
 A shape can take type parameters, given where it is used: with `type Source<T> = { fun next() -> T? }`, a `Source<Int>` is anything with a `next()` giving an `Int?` (see [generics](language/generics.md#generic-shapes)).
 
-A few methods have a special meaning. `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, and `to_bool()` lets a value be an `if` condition.
+A few methods have a special meaning. `to_string()` is what `print` and `"{...}"` use, `equals(other)` is what `==` calls, and `to_bool()` lets a value be an `if` condition. With `equals`, a `compare(other) -> Int` method lets a class be a map key and be sorted (see [classes as keys](library/maps-sets-pairs.md#classes-as-keys)).
 
 ```destrier
 class Point {
