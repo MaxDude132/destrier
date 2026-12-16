@@ -1,6 +1,6 @@
 # Generics
 
-Functions, classes and enums can take type parameters. They are declared in angle brackets after the name, and calls never write them: the compiler works them out from the arguments.
+Functions, classes, enums and shapes can take type parameters. They are declared in angle brackets after the name, and calls usually leave them out: the compiler works them out from the arguments.
 
 ```destrier
 fun first<T>(items: List<T>) -> T? {
@@ -52,6 +52,29 @@ print(unbox(Box(7)) + empty.length())
 
 ```text output
 7
+```
+
+## Writing type arguments at a call
+
+When the arguments do not say what a type parameter is, write it after the function's name: `first<Int>([])`, `nothing<String>()`. Every parameter is written, in the order the function declares them, and the arguments must then fit.
+
+```destrier
+fun first<T>(items: List<T>) -> T? {
+    items.get(0)
+}
+
+fun nothing<T>() -> List<T> {
+    []
+}
+
+print(first<Int>([]) ?? 0)
+names = nothing<String>()
+print((names + ["Ada"]).join(", "))
+```
+
+```text output
+0
+Ada
 ```
 
 ## Bounds are shapes
@@ -108,6 +131,42 @@ fun greet<T: Named>(thing: T) -> String {
 print(greet(42))
 ```
 
+## Generic shapes
+
+A `type` declaration can take type parameters too, with bounds like a function's. Where the shape is used, its arguments are written and filled in: `Source<Int>` below is the shape `{ fun next() -> Int? }`.
+
+```destrier
+type Source<T> = {
+    fun next() -> T?
+}
+
+class Countdown {
+    from: Int
+
+    fun next() -> Int? {
+        if self.from > 0 { self.from }
+    }
+}
+
+fun take<T>(source: Source<T>) -> T? {
+    source.next()
+}
+
+fun twice(source: Source<Int>) -> Int {
+    (source.next() ?? 0) * 2
+}
+
+print(take(Countdown(3)) ?? 0)
+print(twice(Countdown(4)))
+```
+
+```text output
+3
+8
+```
+
+Like any `type`, a generic shape cannot contain itself: recursive data needs a class, as in `class Node<T> { value: T, next: Node<T>? }`.
+
 ## Generic enums
 
 An enum's type parameters belong to every variant. A variant whose fields do not use a parameter leaves it open, so it fits any version of the enum:
@@ -142,4 +201,4 @@ print(nothing.total_size())
 
 Generic code costs nothing at run time: the compiler makes one copy of a generic function for each set of concrete types it is called with, and one copy of a generic class for each set of type arguments (monomorphization). `Box<Int>` and `Box<String>` are different classes once compiled, and both still fit any shape their members fit.
 
-Not available yet: writing type arguments at a call (`first<Int>([])`), a method with type parameters of its own inferring them from a function argument (`box.map(double)` with `fun map<R>(transform: (T) -> R)`: write a generic function instead, as above), and a bound meaning "can be compared with `==`" that basic types also fit. The reasons behind explicit type parameters are in [the rationale](../rationale/shapes.md#generics).
+Not available yet: a method with type parameters of its own inferring them from a function argument (`box.map(double)` with `fun map<R>(transform: (T) -> R)`: write a generic function instead, as above), and a bound meaning "can be compared with `==`" that basic types also fit. The reasons behind explicit type parameters are in [the rationale](../rationale/shapes.md#generics).

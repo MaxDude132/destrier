@@ -1,4 +1,4 @@
-// exit(0) stops the program with success (spec-questions item 137).
+// exit(0) stops the program with success (spec-questions item 138).
 from system import exit
 
 for n in [1, 2, 3] {

@@ -56,7 +56,24 @@ Keys must be `Int`, `Float`, `String` or `Bool`. Maps are ordered by key, so `ke
 | `values()` | `List<V>` | In the order of their keys |
 | `entries()` | `List<Pair<K, V>>` | Sorted by key |
 
-A list of pairs becomes a map with `to_map()`.
+A list of pairs becomes a map with `to_map()`. A `for` over a map goes through `entries()`: one `Pair` per entry, in key order. Two maps are `==` when they hold the same keys with `==` values; two sets when they hold the same items.
+
+```destrier
+prices = Map("tea" -> 3, "cake" -> 5)
+for entry in prices {
+    print("{entry.first}: {entry.second}")
+}
+print(prices == Map("cake" -> 5).with("tea", 3))
+print(Set(1, 2) == Set(2, 1, 2))
+```
+
+```text output
+cake: 5
+tea: 3
+true
+true
+```
+
 
 ```destrier
 fun describe(entry: Pair<String, Int>) -> String {
