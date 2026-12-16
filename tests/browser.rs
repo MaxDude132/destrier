@@ -1417,3 +1417,69 @@ app.serve(port = 0)!
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn a_render_runs_a_steps_commands_before_its_fetches_answers() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-order");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+app = Page("loading", view, update, opened = Msg.Opened)
+
+fun view(shown: String) -> Html<Msg> {
+    h1([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => Step(shown, [fetch("/api/name", Msg.Loaded), title("Loading")])
+        Msg.Loaded { reply } => Step(reply.body, [title(reply.body)])
+    }
+}
+
+app.start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/api/name")
+fun name() -> String {
+    "Ada"
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (status, body) = get_html(port, "/");
+    let page = String::from_utf8_lossy(&body).into_owned();
+    assert!(status.contains("200"), "{status}");
+    // The title the fetch's answer sets wins over the one written after
+    // the fetch in the same step, as in the browser.
+    assert!(page.contains("<title>Ada</title>"), "{page}");
+    assert!(page.contains("<h1>Ada</h1>"), "{page}");
+    let _ = child.kill();
+    let _ = child.wait();
+}

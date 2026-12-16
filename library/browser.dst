@@ -1970,8 +1970,8 @@ private fun attribute_matches(
     attributes.filter(wanted)
 }
 
-// Runs `run` ahead of time: its titles, and its fetches (each one's message
-// updating the state, whose own commands run in turn).
+// Runs `run` ahead of time: its titles, and then its fetches (each one's
+// message updating the state, whose own commands run in turn).
 private fun settle<S, M>(
     page: Page<S, M>,
     settled: Settled<S>,
@@ -2018,7 +2018,18 @@ private fun settle<S, M>(
             _ => found
         }
     }
-    run.fold(settled, each)
+    // As in the browser: a step's other commands run at once, and its
+    // fetches' messages come after them.
+    fun fetches(command: Command<M>) -> Bool {
+        match command {
+            Command.Fetch { .. } => true
+            _ => false
+        }
+    }
+    fun at_once(command: Command<M>) -> Bool {
+        !fetches(command)
+    }
+    run.filter(fetches).fold(run.filter(at_once).fold(settled, each), each)
 }
 
 // The paths a `paths_from` URL lists, one per line, fetched from `base`.
