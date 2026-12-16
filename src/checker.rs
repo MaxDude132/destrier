@@ -276,7 +276,7 @@ enum Resolution {
 }
 
 /// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 4] = ["print", "eprint", "read_line", "panic"];
+const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "eprint", "read_line", "panic", "expect"];
 const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
@@ -5555,6 +5555,21 @@ impl Checker {
         if crate::stores::FUNCTIONS.contains(&short) {
             return Some(self.store_call(name, short, arguments, span));
         }
+        if short == crate::expect::COMPARED {
+            // `expect(a == b)` with both sides printable, as rewritten by
+            // [`crate::expect`]: the check and the two sides as text.
+            let parameters = vec![
+                ("condition".to_string(), Type::Bool),
+                ("left".to_string(), Type::Error),
+                ("right".to_string(), Type::Error),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`expect`");
+            for (ty, value_span) in matched.iter().skip(1).flatten() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_printable(&ty, value_span, "shown");
+            }
+            return Some(Type::Unit);
+        }
         let (parameters, return_type) = self.built_in_signature(short)?;
         if short == "print" || short == "eprint" {
             // Check printability with the dedicated message.
@@ -5751,6 +5766,7 @@ impl Checker {
             "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
             "exit" => (vec![("code".to_string(), Type::Int)], Type::Never),
+            "expect" => (vec![("condition".to_string(), Type::Bool)], Type::Unit),
             _ => return None,
         };
         Some((parameters, return_type))
@@ -6775,7 +6791,8 @@ impl Checker {
         let mut function_index = 0;
         let mut type_index = 0;
         let bindings = |out: &mut String, list: &[(String, Type)], indent: &str| {
-            for (name, ty) in list {
+            // `expect`'s sides (see [`crate::expect`]) are not the program's.
+            for (name, ty) in list.iter().filter(|(name, _)| !name.starts_with("expect#")) {
                 writeln!(out, "{indent}{name}: {}", self.display(ty)).unwrap();
             }
         };

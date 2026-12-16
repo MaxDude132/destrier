@@ -1040,6 +1040,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- Text --------------------------------------------------------------
 
     /// `value.to_string()`, consuming the value.
+    /// What a failed `expect` reports: `file.dst:12:5: expect(total == 42)`.
+    fn expect_place(&self, span: Span) -> String {
+        let Some(source) = self.source else {
+            return "expect".to_string();
+        };
+        let file = source.file(span.start);
+        let (line, column) = file.line_column(span.start);
+        let name = file.name.strip_prefix("./").unwrap_or(&file.name);
+        format!("{name}:{line}:{column}: {}", file.slice(span))
+    }
+
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
@@ -1211,6 +1222,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
             "exit" => vec!["code".into()],
+            "expect" => vec!["condition".into()],
+            crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "server_run" => vec![
                 "host".into(),
@@ -1295,6 +1308,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty: CType::Unit,
         };
         Ok(Some(match name {
+            "expect" | crate::expect::COMPARED => {
+                let mut values = values.into_iter();
+                let condition = values.next().expect("a condition");
+                // The two sides of a comparison, as text.
+                let mut shown = Vec::new();
+                for side in values {
+                    // Text is shown in quotes, so that `"1"` and `1` differ.
+                    let quoted = matches!(side.ty, CType::String);
+                    let text = self.text_of(side, span)?;
+                    shown.push(if quoted {
+                        let quoted =
+                            self.call_runtime_value("destrier_string_quote", &[text.value])?;
+                        self.release(text.value, &CType::String)?;
+                        Value {
+                            value: quoted,
+                            ty: CType::String,
+                        }
+                    } else {
+                        text
+                    });
+                }
+                let failed = self.append_block("expect.failed");
+                let after = self.append_block("expect.after");
+                self.builder.build_conditional_branch(
+                    condition.value.into_int_value(),
+                    after,
+                    failed,
+                )?;
+                self.builder.position_at_end(failed);
+                let place = self.string_literal(&self.expect_place(span));
+                let null = self.null();
+                let (left, right) = match shown.as_slice() {
+                    [left, right] => (left.value, right.value),
+                    _ => (null.into(), null.into()),
+                };
+                self.call_runtime("destrier_expect_failed", &[place.into(), left, right])?;
+                self.builder.build_unconditional_branch(after)?;
+                self.builder.position_at_end(after);
+                for text in shown {
+                    self.release(text.value, &CType::String)?;
+                }
+                unit
+            }
             "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;

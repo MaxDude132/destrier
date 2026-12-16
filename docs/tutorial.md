@@ -1065,6 +1065,22 @@ print(area(Circle(radius = 2.0)))
 
 Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.dst`) makes that import an error until one of them is renamed.
 
+## Tests
+
+A test is a function marked `@test`, in any file. `expect(condition)` checks something and, when it is false, reports it and lets the test go on; a comparison shows both sides. `dst test` runs every test of the project, each in its own process with fresh databases (see [Testing](tools/testing.md)).
+
+```destrier check
+fun double(value: Int) -> Int {
+    value * 2
+}
+
+@test
+fun doubles() {
+    expect(double(2) == 4)
+    expect(double(-3) == -6)
+}
+```
+
 ## Where to go next
 
 - The [standard library reference](library/README.md) describes every built-in method and every library module.

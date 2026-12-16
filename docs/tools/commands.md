@@ -24,6 +24,7 @@
 | `dst graph file.dst` | Prints each function's effects and the dependency graph of every block: what each statement acts on and what it waits for (see [Effects and concurrency in depth](../language/effects.md#seeing-the-graph)) |
 | `dst fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.dst` and `.md` file in it, and in Markdown the code of each `destrier` block is fixed |
 | `dst format [--check] files or folders` | Rewrites files in the one Destrier style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
+| `dst test [file or folder] [--match words] [--jobs n]` | Runs every function marked `@test` in the `.dst` files below the folder (default: the current one), each in its own process with fresh databases, several at once; exits with code 1 if any failed (see [Testing](testing.md)) |
 | `dst lsp` | The language server, for editors (see [Editors](editors.md)) |
 
 `dst check` is the quickest way to see what the compiler thinks of a program:
@@ -72,6 +73,8 @@ For programs built by `dst`:
 | `DESTRIER_THREADS=n` | Number of threads in the pool (default: one per core) |
 | `DESTRIER_STATS=1` | Prints, when the program ends, how much ran on the pool and the most objects alive at once |
 | `DESTRIER_SQL_LOG=1` | Prints every SQL statement on standard error |
+| `DESTRIER_EXPECT_REPORT=path` | Where a failed `expect` is reported, appended to the file (default: standard error). Set by `dst test` |
+| `DESTRIER_TEST_FOLDER=path` | Set by `dst test` for each test: its databases are fresh ones, SQLite files in this folder or Postgres databases made for the test (see [Testing](testing.md#databases)) |
 | `DESTRIER_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
 | `DESTRIER_FRAME_POINTERS=0` | Set when running `dst build` or `dst run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
 | `DESTRIER_COVERAGE_FILE=path` | Set by `dst coverage`: where a program built with coverage counters writes them when it ends |

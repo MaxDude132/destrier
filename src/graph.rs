@@ -1796,8 +1796,18 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "read_line" => {
+                "read_line" | "expect" => {
                     value.effects.insert(Target::Console);
+                    return value;
+                }
+                crate::expect::COMPARED => {
+                    // Shown with `to_string` when the check fails.
+                    value.effects.insert(Target::Console);
+                    for (argument, shown) in arguments.iter().zip(&argument_values).skip(1) {
+                        let implicit =
+                            self.implicit_method(&argument.value, shown, "to_string", &[]);
+                        value.effects.extend(implicit);
+                    }
                     return value;
                 }
                 "now" => {

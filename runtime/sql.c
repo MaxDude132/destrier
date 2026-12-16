@@ -376,6 +376,8 @@ static Database *database_find(const char *name) {
     return database;
 }
 
+static char *test_database_address(const char *name, int driver, const char *address);
+
 static Database *database_for(const char *name, const char *driver, const char *address) {
     Database *database = database_find(name);
     if (database != NULL) {
@@ -390,7 +392,12 @@ static Database *database_for(const char *name, const char *driver, const char *
         database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES
                            : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
                                                            : DRIVER_INVALID;
+        char *test_address = test_database_address(name, database->driver, address);
+        if (test_address != NULL) {
+            address = test_address;
+        }
         database->address = copy_text(address);
+        free(test_address);
         database->memory =
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
@@ -510,6 +517,101 @@ static void connection_close(Connection *connection) {
         postgres_disconnect(connection);
     }
     free(connection);
+}
+
+// ----- Test databases --------------------------------------------------------------
+//
+// Under `dst test` (spec item 148), `DESTRIER_TEST_FOLDER` names a folder
+// of the test's own, and each database the test uses is a fresh one of the
+// kind declared, which the program creates the tables of as it does for
+// any empty database: a SQLite file in that folder (`:memory:` stays as it
+// is, being fresh already), or, for Postgres, a database made on the same
+// server for this process and dropped when it ends.
+
+typedef struct TestDatabase {
+    // The declared URL, through which the database is made and dropped.
+    char *server;
+    char *name;
+    struct TestDatabase *next;
+} TestDatabase;
+
+static TestDatabase *test_databases = NULL;
+
+// Runs one statement on the database the URL names, outside any pool.
+static char *postgres_once(const char *address, const char *statement) {
+    Database database;
+    memset(&database, 0, sizeof(Database));
+    database.driver = DRIVER_POSTGRES;
+    database.address = (char *)address;
+    Connection *connection = allocate_bytes(sizeof(Connection));
+    memset(connection, 0, sizeof(Connection));
+    connection->driver = DRIVER_POSTGRES;
+    char *error = postgres_connect(&database, connection);
+    if (error != NULL) {
+        free(connection);
+        return error;
+    }
+    error = driver_command(connection, statement);
+    connection_close(connection);
+    return error;
+}
+
+static void drop_test_databases(void) {
+    for (TestDatabase *test = test_databases; test != NULL; test = test->next) {
+        char *statement = text_format("DROP DATABASE IF EXISTS \"%s\" WITH (FORCE)", test->name);
+        char *error = postgres_once(test->server, statement);
+        if (error != NULL) {
+            fprintf(stderr, "warning: cannot drop the test database %s: %s\n", test->name, error);
+            free(error);
+        }
+        free(statement);
+    }
+}
+
+// The address a test uses in place of `address`, or NULL outside tests.
+static char *test_database_address(const char *name, int driver, const char *address) {
+    const char *folder = getenv("DESTRIER_TEST_FOLDER");
+    if (folder == NULL || folder[0] == '\0') {
+        return NULL;
+    }
+    if (driver == DRIVER_SQLITE) {
+        if (strcmp(address, ":memory:") == 0) {
+            return NULL;
+        }
+        return text_format("%s/%s.db", folder, name);
+    }
+    if (driver != DRIVER_POSTGRES) {
+        return NULL;
+    }
+    // `dst_test_<process>_<time>_<database>`, in small letters, at most 63.
+    char made[64];
+    int length = snprintf(made, sizeof made, "dst_test_%ld_%ld_", (long)getpid(),
+                          (long)time(NULL) % 100000);
+    for (const char *cursor = name; *cursor != '\0' && length < 63; cursor++) {
+        char character = *cursor;
+        made[length++] = isalnum((unsigned char)character) ? (char)tolower((unsigned char)character)
+                                                           : '_';
+    }
+    made[length] = '\0';
+    char *statement = text_format("CREATE DATABASE \"%s\"", made);
+    char *error = postgres_once(address, statement);
+    free(statement);
+    if (error != NULL) {
+        fflush(stdout);
+        fprintf(stderr, "error: cannot make a test database for %s on its server: %s\n", name,
+                error);
+        free(error);
+        exit(1);
+    }
+    TestDatabase *test = allocate_bytes(sizeof(TestDatabase));
+    test->server = copy_text(address);
+    test->name = copy_text(made);
+    test->next = test_databases;
+    if (test_databases == NULL) {
+        atexit(drop_test_databases);
+    }
+    test_databases = test;
+    return text_format("%s%sdbname=%s", address, strchr(address, '?') != NULL ? "&" : "?", made);
 }
 
 // Takes a connection from the pool, opening one if none is idle, and sets

@@ -185,9 +185,16 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
             .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
-    ["print", "eprint", "read_line", "panic"]
-        .into_iter()
-        .find(|function| *function == name)
+    [
+        "print",
+        "eprint",
+        "read_line",
+        "panic",
+        "expect",
+        crate::expect::COMPARED,
+    ]
+    .into_iter()
+    .find(|function| *function == name)
 }
 
 /// The hidden field of a handle's class, holding the runtime's object for
@@ -526,6 +533,34 @@ pub fn load_with(
     root: &Path,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(path, text, root, read, false)
+}
+
+/// Loads the test program `dst test` writes (spec item 148): `text`
+/// imports the `@test` functions of the project's files, private ones
+/// included, and calls the one its argument names. The statements of the
+/// files it imports, which may be scripts of their own, are left out.
+pub fn load_tests(
+    path: &str,
+    text: String,
+    root: &Path,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(
+        path,
+        text,
+        root,
+        &|file| std::fs::read_to_string(file),
+        true,
+    )
+}
+
+fn load_options(
+    path: &str,
+    text: String,
+    root: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    testing: bool,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
     let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let entry_name = entry_module_name(&root, Path::new(path));
@@ -735,7 +770,16 @@ pub fn load_with(
         }
     }
 
-    // Imported files only declare things.
+    // Imported files only declare things. The test program leaves out
+    // the statements of the scripts it imports.
+    if testing {
+        for module in &mut modules[1..] {
+            module
+                .program
+                .items
+                .retain(|item| !matches!(item, Item::Statement(_)));
+        }
+    }
     for module in &modules[1..] {
         for item in &module.program.items {
             if let Item::Statement(statement) = item {
@@ -794,7 +838,7 @@ pub fn load_with(
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
     let mut imported_names = Vec::new();
-    for module in &modules {
+    for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
             .declared
             .keys()
@@ -847,7 +891,7 @@ pub fn load_with(
                     diagnostics.push(diagnostic);
                     continue;
                 };
-                if target.private.contains(&name.name) {
+                if target.private.contains(&name.name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
                             format!("`{}` is private to `{}`", name.name, target.name),
@@ -1365,7 +1409,7 @@ fn database_files(
 
 /// The Destrier files below `folder`, leaving out migrations, hidden
 /// folders and build output.
-fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+pub fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     if depth > 8 {
         return;
     }
