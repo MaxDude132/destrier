@@ -675,14 +675,14 @@ impl Generator<'_> {
                         .any(|table| table.class == row && !table.translated.is_empty());
                     let read = if translated {
                         format!(
-                            "found = {row_type}.read_all#(rows, 0, empty)!\n        {row_type}.translate_all#(found, none)"
+                            "found# = {row_type}.read_all#(rows#, 0, empty#)!\n        {row_type}.translate_all#(found#, none)"
                         )
                     } else {
-                        format!("{row_type}.read_all#(rows, 0, empty)")
+                        format!("{row_type}.read_all#(rows#, 0, empty#)")
                     };
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows = {call}!\n        empty: List<{row_type}> = []\n        {read}\n    }}\n",
+                        "    fun {function}({}) -> List<{row_type}> ! {error} {{\n        rows# = {call}!\n        empty#: List<{row_type}> = []\n        {read}\n    }}\n",
                         declared.join(", ")
                     );
                     rows_classes.push(row);
@@ -690,7 +690,7 @@ impl Generator<'_> {
                 None => {
                     let _ = writeln!(
                         self.source,
-                        "    fun {function}({}) -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n",
+                        "    fun {function}({}) -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n",
                         declared.join(", ")
                     );
                 }
@@ -914,17 +914,17 @@ impl Generator<'_> {
         let values: Vec<String> = names
             .iter()
             .map(|name| {
-                format!("        values_{name} = {sql}.translated_values({name}, {default_text})")
+                format!("        {name}#values = {sql}.translated_values({name}, {default_text})")
             })
             .collect();
         let keys: Vec<String> = names
             .iter()
-            .map(|name| format!("values_{name}.keys()"))
+            .map(|name| format!("{name}#values.keys()"))
             .collect();
-        let maps: Vec<String> = names.iter().map(|name| format!("values_{name}")).collect();
+        let maps: Vec<String> = names.iter().map(|name| format!("{name}#values")).collect();
         let _ = writeln!(
             out,
-            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty: List<String> = []\n        languages = empty.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages, 0, {})\n    }}\n",
+            "    fun write_translations#(id: Int, {}) -> Bool ! {error} {{\n{}\n        empty#: List<String> = []\n        languages# = empty#.append_all({}).to_set().to_list()\n        {class}.write_languages#(id, languages#, 0, {})\n    }}\n",
             declared.join(", "),
             values.join("\n"),
             keys.join(").append_all("),
@@ -954,7 +954,11 @@ impl Generator<'_> {
             out,
             "    fun write_languages#(id: Int, languages: List<String>, index: Int, {}) -> Bool ! {error} {{\n        language = languages.get(index) ?? return true\n        {class}.known_language#(language)!\n        {call}!\n        {class}.write_languages#(id, languages, index + 1, {})\n    }}\n",
             map_parameters.join(", "),
-            maps.join(", ")
+            names
+                .iter()
+                .map(|name| format!("values_{name}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         out
     }
@@ -1167,7 +1171,7 @@ impl Generator<'_> {
         if table.translated.is_empty() {
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        rows = {call}!\n        {class}.read#(rows, 0)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        rows# = {call}!\n        {class}.read#(rows#, 0)\n    }}\n",
                 parameters.join(", ")
             );
         } else {
@@ -1179,7 +1183,7 @@ impl Generator<'_> {
             let names = names.join(", ");
             let _ = writeln!(
                 out,
-                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows = {call}!\n        created = {class}.read#(rows, 0)!\n        {class}.write_translations#(created.id, {names})!\n        {class}.by_id#(created.id)\n    }}\n",
+                "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows# = {call}!\n        created# = {class}.read#(rows#, 0)!\n        {class}.write_translations#(created#.id, {names})!\n        {class}.by_id#(created#.id)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -1297,7 +1301,7 @@ impl Generator<'_> {
         );
         let _ = writeln!(
             out,
-            "    fun delete() -> Int ! {error} {{\n        rows = {call}!\n        rows.changed\n    }}\n"
+            "    fun delete() -> Int ! {error} {{\n        rows# = {call}!\n        rows#.changed\n    }}\n"
         );
 
         // One language of the row's translated columns.
