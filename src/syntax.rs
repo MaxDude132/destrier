@@ -27,6 +27,10 @@ pub struct Program {
     /// The `table User` lines of databases, by the table's full name, once
     /// the loader has moved the tables they name into their databases.
     pub listed_tables: Vec<Identifier>,
+    /// Each name written in an import (the imported name, and its `as`
+    /// name), with the span of the declaration's name it stands for: what
+    /// the language server finds, renames and completes. Set by the loader.
+    pub imported_names: Vec<(Span, Span)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
