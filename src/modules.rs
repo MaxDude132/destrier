@@ -26,13 +26,15 @@ use std::path::{Path, PathBuf};
 
 /// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
-pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n";
+pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n\
+class Pointer {\n    address: Int\n\n    fun equals(other: Pointer) -> Bool {\n        self.address == other.address\n    }\n}\n\
+class ForeignError {\n    function: String\n    message: String\n    code: Int\n\n    fun to_string() -> String {\n        \"{self.function}: {self.message}\"\n    }\n}\n";
 
 /// The name shown for the file of built-in declarations.
 pub const BUILT_IN_FILE: &str = "<built-in>";
 
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
-pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
+pub const BUILT_IN_NAMES: [&str; 3] = ["Pair", "Pointer", "ForeignError"];
 
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
@@ -180,6 +182,237 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
     ["print", "read_line", "panic"]
         .into_iter()
         .find(|function| *function == name)
+}
+
+/// The hidden field of a handle's class, holding the runtime's object for
+/// its pointer. No program can write a name starting with `#`.
+pub const HANDLE_FIELD: &str = "#resource";
+
+/// Turns each function of a `foreign` block into a plain function, taking
+/// and giving the Destrier types of its C types, whose body is the call of
+/// the C function ([`ExpressionKind::Foreign`]), and each handle into a
+/// class with a `close()` method.
+fn expand_foreign(program: &mut Program) {
+    if !program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Foreign(_)))
+    {
+        return;
+    }
+    let items = std::mem::take(&mut program.items);
+    for item in items {
+        let Item::Foreign(foreign) = item else {
+            program.items.push(item);
+            continue;
+        };
+        for handle in &foreign.handles {
+            program
+                .items
+                .push(Item::Class(handle_class(&foreign.library, handle)));
+        }
+        for function in foreign.functions {
+            program
+                .items
+                .push(Item::Function(foreign_function(&foreign.library, function)));
+        }
+    }
+}
+
+fn named_type(name: &str, span: Span) -> TypeExpression {
+    TypeExpression {
+        kind: TypeKind::Named {
+            name: Identifier {
+                name: name.to_string(),
+                span,
+            },
+            arguments: Vec::new(),
+        },
+        span,
+    }
+}
+
+/// Whether a foreign block's library is a file (`"./native/blur.c"`,
+/// `"lib/libx.a"`) rather than a library name (`"m"`).
+pub fn is_library_path(library: &str) -> bool {
+    library.contains('/')
+        || [".c", ".a", ".so", ".dylib", ".o"]
+            .iter()
+            .any(|extension| library.ends_with(extension))
+}
+
+/// Makes the file a foreign block names relative to the file declaring it.
+fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
+    for item in items {
+        let functions: Vec<&mut Function> = match item {
+            Item::Function(function) => vec![function],
+            Item::Class(class) => class.methods.iter_mut().collect(),
+            _ => continue,
+        };
+        for function in functions {
+            let [Statement::Expression(expression)] = function.body.statements.as_mut_slice()
+            else {
+                continue;
+            };
+            let span = expression.span;
+            let ExpressionKind::Foreign(call) = &mut expression.kind else {
+                continue;
+            };
+            if !is_library_path(&call.library) || Path::new(&call.library).is_absolute() {
+                continue;
+            }
+            let file = Path::new(&sources.file(span.start).name);
+            let folder = file.parent().unwrap_or(Path::new(""));
+            let joined = folder.join(&call.library);
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            call.library = resolved.display().to_string();
+        }
+    }
+}
+
+/// The Destrier type a C type is seen as.
+pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
+    let name = match (ty.ty, &ty.handle) {
+        (ForeignType::Handle, Some((name, _))) => name.as_str(),
+        (ForeignType::Float32 | ForeignType::Float, _) => "Float",
+        (ForeignType::Bool, _) => "Bool",
+        (ForeignType::String, _) => "String",
+        (ForeignType::Pointer | ForeignType::Handle, _) => "Pointer",
+        _ => "Int",
+    };
+    let named = named_type(name, ty.span);
+    if ty.optional {
+        TypeExpression {
+            kind: TypeKind::Optional(Box::new(named)),
+            span: ty.span,
+        }
+    } else {
+        named
+    }
+}
+
+/// `class Name { #resource: String; fun close() { release } }` for a handle.
+fn handle_class(library: &str, handle: &ForeignHandle) -> Class {
+    let span = handle.span;
+    let ty = ForeignTypeExpression {
+        ty: ForeignType::Handle,
+        handle: Some((handle.name.name.clone(), handle.release.clone())),
+        optional: false,
+        span,
+    };
+    let call = ForeignCall {
+        library: library.to_string(),
+        symbol: handle.release.clone(),
+        parameters: vec![ty],
+        result: None,
+        arguments: vec![Expression {
+            kind: ExpressionKind::SelfValue,
+            span,
+        }],
+        closes: true,
+        pure: false,
+    };
+    let close = Function {
+        name: Identifier {
+            name: "close".to_string(),
+            span: handle.name.span,
+        },
+        type_parameters: Vec::new(),
+        parameters: vec![Parameter::SelfParameter(span)],
+        return_type: None,
+        body: Block {
+            statements: vec![Statement::Expression(Expression {
+                kind: ExpressionKind::Foreign(Box::new(call)),
+                span,
+            })],
+            span,
+        },
+        span,
+    };
+    Class {
+        name: handle.name.clone(),
+        type_parameters: Vec::new(),
+        fields: vec![Field {
+            name: Identifier {
+                name: HANDLE_FIELD.to_string(),
+                span,
+            },
+            type_expression: named_type("String", span),
+            exposed: false,
+            default: None,
+        }],
+        methods: vec![close],
+        span,
+    }
+}
+
+/// `T ! ForeignError`: every call of a C function can fail.
+fn fallible_foreign(success: Option<TypeExpression>, span: Span) -> TypeExpression {
+    let success = success.unwrap_or(TypeExpression {
+        kind: TypeKind::Unit,
+        span,
+    });
+    TypeExpression {
+        kind: TypeKind::Fallible {
+            success: Box::new(success),
+            error: Box::new(named_type("ForeignError", span)),
+        },
+        span,
+    }
+}
+
+fn foreign_function(library: &str, function: ForeignFunction) -> Function {
+    let span = function.span;
+    let arguments = function
+        .parameters
+        .iter()
+        .map(|(name, _)| Expression {
+            kind: ExpressionKind::Name(name.name.clone()),
+            span: name.span,
+        })
+        .collect();
+    let call = ForeignCall {
+        library: library.to_string(),
+        symbol: function
+            .symbol
+            .clone()
+            .unwrap_or_else(|| function.name.name.clone()),
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect(),
+        result: function.result.clone(),
+        arguments,
+        closes: false,
+        pure: function.pure,
+    };
+    let body = Block {
+        statements: vec![Statement::Expression(Expression {
+            kind: ExpressionKind::Foreign(Box::new(call)),
+            span,
+        })],
+        span,
+    };
+    Function {
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(name, ty)| Parameter::Named {
+                name: name.clone(),
+                type_expression: foreign_type_expression(ty),
+                default: None,
+            })
+            .collect(),
+        return_type: Some(fallible_foreign(
+            function.result.as_ref().map(foreign_type_expression),
+            span,
+        )),
+        name: function.name,
+        type_parameters: Vec::new(),
+        body,
+        span,
+    }
 }
 
 /// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
@@ -727,6 +960,7 @@ pub fn load_with(
         .files
         .push(SourceFile::new(BUILT_IN_FILE, BUILT_IN.to_string()).at(base));
     items.extend(built_in.items);
+    resolve_foreign_paths(&mut items, &sources);
     let mut program = Program {
         items,
         private,
@@ -748,6 +982,7 @@ pub fn load_with(
 
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
+        expand_foreign(&mut program);
         make_apps(&mut program);
         // A store's `put` and `change` take a `time.Duration`: its module
         // comes along, under a name no file can write.
@@ -798,7 +1033,9 @@ impl Module {
                     }
                     &database.name
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {
+                    continue;
+                }
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
             if !name.name.contains('.') {
@@ -1591,7 +1828,7 @@ impl Renamer {
                 }
                 self.locals = saved;
             }
-            Item::Import(_) | Item::Migration(_) => {}
+            Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
         }
     }
 
@@ -1774,6 +2011,11 @@ impl Renamer {
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::SelfValue => {}
+            ExpressionKind::Foreign(call) => {
+                for value in &mut call.arguments {
+                    self.expression(value);
+                }
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value);
