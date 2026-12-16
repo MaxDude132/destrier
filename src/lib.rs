@@ -17,6 +17,7 @@ pub mod diagnostic;
 pub mod driver;
 pub mod enums;
 pub mod escape;
+pub mod equality;
 pub mod failures;
 pub mod fix;
 pub mod format;

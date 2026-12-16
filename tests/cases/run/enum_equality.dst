@@ -1,0 +1,19 @@
+// `==` on two values of an enum compares the variant, then the fields.
+enum Status {
+    Draft
+    Published
+    Scheduled { at: Int, note: String? }
+}
+
+enum Wrapper {
+    Holds { status: Status }
+}
+
+status = Status.Draft
+print(status == Status.Published)
+print(status == Status.Draft)
+s: Status = Status.Scheduled(3, none)
+print(s == Status.Scheduled(3, none))
+print(s != Status.Scheduled(3, "x"))
+print(Wrapper.Holds(Status.Draft) == Wrapper.Holds(Status.Draft))
+print([Status.Draft, Status.Published].contains(Status.Published))

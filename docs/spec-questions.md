@@ -985,3 +985,10 @@ Build step 5 (the thread pool) needed these.
     - Still no whole-module import (`import i18n`, then `i18n.fill`), as item 61 decided.
 
 120. **A `\r` escape in strings (issue #106).** `"\r"` is a carriage return, beside `\n`, `\t`, `\"`, `\\` and `\{`, so a program can write `"\r\n"` line breaks (form posts from a `<textarea>`, CSV, mail, headers) and name them in `replace` and `split`. `dst format` writes the character back as `\r`.
+
+121. **`==` on two values of an enum (issue #107).** `status == Status.Published` was refused unless the enum had an `equals` method, while the same expression worked in a database query (`Post.filter(Post.status == PostStatus.Published)`), and the error's help (an `equals` taking `Status.Published`) could not be followed. Built on 2026-12-16 (`src/equality.rs`):
+    - Two values of the same enum compare with `==` and `!=`, and so work with `contains`, `index_of` and the other places that compare items: equal when they are the same variant and each field is `==` to the other's. A variable typed by a variant (`status = Status.Draft`) and a value of the enum compare too.
+    - This holds when every field of every variant compares with `==`: a basic type, an optional of one, a class with an `equals` method, or an enum that compares the same way (cycles allowed). Otherwise `==` stays an error, whose help names the first field that does not compare. Enums with type parameters (`Tree<T>`) still need an `equals` of their own, since a `T` may not compare.
+    - An enum's own `equals` method, when written, is used instead, as for classes.
+    - The compiler writes the method as Destrier (`fun equals(other: E) -> Bool`, a `match` on both values) only for the enums a program compares, at `<equality>` positions, and checks the program again. Classes still opt in with their own `equals`: a class's fields can be anything, an enum's variants are usually plain values.
+
