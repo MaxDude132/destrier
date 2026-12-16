@@ -508,10 +508,11 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
     key.add(env!("CARGO_PKG_VERSION").as_bytes());
     if let Ok(metadata) = std::env::current_exe().and_then(std::fs::metadata) {
         key.add(&metadata.len().to_le_bytes());
-        if let Ok(since) = metadata
-            .modified()
-            .map(|modified| modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
-        {
+        if let Ok(since) = metadata.modified().map(|modified| {
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+        }) {
             key.add(&since.as_nanos().to_le_bytes());
         }
     }
@@ -574,7 +575,11 @@ fn prune_cache(folder: &Path) {
             .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > month));
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if stale && ["runtime-", "admin-", "page-"].iter().any(|kind| name.starts_with(kind)) {
+        if stale
+            && ["runtime-", "admin-", "page-"]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }

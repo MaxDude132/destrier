@@ -685,7 +685,11 @@ print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = 
 /// A schema in its own file, an admin program and a seed script without
 /// the admin, as in issues #96 and #97.
 fn schema_and_programs(work: &Path, migrated: bool) {
-    let migrate = if migrated { "    migrate on open\n" } else { "" };
+    let migrate = if migrated {
+        "    migrate on open\n"
+    } else {
+        ""
+    };
     std::fs::write(
         work.join("schema.dst"),
         format!(
@@ -961,12 +965,24 @@ print("accounts: {AdminUser.count()!}")
     };
     let added = run(&["admin", "user", "add", "max"], Some("a long secret"), b"");
     assert!(added.status.success(), "{}", text(&added));
-    assert!(text(&added).contains("added the admin account `max`"), "{}", text(&added));
-    let piped = run(&["admin", "user", "add", "ana"], None, b"another password\n");
+    assert!(
+        text(&added).contains("added the admin account `max`"),
+        "{}",
+        text(&added)
+    );
+    let piped = run(
+        &["admin", "user", "add", "ana"],
+        None,
+        b"another password\n",
+    );
     assert!(piped.status.success(), "{}", text(&piped));
     let short = run(&["admin", "user", "add", "bo"], None, b"short\n");
     assert!(!short.status.success());
-    assert!(text(&short).contains("at least 8 characters"), "{}", text(&short));
+    assert!(
+        text(&short).contains("at least 8 characters"),
+        "{}",
+        text(&short)
+    );
     let wrong = run(&["admin", "user"], None, b"");
     assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong));
     let normal = run(&[], None, b"");

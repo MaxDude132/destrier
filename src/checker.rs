@@ -2204,7 +2204,12 @@ impl Checker {
     /// `outcome`: `x is none` false gives `x` without `none`, `x is
     /// Failure(_)` false without the failure, `!` swaps, `||` false and `&&`
     /// true give what both sides give.
-    fn condition_facts(&self, condition: &Expression, outcome: bool, facts: &mut Vec<(String, Type)>) {
+    fn condition_facts(
+        &self,
+        condition: &Expression,
+        outcome: bool,
+        facts: &mut Vec<(String, Type)>,
+    ) {
         match &condition.kind {
             ExpressionKind::Is { value, pattern } if !outcome => {
                 let Some(name) = self.path_key(value) else {
@@ -2220,9 +2225,7 @@ impl Checker {
                 } = parts(ty);
                 let narrowed = match &pattern.kind {
                     PatternKind::None if optional => rebuild(&success, false, error.as_ref()),
-                    PatternKind::Failure(_) if error.is_some() => {
-                        rebuild(&success, optional, None)
-                    }
+                    PatternKind::Failure(_) if error.is_some() => rebuild(&success, optional, None),
                     _ => return,
                 };
                 match facts.iter_mut().find(|(known, _)| *known == name) {
@@ -2233,7 +2236,11 @@ impl Checker {
                         *known = rebuild(
                             &both.success,
                             both.optional && this.optional,
-                            if this.error.is_some() { both.error.as_ref() } else { None },
+                            if this.error.is_some() {
+                                both.error.as_ref()
+                            } else {
+                                None
+                            },
                         );
                     }
                     None => facts.push((name, narrowed)),
@@ -3312,7 +3319,6 @@ impl Checker {
             }
         }
     }
-
 
     fn binary(
         &mut self,

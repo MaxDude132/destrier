@@ -619,8 +619,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 );
                 self.begin_function(function, Returns::Script);
                 self.push_scope();
-                let value =
-                    self.call_function(Callable::Function(index), None, &[], Span::default(), false)?;
+                let value = self.call_function(
+                    Callable::Function(index),
+                    None,
+                    &[],
+                    Span::default(),
+                    false,
+                )?;
                 self.discard(value)?;
                 self.pop_scope()?;
                 let unit_value = self.unit_value();

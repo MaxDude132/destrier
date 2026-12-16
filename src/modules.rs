@@ -555,12 +555,9 @@ pub fn load_with(
                 if let Some(&earlier) = imported.get(bound) {
                     if names.get(bound) != Some(&full) {
                         diagnostics.push(
-                            Diagnostic::error(
-                                format!("`{bound}` is imported twice"),
-                                bound_span,
-                            )
-                            .with_label("imported again here")
-                            .with_related(earlier, "first imported here"),
+                            Diagnostic::error(format!("`{bound}` is imported twice"), bound_span)
+                                .with_label("imported again here")
+                                .with_related(earlier, "first imported here"),
                         );
                     }
                     continue;
@@ -621,7 +618,7 @@ pub fn load_with(
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),
-            admin_accounts: Vec::new(),
+        admin_accounts: Vec::new(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);

@@ -40,7 +40,11 @@ pub(super) struct NarrowedName {
 /// reads it: `x is none` false gives `x` there, `x is Failure(_)` false
 /// gives `x` without its failure, `!` swaps, `||` false and `&&` true give
 /// what both sides give. Paths of fields are narrowed where they are read.
-pub(super) fn condition_names(condition: &Expression, outcome: bool, names: &mut Vec<NarrowedName>) {
+pub(super) fn condition_names(
+    condition: &Expression,
+    outcome: bool,
+    names: &mut Vec<NarrowedName>,
+) {
     match &condition.kind {
         ExpressionKind::Is { value, pattern } if !outcome => {
             let ExpressionKind::Name(name) = &value.kind else {

@@ -51,9 +51,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
             Item::Function(mut function) => {
                 let (_, full) = methods
                     .iter()
-                    .find(|(placeholder, _)| {
-                        function.name.name == format!("{placeholder}.equals")
-                    })
+                    .find(|(placeholder, _)| function.name.name == format!("{placeholder}.equals"))
                     .expect("a generated method");
                 function.name.name = format!("{full}.equals");
                 Some(Item::Function(function))

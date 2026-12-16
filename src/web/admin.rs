@@ -778,19 +778,21 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
         .map(str::to_string)
         .collect();
     let mut editable_span = None;
-    let names_in =
-        |value: &Expression, setting: &str, problems: &mut Vec<Diagnostic>| -> Vec<String> {
-            let ExpressionKind::List(items) = &value.kind else {
-                problems.push(
-                    Diagnostic::error(format!("`{setting}` is a list of column names"), value.span)
-                        .with_label("not a plain list")
-                        .with_help("the admin's settings are read when the program is built"),
-                );
-                return Vec::new();
-            };
-            let mut found = Vec::new();
-            for item in items {
-                match super::generate::string_literal(item) {
+    let names_in = |value: &Expression,
+                    setting: &str,
+                    problems: &mut Vec<Diagnostic>|
+     -> Vec<String> {
+        let ExpressionKind::List(items) = &value.kind else {
+            problems.push(
+                Diagnostic::error(format!("`{setting}` is a list of column names"), value.span)
+                    .with_label("not a plain list")
+                    .with_help("the admin's settings are read when the program is built"),
+            );
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for item in items {
+            match super::generate::string_literal(item) {
                     Some(name) => match field_of(&name) {
                         Some(field) => found.push(field),
                         None if setting == "columns" && computed.contains(&name) => {
@@ -817,9 +819,9 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                             .with_label("not a plain string"),
                     ),
                 }
-            }
-            found
-        };
+        }
+        found
+    };
     for field in &class.fields {
         let name = field.name.name.as_str();
         let Some(value) = &field.default else {
@@ -984,8 +986,10 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
             } else if column.is_some_and(|column| column.read_only || field == "id") {
                 Some("a read-only column cannot be edited")
             } else if column.is_some_and(|column| {
-                !matches!(column.kind, "bool" | "int" | "float" | "string" | "enum" | "date")
-                    || !matches!(column.widget.as_str(), "text" | "email" | "url" | "color")
+                !matches!(
+                    column.kind,
+                    "bool" | "int" | "float" | "string" | "enum" | "date"
+                ) || !matches!(column.widget.as_str(), "text" | "email" | "url" | "color")
             }) {
                 Some("the list edits Bool, Int, Float, String, enum and Date columns")
             } else {
@@ -1012,7 +1016,13 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
         );
         let known = matches!(
             name.as_str(),
-            "label" | "validate" | "can_view" | "can_add" | "can_edit" | "can_delete" | "view_panel"
+            "label"
+                | "validate"
+                | "can_view"
+                | "can_add"
+                | "can_edit"
+                | "can_delete"
+                | "view_panel"
         );
         if let Some(action) = name.strip_prefix("action_") {
             spec.actions.push(action.to_string());
@@ -1138,9 +1148,10 @@ pub fn add_accounts(database: &mut Database) {
         |member| matches!(member, DatabaseMember::Table(table) if table.name.name == ACCOUNTS),
     );
     if !taken {
-        database
-            .members
-            .push(DatabaseMember::Table(accounts_table(ACCOUNTS, database.name.span)));
+        database.members.push(DatabaseMember::Table(accounts_table(
+            ACCOUNTS,
+            database.name.span,
+        )));
     }
 }
 
@@ -1561,7 +1572,10 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         let _ = writeln!(out, "    computed#0: Map<String, String> = Map()");
         for (index, name) in table.computed.iter().enumerate() {
             let method = format!("column_{name}");
-            let fallible = table.methods.get(&method).is_some_and(|found| found.fallible);
+            let fallible = table
+                .methods
+                .get(&method)
+                .is_some_and(|found| found.fallible);
             let call = self.hook(table, &method, "row").unwrap_or_default();
             let _ = writeln!(
                 out,
