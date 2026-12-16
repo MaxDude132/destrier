@@ -221,6 +221,75 @@ fn the_api_lists_searches_filters_and_changes_rows() {
     assert!(!docs.contains("/admin"), "{docs}");
 }
 
+/// Searching ignores the case of letters, accented ones too, on SQLite and
+/// on Postgres (issue #116: Postgres's `LIKE` does not, SQLite's does for
+/// ASCII only). The jump box and a reference's choices search the same way.
+const SEARCH: &str = r#"atomic {
+    ann = Author.create(name = "Ann")!
+    Post.create(title = "Django", author_id = ann.id)!
+    Post.create(title = "École", author_id = ann.id)!
+    Post.create(title = "ÉLAN 50%", author_id = ann.id)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+fun total(headers: Map<String, String>, path: String) -> String {
+    body = app.test(Request.get(path).with(headers = headers)).body
+    parts = body.split("\"total\":")
+    (parts.get(1) ?? body).split(",").first() ?? body
+}
+fun hits(headers: Map<String, String>, path: String) -> Int {
+    app.test(Request.get(path).with(headers = headers)).body.split("\"id\":").length() - 1
+}
+// `app.test` takes the query as written, not percent-encoded.
+for search in ["djan", "Djan", "DJANGO", "éco", "ÉCO", "élan", "0%", "5_", "x"] {
+    print("{search} {total(headers, "/admin/api/post?search={search}")}")
+}
+print("jump {hits(headers, "/admin/api/search?q=DJ")}")
+print("choices {hits(headers, "/admin/api/author/choices?search=aN")}")
+"#;
+
+#[test]
+fn search_ignores_case() {
+    let expected =
+        "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
+    let work = work("search-case");
+    let mut runs = vec![("sqlite", blog(":memory:", SEARCH))];
+    if let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") {
+        // An empty database first.
+        std::fs::write(
+            work.join("reset.dst"),
+            format!(
+                "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+                 Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
+            ),
+        )
+        .unwrap();
+        let reset = dst(&work, &["run", "reset.dst"]);
+        assert!(reset.status.success(), "{}", text(&reset));
+        let source = blog(":memory:", SEARCH)
+            .replace("sqlite(\":memory:\")", &format!("postgres({url:?})"))
+            .replace("from sql import sqlite,", "from sql import postgres,");
+        runs.push(("postgres", source));
+    } else {
+        eprintln!("skipped Postgres: set DESTRIER_POSTGRES_URL to test it");
+    }
+    for (name, source) in runs {
+        std::fs::write(work.join("blog.dst"), source).unwrap();
+        let ran = dst(&work, &["run", "blog.dst"]);
+        let output = text(&ran);
+        assert!(ran.status.success(), "{name}: {output}");
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            expected,
+            "{name}: {output}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The blog's tables in a file of their own, listed by the database: the
 /// admin works the same.
 #[test]

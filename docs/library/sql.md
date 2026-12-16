@@ -253,6 +253,7 @@ A condition is a Destrier expression about the table's columns, written with the
 - Comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` between a column and a value, or two columns; `column == none` and `column != none` for optional columns.
 - `&&`, `||` and `!`; a `Bool` column alone (`User.active`).
 - On `String` columns: `starts_with(text)`, `ends_with(text)`, `contains(text)` (matched literally, `%` and `_` included) and `is_empty()`.
+- The same on a column in lowercase or uppercase, to ignore the case of letters: `User.name.lowercase().contains(text.lowercase())`. The database changes the case (SQL's `lower` and `upper`); on SQLite these change accented Latin, Greek and Cyrillic letters like `lowercase` does, not only ASCII ones, and on Postgres they follow the database's locale (a database made with the `C` locale changes ASCII letters only). Without `lowercase()`, SQLite's `LIKE` ignores the case of ASCII letters where Postgres's does not, so a condition that must ignore case says so.
 - Through references: `Order.user.name == "Ana"` is about the user of each order, any number of references deep; through [relations](#conditions-through-relations), about some related row.
 - One of several values: `ids.contains(User.id)`, `["Ana", "Ben"].contains(User.name)`, with a list of values of the column's type (not for enum columns). An empty list matches no row.
 - Values may be any expression that does not mention the table: `User.age > limit + 1`.

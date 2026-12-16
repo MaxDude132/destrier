@@ -61,7 +61,7 @@ It asks for the password twice (8 characters or more), or reads it from `DESTRIE
 
 ## The page
 
-The page lists the tables on the left. A table's list shows its first five columns (other than `id`), 50 rows to a page, and a click on a column's name sorts by it. The search box searches as you type, through the table's text columns. Filters are offered for `Bool`, enum, reference, `Date` and `Instant` columns. A click on a row opens it in a panel beside the list, with a form for each column: a checkbox for a `Bool`, a list for an enum, a searchable list of the other table's rows for a reference, date pickers for dates. Saving checks the row first, and a mistake is shown under its field.
+The page lists the tables on the left. A table's list shows its first five columns (other than `id`), 50 rows to a page, and a click on a column's name sorts by it. The search box searches as you type, through the table's text columns, ignoring the case of letters (accented ones too), on SQLite as on Postgres. Filters are offered for `Bool`, enum, reference, `Date` and `Instant` columns. A click on a row opens it in a panel beside the list, with a form for each column: a checkbox for a `Bool`, a list for an enum, a searchable list of the other table's rows for a reference, date pickers for dates. Saving checks the row first, and a mistake is shown under its field.
 
 `Ctrl+K` (`⌘K` on a Mac) opens a box that jumps to any table or row by its name; `Escape` closes the panel or the box. The page's address follows what is shown (`/admin?table=post&search=hello&id=7`), so it can be shared, reloaded or bookmarked.
 

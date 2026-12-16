@@ -2797,8 +2797,29 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         parameters,
                     );
                 }
+                // `User.name.lowercase().contains(text)`: the column in
+                // lowercase (or uppercase), by the database's `lower`.
+                let (column, case) = match &object.kind {
+                    ExpressionKind::Call {
+                        callee: inner,
+                        arguments: none,
+                    } if none.is_empty() => match &inner.kind {
+                        ExpressionKind::Field { object, field }
+                            if field.name == "lowercase" || field.name == "uppercase" =>
+                        {
+                            let function = if field.name == "lowercase" {
+                                "lower"
+                            } else {
+                                "upper"
+                            };
+                            (object.as_ref(), Some(function))
+                        }
+                        _ => (object.as_ref(), None),
+                    },
+                    _ => (object.as_ref(), None),
+                };
                 let Some(path) = self
-                    .column_path(object)
+                    .column_path(column)
                     .filter(|path| !path.steps.is_empty())
                 else {
                     return self.unsupported(expression);
@@ -2814,6 +2835,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             table,
                             last,
                             language.as_ref(),
+                            case,
                             &method,
                             argument.as_ref(),
                             parameters,
@@ -3254,11 +3276,16 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         table: TableId,
         step: &Identifier,
         language: Option<&Expression>,
+        case: Option<&str>,
         method: &str,
         argument: Option<&Expression>,
         parameters: &mut Vec<Expression>,
     ) -> Option<String> {
         let (column, name) = self.column_text(table, step, language, parameters)?;
+        let name = match case {
+            Some(function) => format!("{function}({name})"),
+            None => name,
+        };
         if column.kind != Kind::String {
             self.errors.push(
                 Diagnostic::error(

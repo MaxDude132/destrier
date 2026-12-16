@@ -1647,7 +1647,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(search)"))
+                .map(|field| format!("{class}.{field}.lowercase().contains(search.lowercase())"))
                 .collect();
             let _ = writeln!(
                 body,
@@ -1789,7 +1789,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(q)"))
+                .map(|field| format!("{class}.{field}.lowercase().contains(q.lowercase())"))
                 .collect();
             let _ = write!(
                 out,
@@ -1806,7 +1806,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let conditions: Vec<String> = table
                 .search
                 .iter()
-                .map(|field| format!("{class}.{field}.contains(search)"))
+                .map(|field| format!("{class}.{field}.lowercase().contains(search.lowercase())"))
                 .collect();
             format!(
                 "if search.is_empty() {{ {class}.query#() }} else {{ {class}.filter({}) }}",
@@ -1936,7 +1936,10 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             let plain = format!("{class}.{}", column.field);
             let named = format!("{plain}.in(\"{language}\")");
             for (from, to) in [
-                (format!("{plain}.contains("), format!("{named}.contains(")),
+                (
+                    format!("{plain}.lowercase()"),
+                    format!("{named}.lowercase()"),
+                ),
                 (
                     format!("{plain}.descending()"),
                     format!("{named}.descending()"),
