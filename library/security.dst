@@ -10,6 +10,7 @@
 
 from json import parse, Json
 from time import Duration, now
+from http import Body
 
 // Why a token was refused: not a token, signed with another secret,
 // changed, or expired.
@@ -181,6 +182,15 @@ private fun unbase64url(text: String) -> String ! TokenError {
         Failure(_) => fail TokenError("not a JSON Web Token")
         results => results.get(0) ?? ""
     }
+}
+
+// The SHA-256 digest of text or bytes: 32 bytes (`.to_hex()` for the usual
+// 64 hexadecimal digits). For checksums and content addresses; passwords
+// go through `hash_password`, which is slow on purpose.
+fun sha256(data: Body) -> Bytes {
+    results = fields(security_run("sha256_hex", bytes_text(data.to_bytes())))
+    hex = results.get(1) ?? panic("security: no SHA-256")
+    Bytes.from_hex(hex) ?? panic("security: SHA-256 not in hex")
 }
 
 // Runs an operation of the runtime: arguments and results go as fields.

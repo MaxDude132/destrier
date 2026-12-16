@@ -1089,7 +1089,11 @@ impl Generator {
                     let parse = self.name("json.parse");
                     let problem = self.server("body_problem");
                     let ty = self.type_text(&input.type_expression);
-                    let read = format!("{problem}({parse}<{ty}>(context.request.body))");
+                    let text = self.server("body_text");
+                    let checked = self.server("text_problem");
+                    let read = format!(
+                        "{checked}(context, {problem}({parse}<{ty}>({text}(context))))"
+                    );
                     let class = type_text(&input.type_expression);
                     if self.has_method(&class, "validate") {
                         let validator = self.validator(&class);
@@ -1110,7 +1114,10 @@ impl Generator {
                                 input.name
                             )
                         }
-                        _ => "!context.request.body.trim().is_empty()".to_string(),
+                        _ => format!(
+                            "!{}(context).trim().is_empty()",
+                            self.server("body_text")
+                        ),
                     };
                     format!("if {present} {{ {read} }} else {{ {helper}() }}")
                 }
