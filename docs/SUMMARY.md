@@ -13,6 +13,7 @@
 - [Generics](language/generics.md)
 - [Default values](language/defaults.md)
 - [Effects and concurrency in depth](language/effects.md)
+- [Calling C libraries](language/foreign.md)
 
 # Standard library
 

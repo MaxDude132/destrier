@@ -1,0 +1,6 @@
+foreign "sqlite3" {
+    handle Database = "sqlite3_close"
+    fun open(path: String, out: Pointer) -> Int32 = "sqlite3_open"
+    pure fun version() -> String = "sqlite3_libversion"
+    fun message(database: Database?) -> String?
+}

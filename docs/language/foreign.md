@@ -1,0 +1,185 @@
+# Calling C libraries
+
+A `foreign` block declares functions of a C library. Each becomes an
+ordinary Destrier function: it can be imported, passed by name and called
+like any other, and `dst build` links the library.
+
+```destrier
+foreign "m" {
+    pure fun cosine(x: Float) -> Float = "cos"
+    pure fun square_root(x: Float) -> Float = "sqrt"
+}
+
+print(cosine(0.0)!)
+print(square_root(2.0)!)
+```
+
+```text output
+1.0
+1.4142135623730951
+```
+
+The string after `foreign` names the library, and the string after `=` the C
+function, which can be left out when it is the Destrier name. Nothing reads the
+library's C headers: the declaration is the only description of the function,
+so it must match the C one exactly. A wrong declaration is not caught; it calls
+the function with the wrong values, or crashes the program. That is the one
+unsafe place in Destrier, and `foreign` marks it.
+
+## Types
+
+A declaration is written with C types, sized so that the call is right on every
+machine. The program passes and receives Destrier values:
+
+| In the declaration | C type | Seen as |
+| --- | --- | --- |
+| `Int8`, `Int16`, `Int32`, `Int64` | `int8_t` ... `int64_t` | `Int` |
+| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `uint8_t` ... `uint64_t` | `Int` |
+| `Size` | `size_t` | `Int` |
+| `Float32`, `Float` | `float`, `double` | `Float` |
+| `Bool` | `bool` | `Bool` |
+| `String` | `const char *` | `String` |
+| `Pointer` | `void *` | `Pointer` |
+| a handle's name | `void *` | the handle |
+
+Use `Int32` for C's `int` and `Int64` for `long` on 64-bit Linux and macOS. A
+`String` is given to C as UTF-8 text ending with a NUL byte, and text C gives
+back is copied: C keeps what it returned. A function without `->` returns
+nothing (`void`).
+
+`?` after `String`, `Pointer` or a handle lets a null pointer through: as an
+argument, `none` is passed as `NULL`; as a result, `NULL` gives `none`.
+
+```destrier
+foreign "c" {
+    fun environment(name: String) -> String? = "getenv"
+}
+
+print(environment("SURELY_NOT_SET")! ?? "not set")
+```
+
+```text output
+not set
+```
+
+## Every call can fail
+
+A foreign function gives `T ! ForeignError`. A call fails, without reaching C,
+when an `Int` does not fit in its C type or text holds a NUL character (which
+C would take as its end), and, after C returns, when the function left `errno`
+set or returned a null pointer where the declaration has no `?`. `errno` is
+cleared before each call.
+
+```destrier
+foreign "c" {
+    fun open_file(path: String, flags: Int32) -> Int32 = "open"
+    pure fun uppercase(character: Int32) -> Int32 = "toupper"
+}
+
+match open_file("/surely/not/here", 0) {
+    Failure(error) => print(error)
+    descriptor => print(descriptor)
+}
+match uppercase(99999999999) {
+    Failure(error) => print(error)
+    character => print(character)
+}
+```
+
+```text output
+open: No such file or directory
+toupper: 99999999999 does not fit in a C Int32
+```
+
+`ForeignError` has the C function's name (`function`), a `message`, and the
+`errno` value (`code`, 0 when the failure is not one). Some C functions set
+`errno` even when they succeed; their calls fail too, so check what the
+library documents and, when needed, wrap the call in a function that reads the
+result itself. Error codes a function returns (a negative number, say) are
+plain results: check them in a small Destrier function that fails with your own
+error.
+
+## Pointers and handles
+
+A `Pointer` is a raw address (`pointer.address`, an `Int`) that Destrier never
+frees: use it for pointers C keeps owning, or that the program frees itself
+with the library's function.
+
+A pointer the program owns is better declared as a `handle`, with the C
+function that frees it. A handle is a type of its own; Destrier gives its
+pointer to that function after the handle's last use, like any value it stops
+needing, or when a `with` block closes it. Using a handle after `close()`
+fails the call instead of giving C freed memory.
+
+```destrier file=native/counter.c
+#include <stdlib.h>
+
+typedef struct Counter { long value; } Counter;
+
+Counter *counter_new(long start) {
+    Counter *counter = malloc(sizeof *counter);
+    counter->value = start;
+    return counter;
+}
+
+long counter_add(Counter *counter, long amount) {
+    return counter->value += amount;
+}
+
+void counter_free(Counter *counter) {
+    free(counter);
+}
+```
+
+```destrier
+foreign "./native/counter.c" {
+    handle Counter = "counter_free"
+    fun counter(start: Int64) -> Counter = "counter_new"
+    fun add(counter: Counter, amount: Int64) -> Int64 = "counter_add"
+}
+
+with counter = counter(40)! {
+    print(add(counter, 2)!)
+}
+```
+
+```text output
+42
+```
+
+A handle can't be made with its class's name, only received from a foreign
+function. Copies of it (`counter.with()`) share the pointer, which is freed
+once all of them are done.
+
+## Order and threads
+
+Destrier runs code as soon as its inputs are ready. Calls into one library
+are effects on one target: they run one after another, in the order written,
+while other effects and other libraries run alongside, as most C libraries
+expect. Separate requests of a web server are separate runs, though, and may
+call a library at the same time: a library used by a server must allow that.
+
+`pure fun` declares a function without effects, such as `cos`: its calls run as
+soon as their arguments exist, on any thread, in any order. Declare a function
+`pure` only when it neither changes nor reads anything another call can change.
+A function that reads memory through a pointer is not pure, since a later
+call may free it.
+
+A handle's release function runs when the handle is no longer used, wherever
+that is: it is not ordered with the library's other calls.
+
+## Libraries and building
+
+The string after `foreign` is one of:
+
+- a library name: `"m"`, `"sqlite3"`, linked as `-lm`, `-lsqlite3` from the
+  system's library folders;
+- a C file, `"./native/blur.c"`, compiled with the program;
+- a library file, `"./lib/libblur.a"` or `"./lib/libblur.so"`, linked as it is.
+
+Paths are relative to the file holding the block. `DESTRIER_LIBRARY_PATH`
+adds folders (separated by `:`) to search for libraries, also when the program
+runs. `CC` picks the C compiler, as for the runtime.
+
+A page built for the browser (`dst build --target web`) cannot call C: keep
+foreign blocks in files that only the server imports.
