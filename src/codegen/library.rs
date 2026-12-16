@@ -869,6 +869,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::String => "destrier_compare_string",
             // An empty list literal: never called.
             CType::Never => "destrier_compare_int",
+            CType::Class(_) => {
+                let function = self.class_compare_function(ty, span)?;
+                return Ok(function.as_global_value().as_pointer_value().into());
+            }
             _ => {
                 return Err(CodegenError::new(
                     format!(
@@ -884,6 +888,62 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .as_global_value()
             .as_pointer_value()
             .into())
+    }
+
+    /// `int64 compare(ptr left, ptr right)` for a class ordered by its
+    /// `compare` method: the method's `Int` turned into -1, 0 or 1.
+    fn class_compare_function(&mut self, ty: &CType, span: Span) -> Result<FunctionValue<'ctx>> {
+        if let Some(function) = self.compare_helpers.get(ty) {
+            return Ok(*function);
+        }
+        let CType::Class(instance) = ty else {
+            unreachable!("only classes have compare methods");
+        };
+        let Some(callable) = self.method(self.class_of(*instance), "compare") else {
+            return Err(CodegenError::new(
+                "internal error: no `compare` method",
+                span,
+            ));
+        };
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let function_type = i64_type.fn_type(&[pointer.into(), pointer.into()], false);
+        let name = self.fresh("compare");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.compare_helpers.insert(ty.clone(), function);
+        let ty = ty.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Int), |this| {
+            let llvm = this.llvm_type(&ty);
+            let mut sides = Vec::new();
+            for index in 0..2 {
+                let slot = function
+                    .get_nth_param(index)
+                    .expect("two values")
+                    .into_pointer_value();
+                let value = Value {
+                    value: this.builder.build_load(llvm, slot, "")?,
+                    ty: ty.clone(),
+                };
+                // The method takes both values; they are borrowed here.
+                sides.push(this.own(value, false)?);
+            }
+            let right = sides.pop().expect("right");
+            let left = sides.pop().expect("left");
+            let order = this.call_method_values(callable, left, vec![right], span)?;
+            let sign = this
+                .call_runtime_value(
+                    "destrier_int_compare",
+                    &[order.value, this.small_int(0).into()],
+                )?
+                .into_int_value();
+            this.release(order.value, &CType::Int)?;
+            this.builder.build_return(Some(&sign))?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
     }
 
     /// `bool equal(ptr left, ptr right)` for values of a type, comparing two
