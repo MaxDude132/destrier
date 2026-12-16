@@ -1003,3 +1003,8 @@ Build step 5 (the thread pool) needed these.
     - The renderer's answer gains a field for it on its first line (head lines, status, language, redirect); a server fills it into the page where the build left a mark for it.
     - The name is the issue's; it does not clash with `i18n.languages()` (a server middleware) or `Head`'s field.
 
+124. **The visitor's language in a server's render (issue #99).** The render ahead was anonymous: its fetches carried no header of the browser's request, so a handler reading `lang: Language` (the `languages()` middleware) always saw the default language. Built on 2026-12-16:
+    - A page rendered for a request makes its fetches to its own server with that request's `accept-language` header and its `language` cookie (the middleware's default cookie name), unless the fetch sets that header itself. The page is answered with `vary: accept-language, cookie`.
+    - Other cookies are not passed on: a session cookie would put one visitor's private data into HTML that shared caches may hold (`cache-control: no-cache` allows keeping it). A `languages(cookie = "...")` with another name is not followed in the render; the `Accept-Language` header still is.
+    - Fetches to other hosts get nothing added.
+

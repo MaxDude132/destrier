@@ -1485,3 +1485,84 @@ app.serve(port = 0)!
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// A GET asking for HTML with more header lines (each ending in `\r\n`):
+/// the whole head and the body.
+fn get_html_with(port: u16, path: &str, headers: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\naccept: text/html\r\n{headers}connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_render_fetches_in_the_visitors_language() {
+    if !tools() {
+        return;
+    }
+    let work = work("render-language");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, p, text, fetch
+
+enum Msg {
+    Loaded { reply: Fetched }
+}
+
+fun view(shown: String) -> Html<Msg> {
+    p([], [text(shown)])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { reply } => Step(reply.body)
+    }
+}
+
+Page("...", view, update, run = [fetch("/api/hello", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server, Language, languages
+
+app = Server(frontend = "web/app.dst", middleware = [languages(supported = ["en", "fr"])])
+
+@app.get("/api/hello")
+fun hello(lang: Language) -> String {
+    if lang == "fr" { "Bonjour" } else { "Hello" }
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (mut child, port) = start_server(&work, "site");
+    let (head, body) = get_html_with(port, "/", "accept-language: fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    assert!(head.contains("vary: accept-language, cookie"), "{head}");
+    let (_, body) = get_html_with(port, "/", "cookie: session=abc; language=fr\r\n");
+    assert!(body.contains("<p>Bonjour</p>"), "{body}");
+    let (_, body) = get_html_with(port, "/", "");
+    assert!(body.contains("<p>Hello</p>"), "{body}");
+    let _ = child.kill();
+    let _ = child.wait();
+}

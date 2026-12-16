@@ -3860,6 +3860,42 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         free(copy);
         line += length + (end == NULL ? 0 : 1);
     }
+    // A page rendered for a request passes on the request's language
+    // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
+    // the fetch names that header itself.
+    const char *page_base = getenv("DESTRIER_PAGE_BASE");
+    const char *forwarded = getenv("DESTRIER_PAGE_HEADERS");
+    if (page_base != NULL && forwarded != NULL &&
+        strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
+        for (const char *at = forwarded; *at != '\0';) {
+            const char *end = strchr(at, '\n');
+            size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
+            const char *colon = memchr(at, ':', length);
+            bool named = false;
+            if (colon != NULL) {
+                size_t name_length = (size_t)(colon - at);
+                for (const char *given = headers->bytes; *given != '\0';) {
+                    if (strncasecmp(given, at, name_length) == 0 && given[name_length] == ':') {
+                        named = true;
+                        break;
+                    }
+                    const char *next = strchr(given, '\n');
+                    if (next == NULL) {
+                        break;
+                    }
+                    given = next + 1;
+                }
+            }
+            if (colon != NULL && !named) {
+                char *copy = allocate_bytes(length + 1);
+                memcpy(copy, at, length);
+                copy[length] = '\0';
+                list = curl.slist_append(list, copy);
+                free(copy);
+            }
+            at += length + (end == NULL ? 0 : 1);
+        }
+    }
     int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
     curl.easy_setopt(handle, CURL_URL, url->bytes);
     curl.easy_setopt(handle, CURL_NOSIGNAL, 1L);

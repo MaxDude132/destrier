@@ -2295,7 +2295,29 @@ static bool web_renderer_ready(const WebEmbedded *renderer) {
 
 // Runs the renderer for `path`; its output, or NULL when it failed or took
 // too long.
-static char *web_render(const char *path, size_t *length) {
+// The `language` cookie's `name=value` in a `cookie` header, or NULL.
+static const char *web_language_cookie(const char *cookies, size_t *length) {
+    for (const char *at = cookies; at != NULL && *at != '\0';) {
+        while (*at == ' ' || *at == ';') {
+            at++;
+        }
+        const char *end = strchr(at, ';');
+        size_t size = end == NULL ? strlen(at) : (size_t)(end - at);
+        if (size > 9 && strncmp(at, "language=", 9) == 0) {
+            *length = size;
+            return at;
+        }
+        at = end;
+    }
+    return NULL;
+}
+
+// Runs the renderer for `path`, as `request` asked for it; its output, or
+// NULL when it failed or took too long. The page's fetches to this server
+// carry the request's `accept-language` and `language` cookie, which the
+// `languages()` middleware reads, so the render comes in the visitor's
+// language. Other cookies (a session's) stay out: the render is anonymous.
+static char *web_render(const char *path, WebRequest *request, size_t *length) {
     const WebEmbedded *renderer = web_embedded("!renderer");
     if (renderer == NULL || web_base[0] == '\0' || !web_renderer_ready(renderer)) {
         return NULL;
@@ -2304,7 +2326,7 @@ static char *web_render(const char *path, size_t *length) {
     while (environ[count] != NULL) {
         count++;
     }
-    char **environment = calloc(count + 3, sizeof(char *));
+    char **environment = calloc(count + 4, sizeof(char *));
     size_t used = 0;
     for (size_t index = 0; index < count; index++) {
         if (strncmp(environ[index], "DESTRIER_PAGE_", 12) != 0) {
@@ -2318,12 +2340,26 @@ static char *web_render(const char *path, size_t *length) {
     snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
     environment[used++] = wanted;
     environment[used++] = base;
+    WebText forwarded = {0};
+    web_add_format(&forwarded, "DESTRIER_PAGE_HEADERS=");
+    const char *accept_language = web_header(request, "accept-language");
+    if (accept_language != NULL) {
+        web_add_format(&forwarded, "accept-language: %s\n", accept_language);
+    }
+    size_t cookie_length = 0;
+    const char *cookie = web_language_cookie(web_header(request, "cookie"), &cookie_length);
+    if (cookie != NULL) {
+        web_add_format(&forwarded, "cookie: %.*s\n", (int)cookie_length, cookie);
+    }
+    web_add(&forwarded, "", 1);
+    environment[used++] = forwarded.bytes;
     environment[used] = NULL;
 
     int ends[2];
     if (pipe(ends) != 0) {
         free(environment);
         free(wanted);
+        free(forwarded.bytes);
         return NULL;
     }
     posix_spawn_file_actions_t actions;
@@ -2338,6 +2374,7 @@ static char *web_render(const char *path, size_t *length) {
     posix_spawn_file_actions_destroy(&actions);
     free(environment);
     free(wanted);
+    free(forwarded.bytes);
     close(ends[1]);
     if (spawned != 0) {
         close(ends[0]);
@@ -2466,7 +2503,7 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     }
     web_add(&wanted, "", 1);
     size_t length = 0;
-    char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, &length);
+    char *rendered = connection->head_only ? NULL : web_render(wanted.bytes, request, &length);
     free(wanted.bytes);
     if (rendered == NULL && !connection->head_only) {
         return 0;
@@ -2552,6 +2589,8 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
         web_add(&reply, "\r\n", 2);
     }
     free(location.bytes);
+    // The render follows the visitor's language (see web_render).
+    web_add(&reply, "vary: accept-language, cookie\r\n", 31);
     web_add_common_headers(&reply, keep_alive);
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
