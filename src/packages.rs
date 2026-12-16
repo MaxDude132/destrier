@@ -1,4 +1,4 @@
-//! Packages: libraries shared between projects (spec item 143).
+//! Packages: libraries shared between projects (spec item 144).
 //!
 //! A project lists the packages it uses in `destrier.toml`, beside its entry
 //! script (or in a folder above it):

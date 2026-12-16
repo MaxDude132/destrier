@@ -1,5 +1,5 @@
 //! `dst add`, `dst remove` and `dst update`: editing the project's
-//! `destrier.toml` and bringing `destrier.lock` up to date (spec item 143).
+//! `destrier.toml` and bringing `destrier.lock` up to date (spec item 144).
 
 use destrier::diagnostic::render_all;
 use destrier::packages::{self, Effect, MANIFEST, Version};

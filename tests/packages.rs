@@ -1,4 +1,4 @@
-//! Packages (spec item 143): `destrier.toml`, git repositories with version
+//! Packages (spec item 144): `destrier.toml`, git repositories with version
 //! tags, minimal version selection, `destrier.lock`, allowed effects and the
 //! `dst add`, `dst remove` and `dst update` commands. Each test makes its own
 //! git repositories in a temporary folder and runs the `dst` binary.
