@@ -37,7 +37,7 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 16] = [
+const LIBRARY: [(&str, &str); 17] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -54,12 +54,13 @@ const LIBRARY: [(&str, &str); 16] = [
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("uuid", include_str!("../library/uuid.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 18] = [
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -105,6 +106,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
     ("security", &["security_run"], true),
     ("storage", &["security_run"], true),
     ("hashing", &["security_run"], true),
+    ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
