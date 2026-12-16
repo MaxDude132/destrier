@@ -21,6 +21,7 @@ from files import read_file, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
+from uuid import Uuid
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -825,6 +826,30 @@ fun read_float(context: Context, location: String, name: String) -> Float ! Prob
 fun read_bool(context: Context, location: String, name: String) -> Bool ! Problem {
     text = text_of(context, location, name) ?? fail missing(location, name)
     bool_of(text) ?? fail not_a(location, name, "true or false", text)
+}
+
+fun read_uuid(context: Context, location: String, name: String) -> Uuid ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    uuid_of(location, name, text)!
+}
+
+fun read_optional_uuid(context: Context, location: String, name: String) -> Uuid? ! Problem {
+    text = text_of(context, location, name)
+    text? { uuid_of(location, name, text)! } else { none }
+}
+
+fun read_uuids(context: Context, name: String) -> List<Uuid> ! Problem {
+    fun one(text: String) -> Uuid ! Problem {
+        uuid_of("query", name, text)!
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+private fun uuid_of(location: String, name: String, text: String) -> Uuid ! Problem {
+    match Uuid.parse(text) {
+        Failure(_) => fail not_a(location, name, "a UUID", text)
+        found => found
+    }
 }
 
 fun read_optional_string(context: Context, location: String, name: String) -> String? ! Problem {

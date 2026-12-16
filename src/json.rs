@@ -567,13 +567,14 @@ impl Generator<'_> {
     }
 }
 
-/// The `time` module's classes that JSON holds as text in ISO 8601 form:
-/// `"2026-12-14"`, `"09:30:00"`, `"2026-12-14T09:30:00"` and
-/// `"2026-12-14T09:30:00Z"`.
+/// The library classes that JSON holds as text, read with their `parse`:
+/// the `time` module's in ISO 8601 form (`"2026-12-14"`, `"09:30:00"`,
+/// `"2026-12-14T09:30:00"`, `"2026-12-14T09:30:00Z"`) and `uuid.Uuid`
+/// (spec item 139).
 fn is_time_text(name: &str) -> bool {
     matches!(
         name,
-        "time.Date" | "time.Time" | "time.DateTime" | "time.Instant"
+        "time.Date" | "time.Time" | "time.DateTime" | "time.Instant" | "uuid.Uuid"
     )
 }
 

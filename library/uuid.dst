@@ -1,43 +1,88 @@
-// UUIDs (RFC 9562) as text: `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f`, in
-// lowercase, the way JSON, URLs and databases carry them.
+// UUIDs (RFC 9562): ids made without asking anyone, unique everywhere.
 //
-//     from uuid import uuid7
+//     from uuid import Uuid
 //
-//     id = uuid7()
+//     id = Uuid.time_ordered()
+//     print(id)   // 0193d4f2-7e3a-7b1e-9c4d-5a6b7c8d9e0f
 //
-// `uuid4()` is random. `uuid7()` starts with the time in milliseconds, so
-// that ids made later sort after (a database index on them stays compact);
-// it shows when it was made, so use `uuid4()` where that must stay private.
-// A `uuid4()` holds 122 random bits and a `uuid7()` 74 besides its time:
-// enough that two are never the same.
+// `Uuid.random()` is random (version 4). `Uuid.time_ordered()` starts with
+// the time in milliseconds (version 7), so that ids made later sort after
+// and a database index on them stays compact; it shows when it was made, so
+// use `Uuid.random()` where that must stay private. A `Uuid` is written as
+// text in JSON, is a `UUID` column in Postgres (text in SQLite), and is read
+// from a route's path or query like an `Int`.
 
 from regex import Regex
+from time import Instant
 
-// A random UUID (version 4).
-fun uuid4() -> String {
-    make("4")
-}
+// Why a text is not a UUID.
+class UuidError {
+    message: String
 
-// A UUID that starts with the current Unix time in milliseconds (version
-// 7), so that UUIDs sort in the order they were made (within a
-// millisecond, in any order).
-fun uuid7() -> String {
-    make("7")
-}
-
-// Whether `text` is a UUID written the usual way: 32 hexadecimal digits in
-// groups of 8, 4, 4, 4 and 12 joined by `-`, in either case. Any version.
-fun is_uuid(text: String) -> Bool {
-    Regex(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").matches(text)
-}
-
-// The version of the UUID `text` (4 or 7 for the ones this module makes),
-// or `none` when it is not a UUID.
-fun uuid_version(text: String) -> Int? {
-    if !is_uuid(text) {
-        return none
+    fun to_string() -> String {
+        self.message
     }
-    "0123456789abcdef".index_of(text.slice(14, 15).lowercase())
+}
+
+class Uuid {
+    // The UUID as 32 lowercase hexadecimal digits in groups of 8, 4, 4, 4
+    // and 12 joined by `-`. Make one with `random`, `time_ordered` or
+    // `parse`.
+    text: String
+
+    // A random UUID (version 4): 122 random bits.
+    fun random() -> Uuid {
+        Uuid(make("4"))
+    }
+
+    // A UUID that starts with the current Unix time in milliseconds,
+    // followed by 74 random bits (version 7): UUIDs sort in the order they
+    // were made (within one millisecond, in any order).
+    fun time_ordered() -> Uuid {
+        Uuid(make("7"))
+    }
+
+    // The UUID written in `text`: 32 hexadecimal digits in groups of 8, 4,
+    // 4, 4 and 12 joined by `-`, in either case, of any version. Braces and
+    // `urn:uuid:` around it are not read.
+    fun parse(text: String) -> Uuid ! UuidError {
+        if !Regex(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").matches(text) {
+            fail UuidError("not a UUID: \"{text}\"")
+        }
+        Uuid(text.lowercase())
+    }
+
+    // The UUID with every bit 0, `00000000-0000-0000-0000-000000000000`.
+    fun nil() -> Uuid {
+        Uuid("00000000-0000-0000-0000-000000000000")
+    }
+
+    // Its version: 4 for `random`, 7 for `time_ordered`.
+    fun version() -> Int {
+        "0123456789abcdef".index_of(self.text.slice(14, 15)) ?? 0
+    }
+
+    // When a time-ordered UUID (version 7) was made, to the millisecond;
+    // `none` for other versions.
+    fun made_at() -> Instant? {
+        if self.version() != 7 {
+            return none
+        }
+        digits = self.text.slice(0, 8) + self.text.slice(9, 13)
+        fun add(total: Int, digit: String) -> Int {
+            total * 16 + ("0123456789abcdef".index_of(digit) ?? 0)
+        }
+        milliseconds = digits.characters().fold(0, add)
+        Instant(milliseconds * 1000000)
+    }
+
+    fun equals(other: Uuid) -> Bool {
+        self.text == other.text
+    }
+
+    fun to_string() -> String {
+        self.text
+    }
 }
 
 private fun make(version: String) -> String {

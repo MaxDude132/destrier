@@ -444,6 +444,7 @@ impl Writer<'_> {
                 ("Float", []) => json!({ "type": "number" }),
                 ("String", []) => json!({ "type": "string" }),
                 ("Bool", []) => json!({ "type": "boolean" }),
+                ("uuid.Uuid", []) => json!({ "type": "string", "format": "uuid" }),
                 ("server.Upload", []) => json!({ "type": "string", "format": "binary" }),
                 ("server.Image", []) => json!({
                     "type": "string",
