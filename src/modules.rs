@@ -37,7 +37,7 @@ pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 14] = [
+const LIBRARY: [(&str, &str); 15] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -45,6 +45,7 @@ const LIBRARY: [(&str, &str); 14] = [
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
     ("mail", include_str!("../library/mail.dst")),
+    ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("random", include_str!("../library/random.dst")),
     ("security", include_str!("../library/security.dst")),
@@ -57,7 +58,7 @@ const LIBRARY: [(&str, &str); 14] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 17] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
@@ -102,6 +103,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
     ("random", &["system_seed"], true),
     ("security", &["security_run"], true),
     ("storage", &["security_run"], true),
+    ("oauth", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
@@ -294,7 +296,7 @@ pub fn load_with(
     load_options(path, text, root, read, false)
 }
 
-/// Loads the test program `dst test` writes (spec item 141): `text`
+/// Loads the test program `dst test` writes (spec item 142): `text`
 /// imports the `@test` functions of the project's files, private ones
 /// included, and calls the one its argument names. The statements of the
 /// files it imports, which may be scripts of their own, are left out.

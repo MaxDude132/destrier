@@ -1,4 +1,4 @@
-//! Tests of `dst test` and `expect` (spec item 141): finding the `@test`
+//! Tests of `dst test` and `expect` (spec item 142): finding the `@test`
 //! functions of a project, running each in its own process, reporting
 //! failed checks, failures and panics, and giving each test fresh
 //! databases (SQLite files and, when `DESTRIER_POSTGRES_URL` is set,
