@@ -3271,6 +3271,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         Some(format!("COALESCE({name} IN (?), FALSE)"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn method_predicate(
         &mut self,
         table: TableId,
