@@ -1,0 +1,4 @@
+foreign "c" {
+    handle Memory = "free"
+}
+memory = Memory("not a pointer")

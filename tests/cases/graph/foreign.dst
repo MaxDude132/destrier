@@ -1,0 +1,13 @@
+foreign "m" {
+    pure fun cosine(x: Float) -> Float = "cos"
+}
+foreign "c" {
+    fun seed(value: UInt32) = "srand"
+    fun next() -> Int32 = "rand"
+}
+seed(1)!
+first = next()!
+angle = cosine(0.5)!
+second = next()!
+print(first + second)
+print(angle)

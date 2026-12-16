@@ -1,0 +1,5 @@
+Foreign "sqlite3"
+  Handle Database = "sqlite3_close"
+  Fun open(path: String, out: Pointer) -> Int32 = "sqlite3_open"
+  Pure Fun version() -> String = "sqlite3_libversion"
+  Fun message(database: Database?) -> String?
