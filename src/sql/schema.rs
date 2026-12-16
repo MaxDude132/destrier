@@ -4,6 +4,7 @@
 //! tables a statement may reach through triggers, cascades and views.
 
 use super::analyze::{self, Catalog, Column, Kind, Operation, Relation};
+use super::backend::{BACKENDS, Postgres};
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::syntax::*;
@@ -175,7 +176,7 @@ fn short_name(full: &str) -> String {
 }
 
 /// The text of a string literal with no interpolation.
-fn plain_text(expression: &Expression) -> Option<String> {
+pub fn plain_text(expression: &Expression) -> Option<String> {
     let ExpressionKind::String(parts) = &expression.kind else {
         return None;
     };
@@ -1247,249 +1248,21 @@ impl Schema {
         Ok(order)
     }
 
-    /// The statements that create the database, for SQLite then Postgres,
-    /// in the form the runtime takes: sections separated by \x1e,
-    /// statements by \x1f.
+    /// The statements that create the database, in the form the runtime
+    /// takes: sections separated by \x1e, statements by \x1f. First each
+    /// backend's statements, in the order of [`BACKENDS`], then the query
+    /// that describes an existing Postgres database and the description
+    /// this schema gives (see [`Postgres::catalog_check`]).
     pub fn creation(&self) -> Result<String, String> {
         let order = self.creation_order()?;
-        let mut sqlite = Vec::new();
-        let mut postgres = Vec::new();
-        for &index in &order {
-            sqlite.push(self.create_table(index, false));
-            postgres.push(self.create_table(index, true));
-        }
-        sqlite.extend(self.view_statements());
-        postgres.extend(self.view_statements());
-        sqlite.extend(self.trigger_statements(false));
-        postgres.extend(self.trigger_statements(true));
-        let (check, expected) = self.postgres_check();
-        Ok(format!(
-            "{}\x1e{}\x1e{check}\x1e{expected}",
-            sqlite.join("\x1f"),
-            postgres.join("\x1f")
-        ))
-    }
-
-    /// `CREATE VIEW` for each view, in order.
-    pub fn view_statements(&self) -> Vec<String> {
-        self.views
+        let mut sections: Vec<String> = BACKENDS
             .iter()
-            .map(|view| format!("CREATE VIEW {} AS {}", quote(&view.sql), view.query.trim()))
-            .collect()
-    }
-
-    /// The statements that create the triggers: one each on SQLite; a
-    /// function and the trigger on Postgres.
-    pub fn trigger_statements(&self, postgres: bool) -> Vec<String> {
-        let mut statements = Vec::new();
-        for trigger in &self.triggers {
-            let table = &self.tables[trigger.table];
-            let timing = if trigger.before { "BEFORE" } else { "AFTER" };
-            let event = match trigger.event {
-                Operation::Insert => "INSERT",
-                Operation::Update => "UPDATE",
-                _ => "DELETE",
-            };
-            let body: String = trigger
-                .statements
-                .iter()
-                .map(|statement| format!("{statement}; "))
-                .collect();
-            if !postgres {
-                statements.push(format!(
-                    "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW BEGIN {body}END",
-                    quote(&trigger.name),
-                    quote(&table.sql)
-                ));
-                continue;
-            }
-            let function = format!("{}_function", trigger.name);
-            statements.push(format!(
-                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $destrier${}$destrier$",
-                quote(&function),
-                postgres_trigger_body(&body)
-            ));
-            statements.push(format!(
-                "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW EXECUTE FUNCTION {}()",
-                quote(&trigger.name),
-                quote(&table.sql),
-                quote(&function)
-            ));
-        }
-        statements
-    }
-
-    /// The statements that drop every view and trigger, before a migration
-    /// changes the tables under them.
-    pub fn drop_views_and_triggers(&self, postgres: bool) -> Vec<String> {
-        let mut statements = Vec::new();
-        for trigger in &self.triggers {
-            if postgres {
-                statements.push(format!(
-                    "DROP TRIGGER IF EXISTS {} ON {}",
-                    quote(&trigger.name),
-                    quote(&self.tables[trigger.table].sql)
-                ));
-                statements.push(format!(
-                    "DROP FUNCTION IF EXISTS {}()",
-                    quote(&format!("{}_function", trigger.name))
-                ));
-            } else {
-                statements.push(format!("DROP TRIGGER IF EXISTS {}", quote(&trigger.name)));
-            }
-        }
-        for view in self.views.iter().rev() {
-            statements.push(format!("DROP VIEW IF EXISTS {}", quote(&view.sql)));
-        }
-        statements
-    }
-
-    /// How an existing Postgres database is compared with the schema: a
-    /// query describing the declared tables and views as they are, one line
-    /// per column, key, unique column, reference, trigger and rule, and the
-    /// description the schema gives. The query also counts the declared
-    /// tables and views that exist: none means the database is empty.
-    fn postgres_check(&self) -> (String, String) {
-        let text = |value: &str| format!("('{}')", value.replace('\'', "''"));
-        let mut names: Vec<String> = self.tables.iter().map(|table| text(&table.sql)).collect();
-        names.extend(self.views.iter().map(|view| text(&view.sql)));
-        if names.is_empty() {
-            names.push("(NULL)".to_string());
-        }
-        let query = format!(
-            "WITH relation AS (SELECT c.oid, c.relname, c.relkind FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = current_schema() AND c.relname IN (SELECT name FROM (VALUES {}) AS declared(name))) \
-             SELECT (SELECT count(*) FROM relation), coalesce((SELECT string_agg(line, E'\\n' ORDER BY line COLLATE \"C\") FROM (\
-             SELECT 'relation ' || relname || ' ' || relkind::text AS line FROM relation \
-             UNION ALL SELECT 'column ' || r.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod) \
-             || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END FROM relation r \
-             JOIN pg_attribute a ON a.attrelid = r.oid WHERE r.relkind <> 'v' AND a.attnum > 0 AND NOT a.attisdropped \
-             UNION ALL SELECT 'constraint ' || r.relname || ' ' || co.contype::text || ' (' || \
-             (SELECT string_agg(a.attname, ',' ORDER BY a.attname) FROM pg_attribute a WHERE a.attrelid = r.oid AND a.attnum = ANY(co.conkey)) \
-             || ')' || CASE WHEN co.contype = 'f' THEN ' ' || (SELECT relname FROM pg_class WHERE oid = co.confrelid) || ' ' || co.confdeltype::text ELSE '' END \
-             FROM relation r JOIN pg_constraint co ON co.conrelid = r.oid WHERE co.contype IN ('p', 'u', 'f') \
-             UNION ALL SELECT 'trigger ' || r.relname || ' ' || t.tgname || ' ' || t.tgtype::text || ' ' || p.proname || ' ' || p.prosrc \
-             FROM relation r JOIN pg_trigger t ON t.tgrelid = r.oid JOIN pg_proc p ON p.oid = t.tgfoid WHERE NOT t.tgisinternal \
-             UNION ALL SELECT 'rule ' || r.relname || ' ' || w.rulename FROM relation r \
-             JOIN pg_rewrite w ON w.ev_class = r.oid WHERE w.rulename <> '_RETURN') AS lines), '')",
-            names.join(", ")
-        );
-        let mut lines = Vec::new();
-        for table in &self.tables {
-            lines.push(format!("relation {} r", table.sql));
-            for columns in &table.unique_together {
-                let mut names = columns.clone();
-                names.sort();
-                lines.push(format!("constraint {} u ({})", table.sql, names.join(",")));
-            }
-            for column in &table.columns {
-                let ty = match column.kind {
-                    Kind::Int => "bigint",
-                    Kind::Float => "double precision",
-                    Kind::String => "text",
-                    Kind::Bool => "boolean",
-                    Kind::Date => "date",
-                    Kind::Instant => "timestamp with time zone",
-                };
-                let not_null = if column.optional { "" } else { " not null" };
-                lines.push(format!(
-                    "column {}.{} {ty}{not_null}",
-                    table.sql, column.name
-                ));
-                if column.name == "id" {
-                    lines.push(format!("constraint {} p (id)", table.sql));
-                }
-                if column.unique {
-                    lines.push(format!("constraint {} u ({})", table.sql, column.name));
-                }
-                if let Some(reference) = &column.reference {
-                    let action = match reference.on_delete {
-                        OnDelete::Cascade => 'c',
-                        OnDelete::Clear => 'n',
-                        OnDelete::Restrict => 'r',
-                    };
-                    lines.push(format!(
-                        "constraint {} f ({}) {} {action}",
-                        table.sql, column.name, self.tables[reference.table].sql
-                    ));
-                }
-            }
-        }
-        for view in &self.views {
-            lines.push(format!("relation {} v", view.sql));
-        }
-        for trigger in &self.triggers {
-            // Row level, before or after, and the event, as Postgres counts.
-            let kind = 1
-                + if trigger.before { 2 } else { 0 }
-                + match trigger.event {
-                    Operation::Insert => 4,
-                    Operation::Delete => 8,
-                    _ => 16,
-                };
-            let body: String = trigger
-                .statements
-                .iter()
-                .map(|statement| format!("{statement}; "))
-                .collect();
-            lines.push(format!(
-                "trigger {} {} {kind} {}_function {}",
-                self.tables[trigger.table].sql,
-                trigger.name,
-                trigger.name,
-                postgres_trigger_body(&body)
-            ));
-        }
-        lines.sort();
-        (query, lines.join("\n"))
-    }
-
-    pub fn create_table(&self, index: usize, postgres: bool) -> String {
-        let table = &self.tables[index];
-        let mut parts: Vec<String> = table
-            .columns
-            .iter()
-            .map(|column| self.column_definition(column, postgres))
+            .map(|backend| backend.creation(self, &order).join("\x1f"))
             .collect();
-        for columns in &table.unique_together {
-            let names: Vec<String> = columns.iter().map(|name| quote(name)).collect();
-            parts.push(format!("UNIQUE ({})", names.join(", ")));
-        }
-        format!("CREATE TABLE {} ({})", quote(&table.sql), parts.join(", "))
-    }
-
-    /// A column as `CREATE TABLE` and `ADD COLUMN` write it.
-    pub fn column_definition(&self, column: &TableColumn, postgres: bool) -> String {
-        let mut part = quote(&column.name);
-        if column.name == "id" {
-            part.push_str(if postgres {
-                " BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
-            } else {
-                " INTEGER PRIMARY KEY"
-            });
-            return part;
-        }
-        part.push(' ');
-        part.push_str(column_type(column.kind, postgres));
-        if !column.optional {
-            part.push_str(" NOT NULL");
-        }
-        if column.unique {
-            part.push_str(" UNIQUE");
-        }
-        if let Some(default) = column.default_sql(postgres) {
-            part.push_str(" DEFAULT ");
-            part.push_str(&default);
-        }
-        if let Some(reference) = &column.reference {
-            part.push_str(&format!(
-                " REFERENCES {} (\"id\") ON DELETE {}",
-                quote(&self.tables[reference.table].sql),
-                on_delete_sql(reference.on_delete)
-            ));
-        }
-        part
+        let (check, expected) = Postgres.catalog_check(self);
+        sections.push(check);
+        sections.push(expected);
+        Ok(sections.join("\x1e"))
     }
 }
 
@@ -1505,66 +1278,5 @@ impl TableColumn {
             reference: None,
             enumeration: None,
         }
-    }
-
-    /// The column's default value as SQL, when it has a literal one.
-    pub fn default_sql(&self, postgres: bool) -> Option<String> {
-        self.default
-            .as_ref()
-            .and_then(|default| sql_literal(default, self.kind, postgres))
-    }
-}
-
-pub fn column_type(kind: Kind, postgres: bool) -> &'static str {
-    match (kind, postgres) {
-        (Kind::Int, false) => "INTEGER",
-        (Kind::Int, true) => "BIGINT",
-        (Kind::Float, false) => "REAL",
-        (Kind::Float, true) => "DOUBLE PRECISION",
-        (Kind::String, _) => "TEXT",
-        (Kind::Bool, false) => "INTEGER",
-        (Kind::Bool, true) => "BOOLEAN",
-        (Kind::Date, false) | (Kind::Instant, false) => "TEXT",
-        (Kind::Date, true) => "DATE",
-        (Kind::Instant, true) => "TIMESTAMPTZ",
-    }
-}
-
-pub fn on_delete_sql(action: OnDelete) -> &'static str {
-    match action {
-        OnDelete::Cascade => "CASCADE",
-        OnDelete::Clear => "SET NULL",
-        OnDelete::Restrict => "RESTRICT",
-    }
-}
-
-/// The body of the function a Postgres trigger runs.
-fn postgres_trigger_body(statements: &str) -> String {
-    format!(" BEGIN {statements}IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END ")
-}
-
-/// A default value as SQL, when it is a literal.
-fn sql_literal(expression: &Expression, kind: Kind, postgres: bool) -> Option<String> {
-    match (&expression.kind, kind) {
-        (ExpressionKind::Integer(value), Kind::Int) => Some(value.to_string()),
-        (ExpressionKind::Integer(value), Kind::Float) => Some(format!("{value}.0")),
-        (ExpressionKind::Float(value), Kind::Float) => Some(format!("{value:?}")),
-        (ExpressionKind::Bool(value), Kind::Bool) => Some(match (value, postgres) {
-            (true, true) => "TRUE".to_string(),
-            (false, true) => "FALSE".to_string(),
-            (true, false) => "1".to_string(),
-            (false, false) => "0".to_string(),
-        }),
-        (ExpressionKind::String(_), Kind::String) => {
-            plain_text(expression).map(|text| format!("'{}'", text.replace('\'', "''")))
-        }
-        (
-            ExpressionKind::Unary {
-                operator: UnaryOperator::Negate,
-                operand,
-            },
-            Kind::Int | Kind::Float,
-        ) => sql_literal(operand, kind, postgres).map(|text| format!("-{text}")),
-        _ => None,
     }
 }

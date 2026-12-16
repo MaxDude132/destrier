@@ -18,7 +18,8 @@
 //! - On both, the views and triggers are dropped before the tables change
 //!   and created again after.
 
-use super::schema::{self, Schema, quote};
+use super::backend::BACKENDS;
+use super::schema::{self, Schema};
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::syntax::*;
@@ -54,9 +55,9 @@ pub struct DatabaseMigrations {
 pub struct MigrationFile {
     /// The file's name without `.dst`: `0002_add_nickname`.
     pub name: String,
-    /// The statements that apply it on SQLite and on Postgres.
-    pub sqlite: Vec<String>,
-    pub postgres: Vec<String>,
+    /// The statements that apply it, for each backend in the order of
+    /// [`BACKENDS`].
+    pub statements: Vec<Vec<String>>,
     /// The full name of the function holding its `data` block.
     pub data: Option<String>,
     /// The file's module: `migrations.Shop.0002_add_nickname`.
@@ -103,20 +104,33 @@ pub fn data_function(mut body: Block) -> Function {
     }
 }
 
-/// One file's replay.
+/// One file's replay: the statements that apply it, for each backend in
+/// the order of [`BACKENDS`].
 pub struct Replayed {
-    pub sqlite: Vec<String>,
-    pub postgres: Vec<String>,
+    pub statements: Vec<Vec<String>>,
+}
+
+/// What one migration file changes, the same for every kind of database,
+/// which each [`crate::sql::backend::Backend`] turns into its statements.
+pub struct Change<'a> {
+    /// The schema the file starts from and the one it ends with.
+    pub start: &'a Schema,
+    pub end: &'a Schema,
+    /// Each step, with the schema before it and the one after it.
+    pub steps: Vec<(Schema, Schema, &'a MigrationStep)>,
+    /// The tables of the end schema, followed back through the steps.
+    pub followed: Vec<Followed>,
+    pub links: LinkTables,
 }
 
 /// A table being followed through a file's steps: its name now, its name
 /// when the file started (none for a table the file creates), and its
 /// columns the same way, by field name.
 #[derive(Clone)]
-struct Followed {
-    name: String,
-    origin: Option<String>,
-    columns: Vec<(String, Option<String>)>,
+pub struct Followed {
+    pub name: String,
+    pub origin: Option<String>,
+    pub columns: Vec<(String, Option<String>)>,
 }
 
 /// An empty database named like `database`, to replay migrations from.
@@ -554,35 +568,35 @@ pub fn replay(state: &mut Database, migration: &Migration) -> Result<Replayed, V
             _ => None,
         })
         .collect();
-    let mut postgres = Vec::new();
+    let mut steps = Vec::new();
     let mut before = start.clone();
-    let changes_schema = !migration.steps.is_empty();
     for step in &migration.steps {
         apply(state, step).map_err(|problem| vec![problem])?;
         let after = read_state(state, step.span)?;
-        postgres.extend(postgres_step(&before, &after, step));
         follow(&mut followed, step);
+        steps.push((before, after.clone(), step));
         before = after;
     }
     let end = before;
-    let mut sqlite = Vec::new();
-    if changes_schema {
-        let links = link_tables(&start, &end, &followed);
-        sqlite = sqlite_file(&start, &end, &followed, &links);
-        let mut wrapped = start.drop_views_and_triggers(true);
-        wrapped.extend(
-            links
-                .dropped
-                .iter()
-                .map(|sql| format!("DROP TABLE {}", quote(sql))),
-        );
-        wrapped.extend(postgres);
-        wrapped.extend(links.postgres_after);
-        wrapped.extend(end.view_statements());
-        wrapped.extend(end.trigger_statements(true));
-        postgres = wrapped;
+    if steps.is_empty() {
+        return Ok(Replayed {
+            statements: vec![Vec::new(); BACKENDS.len()],
+        });
     }
-    Ok(Replayed { sqlite, postgres })
+    let links = link_tables(&start, &end, &followed);
+    let change = Change {
+        start: &start,
+        end: &end,
+        steps,
+        followed,
+        links,
+    };
+    Ok(Replayed {
+        statements: BACKENDS
+            .iter()
+            .map(|backend| backend.migration(&change))
+            .collect(),
+    })
 }
 
 fn follow(followed: &mut Vec<Followed>, step: &MigrationStep) {
@@ -637,7 +651,7 @@ fn follow(followed: &mut Vec<Followed>, step: &MigrationStep) {
 }
 
 /// The SQL name of the column a field gives: `user_id` for `user: User`.
-fn sql_column<'a>(table: &'a schema::Table, field: &str) -> Option<&'a schema::TableColumn> {
+pub fn sql_column<'a>(table: &'a schema::Table, field: &str) -> Option<&'a schema::TableColumn> {
     table.columns.iter().find(|column| {
         column.name == field && column.reference.is_none()
             || column
@@ -647,7 +661,7 @@ fn sql_column<'a>(table: &'a schema::Table, field: &str) -> Option<&'a schema::T
     })
 }
 
-fn schema_table<'a>(schema: &'a Schema, short: &str) -> Option<(usize, &'a schema::Table)> {
+pub fn schema_table<'a>(schema: &'a Schema, short: &str) -> Option<(usize, &'a schema::Table)> {
     schema
         .tables
         .iter()
@@ -655,245 +669,28 @@ fn schema_table<'a>(schema: &'a Schema, short: &str) -> Option<(usize, &'a schem
         .find(|(_, table)| table.short == short)
 }
 
-/// A `DO` block that drops the constraint of `kind` (`u` unique, `f`
-/// foreign key) on exactly the column `column` of `table`, whatever it is
-/// named.
-fn drop_constraint(table: &str, column: &str, kind: char) -> String {
-    let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    let relation = text(&quote(table));
-    format!(
-        "DO $destrier$ DECLARE found text; BEGIN SELECT conname INTO found FROM pg_constraint \
-         WHERE conrelid = {relation}::regclass AND contype = '{kind}' AND conkey = ARRAY[(SELECT \
-         attnum FROM pg_attribute WHERE attrelid = {relation}::regclass AND attname = {})]::smallint[]; \
-         IF found IS NOT NULL THEN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', {}, found); \
-         END IF; END $destrier$",
-        text(column),
-        text(table)
-    )
-}
-
-/// What one step does on Postgres, from the schema before it to the schema
-/// after it. Views and triggers are recreated for the whole file instead.
-fn postgres_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<String> {
-    let (first, then) = translation_step(before, after, step);
-    let mut statements = first;
-    statements.extend(postgres_table_step(before, after, step));
-    statements.extend(then);
-    statements
-}
-
-/// What one step does to the translation table of the table it changes,
-/// on Postgres: the statements before the table's own and after them.
-fn translation_step(
-    before: &Schema,
-    after: &Schema,
-    step: &MigrationStep,
-) -> (Vec<String>, Vec<String>) {
-    let (old_name, new_name) = match &step.kind {
-        StepKind::CreateTable(table) => (None, Some(&table.name.name)),
-        StepKind::DropTable(name) => (Some(&name.name), None),
-        StepKind::RenameTable { from, to } => (Some(&from.name), Some(&to.name)),
-        StepKind::AddColumn { table, .. }
-        | StepKind::DropColumn { table, .. }
-        | StepKind::RenameColumn { table, .. }
-        | StepKind::ChangeColumn { table, .. } => (Some(&table.name), Some(&table.name)),
-        _ => (None, None),
-    };
-    let translation = |schema: &Schema, name: Option<&String>| {
-        let (_, table) = schema_table(schema, name?)?;
-        table.translation
-    };
-    let old = translation(before, old_name).map(|index| &before.tables[index]);
-    let new_index = translation(after, new_name);
-    let new = new_index.map(|index| &after.tables[index]);
-    let mut first = Vec::new();
-    let mut then = Vec::new();
-    match (old, new) {
-        (None, Some(_)) => then.push(after.create_table(new_index.expect("present"), true)),
-        (Some(old), None) => first.push(format!("DROP TABLE {}", quote(&old.sql))),
-        (Some(old), Some(new)) => {
-            if old.sql != new.sql {
-                then.push(format!(
-                    "ALTER TABLE {} RENAME TO {}",
-                    quote(&old.sql),
-                    quote(&new.sql)
-                ));
-            }
-            let alter = format!("ALTER TABLE {}", quote(&new.sql));
-            let renamed = match &step.kind {
-                StepKind::RenameColumn { from, to, .. }
-                    if old.column(&from.name).is_some() && new.column(&to.name).is_some() =>
-                {
-                    then.push(format!(
-                        "{alter} RENAME COLUMN {} TO {}",
-                        quote(&from.name),
-                        quote(&to.name)
-                    ));
-                    Some((from.name.clone(), to.name.clone()))
-                }
-                _ => None,
-            };
-            for column in &old.columns {
-                let kept = new.column(&column.name).is_some()
-                    || renamed
-                        .as_ref()
-                        .is_some_and(|(from, _)| *from == column.name);
-                if !kept {
-                    then.push(format!("{alter} DROP COLUMN {}", quote(&column.name)));
-                }
-            }
-            for column in &new.columns {
-                let had = old.column(&column.name).is_some()
-                    || renamed.as_ref().is_some_and(|(_, to)| *to == column.name);
-                if !had {
-                    then.push(format!(
-                        "{alter} ADD COLUMN {}",
-                        after.column_definition(column, true)
-                    ));
-                }
-            }
-        }
-        (None, None) => {}
-    }
-    (first, then)
-}
-
-/// What one step does to the table it names, on Postgres.
-fn postgres_table_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<String> {
-    let mut statements = Vec::new();
-    match &step.kind {
-        StepKind::CreateTable(table) => {
-            if let Some((index, _)) = schema_table(after, &table.name.name) {
-                statements.push(after.create_table(index, true));
-            }
-        }
-        StepKind::DropTable(name) => {
-            if let Some((_, table)) = schema_table(before, &name.name) {
-                statements.push(format!("DROP TABLE {}", quote(&table.sql)));
-            }
-        }
-        StepKind::RenameTable { from, to } => {
-            if let (Some((_, old)), Some((_, new))) = (
-                schema_table(before, &from.name),
-                schema_table(after, &to.name),
-            ) && old.sql != new.sql
-            {
-                statements.push(format!(
-                    "ALTER TABLE {} RENAME TO {}",
-                    quote(&old.sql),
-                    quote(&new.sql)
-                ));
-            }
-        }
-        StepKind::AddColumn { table, column, .. } => {
-            if let Some((_, found)) = schema_table(after, &table.name)
-                && let Some(added) = sql_column(found, &column.field.name.name)
-            {
-                statements.push(format!(
-                    "ALTER TABLE {} ADD COLUMN {}",
-                    quote(&found.sql),
-                    after.column_definition(added, true)
-                ));
-            }
-        }
-        StepKind::DropColumn { table, column } => {
-            if let Some((_, found)) = schema_table(before, &table.name)
-                && let Some(dropped) = sql_column(found, &column.name)
-            {
-                statements.push(format!(
-                    "ALTER TABLE {} DROP COLUMN {}",
-                    quote(&found.sql),
-                    quote(&dropped.name)
-                ));
-            }
-        }
-        StepKind::RenameColumn { table, from, to } => {
-            if let (Some((_, old_table)), Some((_, new_table))) = (
-                schema_table(before, &table.name),
-                schema_table(after, &table.name),
-            ) && let (Some(old), Some(new)) = (
-                sql_column(old_table, &from.name),
-                sql_column(new_table, &to.name),
-            ) {
-                statements.push(format!(
-                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                    quote(&new_table.sql),
-                    quote(&old.name),
-                    quote(&new.name)
-                ));
-            }
-        }
-        StepKind::ChangeColumn { table, column } => {
-            let name = &column.field.name.name;
-            if let (Some((_, old_table)), Some((_, new_table))) = (
-                schema_table(before, &table.name),
-                schema_table(after, &table.name),
-            ) && let (Some(old), Some(new)) =
-                (sql_column(old_table, name), sql_column(new_table, name))
-            {
-                let alter = format!("ALTER TABLE {}", quote(&new_table.sql));
-                let target = quote(&new.name);
-                if old.optional && !new.optional {
-                    statements.push(format!("{alter} ALTER COLUMN {target} SET NOT NULL"));
-                }
-                if !old.optional && new.optional {
-                    statements.push(format!("{alter} ALTER COLUMN {target} DROP NOT NULL"));
-                }
-                if old.default_sql(true) != new.default_sql(true) {
-                    statements.push(match new.default_sql(true) {
-                        Some(default) => {
-                            format!("{alter} ALTER COLUMN {target} SET DEFAULT {default}")
-                        }
-                        None => format!("{alter} ALTER COLUMN {target} DROP DEFAULT"),
-                    });
-                }
-                if old.unique && !new.unique {
-                    statements.push(drop_constraint(&new_table.sql, &new.name, 'u'));
-                }
-                if !old.unique && new.unique {
-                    statements.push(format!("{alter} ADD UNIQUE ({target})"));
-                }
-                let old_action = old.reference.as_ref().map(|reference| reference.on_delete);
-                let new_action = new.reference.as_ref().map(|reference| reference.on_delete);
-                if old_action != new_action
-                    && let Some(reference) = &new.reference
-                {
-                    statements.push(drop_constraint(&new_table.sql, &new.name, 'f'));
-                    statements.push(format!(
-                        "{alter} ADD FOREIGN KEY ({target}) REFERENCES {} (\"id\") ON DELETE {}",
-                        quote(&after.tables[reference.table].sql),
-                        schema::on_delete_sql(reference.on_delete)
-                    ));
-                }
-            }
-        }
-        StepKind::MoveColumn { .. }
-        | StepKind::CreateView(_)
-        | StepKind::DropView(_)
-        | StepKind::CreateTrigger(_)
-        | StepKind::DropTrigger(_) => {}
-    }
-    statements
-}
-
 /// What a file does to the link tables made for relations, which its
 /// steps do not name: those of relations dropped are dropped first, those of
 /// relations added are made last, and those whose tables or columns were
 /// renamed follow them.
-struct LinkTables {
+pub struct LinkTables {
     /// The SQL names of the link tables to drop, before the steps.
-    dropped: Vec<String>,
-    /// On Postgres, after the steps: tables made and renamed.
-    postgres_after: Vec<String>,
-    /// On SQLite, after the tables: tables made, and those built again.
-    sqlite_after: Vec<String>,
+    pub dropped: Vec<String>,
+    /// The link tables of the schema the file ends with, in order.
+    pub links: Vec<Link>,
+}
+
+pub enum Link {
+    /// A link table to make: its index in the end schema.
+    Made(usize),
+    /// A link table kept: its index in the start schema, then in the end.
+    Kept { old: usize, new: usize },
 }
 
 fn link_tables(start: &Schema, end: &Schema, followed: &[Followed]) -> LinkTables {
     let mut links = LinkTables {
         dropped: Vec::new(),
-        postgres_after: Vec::new(),
-        sqlite_after: Vec::new(),
+        links: Vec::new(),
     };
     let mut kept = Vec::new();
     for (index, table) in end.tables.iter().enumerate() {
@@ -916,65 +713,19 @@ fn link_tables(start: &Schema, end: &Schema, followed: &[Followed]) -> LinkTable
                 Some((table.clone(), field.clone()))
             });
         let old = origin.and_then(|(table, field)| {
-            start.tables.iter().enumerate().find(|(_, old)| {
+            start.tables.iter().position(|old| {
                 old.made_for.is_some_and(|made| {
                     let old_relation = &start.relations[made];
                     start.tables[old_relation.owner].short == table && old_relation.name == field
                 })
             })
         });
-        let Some((old_index, old)) = old else {
-            links.postgres_after.push(end.create_table(index, true));
-            links.sqlite_after.push(end.create_table(index, false));
-            continue;
-        };
-        kept.push(old_index);
-        if old.sql != table.sql {
-            links.postgres_after.push(format!(
-                "ALTER TABLE {} RENAME TO {}",
-                quote(&old.sql),
-                quote(&table.sql)
-            ));
-        }
-        for (before, after) in old.columns.iter().zip(&table.columns) {
-            if before.name != after.name {
-                links.postgres_after.push(format!(
-                    "ALTER TABLE {} RENAME COLUMN {} TO {}",
-                    quote(&table.sql),
-                    quote(&before.name),
-                    quote(&after.name)
-                ));
+        match old {
+            None => links.links.push(Link::Made(index)),
+            Some(old) => {
+                kept.push(old);
+                links.links.push(Link::Kept { old, new: index });
             }
-        }
-        let text = end.create_table(index, false);
-        if text != start.create_table(old_index, false) {
-            let rebuild = "destrier_rebuild";
-            let prefix = format!("CREATE TABLE {} ", quote(&table.sql));
-            let body = text.strip_prefix(&prefix).unwrap_or(&text);
-            let names = |table: &schema::Table| {
-                table
-                    .columns
-                    .iter()
-                    .map(|column| quote(&column.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            links.sqlite_after.extend([
-                format!("CREATE TABLE {} {body}", quote(rebuild)),
-                format!(
-                    "INSERT INTO {} ({}) SELECT {} FROM {}",
-                    quote(rebuild),
-                    names(table),
-                    names(old),
-                    quote(&old.sql)
-                ),
-                format!("DROP TABLE {}", quote(&old.sql)),
-                format!(
-                    "ALTER TABLE {} RENAME TO {}",
-                    quote(rebuild),
-                    quote(&table.sql)
-                ),
-            ]);
         }
     }
     for (index, table) in start.tables.iter().enumerate() {
@@ -983,141 +734,6 @@ fn link_tables(start: &Schema, end: &Schema, followed: &[Followed]) -> LinkTable
         }
     }
     links
-}
-
-/// What a file does on SQLite, from the schema it starts from to the one
-/// it ends with: tables whose text changed are built again.
-fn sqlite_file(
-    start: &Schema,
-    end: &Schema,
-    followed: &[Followed],
-    links: &LinkTables,
-) -> Vec<String> {
-    let mut statements = start.drop_views_and_triggers(false);
-    // A translation table follows its table: it is kept when its table
-    // is and had one, and its columns follow the translated ones.
-    let mut followed = followed.to_vec();
-    for table in &end.tables {
-        let Some(main) = table.translation_of else {
-            continue;
-        };
-        let main_table = &end.tables[main];
-        let Some(follow) = followed
-            .iter()
-            .find(|follow| follow.name == main_table.short)
-            .cloned()
-        else {
-            continue;
-        };
-        let origin = follow
-            .origin
-            .as_deref()
-            .and_then(|origin| schema_table(start, origin))
-            .and_then(|(_, old)| old.translation)
-            .map(|index| start.tables[index].short.clone());
-        let mut columns = vec![
-            ("row".to_string(), Some("row".to_string())),
-            ("language".to_string(), Some("language".to_string())),
-        ];
-        columns.extend(
-            follow
-                .columns
-                .iter()
-                .filter(|(name, _)| {
-                    main_table
-                        .translated
-                        .iter()
-                        .any(|column| column.name == *name)
-                })
-                .cloned(),
-        );
-        followed.push(Followed {
-            name: table.short.clone(),
-            origin,
-            columns,
-        });
-    }
-    let followed = followed.as_slice();
-    statements.extend(
-        links
-            .dropped
-            .iter()
-            .map(|sql| format!("DROP TABLE {}", quote(sql))),
-    );
-    let kept: Vec<&str> = followed
-        .iter()
-        .filter_map(|table| table.origin.as_deref())
-        .collect();
-    // Translation tables first, before the tables they refer to.
-    let mut dropped: Vec<&schema::Table> = start.tables.iter().collect();
-    dropped.sort_by_key(|table| table.translation_of.is_none());
-    for table in dropped {
-        if table.made_for.is_none() && !kept.contains(&table.short.as_str()) {
-            statements.push(format!("DROP TABLE {}", quote(&table.sql)));
-        }
-    }
-    let mut created = Vec::new();
-    for (index, table) in end.tables.iter().enumerate() {
-        let Some(follow) = followed.iter().find(|follow| follow.name == table.short) else {
-            continue;
-        };
-        let Some(origin) = &follow.origin else {
-            created.push(end.create_table(index, false));
-            continue;
-        };
-        let Some((old_index, old)) = schema_table(start, origin) else {
-            continue;
-        };
-        let text = end.create_table(index, false);
-        if text == start.create_table(old_index, false) {
-            continue;
-        }
-        let rebuild = "destrier_rebuild";
-        let prefix = format!("CREATE TABLE {} ", quote(&table.sql));
-        let body = text.strip_prefix(&prefix).unwrap_or(&text);
-        statements.push(format!("CREATE TABLE {} {body}", quote(rebuild)));
-        let mut targets = Vec::new();
-        let mut sources = Vec::new();
-        for column in &table.columns {
-            let source = if column.name == "id" {
-                Some("id".to_string())
-            } else {
-                let field = column
-                    .reference
-                    .as_ref()
-                    .map_or(column.name.as_str(), |reference| reference.name.as_str());
-                follow
-                    .columns
-                    .iter()
-                    .find(|(name, _)| name == field)
-                    .and_then(|(_, origin)| origin.as_ref())
-                    .and_then(|origin| sql_column(old, origin))
-                    .map(|column| column.name.clone())
-            };
-            if let Some(source) = source {
-                targets.push(quote(&column.name));
-                sources.push(quote(&source));
-            }
-        }
-        statements.push(format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {}",
-            quote(rebuild),
-            targets.join(", "),
-            sources.join(", "),
-            quote(&old.sql)
-        ));
-        statements.push(format!("DROP TABLE {}", quote(&old.sql)));
-        statements.push(format!(
-            "ALTER TABLE {} RENAME TO {}",
-            quote(rebuild),
-            quote(&table.sql)
-        ));
-    }
-    statements.extend(created);
-    statements.extend(links.sqlite_after.iter().cloned());
-    statements.extend(end.view_statements());
-    statements.extend(end.trigger_statements(false));
-    statements
 }
 
 /// The error for a declared schema that its migrations do not lead to.
