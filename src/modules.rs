@@ -18,6 +18,7 @@
 //! cycles: files only declare things, so their order does not matter.
 
 use crate::diagnostic::Diagnostic;
+use crate::packages::Packages;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::syntax::*;
@@ -510,6 +511,8 @@ struct Module {
     /// declared.
     declared: HashMap<String, Span>,
     private: HashSet<String>,
+    /// Where its `foreign` blocks are: a package needs `allow = ["foreign"]`.
+    foreign: Vec<Span>,
 }
 
 /// Loads the program whose entry script is `path`, holding `text`. On
@@ -568,6 +571,13 @@ fn load_options(
     let entry_name = entry_module_name(&root, Path::new(path));
     let (program, mut diagnostics) = parser::parse_program_at(&text, 0);
     let mut sources = SourceMap::single(SourceFile::new(path, text));
+    let packages = match crate::packages::resolve(&root, &mut sources) {
+        Ok(packages) => packages,
+        Err(mut problems) => {
+            diagnostics.append(&mut problems);
+            return Err((diagnostics, sources));
+        }
+    };
     let mut modules = vec![Module::new(entry_name.clone(), program)];
     let mut index_of: HashMap<String, usize> = HashMap::new();
     index_of.insert(entry_name, 0);
@@ -588,7 +598,7 @@ fn load_options(
                 })
                 .collect();
             for database in databases {
-                let folder = migration_folder(&root, path, &modules[next].name, &database.name);
+                let folder = migration_folder(&packages, path, &modules[next].name, &database.name);
                 let prefix = match modules[next].name.rsplit_once('.') {
                     Some((parent, _)) => format!("{parent}.migrations.{}", database.name),
                     None if modules[next].name.is_empty() => {
@@ -652,7 +662,7 @@ fn load_options(
                 })
                 .collect();
             for import in imports {
-                let name = match module_name(&modules[next].name, &import) {
+                let name = match module_name(&modules[next].name, &import, &packages) {
                     Ok(name) => name,
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
@@ -662,7 +672,7 @@ fn load_options(
                 if index_of.contains_key(&name) {
                     continue;
                 }
-                let file = module_file(&root, &name);
+                let file = packages.file_of(&name);
                 let shown = file.display().to_string();
                 if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
                     diagnostics.push(
@@ -755,8 +765,16 @@ fn load_options(
         // A table declared in a file of its own belongs to the database that
         // lists it: when no file loaded lists it, the file that does is loaded
         // too, as if imported.
-        let (_, _, unlisted) = find_listings(&modules, &index_of);
-        let owners = database_files(&root, &entry_path, &modules, &unlisted, &index_of, read);
+        let (_, _, unlisted) = find_listings(&modules, &index_of, &packages);
+        let owners = database_files(
+            &root,
+            &entry_path,
+            &modules,
+            &unlisted,
+            &index_of,
+            read,
+            &packages,
+        );
         if owners.is_empty() {
             break;
         }
@@ -799,7 +817,7 @@ fn load_options(
 
     // Each `table User` line of a database names a table declared at the
     // top level of a file.
-    let (listings, mut problems, unlisted) = find_listings(&modules, &index_of);
+    let (listings, mut problems, unlisted) = find_listings(&modules, &index_of, &packages);
     diagnostics.append(&mut problems);
     for (module, item) in unlisted {
         let Item::Table(table) = &modules[module].program.items[item] else {
@@ -846,10 +864,22 @@ fn load_options(
             .keys()
             .map(|name| (name.clone(), module.full_name(name)))
             .collect();
+        for &span in &module.foreign {
+            let unit = packages.unit_of(&module.name).0;
+            if let Some(problem) = refused(
+                &packages,
+                unit,
+                crate::packages::Effect::Foreign,
+                span,
+                || "a `foreign` block calls C code".to_string(),
+            ) {
+                diagnostics.push(problem);
+            }
+        }
         let mut imported: HashMap<String, Span> = HashMap::new();
         for item in &module.program.items {
             let Item::Import(import) = item else { continue };
-            let Ok(target) = module_name(&module.name, import) else {
+            let Ok(target) = module_name(&module.name, import, &packages) else {
                 continue;
             };
             let library = library_module(&target).is_some()
@@ -858,6 +888,18 @@ fn load_options(
                     .any(|(name, _, _)| *name == target);
             if library && library_module(&module.name).is_none() {
                 library_imports.push((target.clone(), import.span));
+            }
+            if library {
+                let unit = packages.unit_of(&module.name).0;
+                for name in &import.names {
+                    for &effect in crate::packages::library_effects(&target, &name.name) {
+                        if let Some(problem) = refused(&packages, unit, effect, name.span, || {
+                            format!("`{}` comes from `{target}`", name.name)
+                        }) {
+                            diagnostics.push(problem);
+                        }
+                    }
+                }
             }
             let Some(&target) = index_of.get(&target) else {
                 continue;
@@ -988,6 +1030,7 @@ fn load_options(
             type_parameters: Vec::new(),
             calls: HashMap::new(),
             replacements: HashMap::new(),
+            free: Vec::new(),
         };
         for mut item in module.program.items {
             if matches!(item, Item::Import(_)) {
@@ -997,6 +1040,28 @@ fn load_options(
             items.push(item);
         }
         private.extend(module.program.private);
+        let unit = packages.unit_of(&module.name).0;
+        if unit != 0 {
+            for (name, span) in std::mem::take(&mut renamer.free) {
+                let effects = match name.split_once('.') {
+                    Some((module, rest)) => crate::packages::library_effects(
+                        module,
+                        rest.split('.').next().unwrap_or(rest),
+                    ),
+                    None => crate::packages::built_in_effects(&name),
+                };
+                for &effect in effects {
+                    if let Some(problem) = refused(&packages, unit, effect, span, || {
+                        format!("it uses `{name}`")
+                    }) {
+                        diagnostics.push(problem);
+                    }
+                }
+            }
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err((diagnostics, sources));
     }
     let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
@@ -1029,6 +1094,14 @@ fn load_options(
 
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
+        let foreign = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Foreign(block) => Some(block.span),
+                _ => None,
+            })
+            .collect();
         expand_foreign(&mut program);
         make_apps(&mut program);
         // A store's `put` and `change` take a `time.Duration`: its module
@@ -1099,6 +1172,7 @@ impl Module {
             program,
             declared,
             private,
+            foreign,
         }
     }
 
@@ -1110,6 +1184,39 @@ impl Module {
             format!("{}.{name}", self.name)
         }
     }
+}
+
+/// The error for a package file using an effect its package is not
+/// allowed, if it is not.
+fn refused(
+    packages: &Packages,
+    unit: usize,
+    effect: crate::packages::Effect,
+    span: Span,
+    why: impl FnOnce() -> String,
+) -> Option<Diagnostic> {
+    let package = &packages.units[unit];
+    let allowed = package
+        .allow
+        .as_ref()
+        .is_none_or(|allow| allow.contains(&effect));
+    if allowed {
+        return None;
+    }
+    let mut problem = Diagnostic::error(
+        format!(
+            "the package {} may not use {}",
+            package.label,
+            crate::packages::describe(effect)
+        ),
+        span,
+    )
+    .with_label(why())
+    .with_help(crate::packages::allow_help(package, effect));
+    if let Some(line) = package.line {
+        problem = problem.with_related(line, "listed here");
+    }
+    Some(problem)
 }
 
 /// `geometry.shapes` for `root/geometry/shapes.dst`; empty for a file
@@ -1138,34 +1245,49 @@ fn entry_module_name(root: &Path, path: &Path) -> String {
 /// The full name of the module an import names, `geometry.shapes`: its
 /// path from the entry script's folder. `importer` is the importing file's
 /// own full name, which relative imports start from.
-fn module_name(importer: &str, import: &Import) -> Result<String, Diagnostic> {
-    let mut parts: Vec<&str> = Vec::new();
+fn module_name(importer: &str, import: &Import, packages: &Packages) -> Result<String, Diagnostic> {
+    let (unit, mut parts) = packages.unit_of(importer);
     if import.level > 0 {
-        // The importing file's folder: its name without its last part.
-        parts = importer
-            .split('.')
-            .filter(|part| !part.is_empty())
-            .collect();
-        parts.pop();
+        // The importing file's folder: its path without its last part (a
+        // package's `lib.dst` is right in the package's folder).
+        if unit == 0 || !parts.is_empty() {
+            parts.pop();
+        }
         for _ in 1..import.level {
             if parts.pop().is_none() {
-                return Err(Diagnostic::error(
-                    "this import goes above the entry script's folder",
-                    import.span,
-                )
-                .with_label("too many dots")
-                .with_help(
-                    "modules are found from the folder of the script being run; \
-                     each dot after the first goes up one folder",
-                ));
+                let (message, help) = if unit == 0 {
+                    (
+                        "this import goes above the entry script's folder",
+                        "modules are found from the folder of the script being run; \
+                         each dot after the first goes up one folder",
+                    )
+                } else {
+                    (
+                        "this import goes above the package's folder",
+                        "a package's modules are found from its own folder; \
+                         each dot after the first goes up one folder",
+                    )
+                };
+                return Err(Diagnostic::error(message, import.span)
+                    .with_label("too many dots")
+                    .with_help(help));
             }
         }
+        parts.extend(import.path.iter().map(|part| part.name.as_str()));
+        return Ok(packages.full_name(unit, &parts));
     }
-    parts.extend(import.path.iter().map(|part| part.name.as_str()));
-    Ok(parts.join("."))
+    let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
+    if let Some(&package) = packages.units[unit].dependencies.get(path[0]) {
+        return Ok(packages.full_name(package, &path[1..]));
+    }
+    let joined = path.join(".");
+    if unit != 0 && library_module(&joined).is_some() {
+        // A package's files reach the library by its plain names too.
+        return Ok(joined);
+    }
+    Ok(packages.full_name(unit, &path))
 }
 
-/// `root/geometry/shapes.dst` for `geometry.shapes`.
 /// A `table User` line of a database, and the top-level table it names.
 struct Listing {
     /// The module declaring the database, and the database's name.
@@ -1191,6 +1313,7 @@ fn listed_table(
     index_of: &HashMap<String, usize>,
     module: usize,
     name: &Identifier,
+    packages: &Packages,
 ) -> Result<(usize, usize), Diagnostic> {
     if let Some(item) = top_table(&modules[module], &name.name) {
         return Ok((module, item));
@@ -1224,7 +1347,7 @@ fn listed_table(
                 .with_label("imported under another name")
                 .with_help(format!("import it as `{}`", imported.name)));
             }
-            let target = module_name(&modules[module].name, import)
+            let target = module_name(&modules[module].name, import, packages)
                 .ok()
                 .and_then(|target| index_of.get(&target).copied())
                 .filter(|&target| target < modules.len());
@@ -1247,6 +1370,7 @@ fn listed_table(
 fn find_listings(
     modules: &[Module],
     index_of: &HashMap<String, usize>,
+    packages: &Packages,
 ) -> (Vec<Listing>, Vec<Diagnostic>, Vec<(usize, usize)>) {
     let mut listings = Vec::new();
     let mut problems = Vec::new();
@@ -1260,7 +1384,7 @@ fn find_listings(
                 let DatabaseMember::Listed(name) = member else {
                     continue;
                 };
-                match listed_table(modules, index_of, module, name) {
+                match listed_table(modules, index_of, module, name, packages) {
                     Ok(table) => {
                         if let Some(&earlier) = claimed.get(&table) {
                             problems.push(
@@ -1335,6 +1459,7 @@ fn database_files(
     unlisted: &[(usize, usize)],
     index_of: &HashMap<String, usize>,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
+    packages: &Packages,
 ) -> Vec<(String, PathBuf, String)> {
     if unlisted.is_empty() {
         return Vec::new();
@@ -1390,7 +1515,7 @@ fn database_files(
                     let Item::Import(import) = item else {
                         return false;
                     };
-                    let Ok(target) = module_name(&name, import) else {
+                    let Ok(target) = module_name(&name, import, packages) else {
                         return false;
                     };
                     import.names.iter().any(|imported| {
@@ -1479,11 +1604,11 @@ struct MigrationModule {
 }
 
 /// `migrations/Shop` in the folder of the file that declares `Shop`.
-fn migration_folder(root: &Path, entry: &str, module: &str, database: &str) -> PathBuf {
+fn migration_folder(packages: &Packages, entry: &str, module: &str, database: &str) -> PathBuf {
     let file = if module.is_empty() {
         PathBuf::from(entry)
     } else {
-        module_file(root, module)
+        packages.file_of(module)
     };
     let folder = file
         .parent()
@@ -1636,15 +1761,6 @@ fn replay_migrations(
     })
 }
 
-fn module_file(root: &Path, name: &str) -> PathBuf {
-    let mut file = root.to_path_buf();
-    for part in name.split('.') {
-        file.push(part);
-    }
-    file.set_extension(EXTENSION);
-    file
-}
-
 fn path_span(import: &Import) -> Span {
     let first = import.path[0].span;
     let last = import.path[import.path.len() - 1].span;
@@ -1672,6 +1788,9 @@ struct Renamer {
     calls: HashMap<Span, String>,
     /// Built-ins used as values, by their span, and what they become.
     replacements: HashMap<Span, crate::values::Replacement>,
+    /// The names used that are neither local nor declared or imported by
+    /// the file (`print`), with where: a package may not use some.
+    free: Vec<(String, Span)>,
 }
 
 /// Renames the names of generated declarations (`names`: name as written ->
@@ -1687,6 +1806,7 @@ pub fn rename_items(
         type_parameters: Vec::new(),
         calls,
         replacements: HashMap::new(),
+        free: Vec::new(),
     };
     for item in items {
         renamer.item(item);
@@ -1704,6 +1824,7 @@ pub fn replace_expressions(
         type_parameters: Vec::new(),
         calls: HashMap::new(),
         replacements: replacements.clone(),
+        free: Vec::new(),
     };
     for item in items {
         renamer.item(item);
@@ -2037,10 +2158,11 @@ impl Renamer {
         match &mut expression.kind {
             ExpressionKind::Name(name) => {
                 let first = name.split('.').next().unwrap_or(name);
-                if !self.is_local(first)
-                    && let Some(full) = self.full(name)
-                {
-                    *name = full;
+                if !self.is_local(first) {
+                    match self.full(name) {
+                        Some(full) => *name = full,
+                        None => self.free.push((name.clone(), expression.span)),
+                    }
                 }
             }
             ExpressionKind::TypeApplied { name, types } => {

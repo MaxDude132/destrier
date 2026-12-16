@@ -16,6 +16,16 @@
 
 `dst` needs a C compiler (`cc`, or the one `CC` names) to compile its runtime and link programs. The programs it builds need only the C library.
 
+## Packages
+
+| Command | What it does |
+| --- | --- |
+| `dst add <git URL>[@version]` | Adds a [package](packages.md) to the project's `destrier.toml` at its newest version tag (or the version given), downloads it and records it in `destrier.lock`; `--path <folder>` adds a folder instead, `--name` imports it under another name, `--allow network,files` lets it use those effects |
+| `dst remove <name>...` | Removes packages from `destrier.toml` |
+| `dst update [name]...` | Moves packages (all, or those named) to their newest version with the same first number |
+
+`dst run`, `dst build` and `dst check` download the packages a program needs that are not downloaded yet (see [Packages](packages.md)).
+
 ## Checking
 
 | Command | What it does |

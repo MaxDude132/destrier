@@ -895,6 +895,13 @@ fn cache_folder() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(folder));
     }
+    user_cache_folder()
+}
+
+/// The user's cache folder for dst, whatever `DESTRIER_CACHE` says:
+/// `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
+/// `~/.cache/destrier`.
+pub fn user_cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
         return Some(PathBuf::from(folder).join("destrier"));
     }

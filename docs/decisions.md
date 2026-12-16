@@ -79,6 +79,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Releases for four platforms, nightly builds, install script | 2026-12-14 | [Releasing](releasing.md) |
 | Intel Macs dropped from releases; three platforms | 2026-12-16 | [Releasing](releasing.md) |
 | Documentation site built with mdBook, published on GitHub Pages | 2026-12-14 | [Writing these docs](contributing/docs.md) |
+| Packages from git repositories by URL: `destrier.toml`, Go-style minimal versions, `destrier.lock` checksums, allowed effects, `dst add` | 2026-12-16 | [item 151](spec-questions.md#item-151) |
 
 ## Standard library
 

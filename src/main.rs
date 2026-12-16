@@ -7,6 +7,7 @@ use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 mod dev;
+mod package_commands;
 
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
@@ -18,6 +19,10 @@ Usage: dst <command> <file.dst>
        dst coverage [--lcov <file>] [--html <folder>] <file.dst> [arguments]...
        dst debug
        dst admin user add <file.dst> <name>
+       dst add <git URL>[@version] [--name name] [--allow effect,...]
+       dst add --path <folder> [--name name] [--allow effect,...]
+       dst remove <name>...
+       dst update [name]...
        dst format [--check] <file.dst or folder>...
        dst fix <file.dst, file.md or folder>...
        dst test [file.dst or folder] [--match words] [--jobs n]
@@ -64,6 +69,13 @@ Commands:
            in its own process, several at once; --match keeps the tests
            whose name or file contains the words, --jobs sets how many
            run at once (default: one per core)
+  add      Add a package to the project's destrier.toml: a git repository
+           (its newest version tag, or the version given) or a folder;
+           --allow lets it use the console, files, network, database,
+           mail, environment or foreign (C code)
+  remove   Remove packages from destrier.toml
+  update   Move packages (all, or those named) to their newest version with
+           the same first number
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
   --version
@@ -262,6 +274,14 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    // Commands may download the packages the program uses.
+    destrier::packages::allow_downloads(true);
+    match arguments.first().map(String::as_str) {
+        Some("add") => return package_commands::add(&arguments[1..]),
+        Some("remove") => return package_commands::remove(&arguments[1..]),
+        Some("update") => return package_commands::update(&arguments[1..]),
+        _ => {}
     }
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);

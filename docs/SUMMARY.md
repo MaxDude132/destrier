@@ -47,6 +47,7 @@
 
 - [The dst command](tools/commands.md)
 - [Testing](tools/testing.md)
+- [Packages](tools/packages.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)
