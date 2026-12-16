@@ -321,8 +321,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     }
     // Without migrations, a database the program's admin shows gets the
     // accounts table when it already has the others (made by a program
-    // without the admin): the runtime makes these statements, sections
-    // 5 and 6 (each backend's, as in `BACKENDS`), when the database differs.
+    // without the admin): the runtime makes these statements, its
+    // sections `sections::added` (each backend's, as in `BACKENDS`), when the database differs.
     for (index, schema) in schemas.iter().enumerate() {
         if histories[index].is_some() {
             continue;
@@ -334,7 +334,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         else {
             continue;
         };
-        if creations[index].split('\x1e').count() < 5 {
+        while creations[index].split('\x1e').count() < schema::sections::added(0) {
             creations[index].push('\x1e');
         }
         for backend in BACKENDS {
@@ -1662,10 +1662,9 @@ impl Generator<'_> {
         );
         let count_call = self.run(schema_index, &reads, &count_statement, "self.parameters");
         let ids = selecting(self, vec![query::column(None, "id")]);
-        let of_ids = |splice: usize| Condition::In {
+        let of_ids = |splice: usize| Condition::InRows {
             value: query::column(None, "id"),
-            values: vec![Value::Splice(splice)],
-            negated: false,
+            rows: Value::Splice(splice),
         };
         let delete_statement = self.statement(
             schema_index,

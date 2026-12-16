@@ -120,6 +120,10 @@ impl Backend for Postgres {
         statements.extend(self.trigger_statements(end));
         statements
     }
+
+    fn catalog_check(&self, schema: &Schema) -> Option<(String, String)> {
+        Some(self.catalog(schema))
+    }
 }
 
 /// The body of the function a trigger runs.
@@ -354,7 +358,7 @@ impl Postgres {
     /// per column, key, unique column, reference, trigger and rule, and the
     /// description the schema gives. The query also counts the declared
     /// tables and views that exist: none means the database is empty.
-    pub fn catalog_check(&self, schema: &Schema) -> (String, String) {
+    pub fn catalog(&self, schema: &Schema) -> (String, String) {
         let text = |value: &str| format!("('{}')", value.replace('\'', "''"));
         let mut names: Vec<String> = schema.tables.iter().map(|table| text(&table.sql)).collect();
         names.extend(schema.views.iter().map(|view| text(&view.sql)));

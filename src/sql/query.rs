@@ -110,6 +110,13 @@ pub enum Condition {
         values: Vec<Value>,
         negated: bool,
     },
+    /// The value is one of the rows of a select given as text (a splice),
+    /// in the statement that changes the table it reads (MySQL reads it
+    /// into a table of its own first).
+    InRows {
+        value: Value,
+        rows: Value,
+    },
     /// The value is one of those a select gives.
     InSelect {
         value: Value,

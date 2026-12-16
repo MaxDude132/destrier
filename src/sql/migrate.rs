@@ -780,9 +780,11 @@ pub fn same_schema(first: &str, second: &str) -> bool {
         creation
             .split('\x1e')
             .enumerate()
-            // The check query lists the names in their order; the
-            // description it is compared with is enough.
-            .filter(|(index, _)| *index != 2)
+            // The check queries list the names in their order; the
+            // descriptions they are compared with are enough.
+            .filter(|(index, _)| {
+                !(0..BACKENDS.len()).any(|backend| *index == schema::sections::check(backend))
+            })
             .map(|(_, section)| {
                 let mut statements: Vec<String> =
                     section.split(['\x1f', '\n']).map(str::to_string).collect();

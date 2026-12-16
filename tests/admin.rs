@@ -256,27 +256,49 @@ fn search_ignores_case() {
     let expected =
         "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
     let work = work("search-case");
-    let mut runs = vec![("sqlite", blog(":memory:", SEARCH))];
-    if let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") {
-        // An empty database first.
-        std::fs::write(
-            work.join("reset.dst"),
+    // Each server's run starts from an empty database (Postgres: what the
+    // user owns dropped; MySQL, MariaDB: the database made again).
+    let mut runs = vec![("sqlite", blog(":memory:", SEARCH), None)];
+    for (variable, kind) in [
+        ("DESTRIER_POSTGRES_URL", "postgres"),
+        ("DESTRIER_MYSQL_URL", "mysql"),
+        ("DESTRIER_MARIADB_URL", "mariadb"),
+    ] {
+        let Ok(url) = std::env::var(variable) else {
+            eprintln!("skipped {kind}: set {variable} to test it");
+            continue;
+        };
+        let emptying = if kind == "postgres" {
+            "Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n".to_string()
+        } else {
+            let name = url
+                .rsplit('/')
+                .next()
+                .and_then(|last| last.split('?').next())
+                .unwrap()
+                .to_string();
             format!(
-                "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
-                 Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
-            ),
-        )
-        .unwrap();
-        let reset = dst(&work, &["run", "reset.dst"]);
-        assert!(reset.status.success(), "{}", text(&reset));
+                "Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n\
+                 Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
+            )
+        };
+        let reset = format!(
+            "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n{emptying}"
+        );
         let source = blog(":memory:", SEARCH)
-            .replace("sqlite(\":memory:\")", &format!("postgres({url:?})"))
-            .replace("from sql import sqlite,", "from sql import postgres,");
-        runs.push(("postgres", source));
-    } else {
-        eprintln!("skipped Postgres: set DESTRIER_POSTGRES_URL to test it");
+            .replace("sqlite(\":memory:\")", &format!("{kind}({url:?})"))
+            .replace(
+                "from sql import sqlite,",
+                &format!("from sql import {kind},"),
+            );
+        runs.push((kind, source, Some(reset)));
     }
-    for (name, source) in runs {
+    for (name, source, reset) in runs {
+        if let Some(reset) = reset {
+            std::fs::write(work.join("reset.dst"), reset).unwrap();
+            let reset = dst(&work, &["run", "reset.dst"]);
+            assert!(reset.status.success(), "{}", text(&reset));
+        }
         std::fs::write(work.join("blog.dst"), source).unwrap();
         let ran = dst(&work, &["run", "blog.dst"]);
         let output = text(&ran);

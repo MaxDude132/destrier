@@ -1,8 +1,8 @@
 # SQL databases
 
-`from sql import sqlite, postgres, connect, SqlError, Translated`
+`from sql import sqlite, postgres, mysql, mariadb, connect, SqlError, Translated`
 
-A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `dst`: a program needs no database library or client installed to run.
+A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite, Postgres, MySQL and MariaDB are all built into `dst`: a program needs no database library or client installed to run.
 
 ```destrier
 from sql import sqlite, SqlError
@@ -54,18 +54,18 @@ database Name on location {
 
 **Tables.** Each table is a class named like the table, usable anywhere in the program (and importable from other files, like any class). Its fields are its columns:
 
-| Field type | SQLite column | Postgres column |
-| --- | --- | --- |
-| `Int` | `INTEGER` | `BIGINT` |
-| `Float` | `REAL` | `DOUBLE PRECISION` |
-| `String` | `TEXT` | `TEXT` |
-| `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
-| `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` |
-| `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` |
-| `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` |
-| `Translated<T>`, `T` one of the above but a `Uuid` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same |
-| an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
-| `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
+| Field type | SQLite column | Postgres column | MySQL and MariaDB column |
+| --- | --- | --- | --- |
+| `Int` | `INTEGER` | `BIGINT` | `BIGINT` |
+| `Float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` |
+| `String` | `TEXT` | `TEXT` | `TEXT`; `VARCHAR(255)` when unique (alone or with others) |
+| `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` | `BOOLEAN` |
+| `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` | `DATE` |
+| `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
+| `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` | `CHAR(36)`, lowercase |
+| `Translated<T>`, `T` one of the above but a `Uuid` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
+| an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same | `TEXT` (`VARCHAR(255)` when unique), the same |
+| `T?` | the same, allowing `NULL` | the same, allowing `NULL` | the same, allowing `NULL` |
 
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
 - `unique` after a field's type makes the column unique.
@@ -163,7 +163,7 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 }
 ```
 
-- `connect(url)`: either kind, chosen by the URL, so that one program can use SQLite in one place and Postgres in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or `postgres://...` (also `postgresql://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler checks every statement for both kinds of database; raw SQL that only one of them understands fails on the other when it runs.
+- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...` or `mariadb://...`, read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs.
 
 ```destrier check
 from sql import connect, SqlError
@@ -178,9 +178,11 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 
 - `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs (one database for the whole program, which every connection of the pool opens). Files use write-ahead logging, so readers and a writer can work at once; in memory, reads run at once with each other, and a write waits for the reads running to end (new reads wait for it).
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
+- `mysql(url)` (MySQL 8.0 or later) and `mariadb(url)` (MariaDB 10.6 or later): `mysql://user:password@host:port/name?ssl-mode=...` (`mariadb://` the same). The user defaults to `USER`, the password to `MYSQL_PWD` (else none), the host to `localhost` and the port to 3306; a host starting with `/`, or `?socket=/path`, is the server's Unix socket. Signing in works with `caching_sha2_password` (MySQL's default: over TLS or a socket, or else with the server's RSA key) and `mysql_native_password`. The two are separate kinds, as their SQL differs: a `mysql` URL on a MariaDB server (or the other way round) fails with a `SqlError` saying which it is. See [MySQL and MariaDB](#mysql-and-mariadb) for what differs.
+- `ssl-mode` is read as MySQL's client reads it: `DISABLED`, `PREFERRED` (the default), `REQUIRED`, `VERIFY_CA` and `VERIFY_IDENTITY`, with the trusted authorities in `ssl-ca=path` (libpq's words, `sslmode=require` and so on, work too).
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `dst`.
 
-Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64), so a statement that runs again is not parsed again.
+Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64; 256 on MySQL and MariaDB), so a statement that runs again is not parsed again.
 
 ### The schema is checked
 
@@ -190,6 +192,15 @@ The declaration is the database's schema: the compiler knows every table, refere
 - otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there.
 
 To change a schema that a database already has, write [migrations](#migrations). Once a database has migrations, a program also checks that the database has had exactly its migrations.
+
+### MySQL and MariaDB
+
+Every connection is set up so that the compiler's SQL means the same as on the other databases: ANSI mode (`"name"` is a name, `||` joins text), standard string literals (a `\` is a backslash), strict, in UTC, and comparing text exactly (`utf8mb4_bin`): `==` and unique columns care about case and accents, as on SQLite and Postgres, and `icontains` is the way to ignore case. What still differs:
+
+- A unique `String` column is `VARCHAR(255)`, because neither server can key a `TEXT` column: writing a longer value there fails with a `SqlError`. Other `String` columns are `TEXT`, of any length.
+- `create` and `save` read the row back: MariaDB with `INSERT ... RETURNING`, MySQL (which has no `RETURNING`) with the row of `LAST_INSERT_ID()`; `save` reads the row again after the `UPDATE` on both. Raw SQL is run as written: `RETURNING` (on MySQL, and in an `UPDATE` on MariaDB) and `ON CONFLICT` are not theirs (`ON DUPLICATE KEY UPDATE` is).
+- A change of the schema cannot be rolled back: the tables of a new database are created one after the other, and a migration applies its statements one by one. When one fails, `dst migrate` stops and lists those of the migration that were applied; the migration is not recorded, so undo them (or take them out of the migration) and run it again. One program applies migrations at a time (a named lock).
+- `atomic` blocks run `SERIALIZABLE`, as on Postgres; two transactions waiting for each other (a deadlock) or a lock waited for too long make one of them run again, as a conflict does.
 
 ## Rows: the table functions
 
@@ -560,7 +571,7 @@ Tolkien: 2 books, 675 pages
 - `execute` gives the number of rows changed.
 - The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
 
-At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres is checked once, against its catalog, when the program connects.
+At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres, MySQL and MariaDB are checked once, against their catalogs, when the program connects.
 
 ## Effects run in order per table
 
@@ -610,7 +621,7 @@ refused: Bank: no account matches
 70
 ```
 
-Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time; a block that only reads a database (as far as the compiler can follow its calls) reads one snapshot of it instead, alongside the others, which gives the same as running it alone. Postgres runs the block's transaction `SERIALIZABLE`, or `SERIALIZABLE READ ONLY DEFERRABLE` when the block only reads the database: such a block may wait a moment for a snapshot no running writer can make wrong, then reads it without the bookkeeping serializable transactions keep, so it never conflicts and never makes another conflict. When a block that writes conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try. A block that finds Postgres out of room for that bookkeeping ("out of shared memory", SQLSTATE 53200) runs again the same way. A statement that fails inside a block (a `unique` column already taken, a check) is undone alone, on both databases: the block may let the failure go (with `match`) and go on, and its other writes are committed. On Postgres, a plain `SELECT` is the exception, as it writes nothing and is not wrapped in a savepoint: when one fails and the block lets the failure go, the transaction is over, so the block's later statements fail at once with that same failure, and so does its commit, rather than dropping its writes silently.
+Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time; a block that only reads a database (as far as the compiler can follow its calls) reads one snapshot of it instead, alongside the others, which gives the same as running it alone. Postgres runs the block's transaction `SERIALIZABLE`, or `SERIALIZABLE READ ONLY DEFERRABLE` when the block only reads the database: such a block may wait a moment for a snapshot no running writer can make wrong, then reads it without the bookkeeping serializable transactions keep, so it never conflicts and never makes another conflict. When a block that writes conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try. A block that finds Postgres out of room for that bookkeeping ("out of shared memory", SQLSTATE 53200) runs again the same way. MySQL and MariaDB also run the block `SERIALIZABLE`, with a deadlock as the conflict (see [MySQL and MariaDB](#mysql-and-mariadb)). A statement that fails inside a block (a `unique` column already taken, a check) is undone alone, on both databases: the block may let the failure go (with `match`) and go on, and its other writes are committed. On Postgres, a plain `SELECT` is the exception, as it writes nothing and is not wrapped in a savepoint: when one fails and the block lets the failure go, the transaction is over, so the block's later statements fail at once with that same failure, and so does its commit, rather than dropping its writes silently.
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 
@@ -745,7 +756,7 @@ class SqlError {
 }
 ```
 
-Its `to_string()` is `"database: message"`, with the database's own message: `Shop: UNIQUE constraint failed: user.email` on SQLite, `Shop: duplicate key value violates unique constraint "user_email_key" (Key (email)=(a@x.com) already exists.)` on Postgres. A database that cannot be reached or does not match its schema fails each statement that uses it with a `SqlError`, too.
+Its `to_string()` is `"database: message"`, with the database's own message: `Shop: UNIQUE constraint failed: user.email` on SQLite, `Shop: duplicate key value violates unique constraint "user_email_key" (Key (email)=(a@x.com) already exists.)` on Postgres, `Shop: Duplicate entry 'a@x.com' for key 'user.email' (error 1062)` on MySQL. A database that cannot be reached or does not match its schema fails each statement that uses it with a `SqlError`, too.
 
 ## Not in this version
 
