@@ -5,12 +5,12 @@ error: `.contains` needs items that can be compared with `==`, but the list hold
    |              ^^^^^^^^ unsupported items
    = help: give `Point` a method `fun equals(other: Point) -> Bool`
 
-error: `.sorted` needs `Int`, `Float` or `String` items, but the list holds `Point`
+error: `.sorted` needs `Int`, `Float` or `String` items, or classes with `equals` and `compare`, but the list holds `Point`
   --> check/library_errors.dst:15:14
    |
 15 | print(points.sorted().length())
    |              ^^^^^^ unsupported items
-   = help: to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key
+   = help: give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key
 
 error: `.sum` needs `Int` or `Float` items, but the list holds `Point`
   --> check/library_errors.dst:16:14

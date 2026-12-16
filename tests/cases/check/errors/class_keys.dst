@@ -1,0 +1,23 @@
+class OnlyEquals {
+    n: Int
+
+    fun equals(other: OnlyEquals) -> Bool { self.n == other.n }
+}
+
+class OnlyCompare {
+    n: Int
+
+    fun compare(other: OnlyCompare) -> Int { self.n - other.n }
+}
+
+class WrongCompare {
+    n: Int
+
+    fun equals(other: WrongCompare) -> Bool { self.n == other.n }
+    fun compare(other: WrongCompare) -> Bool { self.n < other.n }
+}
+
+a = Map(OnlyEquals(1) -> 1)
+b = Set(OnlyCompare(1))
+c = [WrongCompare(1)].sorted()
+d: Map<OnlyEquals, Int> = Map()

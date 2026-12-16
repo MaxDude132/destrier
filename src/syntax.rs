@@ -27,6 +27,10 @@ pub struct Program {
     /// The `table User` lines of databases, by the table's full name, once
     /// the loader has moved the tables they name into their databases.
     pub listed_tables: Vec<Identifier>,
+    /// Each name written in an import (the imported name, and its `as`
+    /// name), with the span of the declaration's name it stands for: what
+    /// the language server finds, renames and completes. Set by the loader.
+    pub imported_names: Vec<(Span, Span)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +68,21 @@ pub enum Item {
     /// attach routes to. The loader makes these out of top-level bindings;
     /// the `web` pass turns them into functions before checking.
     App(App),
+    /// `store Visits: Int (limit = 1000)`: values kept in the program's
+    /// memory by text key, shared by everything that runs. The `stores`
+    /// pass turns it into a class of functions before checking.
+    Store(StoreDeclaration),
+}
+
+/// `store Name: Type`, with settings in parentheses after the type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreDeclaration {
+    pub name: Identifier,
+    pub value_type: TypeExpression,
+    /// `limit = 1000`: the most keys kept; the least recently used key is
+    /// dropped to make room.
+    pub limit: Option<Expression>,
+    pub span: Span,
 }
 
 /// Annotations before a declaration, outermost first.

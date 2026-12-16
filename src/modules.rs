@@ -58,7 +58,8 @@ const LIBRARY: [(&str, &str); 14] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 16] = [
+    (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -106,6 +107,24 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
+
+/// The names of the library modules, for completion in imports.
+pub fn library_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
+    names.extend(VIRTUAL_MODULES);
+    names.sort_unstable();
+    names
+}
+
+/// The functions a library module offers that the compiler provides
+/// itself (`files.read_file`), leaving out those private to the module.
+pub fn compiler_functions(module: &str) -> Vec<&'static str> {
+    COMPILER_FUNCTIONS
+        .iter()
+        .filter(|(owner, _, private)| *owner == module && !private)
+        .flat_map(|(_, functions, _)| functions.iter().copied())
+        .collect()
+}
 
 /// Whether a full name (`json.Json`, `time.Date.of`) belongs to a library
 /// module.
@@ -559,6 +578,7 @@ pub fn load_with(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
+    let mut imported_names = Vec::new();
     for module in &modules {
         let mut names: HashMap<String, String> = module
             .declared
@@ -634,6 +654,10 @@ pub fn load_with(
                         .with_related(declared, "declared `private` here"),
                     );
                     continue;
+                }
+                imported_names.push((name.span, declared));
+                if let Some(alias) = &name.alias {
+                    imported_names.push((alias.span, declared));
                 }
                 let (bound, bound_span) = name.bound();
                 if let Some(&earlier) = module.declared.get(bound) {
@@ -765,6 +789,7 @@ pub fn load_with(
         page_paths: Vec::new(),
         admin_accounts: Vec::new(),
         listed_tables,
+        imported_names,
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
@@ -778,6 +803,29 @@ pub fn load_with(
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
         make_apps(&mut program);
+        // A store's `put` and `change` take a `time.Duration`: its module
+        // comes along, under a name no file can write.
+        if let Some(span) = program.items.iter().find_map(|item| match item {
+            Item::Store(store) => Some(store.span),
+            _ => None,
+        }) {
+            program.items.push(Item::Import(Import {
+                level: 0,
+                path: vec![Identifier {
+                    name: "time".to_string(),
+                    span,
+                }],
+                names: vec![ImportName {
+                    name: "Duration".to_string(),
+                    span,
+                    alias: Some(Identifier {
+                        name: "Duration#store".to_string(),
+                        span,
+                    }),
+                }],
+                span,
+            }));
+        }
         let mut declared = HashMap::new();
         for item in &program.items {
             let name = match item {
@@ -792,6 +840,7 @@ impl Module {
                 Item::Enum(enumeration) => &enumeration.name,
                 Item::TypeDeclaration(declaration) => &declaration.name,
                 Item::Table(table) => &table.name,
+                Item::Store(store) => &store.name,
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
@@ -1618,6 +1667,10 @@ impl Renamer {
                 let saved = std::mem::take(&mut self.locals);
                 self.table(table);
                 self.locals = saved;
+            }
+            Item::Store(store) => {
+                self.rename(&mut store.name);
+                self.type_expression(&mut store.value_type);
             }
             Item::Annotated(annotated) => {
                 for annotation in &mut annotated.annotations {

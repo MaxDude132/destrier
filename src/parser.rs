@@ -321,7 +321,10 @@ impl Parser {
                     self.nth_kind(1),
                     TokenKind::Fun | TokenKind::Class | TokenKind::Type
                 ) || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "enum")
-                    && matches!(self.nth_kind(2), TokenKind::Identifier(_))));
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "store")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_))
+                        && matches!(self.nth_kind(3), TokenKind::Colon)));
             if is_private {
                 self.advance();
                 let first = items.len();
@@ -340,6 +343,7 @@ impl Parser {
                             _ => None,
                         },
                         Item::App(app) => Some(&app.name),
+                        Item::Store(store) => Some(&store.name),
                         Item::Statement(_) | Item::Import(_) | Item::Migration(_) => None,
                     };
                     private.extend(name.cloned());
@@ -364,6 +368,7 @@ impl Parser {
             page_paths: Vec::new(),
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
+            imported_names: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -408,6 +413,13 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
             {
                 Ok(Item::Database(self.database()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "store"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Colon) =>
+            {
+                Ok(Item::Store(self.store()?))
             }
             TokenKind::Identifier(word)
                 if word == "migration"
@@ -927,6 +939,58 @@ impl Parser {
 
     /// `database Name on location { members }`. None of `database`, `on`,
     /// `table`, `view`, `trigger`, `unique` or `delete` is a reserved word.
+    /// `store Visits: Int`, then settings in parentheses: `(limit = 1000)`.
+    fn store(&mut self) -> Result<StoreDeclaration> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a store name")?;
+        self.expect(
+            &TokenKind::Colon,
+            "`:` before the type of the store's values",
+        )?;
+        let value_type = self.type_expression()?;
+        let mut limit = None;
+        if self.at(&TokenKind::LeftParenthesis) {
+            self.advance();
+            self.skip_newlines();
+            while !self.at(&TokenKind::RightParenthesis) && !self.at_end() {
+                let setting = self.identifier("a store setting")?;
+                self.expect(&TokenKind::Equal, "`=` after the setting's name")?;
+                let value = self.expression()?;
+                if setting.name == "limit" {
+                    if limit.is_some() {
+                        return Err(Diagnostic::error("`limit` is given twice", setting.span)
+                            .with_label("again here"));
+                    }
+                    limit = Some(value);
+                } else {
+                    return Err(Diagnostic::error(
+                        format!("a store has no setting `{}`", setting.name),
+                        setting.span,
+                    )
+                    .with_label("unknown setting")
+                    .with_help("the setting of a store is `limit`, the most keys it keeps"));
+                }
+                self.skip_newlines();
+                if self.at(&TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(
+                &TokenKind::RightParenthesis,
+                "`)` to end the store's settings",
+            )?;
+        }
+        Ok(StoreDeclaration {
+            name,
+            value_type,
+            limit,
+            span: self.span_from(start),
+        })
+    }
+
     fn database(&mut self) -> Result<Database> {
         let start = self.advance().span.start;
         let name = self.identifier("a database name")?;
