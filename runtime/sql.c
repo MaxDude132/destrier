@@ -473,6 +473,7 @@ static void postgres_disconnect(Connection *connection);
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed);
+static const char *postgres_aborted(Connection *connection);
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty);
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
@@ -743,9 +744,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         // The transaction belongs to the outermost of these groups, whose
         // block holds the others. When it only reads the database, a SQLite
         // transaction is a plain `BEGIN`: it reads one snapshot, as if it
-        // ran alone, and lets others read and write meanwhile.
-        bool reads_only = database->driver == DRIVER_SQLITE &&
-                          group_reads_only(chain[first], database->name);
+        // ran alone, and lets others read and write meanwhile. On Postgres
+        // it is `READ ONLY DEFERRABLE` (below).
+        bool reads_only = group_reads_only(chain[first], database->name);
         bool writer = database->driver == DRIVER_SQLITE && !reads_only;
         bool reader = database->memory && reads_only;
         if (writer) {
@@ -765,9 +766,22 @@ static char *group_connection(Database *database, const char *schema, Connection
         // SQLite lets one writing transaction run at a time; Postgres checks
         // that the transactions running together give what one after the
         // other would, and fails one that does not (it then runs again).
-        const char *begin = database->driver == DRIVER_SQLITE
-                                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
-                                : "BEGIN ISOLATION LEVEL SERIALIZABLE";
+        //
+        // To check, a serializable Postgres transaction keeps a predicate
+        // lock on what it read until every transaction that overlapped it
+        // has ended, in a table of fixed size (`max_pred_locks_per_
+        // transaction` times the connections): under steady load, read-only
+        // handlers alone filled it on a stock server ("out of shared
+        // memory", issue #124). A block that only reads is `READ ONLY
+        // DEFERRABLE` instead: it waits, if need be, for a snapshot no
+        // running writer can make wrong, then reads it with no predicate
+        // lock, and can neither fail nor make others fail. It still sees
+        // what running alone would, as on SQLite.
+        const char *begin =
+            database->driver == DRIVER_SQLITE
+                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
+                : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+                              : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
         // with the others. One running again after a conflict takes the
         // same lock alone before it begins, so that it waits for those
@@ -782,7 +796,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         if (error == NULL) {
             error = driver_command(connection, begin);
         }
-        if (error == NULL && database->driver == DRIVER_POSTGRES) {
+        // A block that only reads cannot conflict, so it need not make way
+        // for one running alone.
+        if (error == NULL && database->driver == DRIVER_POSTGRES && !reads_only) {
             error = driver_command(connection,
                                    "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
         }
@@ -945,6 +961,17 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
     if (failure != NULL) {
         *error = string_from_c(failure);
         free(failure);
+        return NULL;
+    }
+    // Postgres ignores every statement of a transaction after one failed,
+    // until it is rolled back: rather than a round trip that can only fail
+    // with "current transaction is aborted", the statement fails at once
+    // with the failure that ended the transaction.
+    const char *aborted = grouped && database->driver == DRIVER_POSTGRES
+                              ? postgres_aborted(connection)
+                              : NULL;
+    if (aborted != NULL) {
+        *error = string_from_c(aborted);
         return NULL;
     }
     Expected expected = expected_parse(tables->bytes);
@@ -1567,6 +1594,11 @@ typedef struct Postgres {
     // The messages being written, sent together.
     Text out;
     size_t message_start;
+    // The transaction status of the last ReadyForQuery: 'I' idle, 'T' in a
+    // transaction, 'E' in a transaction that failed.
+    char status;
+    // While `status` is 'E', the failure that ended the transaction.
+    char *aborted;
 } Postgres;
 
 // ----- Where: the URL ---------------------------------------------------------------
@@ -1884,9 +1916,12 @@ static char *postgres_error(const unsigned char *body, size_t length, char *code
                 snprintf(code, 6, "%s", value);
             }
             // A serializable transaction that conflicts with another: its
-            // atomic block runs again (runtime.c).
+            // atomic block runs again (runtime.c). So does one that found
+            // the server's table of predicate locks full (53200, "out of
+            // shared memory"): it then runs alone, once the others end.
             if (current_group != NULL &&
-                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0)) {
+                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0 ||
+                 strcmp(value, "53200") == 0)) {
                 atomic_conflict = true;
             }
         }
@@ -2271,6 +2306,7 @@ static void postgres_close(Postgres *postgres) {
     }
     free(postgres->received);
     free(postgres->out.bytes);
+    free(postgres->aborted);
     free(postgres);
 }
 
@@ -2450,6 +2486,7 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             break;
         case 'Z':
             free(tags);
+            postgres->status = length > 0 ? (char)body[0] : 'I';
             if (failure == NULL && code != NULL) {
                 code[0] = '\0';
             }
@@ -2584,7 +2621,18 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
         failure = postgres_run(postgres, statement, parameters, true, cells, columns, changed,
                                code, &connection->broken);
     }
+    if (postgres->status != 'E') {
+        free(postgres->aborted);
+        postgres->aborted = NULL;
+    } else if (postgres->aborted == NULL && failure != NULL) {
+        postgres->aborted = copy_text(failure);
+    }
     return failure;
+}
+
+static const char *postgres_aborted(Connection *connection) {
+    Postgres *postgres = connection->handle;
+    return postgres->status == 'E' ? postgres->aborted : NULL;
 }
 
 // ----- The schema -----------------------------------------------------------------------

@@ -49,6 +49,15 @@ fn run(work: &Path, program: &Path, threads: usize) -> Output {
         .expect("the program runs")
 }
 
+/// The tests that use Postgres share its database (`DESTRIER_POSTGRES_URL`)
+/// and empty it: they take turns.
+fn postgres_lock() -> std::sync::MutexGuard<'static, ()> {
+    static DATABASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn case(name: &str) -> (String, String) {
     let source = std::fs::read_to_string(cases().join(format!("{name}.dst"))).expect("the case");
     let output =
@@ -173,6 +182,7 @@ fn postgres() {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
     };
+    let _database = postgres_lock();
     let work = work("postgres");
     let location = format!("postgres({url:?})");
     let reset = build(
@@ -325,12 +335,9 @@ fn sqlite_atomic_race() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// An atomic block that only reads a SQLite database begins a plain
-/// transaction, which does not take the database's write lock; one that may
-/// write, even through a function value, takes it at once.
-#[test]
-fn sqlite_reading_blocks_do_not_lock() {
-    const BLOCKS: &str = r#"from sql import sqlite, SqlError
+/// The program of `reading_blocks_do_not_lock`: five atomic blocks, of
+/// which the second and fourth only read.
+const BLOCKS: &str = r#"from sql import sqlite, SqlError
 
 database Shop on sqlite("blocks.db") {
     table Item {
@@ -359,10 +366,12 @@ fun run() -> () ! SqlError {
 
 run()!
 "#;
-    let work = work("blocks");
-    let program = build(&work, "blocks", BLOCKS);
-    let output = Command::new(&program)
-        .current_dir(&work)
+
+/// The statements that begin the atomic blocks' transactions, from
+/// `DESTRIER_SQL_LOG`, after checking the program's output.
+fn begins(work: &Path, program: &Path) -> Vec<String> {
+    let output = Command::new(program)
+        .current_dir(work)
         .env("DESTRIER_SQL_LOG", "1")
         .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
@@ -373,13 +382,22 @@ run()!
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n1\n");
-    let begins: Vec<String> = String::from_utf8_lossy(&output.stderr)
+    String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter(|line| line.starts_with("sql Shop: BEGIN"))
         .map(|line| line.to_string())
-        .collect();
+        .collect()
+}
+
+/// An atomic block that only reads a SQLite database begins a plain
+/// transaction, which does not take the database's write lock; one that may
+/// write, even through a function value, takes it at once.
+#[test]
+fn sqlite_reading_blocks_do_not_lock() {
+    let work = work("blocks");
+    let program = build(&work, "blocks", BLOCKS);
     assert_eq!(
-        begins,
+        begins(&work, &program),
         [
             "sql Shop: BEGIN IMMEDIATE",
             "sql Shop: BEGIN",
@@ -387,6 +405,115 @@ run()!
             "sql Shop: BEGIN",
             "sql Shop: BEGIN IMMEDIATE",
         ]
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Empties the Postgres database at `url` (every table of its user).
+fn postgres_clear(work: &Path, url: &str) {
+    let clear = build(
+        work,
+        "clear",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let cleared = run(work, &clear, 1);
+    assert!(
+        cleared.status.success(),
+        "cannot empty the database:\n{}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+}
+
+/// On Postgres, an atomic block that only reads is `READ ONLY DEFERRABLE`:
+/// it takes no predicate locks, which filled the server's table under
+/// concurrent reads ("out of shared memory", issue #124), and no share of
+/// the lock a block running again takes alone.
+#[test]
+fn postgres_reading_blocks_take_no_predicate_locks() {
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let work = work("postgres-blocks");
+    postgres_clear(&work, &url);
+    let program = build(
+        &work,
+        "blocks",
+        &BLOCKS
+            .replace("sqlite(\"blocks.db\")", &format!("postgres({url:?})"))
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let writing = "sql Shop: BEGIN ISOLATION LEVEL SERIALIZABLE";
+    let reading = "sql Shop: BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE";
+    assert_eq!(
+        begins(&work, &program),
+        [writing, reading, writing, reading, writing]
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// After a statement fails inside an atomic block on Postgres, the
+/// transaction is aborted: the block's next statements fail at once with
+/// that first failure, not with "current transaction is aborted" after a
+/// round trip each.
+#[test]
+fn postgres_statements_after_a_failure_fail_with_it() {
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let work = work("postgres-aborted");
+    postgres_clear(&work, &url);
+    let program = build(
+        &work,
+        "aborted",
+        &format!(
+            r#"from sql import postgres, SqlError
+
+database Shop on postgres({url:?}) {{
+    table Item {{
+        name: String unique
+    }}
+}}
+
+fun run() -> () ! SqlError {{
+    Item.create("a")!
+    seen = atomic {{
+        first = match Item.create("a") {{
+            Failure(problem) => problem.message
+            item => "made {{item.name}}"
+        }}
+        second = match Item.filter(Item.name != first).count() {{
+            Failure(problem) => problem.message
+            count => "{{count}}"
+        }}
+        print(first == second)
+        print(second.contains("current transaction is aborted"))
+        second
+    }}
+    print(seen.contains("unique"))
+    print(Item.count()!)
+}}
+
+run()!
+"#
+        ),
+    );
+    let output = Command::new(&program)
+        .current_dir(&work)
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .output()
+        .expect("the program runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\nfalse\ntrue\n1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -689,6 +816,7 @@ fn statements_are_written_per_backend() {
         let _ = std::fs::remove_dir_all(&work);
         return;
     };
+    let _database = postgres_lock();
     for program in [&either, &postgres_only] {
         // Each run starts from an empty table.
         let clear = build(
