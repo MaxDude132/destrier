@@ -35,6 +35,9 @@ const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 /// Its MySQL and MariaDB driver, included by `sql.c`.
 const MYSQL_RUNTIME: &str = include_str!("../runtime/mysql.c");
 
+/// Its MongoDB driver, included by `sql.c`.
+const MONGO_RUNTIME: &str = include_str!("../runtime/mongo.c");
+
 /// The runtime's part for web servers, added to programs that serve.
 const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 
@@ -43,6 +46,10 @@ const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
+/// The Redis client, for programs that declare Redis keys or keep a store
+/// in Redis.
+const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
+const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled.a"));
@@ -361,6 +368,7 @@ struct Uses {
     server: bool,
     security: bool,
     mail: bool,
+    redis: bool,
 }
 
 impl Uses {
@@ -378,6 +386,13 @@ impl Uses {
             .any(|name| module.get_function(name).is_some()),
             security: module.get_function("destrier_security_run").is_some(),
             mail: module.get_function("destrier_mail_run").is_some(),
+            redis: [
+                "destrier_redis_run",
+                "destrier_redis_listen",
+                "destrier_redis_subscribe",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
         }
     }
 
@@ -388,6 +403,7 @@ impl Uses {
             (self.server, 's'),
             (self.security, 'c'),
             (self.mail, 'm'),
+            (self.redis, 'r'),
         ]
         .iter()
         .filter(|(used, _)| *used)
@@ -401,6 +417,7 @@ impl Uses {
             server: text.contains('s'),
             security: text.contains('c'),
             mail: text.contains('m'),
+            redis: text.contains('r'),
         }
     }
 }
@@ -527,6 +544,7 @@ pub fn link_program(
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
         std::fs::write(work.path.join("mysql.c"), MYSQL_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("mongo.c"), MONGO_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SQL".into());
     }
     let mut objects = vec![compiled.object.clone()];
@@ -553,9 +571,18 @@ pub fn link_program(
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_MAIL".into());
     }
+    // Tables may be kept in Redis: a program using SQL gets the Redis part
+    // too, with its tables (redis_tables.c).
+    if uses.redis || uses.sql {
+        source.push_str("\n#include \"redis.c\"\n");
+        std::fs::write(work.path.join("redis.c"), REDIS_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("redis_tables.c"), REDIS_TABLES_RUNTIME)
+            .map_err(write_error)?;
+        extra.push("-DDESTRIER_REDIS".into());
+    }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
-    if uses.sql || uses.server || uses.security || uses.mail {
+    if uses.sql || uses.server || uses.security || uses.mail || uses.redis {
         let library = work.path.join("libdestrier_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
@@ -750,9 +777,12 @@ fn compiled_runtime(
         WEB_HEADER,
         SQL_RUNTIME,
         MYSQL_RUNTIME,
+        MONGO_RUNTIME,
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        REDIS_RUNTIME,
+        REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
     ] {
         key.add(part.as_bytes());

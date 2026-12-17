@@ -1,16 +1,21 @@
 //! The kinds of database, each a [`Backend`] writing its own text for the
 //! database-neutral statements of [`super::query`], for the schemas of
 //! [`super::schema`] and for the migrations of [`super::migrate`]: SQLite
-//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]). A new kind of database is one
+//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]),
+//! MongoDB ([`Mongo`]) and Redis ([`Redis`]). A new kind of database is one
 //! more backend here, listed in [`BACKENDS`], with its driver in the runtime
 //! (`runtime/sql.c`).
 
+mod mongo;
 mod mysql;
 mod postgres;
+mod redis;
 mod sqlite;
 
+pub use mongo::{Mongo, excluded, unsupported};
 pub use mysql::{EACH, MARIADB, MYSQL, Mysql, THEN};
 pub use postgres::Postgres;
+pub use redis::Redis;
 pub use sqlite::Sqlite;
 
 use super::analyze::{Kind, Operation};
@@ -26,6 +31,18 @@ use std::fmt::Write;
 pub trait Backend: Sync {
     /// The driver of a `sql.Location` this backend serves.
     fn driver(&self) -> &'static str;
+
+    /// Whether the database runs SQL of its own: raw SQL, views and
+    /// triggers. MongoDB and Redis do not (their drivers run the
+    /// statements' SQL themselves).
+    fn runs_sql(&self) -> bool {
+        true
+    }
+
+    /// The database's name, for messages.
+    fn title(&self) -> &'static str {
+        "SQL"
+    }
 
     // ----- Statements ----------------------------------------------------
 
@@ -195,10 +212,76 @@ pub trait Backend: Sync {
         }
     }
 
+    /// A vector column read as text, `[1,2.5,3]`: as SQLite keeps it and
+    /// Postgres gives it.
+    fn vector_text(&self, column: &Value) -> String {
+        self.value(column)
+    }
+
+    /// The distance between a vector column and a bound vector (text
+    /// `[1,2.5,3]`): on SQLite, by a function of the runtime's.
+    fn distance(&self, column: &Value, distance: Distance, vector: &Value) -> String {
+        let name = match distance {
+            Distance::Cosine => "cosine",
+            Distance::L2 => "l2",
+            Distance::InnerProduct => "inner_product",
+        };
+        format!(
+            "destrier_vector_distance({}, {}, '{name}')",
+            self.value(column),
+            self.value(vector)
+        )
+    }
+
     // ----- Schemas -------------------------------------------------------
 
     /// The type a column of `kind` is declared with.
-    fn column_type(&self, kind: Kind) -> &'static str;
+    fn column_type(&self, kind: Kind) -> String;
+
+    /// What a schema needs before its tables: Postgres's `vector`
+    /// extension, for a schema with a vector column.
+    fn setup(&self, schema: &Schema) -> Vec<String> {
+        let _ = schema;
+        Vec::new()
+    }
+
+    /// The vector search indexes this backend makes for a schema: table,
+    /// column and distance. None where the database has none.
+    fn vector_indexes(&self, schema: &Schema) -> Vec<(String, String, Distance)> {
+        let _ = schema;
+        Vec::new()
+    }
+
+    /// The statement that makes a vector index, when it does not exist.
+    fn create_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        let _ = (table, column, distance);
+        String::new()
+    }
+
+    /// The statement that drops a vector index, when it exists.
+    fn drop_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        let _ = (table, column, distance);
+        String::new()
+    }
+
+    /// After a migration's steps: the vector indexes the schema no longer
+    /// has are dropped, and those it has are made where missing.
+    fn vector_index_changes(&self, change: &Change) -> Vec<String> {
+        let before = self.vector_indexes(change.start);
+        let after = self.vector_indexes(change.end);
+        let mut statements = Vec::new();
+        for (table, column, distance) in &before {
+            let kept = after.contains(&(table.clone(), column.clone(), *distance));
+            let table_kept = change.end.tables.iter().any(|found| found.sql == *table);
+            if !kept && table_kept {
+                statements.push(self.drop_vector_index(table, column, *distance));
+            }
+        }
+        for (table, column, distance) in &after {
+            statements.push(self.create_vector_index(table, column, *distance));
+        }
+        statements
+    }
 
     /// The declaration of the `id` column, after its name.
     fn id_column(&self) -> &'static str;
@@ -217,10 +300,11 @@ pub trait Backend: Sync {
     /// The statements that create the schema, its tables in `order` (each
     /// after those it refers to).
     fn creation(&self, schema: &Schema, order: &[usize]) -> Vec<String> {
-        let mut statements: Vec<String> = order
-            .iter()
-            .map(|index| self.create_table(schema, *index))
-            .collect();
+        let mut statements = self.setup(schema);
+        statements.extend(order.iter().map(|index| self.create_table(schema, *index)));
+        for (table, column, distance) in self.vector_indexes(schema) {
+            statements.push(self.create_vector_index(&table, &column, distance));
+        }
         statements.extend(self.view_statements(schema));
         statements.extend(self.trigger_statements(schema));
         statements
@@ -249,12 +333,16 @@ pub trait Backend: Sync {
             return part;
         }
         part.push(' ');
-        part.push_str(self.column_type(column.kind));
+        part.push_str(&self.column_type(column.kind));
         if !column.optional {
             part.push_str(" NOT NULL");
         }
         if column.unique {
             part.push_str(" UNIQUE");
+        }
+        if let Some(check) = self.column_check(column) {
+            part.push(' ');
+            part.push_str(&check);
         }
         if let Some(default) = self.default_value(column) {
             part.push_str(" DEFAULT ");
@@ -269,6 +357,12 @@ pub trait Backend: Sync {
             );
         }
         part
+    }
+
+    /// A `CHECK` on a column's values, where the type does not check them.
+    fn column_check(&self, column: &TableColumn) -> Option<String> {
+        let _ = column;
+        None
     }
 
     /// A column's default value as SQL, when it has a literal one.
@@ -382,7 +476,61 @@ pub fn value_text<B: Backend + ?Sized>(backend: &B, value: &Value) -> String {
         Value::Select(select) => format!("({})", backend.select(select)),
         Value::Excluded(name) => format!("excluded.{}", quote(name)),
         Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
+        Value::VectorText(column) => backend.vector_text(column),
+        Value::Distance {
+            column,
+            distance,
+            vector,
+        } => backend.distance(column, *distance, vector),
     }
+}
+
+/// The name of a vector index: `doc_embedding_cosine`.
+pub fn vector_index_name(table: &str, column: &str, distance: Distance) -> String {
+    let word = match distance {
+        Distance::Cosine => "cosine",
+        Distance::L2 => "l2",
+        Distance::InnerProduct => "ip",
+    };
+    format!("{table}_{column}_{word}")
+}
+
+/// Whether a schema has a vector column.
+pub fn has_vectors(schema: &Schema) -> bool {
+    schema.tables.iter().any(|table| {
+        table
+            .columns
+            .iter()
+            .any(|column| matches!(column.kind, Kind::Vector(_)))
+    })
+}
+
+/// The distance as plain SQL over the vectors' numbers, read from their
+/// text with `JSON_TABLE`: for MySQL, whose `DISTANCE` comes only with
+/// HeatWave, and MariaDB's inner product. `column` and `vector` are JSON
+/// arrays as text.
+pub fn json_distance(column: &str, distance: Distance, vector: &str) -> String {
+    let numbers = |text: &str, alias: &str| {
+        format!(
+            "JSON_TABLE({text}, '$[*]' COLUMNS (\"destrier_v\" DOUBLE PATH '$', \"destrier_i\" FOR ORDINALITY)) AS \"{alias}\""
+        )
+    };
+    let (a, b) = (
+        "\"destrier_a\".\"destrier_v\"",
+        "\"destrier_b\".\"destrier_v\"",
+    );
+    let value = match distance {
+        Distance::Cosine => {
+            format!("1 - SUM({a} * {b}) / (SQRT(SUM({a} * {a})) * SQRT(SUM({b} * {b})))")
+        }
+        Distance::L2 => format!("SQRT(SUM(({a} - {b}) * ({a} - {b})))"),
+        Distance::InnerProduct => format!("-SUM({a} * {b})"),
+    };
+    format!(
+        "(SELECT {value} FROM {} JOIN {} ON \"destrier_a\".\"destrier_i\" = \"destrier_b\".\"destrier_i\")",
+        numbers(column, "destrier_a"),
+        numbers(vector, "destrier_b")
+    )
 }
 
 /// The spelling of a condition the backends share, as [`value_text`].
@@ -494,7 +642,7 @@ fn trigger_timing(schema: &Schema, trigger: usize) -> (&'static str, &'static st
 /// Every backend, in the order of the runtime's sections for them (the
 /// creation statements, the statements of a migration) and the order the
 /// generated code tries them.
-pub static BACKENDS: [&dyn Backend; 4] = [&Sqlite, &Postgres, &MYSQL, &MARIADB];
+pub static BACKENDS: [&dyn Backend; 6] = [&Sqlite, &Postgres, &MYSQL, &MARIADB, &Mongo, &Redis];
 
 /// The backend of a driver.
 pub fn backend(driver: &str) -> Option<&'static dyn Backend> {

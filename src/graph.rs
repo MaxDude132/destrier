@@ -871,7 +871,8 @@ impl<'a> Analyzer<'a> {
                 | Item::Foreign(_)
                 | Item::Annotated(_)
                 | Item::App(_)
-                | Item::Store(_) => {}
+                | Item::Store(_)
+                | Item::Redis(_) => {}
             }
         }
         analyzer
@@ -1957,6 +1958,31 @@ impl<'a> Analyzer<'a> {
                     // Log lines keep their order with each other and with
                     // what `print` writes, wherever they go.
                     value.effects.insert(Target::Console);
+                    return value;
+                }
+                "redis_run" | "redis_listen" | "redis_subscribe" => {
+                    // Each declared key is a target: reads of it may
+                    // overlap, writes wait for what came before. A block's
+                    // `run` (any command) is a target of its own.
+                    let target = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let operation = arguments
+                        .get(1)
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let key_use = if short == "redis_run"
+                        && matches!(operation.as_str(), "read" | "peek" | "watch")
+                    {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(format!("#redis {target}")),
+                        key_use,
+                    ));
                     return value;
                 }
                 "mail_run" => {
@@ -3349,10 +3375,13 @@ impl Printer<'_> {
             }
             Target::Web(url, web_use) => {
                 let web = match url {
-                    FilePath::Literal(url) => match url.strip_prefix("#store ") {
-                        Some(store) => format!("store {store}"),
-                        None => format!("url {url:?}"),
-                    },
+                    FilePath::Literal(url) => {
+                        match (url.strip_prefix("#store "), url.strip_prefix("#redis ")) {
+                            (Some(store), _) => format!("store {store}"),
+                            (_, Some(key)) => format!("redis {key}"),
+                            _ => format!("url {url:?}"),
+                        }
+                    }
                     FilePath::Parameter(index) => format!("url <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("url <{name}>"),
                     FilePath::Computed => "url <computed>".to_string(),

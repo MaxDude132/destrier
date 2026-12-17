@@ -659,6 +659,30 @@ impl Server {
                         Vec::new(),
                     ));
                 }
+                Item::Redis(block) => {
+                    let children = block
+                        .keys
+                        .iter()
+                        .map(|key| {
+                            symbol(
+                                &text,
+                                &key.name.name,
+                                8,
+                                key.span,
+                                key.name.span,
+                                Vec::new(),
+                            )
+                        })
+                        .collect();
+                    symbols.push(symbol(
+                        &text,
+                        &block.name.name,
+                        2,
+                        block.span,
+                        block.name.span,
+                        children,
+                    ));
+                }
                 Item::Database(database) => {
                     let children = database
                         .members
@@ -924,8 +948,27 @@ impl<'p> Index<'p> {
                     ));
                     index.expression(&database.location, database.span);
                     for member in &database.members {
-                        if let DatabaseMember::Table(table) = member {
-                            index.table(table);
+                        match member {
+                            DatabaseMember::Table(table) => index.table(table),
+                            DatabaseMember::Key(key) => {
+                                index.declarations.push((
+                                    key.name.name.clone(),
+                                    key.name.span,
+                                    key.span,
+                                ));
+                                for parameter in &key.parameters {
+                                    if let Parameter::Named {
+                                        type_expression, ..
+                                    } = parameter
+                                    {
+                                        index.type_expression(type_expression);
+                                    }
+                                }
+                                if let Some(value_type) = &key.value_type {
+                                    index.type_expression(value_type);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -935,6 +978,31 @@ impl<'p> Index<'p> {
                         .declarations
                         .push((store.name.name.clone(), store.name.span, store.span));
                     index.type_expression(&store.value_type);
+                    if let Some(location) = &store.location {
+                        index.expression(location, store.span);
+                    }
+                }
+                Item::Redis(block) => {
+                    index
+                        .declarations
+                        .push((block.name.name.clone(), block.name.span, block.span));
+                    index.expression(&block.location, block.span);
+                    for key in &block.keys {
+                        index
+                            .declarations
+                            .push((key.name.name.clone(), key.name.span, key.span));
+                        for parameter in &key.parameters {
+                            if let Parameter::Named {
+                                type_expression, ..
+                            } = parameter
+                            {
+                                index.type_expression(type_expression);
+                            }
+                        }
+                        if let Some(value_type) = &key.value_type {
+                            index.type_expression(value_type);
+                        }
+                    }
                 }
                 Item::App(app) => {
                     index
@@ -1689,6 +1757,9 @@ fn database_member_symbol(text: &str, member: &DatabaseMember) -> Value {
             trigger.name.span,
             Vec::new(),
         ),
+        DatabaseMember::Key(key) => {
+            symbol(text, &key.name.name, 8, key.span, key.name.span, Vec::new())
+        }
     }
 }
 

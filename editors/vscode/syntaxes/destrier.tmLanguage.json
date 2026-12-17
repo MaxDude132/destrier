@@ -72,11 +72,18 @@
           }
         },
         {
-          "match": "\\b(database|table|view|migration)\\s+([A-Z][A-Za-z0-9_]*)(?:\\s+(on)\\b)?",
+          "match": "\\b(database|table|view|migration|redis)\\s+([A-Z][A-Za-z0-9_]*)(?:\\s+(on)\\b)?",
           "captures": {
             "1": { "name": "keyword.declaration.type.destrier" },
             "2": { "name": "entity.name.type.destrier" },
             "3": { "name": "keyword.other.destrier" }
+          }
+        },
+        {
+          "match": "^\\s*(value|counter|list|set|hash|channel)\\s+([A-Z][A-Za-z0-9_]*)\\s*(?=[:(]|$)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.destrier" },
+            "2": { "name": "entity.name.type.destrier" }
           }
         },
         {

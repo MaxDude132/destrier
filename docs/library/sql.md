@@ -63,7 +63,8 @@ database Name on location {
 | `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` | `DATE` |
 | `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
 | `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` | `CHAR(36)`, lowercase |
-| `Translated<T>`, `T` one of the above but a `Uuid` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
+| `Vector(n)`, `n` numbers (see [Vector columns](#vector-columns)) | `TEXT`: `[0.1,0.2,0.3]` | `vector(n)`, from pgvector | `VECTOR(n)`: MySQL 9 or newer, MariaDB 11.7 or newer |
+| `Translated<T>`, `T` one of the above but a `Uuid`, a `Vector` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same | `TEXT` (`VARCHAR(255)` when unique), the same |
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` | the same, allowing `NULL` |
 
@@ -163,7 +164,7 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 }
 ```
 
-- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...` or `mariadb://...`, read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs.
+- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...`, `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs. A database that runs raw SQL, or has views or triggers, cannot be on MongoDB or Redis: such a URL then fails when the database is first used, naming why.
 
 ```destrier check
 from sql import connect, SqlError
@@ -179,6 +180,8 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 - `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs (one database for the whole program, which every connection of the pool opens). Files use write-ahead logging, so readers and a writer can work at once; in memory, reads run at once with each other, and a write waits for the reads running to end (new reads wait for it).
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
 - `mysql(url)` (MySQL 8.0 or later) and `mariadb(url)` (MariaDB 10.6 or later): `mysql://user:password@host:port/name?ssl-mode=...` (`mariadb://` the same). The user defaults to `USER`, the password to `MYSQL_PWD` (else none), the host to `localhost` and the port to 3306; a host starting with `/`, or `?socket=/path`, is the server's Unix socket. Signing in works with `caching_sha2_password` (MySQL's default: over TLS or a socket, or else with the server's RSA key) and `mysql_native_password`. The two are separate kinds, as their SQL differs: a `mysql` URL on a MariaDB server (or the other way round) fails with a `SqlError` saying which it is. See [MySQL and MariaDB](#mysql-and-mariadb) for what differs.
+- `mongo(url)` (MongoDB 6.0 or later, run as a replica set): `mongodb://user:password@host:port/name?tls=true&authSource=admin`. A user signs in with `SCRAM-SHA-256`, against `authSource` (`admin` when not given); the host defaults to `localhost` and the port to 27017. `mongodb+srv://` is not read: give the members' address. See [MongoDB](#mongodb) for what differs.
+- `redis(url)`, from the [`redis`](redis.md) module: tables kept in Redis, with the URLs of that module. See [Redis](#redis) for what differs.
 - `ssl-mode` is read as MySQL's client reads it: `DISABLED`, `PREFERRED` (the default), `REQUIRED`, `VERIFY_CA` and `VERIFY_IDENTITY`, with the trusted authorities in `ssl-ca=path` (libpq's words, `sslmode=require` and so on, work too).
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `dst`.
 
@@ -201,6 +204,28 @@ Every connection is set up so that the compiler's SQL means the same as on the o
 - `create` and `save` read the row back: MariaDB with `INSERT ... RETURNING`, MySQL (which has no `RETURNING`) with the row of `LAST_INSERT_ID()`; `save` reads the row again after the `UPDATE` on both. Raw SQL is run as written: `RETURNING` (on MySQL, and in an `UPDATE` on MariaDB) and `ON CONFLICT` are not theirs (`ON DUPLICATE KEY UPDATE` is).
 - A change of the schema cannot be rolled back: the tables of a new database are created one after the other, and a migration applies its statements one by one. When one fails, `dst migrate` stops and lists those of the migration that were applied; the migration is not recorded, so undo them (or take them out of the migration) and run it again. One program applies migrations at a time (a named lock).
 - `atomic` blocks run `SERIALIZABLE`, as on Postgres; two transactions waiting for each other (a deadlock) or a lock waited for too long make one of them run again, as a conflict does.
+
+### MongoDB
+
+Tables are collections, with the same functions as on the other databases: the compiler writes each statement once, and the runtime turns it into MongoDB's commands (an aggregation for a query, with `$lookup` for references and subqueries) the first time it runs. What differs:
+
+- Rows are documents whose `_id` is the row's `id`, an `Int` counted per collection (in `destrier_counters`), as SQL databases count theirs.
+- The schema is enforced: each collection has a `$jsonSchema` validator (the column types, which columns may be `none`), and unique indexes for unique columns. Defaults, and what deleting a referenced row does, are kept by the runtime, which also checks that references exist. A database is checked against its validators and indexes when first used, as SQL databases are against their catalog; migrations change the documents (`updateMany`) and then the validators.
+- `atomic` blocks are MongoDB transactions, which need a replica set: a single server (even one alone) is started as a replica set of one (`mongod --replSet rs0`, then `rs.initiate()`). Connecting to a server that is not fails, saying so. A block whose transaction meets another's runs again, as on Postgres. An `atomic` block inside another that fails after writing undoes the whole outer block, since MongoDB cannot undo part of a transaction.
+- A change of the schema (a migration's) commits what came before it, as on MySQL: when a migration fails after one, `dst migrate` lists what was applied.
+- There is no raw SQL, no views and no triggers: a database fixed to `mongo(...)` that has them does not compile. Instead, `Shop.command(json)` sends a MongoDB command written as JSON (`"\{\"count\": \"user\"}"`) and gives the reply as JSON; it exists only on a database fixed to `mongo(...)`. In a migration's `data` block, the SQL that `dst migrations make` writes runs on MongoDB too.
+- Text compares exactly, as on the other databases; `contains`, `starts_with` and `icontains` are regular expressions.
+
+### Redis
+
+A database fixed to `redis(url)` (from the [`redis`](redis.md) module) keeps its tables in Redis, with the same functions as on the other databases, and may also declare Redis's own keys and channels (see [Redis](redis.md)). Redis runs no queries: the runtime runs each statement itself, reading only what Redis's own structures point it to. What differs:
+
+- A row is a hash, `t:<table>:<id>`; its `id` is an `Int` counted per table. Every column but vectors is indexed: a set of the ids of the rows holding each value, and for `Int` and `Float` columns a sorted set by value. A condition `==`, `in`, `== none`, or a range on a number or on `id` reads only those sets; the rows found are then checked against the whole condition, and what the sets cannot answer (`contains`, a computed value) is worked out on those rows. A filter with no such part reads every row of the table, so filter on columns where you can.
+- Defaults, columns that may not be `none`, references (and what deleting a referenced row does) and unique columns are enforced by the runtime. The schema is kept in Redis (`destrier:schema:<database>`) and checked when the database is first used; migrations change the rows, and make a reshaped table's indexes again.
+- `atomic` blocks read with `WATCH` and write in one `MULTI`/`EXEC` when they end: when another client changed what a block read, it runs again, as on Postgres. Each statement outside a block does the same on its own.
+- There is no raw SQL, no views and no triggers, as on MongoDB; `run([...])` sends any Redis command instead. In a migration's `data` block, the SQL that `dst migrations make` writes runs on Redis too.
+- Text compares exactly; `lower` (and so `icontains`) knows the letters of ASCII and Latin-1.
+- `DESTRIER_REDIS_LOG=1` prints each statement the runtime runs.
 
 ## Rows: the table functions
 
@@ -527,6 +552,65 @@ A language the database does not list fails with a `SqlError`. `update` on a que
 
 **Migrations.** `dst migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
 
+## Vector columns
+
+A `Vector(n)` column holds `n` numbers, such as an embedding of a text, and a query finds the rows whose vector is nearest to another: similarity search. A row's field is a `List<Float>`.
+
+```destrier
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String
+        embedding: Vector(3) (index)
+    }
+}
+
+fun title_of(doc: Doc) -> String {
+    doc.title
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.create("cats", [1.0, 0.0, 0.0])!
+    Doc.create("dogs", [0.9, 0.1, 0.0])!
+    Doc.create("cars", [0.0, 0.0, 1.0])!
+    query = [1.0, 0.0, 0.1]
+    nearest = Doc.order_by(Doc.embedding.distance(query)).limit(2).all()!
+    print(nearest.map(title_of))
+    close = Doc.filter(Doc.embedding.distance(query) < 0.1 && Doc.title != "cats").count()!
+    print(close)
+}
+
+run()!
+```
+
+```text output
+["cats", "dogs"]
+1
+```
+
+**Distances.** A vector column has three, each a number that is smaller for nearer vectors, used in `order_by` (nearest first; `.descending()` for farthest) and compared with a number in `filter`, `exclude` and the rest of a condition:
+
+| | |
+| --- | --- |
+| `Doc.embedding.distance(v)` | cosine distance: one minus the cosine of the angle between them, from 0 (same direction) to 2 |
+| `Doc.embedding.l2_distance(v)` | straight-line (Euclidean) distance |
+| `Doc.embedding.inner_product(v)` | the inner product, negated (as pgvector gives it), so that a larger product sorts first |
+
+**Sizes.** Every vector written to the column or searched with has its `n` numbers: another size fails with a `SqlError` (`a vector of size 2 where one of size 3 goes`) before the database is asked. `n` is 1 to 16000.
+
+**Each database's own vectors.** Postgres uses pgvector (`vector(n)` and its operators `<=>`, `<->`, `<#>`): its extension must be installed on the server, and the schema creates it (`CREATE EXTENSION IF NOT EXISTS vector`, which needs a superuser where the extension is not trusted: a superuser can create it once beforehand). MariaDB uses its `VECTOR(n)` with `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`; MySQL its `VECTOR(n)`, with the distances written as plain SQL over the numbers, since its own distance function comes only with HeatWave; SQLite keeps the text `[0.1,0.2,0.3]` and measures with a function of the runtime. All give the same rows. Only a schema with a vector column needs MySQL 9 or MariaDB 11.7; older servers serve the others.
+
+**Indexes.** Without an index a search measures every row: exact, and fine for thousands of rows. `(index)` after the type (cosine) or `(index = l2)`, `(index = inner_product)` asks for an approximate index where the database has one, which is much faster on large tables but may miss a few of the nearest rows:
+
+- Postgres: an HNSW index for that distance (`doc_embedding_cosine`), at most 2000 numbers;
+- MariaDB: its `VECTOR INDEX`, for cosine or `l2`, one a table (the first column asking for one), on a column that is not optional;
+- MySQL and SQLite have none: the search stays exact.
+
+A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
+
+Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
+
 ## Raw SQL
 
 `Shop.query(sql)` runs a statement that gives rows, and `Shop.execute(sql)` one that changes them:
@@ -762,6 +846,7 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 
 - Undoing a migration: a mistake is fixed by a new migration.
 - Column types beyond those in the table above (times of day, bytes, JSON), and keys other than `id`.
+- Changing a vector column's size in a migration: add a new column instead. Half-precision and sparse vectors.
 - Fetching ahead for loops written as `map` with a function, rather than `for`.
 - Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.

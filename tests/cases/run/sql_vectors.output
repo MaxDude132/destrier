@@ -1,0 +1,17 @@
+cats, dogs, cars, bikes
+cats, dogs, bikes, cars
+cats, dogs, cars, bikes
+bikes
+cats, dogs
+2
+dogs
+dogs, cars
+[0.9, 0.1, 0.0]
+[0.5, -0.25]
+{"id":0,"title":"dogs","embedding":[0.9,0.1,0],"summary":[0.5,-0.25],"topic":[0,2]}
+cars, dogs, bikes
+1
+cats
+1 3
+a vector of size 1 where one of size 3 goes
+a vector of size 2 where one of size 3 goes

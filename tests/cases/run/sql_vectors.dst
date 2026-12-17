@@ -1,0 +1,73 @@
+// Vector columns: `vector(n)` with pgvector on Postgres, `VECTOR(n)` on
+// MySQL 9 and MariaDB 11.7, text on SQLite; searched by cosine, Euclidean
+// and inner-product distance, in conditions and in the order of a query.
+from sql import sqlite, SqlError
+from json import to_json
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String
+        embedding: Vector(3) (index)
+        summary: Vector(2)?
+        topic: Vector(2) (index = l2)
+    }
+}
+
+fun titles(docs: List<Doc>) -> String {
+    docs.map(title_of).join(", ")
+}
+
+fun title_of(doc: Doc) -> String {
+    doc.title
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.create("cats", [1.0, 0.0, 0.0], topic = [0.0, 1.0])!
+    Doc.create("dogs", [0.9, 0.1, 0.0], summary = [0.5, -0.25], topic = [0.0, 2.0])!
+    Doc.create("cars", [0.0, 0.0, 1.0], topic = [3.0, 0.0])!
+    Doc.create("bikes", [0.0, 0.2, 0.8], topic = [2.0, 1.0])!
+    query = [1.0, 0.0, 0.1]
+
+    // Nearest first, by each distance.
+    print(titles(Doc.order_by(Doc.embedding.distance(query)).all()!))
+    print(titles(Doc.order_by(Doc.topic.l2_distance([0.0, 0.0])).all()!))
+    print(titles(Doc.order_by(Doc.embedding.inner_product(query), Doc.title).all()!))
+    print(titles(Doc.order_by(Doc.embedding.distance(query).descending()).limit(1).all()!))
+
+    // In conditions, with the rest of a query.
+    near = Doc.filter(Doc.embedding.distance(query) < 0.1)
+    print(titles(near.order_by(Doc.title).all()!))
+    print(near.count()!)
+    print(titles(Doc.filter(Doc.title != "cats" && 0.5 > Doc.embedding.distance(query)).all()!))
+    found = Doc
+        .filter(Doc.topic.l2_distance([0.0, 0.0]) >= 1.5)
+        .order_by(Doc.embedding.distance(query))
+        .limit(2)
+        .all()!
+    print(titles(found))
+
+    // Read back, written as JSON, saved and updated.
+    dogs = Doc.filter(Doc.title == "dogs").get()!
+    print(dogs.embedding)
+    print(dogs.summary ?? [])
+    print(to_json(dogs.with(id = 0)))
+    dogs.with(embedding = [0.0, 0.0, 1.0], summary = none).save()!
+    print(titles(Doc.order_by(Doc.embedding.distance([0.0, 0.0, 1.0]), Doc.title).limit(3).all()!))
+    changed = Doc.filter(Doc.summary == none).order_by(Doc.embedding.distance(query)).limit(1).update(summary = [1.0, 1.0])!
+    print(changed)
+    print(titles(Doc.filter(Doc.summary != none).all()!))
+    gone = Doc.order_by(Doc.topic.l2_distance([3.0, 0.0])).limit(1).delete()!
+    print("{gone} {Doc.count()!}")
+
+    // A vector of the wrong size is a failure.
+    match Doc.order_by(Doc.embedding.distance([1.0])).all() {
+        Failure(error) => print(error.message)
+        _ => print("no failure")
+    }
+    match Doc.create("wrong", [1.0, 2.0], topic = [0.0, 0.0]) {
+        Failure(error) => print(error.message)
+        _ => print("no failure")
+    }
+}
+
+run()!

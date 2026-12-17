@@ -257,12 +257,15 @@ fn search_ignores_case() {
         "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
     let work = work("search-case");
     // Each server's run starts from an empty database (Postgres: what the
-    // user owns dropped; MySQL, MariaDB: the database made again).
+    // user owns dropped; MySQL, MariaDB: the database made again; MongoDB:
+    // the database dropped; Redis: emptied).
     let mut runs = vec![("sqlite", blog(":memory:", SEARCH), None)];
     for (variable, kind) in [
         ("DESTRIER_POSTGRES_URL", "postgres"),
         ("DESTRIER_MYSQL_URL", "mysql"),
         ("DESTRIER_MARIADB_URL", "mariadb"),
+        ("DESTRIER_MONGO_URL", "mongo"),
+        ("DESTRIER_REDIS_URL", "redis"),
     ] {
         let Ok(url) = std::env::var(variable) else {
             eprintln!("skipped {kind}: set {variable} to test it");
@@ -270,6 +273,8 @@ fn search_ignores_case() {
         };
         let emptying = if kind == "postgres" {
             "Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n".to_string()
+        } else if kind == "mongo" {
+            "Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n".to_string()
         } else {
             let name = url
                 .rsplit('/')
@@ -282,15 +287,24 @@ fn search_ignores_case() {
                  Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
             )
         };
-        let reset = format!(
-            "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n{emptying}"
-        );
+        let import = if kind == "redis" {
+            "from redis import redis\nfrom sql import".to_string()
+        } else {
+            format!("from sql import {kind},")
+        };
+        let reset = if kind == "redis" {
+            format!(
+                "from redis import redis\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
+                 Reset.run([\"FLUSHDB\"])!\n"
+            )
+        } else {
+            format!(
+                "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n{emptying}"
+            )
+        };
         let source = blog(":memory:", SEARCH)
             .replace("sqlite(\":memory:\")", &format!("{kind}({url:?})"))
-            .replace(
-                "from sql import sqlite,",
-                &format!("from sql import {kind},"),
-            );
+            .replace("from sql import sqlite,", &import);
         runs.push((kind, source, Some(reset)));
     }
     for (name, source, reset) in runs {

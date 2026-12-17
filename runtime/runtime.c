@@ -1420,6 +1420,8 @@ static _Thread_local Group *current_group = NULL;
 // 40P01): the group's block then runs again, up to ATOMIC_TRIES times.
 static _Thread_local bool atomic_conflict = false;
 #define ATOMIC_TRIES 5
+// The tries of a group whose Redis keys other clients changed (redis.c).
+#define REDIS_TRIES 100
 // Set while an outermost group runs again after a conflict: its Postgres
 // transaction then runs alone (sql.c), so that it cannot conflict again.
 static _Thread_local bool atomic_retrying = false;
@@ -1991,6 +1993,26 @@ static void mail_group_done(Group *group, Group *parent, bool committed) {
     (void)committed;
 }
 #endif
+// Programs that reach Redis are built with redis.c, where writes to Redis
+// keys inside a group are held and sent when the outermost group commits.
+#ifdef DESTRIER_REDIS
+static bool redis_group_prepare(Group *group);
+static bool redis_group_applied(void);
+static void redis_group_done(Group *group, Group *parent, bool committed);
+#else
+static bool redis_group_prepare(Group *group) {
+    (void)group;
+    return false;
+}
+static bool redis_group_applied(void) {
+    return false;
+}
+static void redis_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
 // What a file write gives when another request's claim on the file stands in
 // the way: the group runs again.
 #define CLAIM_CONFLICT "another request is writing this file; the handler runs again"
@@ -2190,6 +2212,7 @@ static void atomic_pause(int64_t tries) {
 void destrier_atomic_commit(void) {
     Group *group = current_group;
     // The database commits first: a file put in place cannot be taken back.
+    redis_group_prepare(group);
     sql_group_commit(group);
     atomic_put_in_place(group);
 }
@@ -2236,8 +2259,31 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
+    // A Redis key the group read changed since: it runs again. Redis has
+    // no way to hold its writes until the database commits, so they go
+    // first; once made they are not taken back.
+    if (outermost && redis_group_prepare(group)) {
+        // Other clients of the server are other programs, which nothing
+        // here can make wait: a busy key gets more tries.
+        if (tries + 1 >= REDIS_TRIES) {
+            char message[128];
+            snprintf(message, sizeof message,
+                     "an atomic group's Redis keys were changed by others %d times in a row",
+                     REDIS_TRIES);
+            raise_panic(copy_text(message));
+        }
+        destrier_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
     // A conflict at the commit: the transaction is rolled back already.
     if (sql_group_commit(group) && outermost) {
+        if (redis_group_applied()) {
+            raise_panic(copy_text("an atomic group's database transaction conflicted with "
+                                  "another after its Redis writes were made"));
+        }
         if (!again_allowed) {
             char message[128];
             snprintf(message, sizeof message,
@@ -2361,6 +2407,7 @@ static void atomic_put_in_place(Group *group) {
     store_group_done(group, parent);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
+    redis_group_done(group, parent, true);
     if (parent == NULL) {
         server_turn_done();
     }
@@ -2378,6 +2425,7 @@ void destrier_atomic_abort(void) {
     current_group = group->parent;
     server_group_done(group, group->parent, false);
     mail_group_done(group, group->parent, false);
+    redis_group_done(group, group->parent, false);
     if (group->parent == NULL) {
         server_turn_done();
     }

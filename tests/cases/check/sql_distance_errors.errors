@@ -1,0 +1,22 @@
+error: `distance` is for vector columns
+  --> check/sql_distance_errors.dst:13:28
+   |
+13 |     Doc.order_by(Doc.title.distance([1.0])).all()!
+   |                            ^^^^^^^^ column `title` holds no vector
+   = help: declare one as `embedding: Vector(1536)`
+
+error: a distance is compared with a number
+  --> check/sql_distance_errors.dst:14:58
+   |
+14 |     Doc.filter(Doc.embedding.distance([1.0, 2.0, 3.0]) < Doc.size).all()!
+   |                                                          ^^^^^^^^ a column
+   = help: like `Doc.embedding.distance(vector) < 0.3`
+
+error: `l2_distance` is for vector columns
+  --> check/sql_distance_errors.dst:15:25
+   |
+15 |     Doc.filter(Doc.size.l2_distance([1.0]) > 2.0).all()!
+   |                         ^^^^^^^^^^^ column `size` holds no vector
+   = help: declare one as `embedding: Vector(1536)`
+
+3 errors found in check/sql_distance_errors.dst

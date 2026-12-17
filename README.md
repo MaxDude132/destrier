@@ -264,6 +264,7 @@ Topic libraries are modules imported by name, without a prefix, like the files o
 | `admin` | `Admin`, `admin.table`, `Administrator`: pages at `/admin` that edit every table of a database |
 | `security` | `hash_password`, `verify_password`, `random_token`, `seal`, `unseal`, `sign`, `encode_jwt`, `decode_jwt`, `same_text`, `TokenError` |
 | `mail` | `Mailer`, `Message`, `Security`, `MailError`: email over SMTP |
+| `redis` | `redis`, `RedisError`, `Reply`, with `redis` blocks (values, counters, lists, sets, hashes, channels) and `store ... on redis(url)`, see [docs/library/redis.md](docs/library/redis.md) |
 | `i18n` | `read_translations`, `parse_po`, `Catalog`, `Translations`, `fill`, `date_names`, `DateNames`: `.po` translations, plurals, dates in English, French and Norwegian |
 
 ```destrier
