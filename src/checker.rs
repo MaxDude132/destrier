@@ -90,6 +90,11 @@ pub struct Checked {
     /// of the field's name: the generated method that fetches the row
     /// (`fetch#user`). See [`crate::sql::fetch`].
     pub fetches: HashMap<Span, String>,
+    /// `sql.sql_batch_of(value)` and `sql.sql_column_of(value, "field")`
+    /// calls, by their span: the position of the field in the value's
+    /// class when the value is a table's row (it has `batch#`), else none.
+    /// [`crate::sql::fetch`] writes them out.
+    pub batch_values: HashMap<Span, Option<usize>>,
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
@@ -182,6 +187,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         comparison_types: std::mem::take(&mut checker.comparison_types),
         explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
+        batch_values: std::mem::take(&mut checker.batch_values),
         match_covers: std::mem::take(&mut checker.match_covers),
     };
     (checked, checker.diagnostics)
@@ -517,6 +523,7 @@ struct Checker {
     comparison_types: HashMap<Span, bool>,
     explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
+    batch_values: HashMap<Span, Option<usize>>,
 }
 
 impl Checker {
@@ -5575,10 +5582,14 @@ impl Checker {
                 seen.push(*id);
                 let info = &self.types.classes[*id];
                 let fields = info.fields.clone();
-                fields.iter().find_map(|(name, field)| {
-                    self.json_problem(field, seen, reads)
-                        .map(|problem| format!("field `{name}`: {problem}"))
-                })
+                // Generated code's own fields (`batch#`) are not JSON.
+                fields
+                    .iter()
+                    .filter(|(name, _)| !name.contains('#'))
+                    .find_map(|(name, field)| {
+                        self.json_problem(field, seen, reads)
+                            .map(|problem| format!("field `{name}`: {problem}"))
+                    })
             }
             // A shape is written as the fields it requires (what every value
             // of it is sure to have), but cannot be read: no class to make.
@@ -5680,6 +5691,124 @@ impl Checker {
         self.call_signature(&signature, arguments, span, &format!("`{name}`"))
     }
 
+    /// `#sql.sql_batch_*`: the rows a query read together (see
+    /// `runtime/sql.c`, "Rows read together"). Those holding an object
+    /// name its class with a literal first argument.
+    fn sql_batch_call(
+        &mut self,
+        name: &str,
+        short: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        if matches!(short, "sql_batch_of" | "sql_column_of") {
+            let mut parameters = vec![("value".to_string(), Type::Error)];
+            if short == "sql_column_of" {
+                parameters.push(("field".to_string(), Type::String));
+            }
+            let field = arguments
+                .get(1)
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            let found = arguments
+                .first()
+                .map(|argument| self.expression(&argument.value, true));
+            for argument in arguments.iter().skip(1) {
+                self.expression(&argument.value, true);
+            }
+            let position = match found {
+                Some(Type::Class(class)) => {
+                    let fields = &self.types.classes[class].fields;
+                    if fields.iter().any(|(name, _)| name == "batch#") {
+                        match &field {
+                            Some(field) => fields.iter().position(|(name, _)| name == field),
+                            None => Some(0),
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let _ = parameters;
+            self.batch_values.insert(span, position);
+            return if short == "sql_batch_of" {
+                Type::Optional(Box::new(Type::String))
+            } else {
+                Type::Int
+            };
+        }
+        let mut parameters = Vec::new();
+        let mut held = Type::Error;
+        if matches!(short, "sql_batch_new" | "sql_batch_get" | "sql_batch_put") {
+            let class = arguments
+                .first()
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            let found = class.and_then(|class| {
+                self.types
+                    .classes
+                    .iter()
+                    .position(|info| info.name == class)
+            });
+            let Some(found) = found else {
+                self.error(
+                    Diagnostic::error(format!("internal error: `{name}` names no class"), span)
+                        .with_label("here"),
+                );
+                self.skip_arguments(arguments);
+                return Type::Error;
+            };
+            held = Type::Class(found);
+            parameters.push(("class".to_string(), Type::String));
+        }
+        let return_type = match short {
+            "sql_batch_new" => {
+                parameters.push(("rows".to_string(), held));
+                parameters.push(("count".to_string(), Type::Int));
+                Type::String
+            }
+            "sql_batch_get" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Optional(Box::new(held))
+            }
+            "sql_batch_put" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                parameters.push(("value".to_string(), held));
+                Type::Unit
+            }
+            "sql_batch_claim" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Bool
+            }
+            _ => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Unit
+            }
+        };
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`{name}`"))
+    }
+
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
         if short == "to_json" {
@@ -5703,6 +5832,9 @@ impl Checker {
         }
         if crate::stores::FUNCTIONS.contains(&short) {
             return Some(self.store_call(name, short, arguments, span));
+        }
+        if crate::sql::BATCH_FUNCTIONS.contains(&short) {
+            return Some(self.sql_batch_call(name, short, arguments, span));
         }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
@@ -6908,7 +7040,11 @@ impl Checker {
             let missing: Vec<String> = info
                 .fields
                 .iter()
-                .filter(|(name, _)| !fields.iter().any(|field| field.name.name == *name))
+                // Generated code's own fields (`batch#` of a table's rows)
+                // cannot be named in source.
+                .filter(|(name, _)| {
+                    !name.contains('#') && !fields.iter().any(|field| field.name.name == *name)
+                })
                 .map(|(name, _)| format!("`{name}`"))
                 .collect();
             if !missing.is_empty() {

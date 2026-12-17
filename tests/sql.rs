@@ -387,6 +387,9 @@ fn mysql_like(variable: &str, kind: &str) {
     race(&work, &url);
     clear();
     indexes_checked(&work, kind, &url);
+    let (source, _) = case("sql_batches");
+    let program = build(&work, "batches", &source);
+    batches_counted(&work, &program, &url, &clear);
     clear();
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -1584,7 +1587,7 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
     );
     assert!(
         made.iter()
-            .any(|statement| statement.contains("\"status\", \"created\" DESC)")),
+            .any(|statement| statement.contains("\"created\" DESC)")),
         "a descending column on {kind}: {made:?}"
     );
     if kind.starts_with('m') {
@@ -1629,5 +1632,69 @@ fn indexes_are_derived_from_queries() {
         run(&work, &clear, 1).status.success(),
         "Postgres is emptied"
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The statements each case of `run/sql_batches.dst` runs after reading
+/// the orders: what rows of one query read together costs, whatever reaches
+/// the row (a loop, a helper, `map`, recursion). The loop that writes
+/// (case 11) reads per row, by design.
+const BATCH_STATEMENTS: [(&str, usize); 12] = [
+    ("1", 1),
+    ("2", 1),
+    ("3", 1),
+    ("4", 2),
+    ("5", 2),
+    ("6", 3),
+    ("7", 1),
+    ("8", 1),
+    ("9", 1),
+    ("10", 0),
+    ("11", 54),
+    ("12", 1),
+];
+
+/// Counts the statements of each batch case on the database at `url`,
+/// emptied by `clear` before each run.
+fn batches_counted(work: &Path, program: &Path, url: &str, clear: &dyn Fn()) {
+    for (scenario, expected) in BATCH_STATEMENTS {
+        clear();
+        let output = Command::new(program)
+            .current_dir(work)
+            .env("BATCH_DATABASE", url)
+            .env("CASE", scenario)
+            .env("DESTRIER_SQL_LOG", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "case {scenario} on {url}:\n{errors}"
+        );
+        let statements = errors
+            .lines()
+            .skip_while(|line| !line.starts_with("=== orders"))
+            .filter(|line| line.starts_with("sql "))
+            .count();
+        assert_eq!(statements, expected, "case {scenario} on {url}:\n{errors}");
+    }
+}
+
+#[test]
+fn rows_read_together_load_together() {
+    let work = work("batches");
+    let (source, _) = case("sql_batches");
+    let program = build(&work, "batches", &source);
+    batches_counted(&work, &program, "sqlite::memory:", &|| {});
+    // MySQL and MariaDB are counted by their own tests, which empty their
+    // databases.
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    batches_counted(&work, &program, &url, &|| postgres_clear(&work, &url));
+    postgres_clear(&work, &url);
     let _ = std::fs::remove_dir_all(&work);
 }

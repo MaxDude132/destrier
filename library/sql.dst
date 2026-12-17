@@ -173,6 +173,36 @@ fun translated_default<T>(value: T) -> Translated<T> {
 
 // What a statement gave back: a flat list of cells, row after row, after the
 // number of columns, the number of rows changed and the number of rows.
+// A query comparing a column with a value of a row that one query read
+// with others: the generated code reads it for all of them at once (see
+// `runtime/sql.c`, "Rows read together").
+class Site {
+    // The rows' batch, and the place of the query in the program.
+    batch: String
+    // The column of the rows (in their query's cells) holding the value.
+    column: Int
+    slot: Int
+    // This row's value, encoded.
+    key: String
+    // The query's conditions before this one.
+    where_sql: String
+    parameters: List<String>
+    // This condition with a list in the value's place, and its values.
+    text: String
+    values: List<String>
+    place: Int
+    // The column compared, in the cells of the queried table.
+    far: Int
+}
+
+// The cells of a column, every row of `rows`.
+fun cells_of(rows: Rows, column: Int, index: Int, done: List<String>) -> List<String> {
+    if index >= rows.count {
+        return done
+    }
+    cells_of(rows, column, index + 1, done.append(rows.cell(index, column)))
+}
+
 class Rows {
     database: String
     columns: Int

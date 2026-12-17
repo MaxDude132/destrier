@@ -59,8 +59,24 @@ const MIGRATING: &str = "\u{1d}";
 /// them a pause.
 pub const MIGRATE: &str = "#migrate";
 
+/// The private `sql` functions keeping what the rows one query read share
+/// (`runtime/sql.c`, "Rows read together"): each row's batch.
+pub const BATCH_FUNCTIONS: [&str; 7] = [
+    "sql_batch_of",
+    "sql_column_of",
+    "sql_batch_new",
+    "sql_batch_get",
+    "sql_batch_claim",
+    "sql_batch_put",
+    "sql_batch_drop",
+];
+
 /// Where the generated code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql>";
+
+/// Where the calls written for queries read for several rows at once are
+/// shown to come from.
+pub const SITES_FILE: &str = "<sql batches>";
 
 /// Model calls whose names a column may not take.
 const MODEL_NAMES: [&str; 15] = [
@@ -382,6 +398,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         top_level: Vec::new(),
         backends,
         uses: vec![indexes::Uses::default(); schemas.len()],
+        sites: 0,
+        site_positions: sources.end() + 1,
     };
 
     // The calls first: raw statements add functions to their database.
@@ -486,6 +504,12 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         let _ = writeln!(generator.source, "{statement}\n");
     }
     generator.module_names();
+    if generator.sites > 0 {
+        sources.files.push(
+            SourceFile::new(SITES_FILE, " ".repeat(generator.sites * 2 + 1))
+                .at(generator.site_positions),
+        );
+    }
     let base = sources.end() + 1;
     let (mut generated, problems) = parser::parse_generated_at(&generator.source, base);
     sources
@@ -595,6 +619,12 @@ struct Generator<'a> {
     /// its location names (`sqlite(...)`, `postgres(...)`), else every one,
     /// picked from by the driver when the program runs.
     backends: Vec<Vec<&'static dyn Backend>>,
+    /// The queries comparing a column with a row's value found so far: each
+    /// has a slot of its own in the rows' batches.
+    sites: usize,
+    /// Where the made-up positions of the calls written for those queries
+    /// start: a file of their own, so that each call has a span of its own.
+    site_positions: usize,
 }
 
 /// The backends a database at `location` may be.
@@ -1429,6 +1459,9 @@ impl Generator<'_> {
             let ty = self.type_text(column.kind, column.optional);
             let _ = writeln!(out, "    {}: {sql}.Translated<{ty}>", column.name);
         }
+        // The rows the query that read this row gave (`runtime/sql.c`, "Rows
+        // read together"); none for a row read alone or made by the program.
+        let _ = writeln!(out, "    batch#: String? = none");
         out.push('\n');
         // An enum column is stored as text: the variant's name, or the JSON
         // object of a variant with fields.
@@ -1479,7 +1512,20 @@ impl Generator<'_> {
         for column in &table.translated {
             reads_of.push(format!("{class}.empty#{}()", column.name));
         }
-        out.push_str(&self.readers(&class, &sql, &reads_of));
+        // The rows of a query share a batch, whose slot 0 holds the
+        // query's cells, then one slot per reference and per relation.
+        let slots = 1
+            + table
+                .columns
+                .iter()
+                .filter(|column| column.reference.is_some())
+                .count()
+            + schema.sides(table_index).len();
+        let _ = writeln!(
+            out,
+            "    fun read#(rows: {sql}.Rows, row: Int) -> {class} ! {sql}.SqlError {{\n        {class}.read_in#(rows, row, none)\n    }}\n\n    fun read_in#(rows: {sql}.Rows, row: Int, batch: String?) -> {class} ! {sql}.SqlError {{\n        {class}({}, batch# = batch)\n    }}\n\n    fun read_all#(rows: {sql}.Rows, index: Int, done: List<{class}>) -> List<{class}> ! {sql}.SqlError {{\n        batch: String? = if index == 0 && rows.count > 1 {{ {sql}.sql_batch_new(\"sql.Rows\", rows, {slots}) }} else {{ none }}\n        {class}.read_each#(rows, index, done, batch)\n    }}\n\n    fun read_each#(rows: {sql}.Rows, index: Int, done: List<{class}>, batch: String?) -> List<{class}> ! {sql}.SqlError {{\n        if index >= rows.count {{\n            return done\n        }}\n        row = {class}.read_in#(rows, index, batch)!\n        {class}.read_each#(rows, index + 1, done.append(row), batch)\n    }}\n",
+            reads_of.join(", ")
+        );
         if !table.translated.is_empty() {
             let translations = self.translations(schema_index, table_index);
             out.push_str(&translations);
@@ -1656,17 +1702,17 @@ impl Generator<'_> {
             &statement_text,
             &format!("ids.map({sql}.encode_int)"),
         );
+        // In parts of at most 10,000 ids, so that the statement stays
+        // within what every database takes.
+        let translate_found = if table.translated.is_empty() {
+            "list".to_string()
+        } else {
+            format!("{class}.translate_all#(list, none)!")
+        };
         let _ = writeln!(
             out,
-            "    fun fetch_many#(ids: List<Int>) -> {fetched} {{\n        empty: Map<Int, {class}> = Map()\n        version = match {class}.version#() {{\n            Failure(_) => return {fetched}(empty, -1)\n            version => version\n        }}\n        if ids.is_empty() || ids.length() > 30000 {{\n            return {fetched}(empty, version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {fetched}(empty, -1)\n            rows => {class}.read_all#(rows, 0, [])\n        }}\n        match found {{\n            Failure(_) => {fetched}(empty, -1)\n            list => {fetched}({class}.by_ids#(list, 0, empty), version)\n        }}\n    }}\n"
+            "    fun fetch_many#(ids: List<Int>) -> {fetched} {{\n        empty: Map<Int, {class}> = Map()\n        version = match {class}.version#() {{\n            Failure(_) => return {fetched}(empty, -1)\n        version => version\n        }}\n        match {class}.fetch_parts#(ids, 0, empty) {{\n            Failure(_) => {fetched}(empty, -1)\n            found => {fetched}(found, version)\n        }}\n    }}\n\n    fun fetch_parts#(all: List<Int>, start: Int, done: Map<Int, {class}>) -> Map<Int, {class}> ! {error} {{\n        if start >= all.length() {{\n            return done\n        }}\n        ids = all.slice(start, start + 10000)\n        rows = {call}!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {translate_found}\n        {class}.fetch_parts#(all, start + 10000, {class}.by_ids#(found, 0, done))\n    }}\n"
         );
-        if !table.translated.is_empty() {
-            // Rows fetched ahead have their translations too.
-            out = out.replace(
-                &format!("            list => {fetched}({class}.by_ids#(list, 0, empty), version)"),
-                &format!("            list => match {class}.translate_all#(list, none) {{\n                Failure(_) => {fetched}(empty, -1)\n                translated => {fetched}({class}.by_ids#(translated, 0, empty), version)\n            }}"),
-            );
-        }
         let _ = writeln!(
             out,
             "    fun by_ids#(rows: List<{class}>, index: Int, done: Map<Int, {class}>) -> Map<Int, {class}> {{\n        row = rows.get(index) ?? return done\n        {class}.by_ids#(rows, index + 1, done.with(row.id, row))\n    }}\n"
@@ -1774,18 +1820,36 @@ impl Generator<'_> {
             );
         }
 
-        // Fetching what a reference refers to.
-        for column in &table.columns {
+        // Fetching what a reference refers to: for every row of the
+        // row's batch at once, kept in the batch's slot for the reference.
+        let _ = writeln!(
+            out,
+            "    fun cells#id(rows: {sql}.Rows, index: Int, done: List<Int>) -> List<Int> {{\n        if index >= rows.count {{\n            return done\n        }}\n        next = match rows.int(index, 0) {{\n            Failure(_) => done\n            found => done.append(found)\n        }}\n        {class}.cells#id(rows, index + 1, next)\n    }}\n"
+        );
+        let mut slot = 0;
+        for (column_index, column) in table.columns.iter().enumerate() {
             let Some(reference) = &column.reference else {
                 continue;
             };
+            slot += 1;
             let target = self.name(&schema.tables[reference.table].class);
-            let target_fetched =
-                self.name(&format!("{}.Fetched", schema.tables[reference.table].class));
+            let fetched_full = format!("{}.Fetched", schema.tables[reference.table].class);
+            let target_fetched = self.name(&fetched_full);
+            let name = &reference.name;
+            let cell = reader(column.kind, column.optional);
+            let add = if column.optional {
+                "found ? done.append(found) : done"
+            } else {
+                "done.append(found)"
+            };
+            let _ = writeln!(
+                out,
+                "    fun cells#{name}(rows: {sql}.Rows, index: Int, done: List<Int>) -> List<Int> {{\n        if index >= rows.count {{\n            return done\n        }}\n        next = match rows.{cell}(index, {column_index}) {{\n            Failure(_) => done\n            found => {add}\n        }}\n        {class}.cells#{name}(rows, index + 1, next)\n    }}\n\n    fun batch#{name}(batch: String) -> {target_fetched}? {{\n        {sql}.sql_batch_get(\"{fetched_full}\", batch, {slot}) ?? {class}.load#{name}(batch)\n    }}\n\n    fun load#{name}(batch: String) -> {target_fetched}? {{\n        if !{sql}.sql_batch_claim(batch, {slot}) {{\n            return {sql}.sql_batch_get(\"{fetched_full}\", batch, {slot})\n        }}\n        rows = match {sql}.sql_batch_get(\"sql.Rows\", batch, 0) {{\n            none => {{\n                {sql}.sql_batch_drop(batch, {slot})\n                return none\n            }}\n            found => found\n        }}\n        fetched = {target}.fetch_many#({class}.cells#{name}(rows, 0, []).to_set().to_list())\n        {sql}.sql_batch_put(\"{fetched_full}\", batch, {slot}, fetched)\n        fetched\n    }}\n"
+            );
             if column.optional {
                 let _ = writeln!(
                     out,
-                    "    fun fetch#{}() -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        {target}.by_id#(id)!\n    }}\n",
+                    "    fun fetch#{}() -> {target}? ! {error} {{\n        id = self.{} ?? return none\n        batch = self.batch# ?? return {target}.by_id#(id)!\n        fetched = {class}.batch#{name}(batch) ?? return {target}.by_id#(id)!\n        fetched.find(id)!\n    }}\n",
                     reference.name, column.name
                 );
                 let _ = writeln!(
@@ -1801,8 +1865,8 @@ impl Generator<'_> {
             } else {
                 let _ = writeln!(
                     out,
-                    "    fun fetch#{}() -> {target} ! {error} {{\n        {target}.by_id#(self.{})\n    }}\n",
-                    reference.name, column.name
+                    "    fun fetch#{}() -> {target} ! {error} {{\n        batch = self.batch# ?? return {target}.by_id#(self.{})\n        fetched = {class}.batch#{name}(batch) ?? return {target}.by_id#(self.{})\n        fetched.find(self.{})\n    }}\n",
+                    reference.name, column.name, column.name, column.name
                 );
                 let _ = writeln!(
                     out,
@@ -1824,7 +1888,8 @@ impl Generator<'_> {
         // Reading many-to-many relations, from either side.
         let mut relation_classes = String::new();
         for (name, side) in schema.sides(table_index) {
-            let (methods, classes) = self.relation(schema_index, &name, &side);
+            slot += 1;
+            let (methods, classes) = self.relation(schema_index, &name, &side, slot);
             out.push_str(&methods);
             relation_classes.push_str(&classes);
         }
@@ -1932,15 +1997,49 @@ impl Generator<'_> {
         let all_translated = translate_all("found", "self.language#")
             .trim_end_matches('?')
             .to_string();
+        // A query comparing a column with a value of a row read with others
+        // (`Order.filter(Order.user_id == user.id)`): read for all of them
+        // at once, grouped by the column, and kept in their batch's slot for
+        // the place in the program (`runtime/sql.c`, "Rows read together").
+        let grouped = format!("{class}#Grouped");
+        let grouped_name = self.name(&grouped);
+        let group_translated = translate_all("list", "self.language#");
+        let batched = format!(
+            "    fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> {query} {{\n        narrowed = self.filter#(condition, values)\n        found = batch ?? return narrowed\n        if column < 0 {{\n            return narrowed\n        }}\n        key = values.get(place) ?? return narrowed\n        narrowed.with(site# = {sql}.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))\n    }}\n\n    fun group_key#(site: {sql}.Site) -> String {{\n        {sql}.encode_list([self.order, {sql}.encode_list(self.order_values#), self.language# ?? \"\", site.where_sql, {sql}.encode_list(site.parameters), site.text, {sql}.encode_list(site.values.take(site.place)), {sql}.encode_list(site.values.skip(site.place + 1))])\n    }}\n\n    fun grouped#() -> List<{class}>? ! {error} {{\n        site = self.site# ?? return none\n        cached = {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot) ?? self.group_load#(site)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != self.group_key#(site) || found.version != version {{\n            return none\n        }}\n        empty: List<{class}> = []\n        found.rows.get(site.key) ?? empty\n    }}\n\n    fun group_load#(site: {sql}.Site) -> {grouped_name}? {{\n        if !{sql}.sql_batch_claim(site.batch, site.slot) {{\n            return {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot)\n        }}\n        loaded = match self.group_read#(site) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, site.slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"{grouped}\", site.batch, site.slot, loaded)\n        loaded\n    }}\n\n    fun group_read#(site: {sql}.Site) -> {grouped_name} ! {error} {{\n        version = {class}.version#()!\n        rows = {sql}.sql_batch_get(\"sql.Rows\", site.batch, 0) ?? fail {sql}.SqlError({short}, \"the rows read together are gone\")\n        if site.column >= rows.columns {{\n            fail {sql}.SqlError({short}, \"not a column of the rows read together\")\n        }}\n        keys = {sql}.cells_of(rows, site.column, 0, []).to_set().to_list()\n        empty: Map<String, List<{class}>> = Map()\n        grouped = self.group_parts#(site, keys, 0, empty)!\n        {grouped_name}(self.group_key#(site), version, grouped)\n    }}\n\n    fun group_parts#(site: {sql}.Site, keys: List<String>, start: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        part = keys.slice(start, start + 10000)\n        values = site.values.take(site.place).append({sql}.encode_list(part)).append_all(site.values.skip(site.place + 1))\n        expanded = {sql}.expand_lists(site.text, values)\n        whole = self.with(where_sql = {sql}.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)\n        rows = whole.rows#()!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {group_translated}\n        self.group_parts#(site, keys, start + 10000, {query}.group_into#(rows, found, site.far, 0, done))\n    }}\n\n    fun group_into#(rows: {sql}.Rows, found: List<{class}>, far: Int, index: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> {{\n        row = found.get(index) ?? return done\n        key = rows.cell(index, far)\n        empty: List<{class}> = []\n        list = done.get(key) ?? empty\n        {query}.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))\n    }}\n\n"
+        );
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values))\n    }}\n\n    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {grouped_name} {{\n    key: String\n    version: Int\n    rows: Map<String, List<{class}>>\n}}\n"
+        );
+        let _ = writeln!(
+            out,
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n    site#: {sql}.Site? = none\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)\n    }}\n\n{batched}    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        grouped = self.grouped#()!\n        found = grouped ?? return self.all_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length())\n    }}\n\n    fun rows#() -> {sql}.Rows ! {error} {{\n        {all_call}\n    }}\n\n    fun all_plain#() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        grouped = self.grouped#()!\n        found = grouped ?? return self.count_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length()).length()\n    }}\n\n    fun count_plain#() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
 }
 
 impl Generator<'_> {
+    /// The first slot of the rows' batches past every table's own (its
+    /// cells, references and relations): the queries comparing a column
+    /// with a row's value take those after it.
+    fn site_base(&self) -> usize {
+        self.schemas
+            .iter()
+            .flat_map(|schema| {
+                (0..schema.tables.len()).map(move |index| {
+                    1 + schema.tables[index]
+                        .columns
+                        .iter()
+                        .filter(|column| column.reference.is_some())
+                        .count()
+                        + schema.sides(index).len()
+                })
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
     /// A relation read from `side.near`'s rows as `name`: the methods of the
     /// row class (`fetch#name` and those fetching ahead for loops), and the
     /// classes of the relation and of the rows fetched ahead.
@@ -1949,6 +2048,7 @@ impl Generator<'_> {
         schema_index: usize,
         name: &str,
         side: &schema::Side,
+        slot: usize,
     ) -> (String, String) {
         let schema = &self.schemas[schema_index];
         let near = schema.tables[side.near].clone();
@@ -2018,7 +2118,13 @@ impl Generator<'_> {
         let mut methods = String::new();
         let _ = writeln!(
             methods,
-            "    fun fetch#{name}() -> {relation_class} {{\n        {relation_class}(self.id, {query}, none, 0, 0)\n    }}\n"
+            "    fun fetch#{name}() -> {relation_class} {{\n        batch = self.batch# ?? return {relation_class}(self.id, {query}, none, 0, 0)\n        ahead = {class}.batch#{name}(batch) ?? return {relation_class}(self.id, {query}, none, 0, 0)\n        {relation_class}(self.id, {query}, ahead.rows, ahead.far_version, ahead.link_version)\n    }}\n"
+        );
+        // Every linked row of every row of the batch, read at once.
+        let ahead_full = format!("{}.{name}#Ahead", near.class);
+        let _ = writeln!(
+            methods,
+            "    fun batch#{name}(batch: String) -> {ahead_class}? {{\n        {sql}.sql_batch_get(\"{ahead_full}\", batch, {slot}) ?? {class}.load#{name}(batch)\n    }}\n\n    fun load#{name}(batch: String) -> {ahead_class}? {{\n        if !{sql}.sql_batch_claim(batch, {slot}) {{\n            return {sql}.sql_batch_get(\"{ahead_full}\", batch, {slot})\n        }}\n        rows = match {sql}.sql_batch_get(\"sql.Rows\", batch, 0) {{\n            none => {{\n                {sql}.sql_batch_drop(batch, {slot})\n                return none\n            }}\n            found => found\n        }}\n        ahead = {ahead_class}.fetch#({class}.cells#id(rows, 0, []))\n        {sql}.sql_batch_put(\"{ahead_full}\", batch, {slot}, ahead)\n        ahead\n    }}\n"
         );
         let _ = writeln!(
             methods,
@@ -2087,7 +2193,7 @@ impl Generator<'_> {
         };
         let _ = writeln!(
             classes,
-            "class {ahead_class} {{\n    rows: Map<Int, List<{far_class}>>\n    far_version: Int\n    link_version: Int\n\n    fun fetch#(ids: List<Int>) -> {ahead_class} {{\n        empty: Map<Int, List<{far_class}>> = Map()\n        far_version = match {far_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        link_version = match {link_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        if ids.length() > 30000 {{\n            return {ahead_class}(empty, -1, -1)\n        }}\n        if ids.is_empty() {{\n            return {ahead_class}(empty, far_version, link_version)\n        }}\n        found = match {call} {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            rows => {ahead_class}.read#(rows, empty)\n        }}\n        match found {{\n            Failure(_) => {ahead_class}(empty, -1, -1)\n            grouped => {ahead_class}(grouped, far_version, link_version)\n        }}\n    }}\n\n    fun read#(rows: {sql}.Rows, empty: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        none_read: List<{far_class}> = []\n        read = {far_class}.read_all#(rows, 0, none_read)!\n        found = {translate}\n        {ahead_class}.group#(rows, found, 0, empty)\n    }}\n\n    fun group#(rows: {sql}.Rows, found: List<{far_class}>, index: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        row = found.get(index) ?? return done\n        owner = rows.int(index, {width})!\n        empty: List<{far_class}> = []\n        list = done.get(owner) ?? empty\n        {ahead_class}.group#(rows, found, index + 1, done.with(owner, list.append(row)))\n    }}\n}}\n"
+            "class {ahead_class} {{\n    rows: Map<Int, List<{far_class}>>\n    far_version: Int\n    link_version: Int\n\n    fun fetch#(all: List<Int>) -> {ahead_class} {{\n        empty: Map<Int, List<{far_class}>> = Map()\n        far_version = match {far_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        link_version = match {link_class}.version#() {{\n            Failure(_) => return {ahead_class}(empty, -1, -1)\n            version => version\n        }}\n        match {ahead_class}.fetch_parts#(all, 0, empty) {{\n            Failure(_) => {ahead_class}(empty, -1, -1)\n            grouped => {ahead_class}(grouped, far_version, link_version)\n        }}\n    }}\n\n    fun fetch_parts#(all: List<Int>, start: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        if start >= all.length() {{\n            return done\n        }}\n        ids = all.slice(start, start + 10000)\n        rows = {call}!\n        grouped = {ahead_class}.read#(rows, done)!\n        {ahead_class}.fetch_parts#(all, start + 10000, grouped)\n    }}\n\n    fun read#(rows: {sql}.Rows, empty: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        none_read: List<{far_class}> = []\n        read = {far_class}.read_all#(rows, 0, none_read)!\n        found = {translate}\n        {ahead_class}.group#(rows, found, 0, empty)\n    }}\n\n    fun group#(rows: {sql}.Rows, found: List<{far_class}>, index: Int, done: Map<Int, List<{far_class}>>) -> Map<Int, List<{far_class}>> ! {error} {{\n        row = found.get(index) ?? return done\n        owner = rows.int(index, {width})!\n        empty: List<{far_class}> = []\n        list = done.get(owner) ?? empty\n        {ahead_class}.group#(rows, found, index + 1, done.with(owner, list.append(row)))\n    }}\n}}\n"
         );
 
         // Changing the links.
@@ -2240,6 +2346,10 @@ impl Generator<'_> {
             ),
             ("limit(count: Int)", "limit(count)"),
             ("skip(count: Int)", "skip(count)"),
+            (
+                "filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int)",
+                "filter_batched#(condition, alternative, values, place, batch, column, slot, far)",
+            ),
         ] {
             let _ = writeln!(
                 body,
@@ -2379,6 +2489,43 @@ struct Rewriter<'g, 'a> {
     /// the function's name: a call of the function starts its caller's
     /// chain with it.
     function_chains: HashMap<String, Chain>,
+}
+
+/// See [`Rewriter::batch_site`].
+struct BatchSite {
+    alternative: Expression,
+    place: usize,
+    object: Expression,
+    field: String,
+    slot: usize,
+    far: usize,
+    /// The spans of the two calls written for it.
+    spans: (Span, Span),
+}
+
+/// Whether `expression` reads the name `name`.
+fn mentions(expression: &Expression, name: &str) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(found) => found == name,
+        ExpressionKind::Field { object, .. } => mentions(object, name),
+        ExpressionKind::Call { callee, arguments } => {
+            mentions(callee, name)
+                || arguments
+                    .iter()
+                    .any(|argument| mentions(&argument.value, name))
+        }
+        ExpressionKind::List(items) => items.iter().any(|item| mentions(item, name)),
+        ExpressionKind::Binary { left, right, .. } => mentions(left, name) || mentions(right, name),
+        ExpressionKind::Unary { operand, .. } => mentions(operand, name),
+        _ => false,
+    }
+}
+
+fn integer_expression(value: usize, span: Span) -> Expression {
+    Expression {
+        kind: ExpressionKind::Integer(value as i64),
+        span,
+    }
 }
 
 /// A query built in one chain of calls: its table, its conditions joined
@@ -3324,6 +3471,46 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         if receiver_is_table {
             receiver = name_expression(&self.table_info(table).class, receiver.span);
         }
+        if method != "exclude"
+            && let Some(site) = self.batch_site(&values[0], table, span)
+        {
+            let filtered = if receiver_is_table {
+                call(field(receiver, "query#", span), Vec::new(), span)
+            } else {
+                receiver
+            };
+            let batched = call(
+                field(filtered, "filter_batched#", span),
+                vec![
+                    text,
+                    site.alternative,
+                    Expression {
+                        kind: ExpressionKind::List(parameters),
+                        span,
+                    },
+                    integer_expression(site.place, span),
+                    call(
+                        name_expression("sql.sql_batch_of", span),
+                        vec![site.object.clone()],
+                        site.spans.0,
+                    ),
+                    call(
+                        name_expression("sql.sql_column_of", span),
+                        vec![site.object, string_expression(&site.field, span)],
+                        site.spans.1,
+                    ),
+                    integer_expression(site.slot, span),
+                    integer_expression(site.far, span),
+                ],
+                span,
+            );
+            *expression = if method == "get" {
+                call(field(batched, "get#", span), Vec::new(), span)
+            } else {
+                batched
+            };
+            return true;
+        }
         let rewritten = call(
             field(receiver, &format!("{method}#"), span),
             vec![
@@ -3337,6 +3524,136 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         );
         *expression = rewritten;
         true
+    }
+
+    /// A condition comparing a column of `table` with a field of a row
+    /// (`Order.user_id == user.id`, among others joined with `&&`): the
+    /// query is read for every row its row was read with, at once. Gives
+    /// the condition with a list in the value's place, the place of the
+    /// value among the condition's values, the row and its field, the
+    /// query's slot in the rows' batch and the column's place in the table.
+    fn batch_site(
+        &mut self,
+        condition: &Expression,
+        table: TableId,
+        span: Span,
+    ) -> Option<BatchSite> {
+        if self.reads_relation(condition) {
+            return None;
+        }
+        // The comparisons joined with `&&`, each with a way to put another
+        // in its place.
+        fn terms(expression: &Expression, found: &mut Vec<Expression>) {
+            if let ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left,
+                right,
+            } = &expression.kind
+            {
+                terms(left, found);
+                terms(right, found);
+            } else {
+                found.push(expression.clone());
+            }
+        }
+        let mut found = Vec::new();
+        terms(condition, &mut found);
+        let info = self.table_info(table);
+        let (term, column, column_side, object, field_name) = found.iter().find_map(|term| {
+            let ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left,
+                right,
+            } = &term.kind
+            else {
+                return None;
+            };
+            let column_of = |side: &Expression| match &side.kind {
+                ExpressionKind::Field { object, field } => match &object.kind {
+                    ExpressionKind::Name(name) if self.table_named(name) == Some(table) => info
+                        .columns
+                        .iter()
+                        .position(|column| column.name == field.name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let row_of = |side: &Expression| match &side.kind {
+                ExpressionKind::Field { object, field } => match &object.kind {
+                    ExpressionKind::Name(name)
+                        if self.table_named(name).is_none()
+                            && self.database_named(name).is_none() =>
+                    {
+                        Some(((**object).clone(), field.name.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (column, side, (object, field)) = match (column_of(left), row_of(right)) {
+                (Some(column), Some(row)) => (column, (**left).clone(), row),
+                _ => (column_of(right)?, (**right).clone(), row_of(left)?),
+            };
+            let kind = &info.columns[column];
+            if kind.enumeration.is_some() || !matches!(kind.kind, Kind::Int | Kind::String) {
+                return None;
+            }
+            Some((term.clone(), column, side, object, field))
+        })?;
+        // The condition again, a list of the rows' values in the term's place.
+        let marker = "keys#batch";
+        let listed = Expression {
+            kind: ExpressionKind::Call {
+                callee: Box::new(field(name_expression(marker, span), "contains", span)),
+                arguments: vec![Argument {
+                    name: None,
+                    value: column_side,
+                }],
+            },
+            span,
+        };
+        fn replace(expression: &Expression, term: &Expression, with: &Expression) -> Expression {
+            if expression.span == term.span && *expression == *term {
+                return with.clone();
+            }
+            match &expression.kind {
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::And,
+                    left,
+                    right,
+                } => Expression {
+                    kind: ExpressionKind::Binary {
+                        operator: BinaryOperator::And,
+                        left: Box::new(replace(left, term, with)),
+                        right: Box::new(replace(right, term, with)),
+                    },
+                    span: expression.span,
+                },
+                _ => expression.clone(),
+            }
+        }
+        let alternative = replace(condition, &term, &listed);
+        let mut parameters = Vec::new();
+        let saved = self.errors.len();
+        let condition = self.condition(&alternative, table, &mut parameters);
+        self.errors.truncate(saved);
+        let condition = condition?;
+        let place = parameters
+            .iter()
+            .position(|parameter| mentions(parameter, marker))?;
+        let text = self.rendered(table.schema, span, |backend| backend.condition(&condition));
+        let slot = self.generator.site_base() + self.generator.sites;
+        let first = self.generator.site_positions + self.generator.sites * 2;
+        self.generator.sites += 1;
+        Some(BatchSite {
+            alternative: text,
+            place,
+            object,
+            field: field_name,
+            slot,
+            far: column,
+            spans: (Span::at(first), Span::at(first + 1)),
+        })
     }
 
     /// A model call's condition as SQL: joining the rows of the relations
@@ -4059,9 +4376,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             vec![encoded],
             span,
         ));
+        let plain = matches!(&list.kind, ExpressionKind::Name(listed) if listed == "keys#batch");
         Some(Condition::InList {
             value: name,
             list: Value::Parameter,
+            plain,
         })
     }
 

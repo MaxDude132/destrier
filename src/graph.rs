@@ -1876,7 +1876,14 @@ impl<'a> Analyzer<'a> {
                 | "server_fields"
                 | "regex_run"
                 | "regex_error"
-                | "regex_names" => {
+                | "regex_names"
+                // The rows read together: a cache of what the program reads,
+                // whose reads count as the table reads that fill it.
+                | "sql_batch_new"
+                | "sql_batch_get"
+                | "sql_batch_claim"
+                | "sql_batch_put"
+                | "sql_batch_drop" => {
                     return value;
                 }
                 "sql_run" => {
