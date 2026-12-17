@@ -2,9 +2,10 @@
 
 use super::{Backend, has_vectors, on_delete_sql, trigger_body, trigger_timing, vector_index_name};
 use crate::sql::analyze::{Kind, Operation};
+use crate::sql::indexes::Key;
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
 use crate::sql::query::{Distance, Value};
-use crate::sql::schema::{Schema, quote};
+use crate::sql::schema::{Schema, Table, quote};
 use crate::syntax::{MigrationStep, OnDelete, StepKind};
 
 pub struct Postgres;
@@ -20,6 +21,25 @@ impl Backend for Postgres {
 
     fn driver(&self) -> &'static str {
         "postgres"
+    }
+
+    /// Postgres sorts `NULL` last going up and first going down, the other
+    /// way from the orders Destrier asks for (none first going up, see
+    /// [`Backend::order`]). A column that may be none says where its
+    /// `NULL`s go, so that the index gives rows in the order's own order,
+    /// read forwards or backwards, with no sort after it (spec item 162).
+    fn index_key(&self, table: &Table, key: &Key) -> String {
+        let column = self.index_column(table, &key.name);
+        let optional = table
+            .columns
+            .iter()
+            .any(|column| column.name == key.name && column.optional);
+        match (key.descending, optional) {
+            (false, false) => column,
+            (true, false) => format!("{column} DESC"),
+            (false, true) => format!("{column} NULLS FIRST"),
+            (true, true) => format!("{column} DESC NULLS LAST"),
+        }
     }
 
     /// `ILIKE`, which ignores case by itself (and can use a trigram index,

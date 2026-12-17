@@ -66,14 +66,7 @@ impl Backend for Mysql {
         let columns: Vec<String> = index
             .columns
             .iter()
-            .map(|key| {
-                let column = self.index_column(table, &key.name);
-                if key.descending {
-                    format!("{column} DESC")
-                } else {
-                    column
-                }
-            })
+            .map(|key| self.index_key(table, key))
             .collect();
         format!(
             "CREATE INDEX {} ON {} ({})",

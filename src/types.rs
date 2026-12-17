@@ -264,8 +264,16 @@ pub struct Types {
     pub classes: Vec<ClassInfo>,
     pub enums: Vec<EnumInfo>,
     /// Pairs of classes assumed to fit while checking them, so that recursive
-    /// classes are compared without looping forever.
+    /// classes are compared without looping forever. A pair found to fit
+    /// stays until the outermost comparison ends, since what it rests on is
+    /// still being checked.
     assumptions: RefCell<Vec<(ClassId, ClassId)>>,
+    /// Pairs of classes found not to fit during the outermost comparison:
+    /// assuming more never makes a pair fit, so they are known for its whole
+    /// length. Two classes of the same shape compared member by member reach
+    /// the same pairs over and over (a migration's `User` and the
+    /// program's), which without this took exponential time.
+    misfits: RefCell<Vec<(ClassId, ClassId)>>,
     /// Whether every class's own fields and methods are known, so that a
     /// generic class filled in from now on can copy them at once.
     templates_ready: bool,
@@ -734,9 +742,28 @@ impl Types {
                 if self.assumptions.borrow().contains(&pair) {
                     return true;
                 }
+                if self.misfits.borrow().contains(&pair) {
+                    return false;
+                }
+                let start = self.assumptions.borrow().len();
                 self.assumptions.borrow_mut().push(pair);
                 let result = self.has_members(actual, expected);
-                self.assumptions.borrow_mut().retain(|other| *other != pair);
+                if result {
+                    // Kept: it fits as long as the pairs it was assumed
+                    // within do, which the comparisons above are checking.
+                    if start == 0 {
+                        self.assumptions.borrow_mut().clear();
+                        self.misfits.borrow_mut().clear();
+                    }
+                } else {
+                    // The pairs found to fit inside it may have rested on it.
+                    self.assumptions.borrow_mut().truncate(start);
+                    if start == 0 {
+                        self.misfits.borrow_mut().clear();
+                    } else {
+                        self.misfits.borrow_mut().push(pair);
+                    }
+                }
                 result
             }
             (_, Type::Class(_) | Type::Shape(_) | Type::Function(_)) => {
