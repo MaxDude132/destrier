@@ -408,6 +408,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         qualifier: None,
         joins: None,
         chains: HashMap::new(),
+        function_chains: HashMap::new(),
         redis_keys,
     };
     for item in &program.items {
@@ -425,7 +426,27 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     for mut item in std::mem::take(&mut program.set_aside) {
         rewriter.item(&mut item);
     }
+    // A function's query counts through its calls, narrowed or sorted by
+    // their callers; that of a function the program does not call counts
+    // as it is.
+    let called: std::collections::HashSet<String> = rewriter
+        .chains
+        .values()
+        .chain(rewriter.function_chains.values())
+        .filter_map(|chain| chain.from.clone())
+        .collect();
     let mut chains: Vec<Chain> = rewriter.chains.drain().map(|(_, chain)| chain).collect();
+    chains.extend(
+        rewriter
+            .function_chains
+            .iter()
+            .filter(|(name, _)| !called.contains(*name))
+            .map(|(_, chain)| chain.clone()),
+    );
+    let mut chains: Vec<Chain> = chains
+        .into_iter()
+        .map(|chain| chain.resolved(&rewriter.function_chains))
+        .collect();
     chains.sort_by_key(|chain| (chain.table.schema, chain.table.table));
     for chain in chains {
         let schema = chain.table.schema;
@@ -2353,14 +2374,54 @@ struct Rewriter<'g, 'a> {
     /// call so far: what the derived indexes are made for (see
     /// [`indexes`]).
     chains: HashMap<Span, Chain>,
+    /// The query a function returning one builds in one chain of calls
+    /// (`fun in_order() -> Project.Query { Project.order_by(...) }`), by
+    /// the function's name: a call of the function starts its caller's
+    /// chain with it.
+    function_chains: HashMap<String, Chain>,
 }
 
 /// A query built in one chain of calls: its table, its conditions joined
 /// and its order.
+#[derive(Clone)]
 struct Chain {
     table: TableId,
     condition: Option<Condition>,
     order: Vec<OrderKey>,
+    /// The function whose result the chain starts with (`in_order()`),
+    /// whose own chain comes first: its conditions hold with these, and
+    /// its order is the chain's unless the chain has one of its own.
+    from: Option<String>,
+}
+
+impl Chain {
+    /// The chain with the chain of the function it starts with (and of the
+    /// function that one starts with, ...) put in.
+    fn resolved(mut self, functions: &HashMap<String, Chain>) -> Chain {
+        // A function whose chain starts with a call of itself stops here.
+        let mut seen = Vec::new();
+        while let Some(name) = self.from.take() {
+            if seen.contains(&name) {
+                break;
+            }
+            let Some(earlier) = functions.get(&name) else {
+                break;
+            };
+            seen.push(name);
+            if earlier.table != self.table {
+                break;
+            }
+            self.condition = match (earlier.condition.clone(), self.condition) {
+                (Some(earlier), Some(later)) => Some(earlier.and(later)),
+                (earlier, later) => earlier.or(later),
+            };
+            if self.order.is_empty() {
+                self.order = earlier.order.clone();
+            }
+            self.from = earlier.from.clone();
+        }
+        self
+    }
 }
 
 /// A condition reading many-to-many relations (`Project.technologies.name
@@ -2565,7 +2626,10 @@ impl<'g, 'a> Rewriter<'g, 'a> {
 
     fn item(&mut self, item: &mut Item) {
         match item {
-            Item::Function(function) => self.function(function),
+            Item::Function(function) => {
+                self.function(function);
+                self.keep_function_chain(function);
+            }
             Item::Class(class) => {
                 for field in &mut class.fields {
                     if let Some(default) = &mut field.default {
@@ -2583,6 +2647,25 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.statement(statement);
             }
             _ => {}
+        }
+    }
+
+    /// Keeps the query a function returning one builds in one chain, its
+    /// whole body (`{ Project.order_by(...) }`), for its calls.
+    fn keep_function_chain(&mut self, function: &Function) {
+        if !self.functions.contains_key(&function.name.name) {
+            return;
+        }
+        let [Statement::Expression(body)] = &function.body.statements[..] else {
+            return;
+        };
+        let body = match &body.kind {
+            ExpressionKind::Return(Some(value)) => value,
+            _ => body,
+        };
+        if let Some(chain) = self.chains.remove(&body.span) {
+            self.function_chains
+                .insert(function.name.name.clone(), chain);
         }
     }
 
@@ -2673,6 +2756,24 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                     for argument in arguments {
                         self.expression(&mut argument.value);
                     }
+                }
+                // A call of a function returning a query starts a chain
+                // with the function's own (see `Chain::resolved`).
+                if let ExpressionKind::Call { callee, .. } = &expression.kind
+                    && let ExpressionKind::Name(name) = &callee.kind
+                    && self.lookup(name).is_none()
+                    && let Some(table) = self.functions.get(name).copied()
+                {
+                    let name = name.clone();
+                    self.chains.insert(
+                        expression.span,
+                        Chain {
+                            table,
+                            condition: None,
+                            order: Vec::new(),
+                            from: Some(name),
+                        },
+                    );
                 }
             }
             ExpressionKind::Field { object, .. } => self.expression(object),
@@ -3215,6 +3316,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 table,
                 condition: Some(narrowed),
                 order: Vec::new(),
+                from: None,
             },
         };
         self.chains.insert(span, chain);
@@ -4393,8 +4495,8 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             self.picked(table.schema, span, texts)
         };
         // A later `order_by` replaces an earlier one. The order of a query
-        // built elsewhere (a variable, a function's result) is left out:
-        // its conditions are not known here.
+        // kept in a variable is left out: its conditions are not known
+        // here (a function's result is followed, see `Chain::resolved`).
         match self.chains.remove(&receiver.span) {
             Some(mut chain) if chain.table == table => {
                 chain.order = keys.clone();
@@ -4407,6 +4509,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                         table,
                         condition: None,
                         order: keys.clone(),
+                        from: None,
                     },
                 );
             }
