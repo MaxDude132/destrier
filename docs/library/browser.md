@@ -624,7 +624,8 @@ Rendering ahead has limits worth knowing:
 
 - The render is anonymous: it sends no cookies, so it shows what a visitor who is not signed in sees.
 - Only fetches run ahead: timers (`after`) and local storage (`load`) wait for the browser. A path (`/api/posts`) goes to the server that renders; a full URL goes where it says.
-- A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why. Each render starts the program once (a few milliseconds for a small page).
+- A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why.
+- The server keeps a few copies of the page's program running and gives each request to one that is free: one per thread of the server (one per core, at least two), started when pages are first asked for. They keep their connections to the server open between renders, and a request waits when all of them are busy, so memory stays the same however many visitors come at once (a few MB per copy). A copy that panics or takes too long is stopped, and another starts for the next request; a copy left without a request for a minute stops, giving its memory back.
 - `dst dev` skips rendering ahead, to keep rebuilds quick.
 - The program's own view replaces the ready-made HTML as it starts, before the browser paints, so nothing flickers; if the two differ (a page reading the clock or `random`), the program's view wins.
 

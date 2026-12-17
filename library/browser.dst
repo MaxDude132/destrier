@@ -1358,16 +1358,21 @@ fun html_text<M>(html: Html<M>) -> String {
         Html.Text { text } => escape(text)
         Html.UnsafeHtml { tag, attributes, markup } => "<{tag}{attributes_text(attributes)}>{markup}</{tag}>"
         Html.Element { tag, attributes, children } => {
+            if tag != "textarea" && tag != "select" {
+                opened = "<{tag}{attributes_text(attributes)}>"
+                // Void elements have no end tag.
+                return if is_void(tag) {
+                    opened
+                } else {
+                    "{opened}{children.map(html_text).join("")}</{tag}>"
+                }
+            }
             // A textarea's value is its text; a select's picks an option.
             given = property_of(attributes, "value")
-            own = if tag == "textarea" || tag == "select" { without_property(attributes, "value") } else { attributes }
-            opened = "<{tag}{attributes_text(own)}>"
-            // Void elements have no end tag.
-            if ["input", "br", "hr", "img", "source", "wbr", "area", "col", "embed", "track", "meta", "link"].contains(tag) {
-                opened
-            } else if tag == "textarea" {
+            opened = "<{tag}{attributes_text(without_property(attributes, "value"))}>"
+            if tag == "textarea" {
                 "{opened}{escape(given ?? children.map(html_text).join(""))}</{tag}>"
-            } else if tag == "select" {
+            } else {
                 fun chosen(each: Html<M>) -> Html<M> {
                     choose_option(each, given ?? "")
                 }
@@ -1376,11 +1381,15 @@ fun html_text<M>(html: Html<M>) -> String {
                     _ => children.map(chosen)
                 }
                 "{opened}{inner.map(html_text).join("")}</{tag}>"
-            } else {
-                "{opened}{children.map(html_text).join("")}</{tag}>"
             }
         }
     }
+}
+
+// Whether elements named `tag` are written without an end tag.
+private fun is_void(tag: String) -> Bool {
+    tag == "input" || tag == "br" || tag == "hr" || tag == "img" || tag == "source" || tag == "wbr" ||
+        tag == "area" || tag == "col" || tag == "embed" || tag == "track" || tag == "meta" || tag == "link"
 }
 
 private fun property_of<M>(attributes: List<Attribute<M>>, wanted: String) -> String? {

@@ -520,6 +520,57 @@ fn jobs_and_schedules_run_while_serving() {
 }
 
 #[test]
+fn job_runners_start_as_jobs_come() {
+    let served = Served::start_program(
+        "job-runners",
+        r#"from server import Server
+from files import write_file
+from time import sleep, Duration
+
+app = Server()
+
+@app.job(retries = 0)
+fun nap(name: String) {
+    sleep(Duration.of_milliseconds(1000))
+    match write_file("nap-{name}.txt", "done\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+}
+
+@app.post("/naps")
+fun queue_naps() -> String {
+    nap.later("a")
+    nap.later("b")
+    nap.later("c")
+    nap.later("d")
+    "queued"
+}
+
+app.serve(port = 0)!
+"#,
+        &[],
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(served.post("/naps", "").body, "queued");
+    let done = |name: &str| served.work.join(format!("nap-{name}.txt")).exists();
+    while !["a", "b", "c", "d"].iter().all(|name| done(name)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the naps never ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Four jobs of a second each: one runner waited for them, and three
+    // more started as they were taken.
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?} for four naps",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn concurrent_writes_to_one_file_are_all_kept() {
     let served = Served::start("concurrent", false);
     let port = served.port;

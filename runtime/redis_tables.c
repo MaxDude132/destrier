@@ -1,4 +1,4 @@
-// Tables kept in Redis (spec item 156): one more database driver of sql.c,
+// Tables kept in Redis (spec item 157): one more database driver of sql.c,
 // over the RESP client of redis.c (this file is included at its end, in
 // programs that use the `sql` module).
 //

@@ -671,6 +671,8 @@ class App {
         if taken.name.is_empty() {
             return taken.wait
         }
+        // While serving, another runner may start for the jobs after it.
+        server_state("job_running", "")
         fun named(job: Job) -> Bool {
             job.name == taken.name
         }

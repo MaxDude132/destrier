@@ -4998,6 +4998,29 @@ static int64_t json_code(const String *text, int64_t start, int64_t end) {
     return decode_character(text->bytes + start, end - start, &length);
 }
 
+// How many of the bytes from `at` are plain ASCII that JSON writes as
+// themselves (no `"`, `\\` or control character), counted eight at a time:
+// a multiple of eight, stopping before the word holding any other byte.
+static inline int64_t json_plain_words(const char *bytes, int64_t at, int64_t length) {
+    const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
+    int64_t start = at;
+    while (at + 8 <= length) {
+        uint64_t word;
+        memcpy(&word, bytes + at, 8);
+        uint64_t quote = word ^ (ones * '"');
+        uint64_t backslash = word ^ (ones * '\\');
+        // A byte at or above 0x80, below 32, or a zero of `quote` or
+        // `backslash`, sets a high bit (exactly when there is one).
+        uint64_t special = (word | ((word - ones * 32) & ~word)) | ((quote - ones) & ~quote) |
+                           ((backslash - ones) & ~backslash);
+        if ((special & highs) != 0) {
+            break;
+        }
+        at += 8;
+    }
+    return at - start;
+}
+
 // Writes the quoted text to `out` when it is not NULL; returns its length.
 static int64_t json_quote_into(const String *text, char *out) {
     static const char hex[] = "0123456789abcdef";
@@ -5011,6 +5034,8 @@ static int64_t json_quote_into(const String *text, char *out) {
         // Plain ASCII: itself.
         if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
             int64_t run = index + 1;
+            // Eight bytes at a time while none of them needs escaping.
+            run += json_plain_words(text->bytes, run, text->length);
             while (run < text->length) {
                 unsigned char next = (unsigned char)text->bytes[run];
                 if (next < 32 || next >= 0x80 || next == '"' || next == '\\') {
@@ -5023,6 +5048,29 @@ static int64_t json_quote_into(const String *text, char *out) {
             }
             written += run - index;
             index = run;
+            continue;
+        }
+        // An ASCII character to escape, without decoding.
+        if (byte < 0x80) {
+            char escape[6] = {'\\', 0, 0, 0, 0, 0};
+            int64_t length = 2;
+            if (byte == '"' || byte == '\\') {
+                escape[1] = (char)byte;
+            } else if (byte == '\n') {
+                escape[1] = 'n';
+            } else if (byte == '\t') {
+                escape[1] = 't';
+            } else {
+                memcpy(escape, "\\u00", 4);
+                escape[4] = byte < 16 ? '0' : '1';
+                escape[5] = hex[byte % 16];
+                length = 6;
+            }
+            if (out != NULL) {
+                memcpy(out + written, escape, (size_t)length);
+            }
+            written += length;
+            index++;
             continue;
         }
         int64_t end = json_character_end(text, index);
@@ -5250,7 +5298,8 @@ static bool json_string(JsonScan *scan) {
     for (;;) {
         // A run of characters that stand for themselves.
         int64_t run = scan->at;
-        int64_t characters = 0;
+        int64_t characters = json_plain_words(text->bytes, scan->at, text->length);
+        scan->at += characters;
         while (scan->at < text->length) {
             unsigned char byte = (unsigned char)text->bytes[scan->at];
             if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
@@ -5649,6 +5698,23 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error);
 
+// The headers a page rendered for a request passes on to its own server:
+// DESTRIER_PAGE_HEADERS for one render, or the request's when the page
+// renders one request after another (see destrier_browser_next).
+static char *page_headers_now = NULL;
+static bool page_serving = false;
+
+static const char *page_forwarded_headers(void) {
+    return page_serving ? page_headers_now : getenv("DESTRIER_PAGE_HEADERS");
+}
+
+// A page rendering request after request keeps its connections to its own
+// server open for the next renders: the handles of finished fetches wait
+// here.
+static pthread_mutex_t page_handles_lock = PTHREAD_MUTEX_INITIALIZER;
+static Curl **page_handles = NULL;
+static size_t page_handle_count = 0;
+
 String *destrier_http(String *method, String *url, String *headers, String *body,
                     int64_t timeout_word, String **error) {
     pthread_once(&curl_once, load_curl);
@@ -5656,13 +5722,39 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         *error = string_from_c(curl.problem);
         return NULL;
     }
-    Curl *handle = curl.easy_init();
+    const char *own = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
+    bool kept = own != NULL && own[0] != '\0' && strncmp(url->bytes, own, strlen(own)) == 0;
+    Curl *handle = NULL;
+    if (kept) {
+        pthread_mutex_lock(&page_handles_lock);
+        if (page_handle_count > 0) {
+            handle = page_handles[--page_handle_count];
+        }
+        pthread_mutex_unlock(&page_handles_lock);
+        if (handle != NULL) {
+            // The options of the last fetch go; its connection stays.
+            curl.easy_reset(handle);
+        }
+    }
+    if (handle == NULL) {
+        handle = curl.easy_init();
+    }
     if (handle == NULL) {
         *error = string_from_c("cannot start an HTTP request");
         return NULL;
     }
     String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
-    curl.easy_cleanup(handle);
+    if (kept && answer != NULL) {
+        pthread_mutex_lock(&page_handles_lock);
+        page_handles = realloc(page_handles, (page_handle_count + 1) * sizeof(Curl *));
+        if (page_handles == NULL) {
+            out_of_memory();
+        }
+        page_handles[page_handle_count++] = handle;
+        pthread_mutex_unlock(&page_handles_lock);
+    } else {
+        curl.easy_cleanup(handle);
+    }
     return answer;
 }
 
@@ -5783,7 +5875,7 @@ static String *http_exchange(Curl *handle, String *method, String *url, String *
     // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
     // the fetch names that header itself.
     const char *page_base = getenv("DESTRIER_PAGE_BASE");
-    const char *forwarded = getenv("DESTRIER_PAGE_HEADERS");
+    const char *forwarded = page_forwarded_headers();
     if (page_base != NULL && forwarded != NULL &&
         strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
         for (const char *at = forwarded; *at != '\0';) {
@@ -9055,6 +9147,130 @@ static void *script_main(void *argument) {
 static Closure *page_handler;
 static Adapter1 page_adapter;
 
+#ifndef DESTRIER_WEB
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+
+// Reads exactly `length` bytes from `descriptor`. False at its end.
+static bool page_read_all(int descriptor, char *into, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t got = read(descriptor, into + done, length - done);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return false;
+        }
+        done += (size_t)got;
+    }
+    return true;
+}
+
+static bool page_write_all(int descriptor, const char *bytes, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t wrote = write(descriptor, bytes + done, length - done);
+        if (wrote < 0 && errno == EINTR) {
+            continue;
+        }
+        if (wrote <= 0) {
+            return false;
+        }
+        done += (size_t)wrote;
+    }
+    return true;
+}
+
+// Reads a line of at most `room` - 1 bytes from `descriptor`, byte by byte
+// (the request's fields follow it). False at its end.
+static bool page_read_line(int descriptor, char *line, size_t room) {
+    size_t used = 0;
+    for (;;) {
+        char byte;
+        if (!page_read_all(descriptor, &byte, 1)) {
+            return false;
+        }
+        if (byte == '\n') {
+            line[used] = '\0';
+            return true;
+        }
+        if (used + 1 >= room) {
+            return false;
+        }
+        line[used++] = byte;
+    }
+}
+
+// With DESTRIER_PAGE_RENDER=?serve, the page renders one path after
+// another for its server (server.c, "Pages rendered per request"), which
+// keeps a few such programs running instead of starting one per request.
+// Each request comes on standard input as a line `<path length> <headers
+// length>`, then the path and the headers to pass on (`name: value` lines);
+// each answer goes to descriptor 3 as a line with its length, then the
+// rendering, as one render prints it between its marks. What the page
+// prints itself goes to standard output, which the server discards. The
+// program stops at the end of its input. A panic stops it as it stops a
+// single render: the server sees the answer missing and starts another.
+static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
+    // Descriptors the server had open when it started this program, and
+    // did not mean to give it, close: a client's socket kept open here
+    // would keep the client waiting.
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 4U, ~0U, 0) != 0)
+#endif
+    {
+        long most = sysconf(_SC_OPEN_MAX);
+        for (long descriptor = 4; descriptor < (most > 0 && most < 65536 ? most : 65536);
+             descriptor++) {
+            close((int)descriptor);
+        }
+    }
+    page_serving = true;
+    destrier_retain(handler);
+    for (;;) {
+        char line[64];
+        if (!page_read_line(0, line, sizeof line)) {
+            exit(0);
+        }
+        char *after = NULL;
+        unsigned long long path_length = strtoull(line, &after, 10);
+        unsigned long long headers_length = strtoull(after, NULL, 10);
+        if (path_length > (1u << 20) || headers_length > (1u << 20)) {
+            exit(1);
+        }
+        char *path = allocate_bytes((size_t)path_length + 1);
+        char *headers = allocate_bytes((size_t)headers_length + 1);
+        if (!page_read_all(0, path, (size_t)path_length) ||
+            !page_read_all(0, headers, (size_t)headers_length)) {
+            exit(0);
+        }
+        path[path_length] = '\0';
+        headers[headers_length] = '\0';
+        free(page_headers_now);
+        page_headers_now = headers;
+        size_t room = (size_t)path_length + (base != NULL ? strlen(base) : 0) + 16;
+        char *text = allocate_bytes(room);
+        snprintf(text, room, "render\n%s\n%s", path, base != NULL ? base : "");
+        free(path);
+        String *argument = destrier_string_new(text, (int64_t)strlen(text));
+        free(text);
+        String *result = NULL;
+        adapter(handler, &argument, &result);
+        fflush(stdout);
+        fflush(stderr);
+        char length[32];
+        int written = snprintf(length, sizeof length, "%lld\n", (long long)result->length);
+        if (!page_write_all(3, length, (size_t)written) ||
+            !page_write_all(3, result->bytes, (size_t)result->length)) {
+            exit(0);
+        }
+        destrier_release(result);
+    }
+}
+#endif
+
 void destrier_browser_next(Closure *handler, Adapter1 adapter) {
 #ifndef DESTRIER_WEB
     // Built natively, a page is its own renderer: with DESTRIER_PAGE_RENDER
@@ -9072,6 +9288,9 @@ void destrier_browser_next(Closure *handler, Adapter1 adapter) {
         }
         rendering = true;
         const char *base = getenv("DESTRIER_PAGE_BASE");
+        if (strcmp(wanted, "?serve") == 0) {
+            page_serve(handler, adapter, base);
+        }
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
             // With the server `paths_from` URLs are fetched from.
