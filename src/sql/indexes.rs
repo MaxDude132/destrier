@@ -11,9 +11,15 @@
 //! - an index's columns are a use's equality columns, then its order or
 //!   range column: `filter(team == t && status == s).order_by(created)`
 //!   gives `(team, status, created)`;
+//! - the order columns keep the directions of the `order_by`, the first
+//!   one ascending (an index is read backwards as well as forwards):
+//!   `order_by(position, created.descending())` gives
+//!   `(position, created DESC)`, and `order_by(published.descending(),
+//!   created.descending())` gives `(published, created)`;
 //! - a use is served by an index that starts with its equality columns
-//!   (in any order) followed by its order columns, so `filter(team == t)`
-//!   is served by `(team, status, created)` and makes no index of its own;
+//!   (in any order) followed by its order columns, all in the index's
+//!   directions or all in the opposite ones, so `filter(team == t)` is
+//!   served by `(team, status, created)` and makes no index of its own;
 //! - a use comparing `id`, a unique column or the columns of a unique key
 //!   with `==` needs none: the database has an index for those already;
 //! - `||` gives a use for each side, as databases combine the indexes of
@@ -43,6 +49,35 @@ const LONGEST_NAME: usize = 60;
 /// More `||` than this in one condition gives no index for it.
 const MOST_SIDES: usize = 16;
 
+/// A column of an index or of an order, and its direction.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub name: String,
+    pub descending: bool,
+}
+
+impl Key {
+    /// The column read in ascending order.
+    pub fn ascending(name: &str) -> Key {
+        Key {
+            name: name.to_string(),
+            descending: false,
+        }
+    }
+}
+
+/// The keys of an order as an index keeps them: the first ascending, the
+/// others flipped with it when it was not (an index read backwards gives
+/// the opposite order of every column).
+fn forwards(mut keys: Vec<Key>) -> Vec<Key> {
+    if keys.first().is_some_and(|key| key.descending) {
+        for key in &mut keys {
+            key.descending = !key.descending;
+        }
+    }
+    keys
+}
+
 /// One way the program reads a table.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
@@ -52,8 +87,9 @@ pub struct Use {
     /// not matter.
     pub equal: BTreeSet<String>,
     /// Then the columns the rows are read in order of: those of the
-    /// `order_by`, or one compared with `<`, `<=`, `>` or `>=`.
-    pub then: Vec<String>,
+    /// `order_by`, or one compared with `<`, `<=`, `>` or `>=`; the first
+    /// ascending (see [`forwards`]).
+    pub then: Vec<Key>,
 }
 
 /// An index to keep on a table.
@@ -61,10 +97,10 @@ pub struct Use {
 pub struct Index {
     /// The table's index in the schema.
     pub table: usize,
-    /// Its columns, in order.
-    pub columns: Vec<String>,
+    /// Its columns, in order, with their directions.
+    pub columns: Vec<Key>,
     /// Its name in the database: [`PREFIX`], the table's name, then the
-    /// columns'.
+    /// columns', each descending one followed by `desc`.
     pub name: String,
 }
 
@@ -252,13 +288,7 @@ impl Uses {
 
     /// The uses of a condition: one per side of its `||`s, with `then`
     /// for the table the columns with no table are of.
-    fn condition(
-        &mut self,
-        schema: &Schema,
-        condition: &Condition,
-        scope: &Scope,
-        then: &[String],
-    ) {
+    fn condition(&mut self, schema: &Schema, condition: &Condition, scope: &Scope, then: &[Key]) {
         let mut sides = self.sides(schema, condition, scope);
         // When a side of an `||` says nothing about the table's own
         // columns, every row is read anyway: indexes would not help the
@@ -288,13 +318,14 @@ impl Uses {
                 by_table.entry(main).or_default();
             }
             for (table, (equal, range)) in by_table {
-                let mut order: Vec<String> = Vec::new();
+                let mut order: Vec<Key> = Vec::new();
                 if Some(table) == scope.plain && !then.is_empty() {
                     order = then.to_vec();
                 } else if let Some(range) = range {
-                    order.push(range);
+                    order.push(Key::ascending(&range));
                 }
-                order.retain(|column| !equal.contains(column));
+                order.retain(|key| !equal.contains(&key.name));
+                let order = forwards(order);
                 if equal.is_empty() && order.is_empty() {
                     continue;
                 }
@@ -437,21 +468,24 @@ fn column_of(value: &Value, scope: &Scope) -> Option<(usize, String)> {
     }
 }
 
-/// The columns of `table` an order reads, up to the first key that is not
-/// one of them.
-fn order_columns(order: &[OrderKey], scope: &Scope, table: usize) -> Vec<String> {
-    let mut columns = Vec::new();
+/// The columns of `table` an order reads, with their directions, up to
+/// the first key that is not one of them.
+fn order_columns(order: &[OrderKey], scope: &Scope, table: usize) -> Vec<Key> {
+    let mut columns: Vec<Key> = Vec::new();
     for key in order {
         match column_of(&key.value, scope) {
             Some((found, name)) if found == table => {
-                if !columns.contains(&name) {
-                    columns.push(name);
+                if !columns.iter().any(|column| column.name == name) {
+                    columns.push(Key {
+                        name,
+                        descending: key.descending,
+                    });
                 }
             }
             _ => break,
         }
     }
-    columns
+    forwards(columns)
 }
 
 fn table_named(schema: &Schema, sql: &str) -> Option<usize> {
@@ -499,15 +533,17 @@ pub fn derive(schema: &Schema, uses: &Uses) -> Vec<Index> {
         }
         let position = |name: &str| table.columns.iter().position(|column| column.name == name);
         let columns_of = |found: &Use| {
-            let mut equal: Vec<String> = found.equal.iter().cloned().collect();
+            let mut equal: Vec<&String> = found.equal.iter().collect();
             equal.sort_by_key(|name| {
                 (
-                    std::cmp::Reverse(counts.get(name).copied().unwrap_or(0)),
+                    std::cmp::Reverse(counts.get(*name).copied().unwrap_or(0)),
                     position(name),
                 )
             });
-            equal.extend(found.then.iter().cloned());
-            equal
+            let mut columns: Vec<Key> =
+                equal.into_iter().map(|name| Key::ascending(name)).collect();
+            columns.extend(found.then.iter().cloned());
+            columns
         };
         found.sort_by_key(|found| {
             (
@@ -517,13 +553,17 @@ pub fn derive(schema: &Schema, uses: &Uses) -> Vec<Index> {
         });
         // The key and the unique columns and keys of the table serve uses
         // as indexes do (`id > 0` reads the key in order).
-        let mut kept: Vec<Vec<String>> = table.unique_together.clone();
+        let mut kept: Vec<Vec<Key>> = table
+            .unique_together
+            .iter()
+            .map(|columns| columns.iter().map(|name| Key::ascending(name)).collect())
+            .collect();
         kept.extend(
             table
                 .columns
                 .iter()
                 .filter(|column| column.name == "id" || column.unique)
-                .map(|column| vec![column.name.clone()]),
+                .map(|column| vec![Key::ascending(&column.name)]),
         );
         let made = kept.len();
         for (place, use_) in found.iter().enumerate() {
@@ -546,12 +586,12 @@ pub fn derive(schema: &Schema, uses: &Uses) -> Vec<Index> {
 /// The order of an index's equality columns (`columns`, those of `found`
 /// first, in the order to keep when it makes no difference) that serves
 /// the most of the uses still to serve.
-fn best_order(columns: Vec<String>, found: &Use, rest: &[Use]) -> Vec<String> {
+fn best_order(columns: Vec<Key>, found: &Use, rest: &[Use]) -> Vec<Key> {
     let count = found.equal.len();
     if !(2..=5).contains(&count) {
         return columns;
     }
-    let score = |columns: &[String]| rest.iter().filter(|other| serves(columns, other)).count();
+    let score = |columns: &[Key]| rest.iter().filter(|other| serves(columns, other)).count();
     let mut best = columns.clone();
     let mut best_score = score(&best);
     let mut order: Vec<usize> = (0..count).collect();
@@ -563,7 +603,7 @@ fn best_order(columns: Vec<String>, found: &Use, rest: &[Use]) -> Vec<String> {
         if counters[at] < at {
             let other = if at % 2 == 0 { 0 } else { counters[at] };
             order.swap(other, at);
-            let mut candidate: Vec<String> =
+            let mut candidate: Vec<Key> =
                 order.iter().map(|index| columns[*index].clone()).collect();
             candidate.extend(columns[count..].iter().cloned());
             let found_score = score(&candidate);
@@ -586,7 +626,7 @@ fn known(table: &Table, found: &Use) -> bool {
     found
         .equal
         .iter()
-        .chain(&found.then)
+        .chain(found.then.iter().map(|key| &key.name))
         .all(|name| table.columns.iter().any(|column| column.name == *name))
 }
 
@@ -606,22 +646,49 @@ fn finds_one_row(table: &Table, found: &Use) -> bool {
 }
 
 /// Whether an index on `columns` serves the use: it starts with the use's
-/// equality columns, in any order, then its order columns.
-pub fn serves(columns: &[String], found: &Use) -> bool {
+/// equality columns, in any order, then its order columns, every one in
+/// the index's direction (read forwards) or every one in the opposite
+/// direction (read backwards).
+pub fn serves(columns: &[Key], found: &Use) -> bool {
     let count = found.equal.len();
     if columns.len() < count + found.then.len() {
         return false;
     }
+    let order = &columns[count..count + found.then.len()];
+    let same_names = order
+        .iter()
+        .zip(&found.then)
+        .all(|(column, key)| column.name == key.name);
+    let forwards = order
+        .iter()
+        .zip(&found.then)
+        .all(|(column, key)| column.descending == key.descending);
+    let backwards = order
+        .iter()
+        .zip(&found.then)
+        .all(|(column, key)| column.descending != key.descending);
     columns[..count]
         .iter()
-        .all(|name| found.equal.contains(name))
-        && columns[count..count + found.then.len()] == found.then[..]
+        .all(|column| found.equal.contains(&column.name))
+        && same_names
+        && (forwards || backwards)
 }
 
-/// [`PREFIX`], the table's name and the columns', joined by `_`; cut and
-/// ended by a hash of the whole when too long.
-pub fn index_name(table: &str, columns: &[String]) -> String {
-    let name = format!("{PREFIX}{table}_{}", columns.join("_"));
+/// [`PREFIX`], the table's name and the columns' (each descending one
+/// followed by `desc`), joined by `_`; cut and ended by a hash of the
+/// whole when too long.
+pub fn index_name(table: &str, columns: &[Key]) -> String {
+    let parts: Vec<String> = columns
+        .iter()
+        .map(|key| {
+            if key.descending {
+                format!("{}_desc", key.name)
+            } else {
+                key.name.clone()
+            }
+        })
+        .collect();
+    let name = format!("{PREFIX}{table}_{}", parts.join("_"));
     if name.len() <= LONGEST_NAME {
         return name;
     }
@@ -646,12 +713,22 @@ mod tests {
         Use {
             table: 0,
             equal: equal.iter().map(|name| name.to_string()).collect(),
-            then: then.iter().map(|name| name.to_string()).collect(),
+            then: columns(then),
         }
     }
 
-    fn columns(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
+    /// Keys by name, `-name` descending.
+    fn columns(names: &[&str]) -> Vec<Key> {
+        names
+            .iter()
+            .map(|name| match name.strip_prefix('-') {
+                Some(name) => Key {
+                    name: name.to_string(),
+                    descending: true,
+                },
+                None => Key::ascending(name),
+            })
+            .collect()
     }
 
     #[test]
@@ -665,6 +742,49 @@ mod tests {
     }
 
     #[test]
+    fn an_index_serves_its_order_forwards_or_backwards() {
+        let index = columns(&["featured", "position", "-created"]);
+        assert!(serves(
+            &index,
+            &found(&["featured"], &["position", "-created"])
+        ));
+        // Read backwards: `position DESC, created`.
+        assert!(serves(
+            &index,
+            &found(&["featured"], &["-position", "created"])
+        ));
+        assert!(!serves(
+            &index,
+            &found(&["featured"], &["position", "created"])
+        ));
+        assert!(!serves(
+            &index,
+            &found(&["featured"], &["-position", "-created"])
+        ));
+        // One column is read either way.
+        assert!(serves(
+            &index,
+            &found(&["featured", "position"], &["created"])
+        ));
+    }
+
+    #[test]
+    fn orders_are_kept_starting_ascending() {
+        assert_eq!(
+            forwards(columns(&["-published", "-created"])),
+            columns(&["published", "created"])
+        );
+        assert_eq!(
+            forwards(columns(&["-position", "created"])),
+            columns(&["position", "-created"])
+        );
+        assert_eq!(
+            forwards(columns(&["position", "-created"])),
+            columns(&["position", "-created"])
+        );
+    }
+
+    #[test]
     fn long_names_are_cut_and_hashed() {
         let name = index_name(
             "a_rather_long_table_name",
@@ -673,5 +793,9 @@ mod tests {
         assert!(name.len() <= LONGEST_NAME);
         assert!(name.starts_with("dst_a_rather_long_table_name_first"));
         assert_eq!(index_name("user", &columns(&["team"])), "dst_user_team");
+        assert_eq!(
+            index_name("user", &columns(&["team", "-joined"])),
+            "dst_user_team_joined_desc"
+        );
     }
 }

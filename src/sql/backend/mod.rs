@@ -433,7 +433,14 @@ pub trait Backend: Sync {
         let columns: Vec<String> = index
             .columns
             .iter()
-            .map(|name| self.index_column(table, name))
+            .map(|key| {
+                let column = self.index_column(table, &key.name);
+                if key.descending {
+                    format!("{column} DESC")
+                } else {
+                    column
+                }
+            })
             .collect();
         format!(
             "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
