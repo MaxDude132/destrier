@@ -214,6 +214,53 @@ a smaller share of the 4 cores it shares with the load client. The p99 of
 the small requests is a little higher: an answer now and then waits for a
 thread that is answering another connection.
 
+## Pages rendered per request
+
+`pages/` is a small portfolio site like the one a Django site was ported to:
+a server on Postgres with a JSON call (`/api/home`) and a page with routes
+(`web/site.dst`) that the server renders for each request. `pages/run.py`
+builds it, seeds the database and runs `wrk` at 1, 10 and 50 connections on
+four pages and the JSON call, with memory idle, at its peak under 50
+connections (the server and the renderers it started) and after the load:
+
+```sh
+cargo build --release
+python3 benchmarks/pages/run.py                       # needs wrk and Postgres (BENCH_DATABASE)
+python3 benchmarks/pages/run.py --dst old/dst --dst target/release/dst   # compare, same run
+```
+
+Renderers kept running (spec item 154), main 1520d06 against the change, same
+run, 4 cores shared with wrk and Postgres 16, 8 seconds per level:
+
+| Page | Conn. | before req/s | before p50 / p90 / p99 | after req/s | after p50 / p90 / p99 |
+| --- | --- | --- | --- | --- | --- |
+| /en/ | 1 | 136 | 7.29 / 7.88 / 9.53 ms | 992 | 0.99 / 1.14 / 1.64 ms |
+|  | 10 | 532 | 18.4 / 25.8 / 32.8 ms | 2,942 | 3.31 / 5.50 / 8.58 ms |
+|  | 50 | 567 | 86 / 124 / 175 ms | 2,482 | 19.7 / 38.3 / 62.1 ms |
+| /en/projects/ | 1 | 133 | 7.44 / 7.94 / 9.45 ms | 1,169 | 0.83 / 0.97 / 1.52 ms |
+|  | 10 | 548 | 17.8 / 24.9 / 32.4 ms | 3,296 | 2.98 / 4.77 / 7.14 ms |
+|  | 50 | 623 | 80 / 110 / 141 ms | 3,128 | 15.9 / 30.3 / 45.4 ms |
+| /en/blog/ | 1 | 137 | 7.23 / 7.88 / 9.70 ms | 1,016 | 0.96 / 1.14 / 1.74 ms |
+|  | 10 | 515 | 19.0 / 27.0 / 34.0 ms | 2,812 | 3.44 / 5.67 / 8.82 ms |
+|  | 50 | 580 | 86 / 120 / 161 ms | 2,898 | 17.1 / 32.7 / 49.1 ms |
+| /en/blog/first-post/ | 1 | 147 | 6.66 / 7.42 / 9.61 ms | 961 | 0.99 / 1.27 / 1.88 ms |
+|  | 10 | 560 | 17.6 / 24.2 / 32.2 ms | 2,460 | 3.91 / 6.68 / 10.5 ms |
+|  | 50 | 602 | 81 / 119 / 151 ms | 2,469 | 20.6 / 38.8 / 60.6 ms |
+| /api/home | 1 | 2,030 | 0.48 / 0.54 / 0.74 ms | 2,058 | 0.47 / 0.54 / 0.77 ms |
+|  | 10 | 8,295 | 1.14 / 1.92 / 2.84 ms | 8,368 | 1.15 / 1.86 / 2.60 ms |
+|  | 50 | 7,880 | 5.5 / 12.0 / 40.8 ms | 7,717 | 5.7 / 11.5 / 40.4 ms |
+
+| | before | after |
+| --- | --- | --- |
+| Memory idle | 5.2 MB | 5.5 MB |
+| Peak memory under 50 connections (server + renderers) | 480 MB | 92 MB |
+| Memory right after the load (renderers stop after a minute idle) | 50 MB | 95 MB |
+| Build from an empty cache | 11.1 s | 11.1 s |
+
+The pages are the same bytes. Memory is resident memory summed over the
+processes: each renderer is about 13 MB resident but 5 MB of its own
+(proportional set size), the rest being shared libraries.
+
 ## Build settings: optimization level, LTO, PGO
 
 How programs are built was measured on the benchmarks above and those in

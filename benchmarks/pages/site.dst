@@ -1,0 +1,119 @@
+// A server-rendered portfolio for benchmarks/pages/run.py: pages rendered per
+// request from a Postgres database, and the JSON API they fetch.
+from server import Server
+from sql import postgres, SqlError
+from system import environment
+from web.shared import Home, Technology, Feature, Project, Post
+
+database Site on postgres(
+    environment("BENCH_DATABASE") ?? "postgres://bench:bench@localhost/bench",
+) {
+    table TechnologyRow {
+        name: String
+        level: Int
+    }
+    table FeatureRow {
+        title: String
+        text: String
+    }
+    table ProjectRow {
+        slug: String unique
+        name: String
+        summary: String
+        tags: String
+    }
+    table PostRow {
+        slug: String unique
+        title: String
+        summary: String
+        body: String
+        published: Bool
+    }
+}
+
+class Broken {
+    message: String
+
+    fun status() -> Int {
+        500
+    }
+}
+
+fun broken(error: SqlError) -> Broken {
+    Broken(error.message)
+}
+
+app = Server(title = "Portfolio", frontend = "web/site.dst")
+
+fun technology(row: TechnologyRow) -> Technology {
+    Technology(row.name, row.level)
+}
+
+fun feature(row: FeatureRow) -> Feature {
+    Feature(row.title, row.text)
+}
+
+fun project(row: ProjectRow) -> Project {
+    Project(row.slug, row.name, row.summary, row.tags.split(","))
+}
+
+fun post(row: PostRow) -> Post {
+    Post(row.slug, row.title, row.summary, row.body)
+}
+
+@app.get("/api/home")
+fun home(lang: String = "en") -> Home ! Broken {
+    Home(
+        TechnologyRow.all().map_failure(broken)!.map(technology),
+        FeatureRow.all().map_failure(broken)!.map(feature),
+        ProjectRow.all().map_failure(broken)!.map(project),
+        PostRow
+            .filter(PostRow.published == true)
+            .order_by(PostRow.id)
+            .all()
+            .map_failure(broken)!.map(post),
+    )
+}
+
+@app.post("/api/seed")
+fun seed() -> Int ! Broken {
+    if TechnologyRow.count().map_failure(broken)! > 0 {
+        return 0
+    }
+    for name in ["Python", "Django", "Destrier", "Postgres", "TypeScript"] {
+        TechnologyRow.create(name, name.length() % 5 + 1).map_failure(broken)!
+    }
+    for number in [1, 2, 3, 4, 5, 6, 7] {
+        FeatureRow
+            .create(
+                "Feature {number}",
+                "What feature {number} is about, told in a sentence or two so the page has some text to show.",
+            )
+            .map_failure(broken)!
+    }
+    for number in [1, 2, 3] {
+        ProjectRow
+            .create(
+                "project-{number}",
+                "Project {number}",
+                "A project that does something useful, in a few words, number {number}.",
+                "Python,Django,Postgres",
+            )
+            .map_failure(broken)!
+    }
+    for number in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+        slug = if number == 1 { "first-post" } else { "post-{number}" }
+        PostRow
+            .create(
+                slug,
+                "Post number {number}",
+                "The summary of post {number}, which says what it is about.",
+                "The body of post {number}. ".repeat(40),
+                true,
+            )
+            .map_failure(broken)!
+    }
+    1
+}
+
+app.serve(port = 8000)!
