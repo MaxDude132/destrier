@@ -197,7 +197,7 @@ impl Rewriter {
     fn kinds(&mut self, class: &str, span: Span) -> Option<String> {
         let declaration = self.classes.get(class)?.clone();
         let mut kinds = Vec::new();
-        for field in &declaration.fields {
+        for field in declaration.fields.iter().filter(|field| !field.name.name.contains('#')) {
             let (inner, optional) = match &field.type_expression.kind {
                 TypeKind::Optional(inner) => (type_text(inner), true),
                 _ => (type_text(&field.type_expression), false),

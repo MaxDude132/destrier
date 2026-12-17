@@ -1521,6 +1521,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
+            "destrier_sql_batch_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_get" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_claim" => bool_type.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_put" => void.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_server_run" => pointer_return.fn_type(
                 &[
                     pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
