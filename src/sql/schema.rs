@@ -1318,7 +1318,7 @@ pub mod sections {
     }
 
     /// The statements that create the derived indexes, for the backend at
-    /// `index` (spec item 154).
+    /// `index` (spec item 155).
     pub fn indexes(index: usize) -> usize {
         4 * BACKENDS.len() + 1 + index
     }

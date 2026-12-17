@@ -44,6 +44,8 @@ A page's head (`Page(..., head = Head(...))`) is Destrier, type checked like the
 
 A page made only in the browser is an empty `<div>` to search engines and link previews. Destrier renders it ahead in both places it is served: `dst build --target web` writes each listed path's first view into its HTML, and a server carrying its page renders it for each request, after the page's first fetches to that same server. Both use one renderer, the page program built natively, which answers a "render this path" event the way the browser's script asks for views. Maxime chose both over build time only (a blog post loaded from a database would show "Loading...") and per request only (a page served as static files would get nothing).
 
+The server first started the renderer once per request. That kept each render alone, but starting a program cost more than rendering (its HTTP library, a new connection back to the server), and a crowd of visitors meant as many programs at once. The renderer now also answers "render this path" event after event, so the server keeps one per thread and hands requests to the free ones (item 154). Each render still starts from the page's first state, since `update` is pure: nothing one visitor's render does reaches the next.
+
 The page holds the answers its first fetches got, and the program in the browser replays them instead of asking again. Since `update` is pure, the same answers lead to the same state, so the page takes over without a second request or a flash, and without the state having to be turned into JSON (it may hold functions).
 
 ## Routes look like a server's

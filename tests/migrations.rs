@@ -68,7 +68,7 @@ fn fails(work: &Path, arguments: &[&str]) -> String {
 /// table renamed from `order` keeps on Postgres, MySQL and MariaDB (SQLite
 /// builds the table again, without it): the program makes
 /// `dst_purchase_user_id` and lists the old one for dropping (spec item
-/// 154).
+/// 155).
 fn migrated(work: &Path) -> String {
     succeeds(work, &["migrate", "app.dst"], "")
         .lines()
@@ -985,7 +985,7 @@ fn mariadb() {
 
 /// `dst migrate` makes the indexes the program's queries need, its
 /// top-level statements' too, and lists those no query of the program
-/// uses any more without dropping them (spec item 154).
+/// uses any more without dropping them (spec item 155).
 #[test]
 fn migrate_lists_unused_indexes() {
     let work = work("indexes");

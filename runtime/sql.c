@@ -324,7 +324,7 @@ enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_INVA
 #define SECTION_EXPECTED(driver) (DRIVER_COUNT + 2 * (driver) + 1)
 #define SECTION_HISTORY (3 * DRIVER_COUNT)
 #define SECTION_ADDED(driver) (3 * DRIVER_COUNT + 1 + (driver))
-// Then the indexes derived from the program's queries (spec item 154): each
+// Then the indexes derived from the program's queries (spec item 155): each
 // driver's statements creating them, their names, each driver's query
 // listing those a database has.
 #define SECTION_INDEXES(driver) (4 * DRIVER_COUNT + 1 + (driver))

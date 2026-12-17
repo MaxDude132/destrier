@@ -1013,7 +1013,7 @@ fn statements_are_written_per_backend() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// Queries whose indexes the compiler derives (spec item 154).
+/// Queries whose indexes the compiler derives (spec item 155).
 const INDEXED: &str = r#"from sql import connect, SqlError
 from system import environment
 

@@ -1963,6 +1963,21 @@ static int web_jobs_running = 0;
 // What `app.serve` asked for: job runners and a schedule runner.
 static int web_job_workers = 0;
 static bool web_job_schedules = false;
+// Job runners started, and how many of them wait for a job. One starts
+// with the server; another starts when a job comes and none waits, up to
+// `job_workers`, so a program that seldom has jobs keeps one runner.
+static int web_job_runners = 0;
+static int web_jobs_idle = 0;
+
+static void web_jobs_add_runner(bool schedules);
+
+// Called with web_jobs_lock held, after a job came or a wake.
+static void web_jobs_grow(void) {
+    if (!web_jobs_stopping && web_jobs_idle == 0 && web_job_runners > 0 &&
+        web_job_runners < web_job_workers) {
+        web_jobs_add_runner(false);
+    }
+}
 
 // Pushes made inside an atomic group, and wakes, wait for it to commit.
 typedef struct WebJobHeld {
@@ -1977,6 +1992,7 @@ static void web_jobs_wake(void) {
     pthread_mutex_lock(&web_jobs_lock);
     web_jobs_generation++;
     pthread_cond_broadcast(&web_jobs_changed);
+    web_jobs_grow();
     pthread_mutex_unlock(&web_jobs_lock);
 }
 
@@ -1990,6 +2006,7 @@ static void web_jobs_insert(WebJob *job) {
     *slot = job;
     web_jobs_generation++;
     pthread_cond_broadcast(&web_jobs_changed);
+    web_jobs_grow();
     pthread_mutex_unlock(&web_jobs_lock);
 }
 
@@ -2071,6 +2088,11 @@ static String *web_jobs_state(const char *name, String *arguments) {
         web_jobs_hold(job);
     } else if (strcmp(name, "job_wake") == 0) {
         web_jobs_hold(NULL);
+    } else if (strcmp(name, "job_running") == 0) {
+        // A runner took a job: when none is left waiting, another starts.
+        pthread_mutex_lock(&web_jobs_lock);
+        web_jobs_grow();
+        pthread_mutex_unlock(&web_jobs_lock);
     } else if (strcmp(name, "job_take") == 0) {
         // Gives the wait in milliseconds ("0" when one is taken), then the
         // job's id, name, arguments and attempts.
@@ -2469,8 +2491,6 @@ static bool web_renderer_ready(const WebEmbedded *renderer) {
     return ready;
 }
 
-// Runs the renderer for `path`; its output, or NULL when it failed or took
-// too long.
 // The `language` cookie's `name=value` in a `cookie` header, or NULL.
 static const char *web_language_cookie(const char *cookies, size_t *length) {
     for (const char *at = cookies; at != NULL && *at != '\0';) {
@@ -2488,6 +2508,246 @@ static const char *web_language_cookie(const char *cookies, size_t *length) {
     return NULL;
 }
 
+// Renderers kept running (DESTRIER_PAGE_RENDER=?serve, see runtime.c,
+// page_serve): each renders one request at a time, and a request waits for
+// one to be free. They start when pages are first asked for, up to one per
+// thread of the program (at least two): starting a program per request cost
+// more than the rendering itself (loading it, its HTTP library, a new
+// connection to this server), and as many programs as requests in progress.
+typedef struct {
+    pid_t pid;  // 0 when there is none, -1 while it starts
+    int to;     // its standard input
+    int from;   // its answers (its descriptor 3)
+    bool busy;
+    int64_t used;  // when it last finished a render (now())
+} WebRenderer;
+
+// A renderer left without a request for this long stops, so that a site
+// whose visitors went away gives the memory back.
+#define WEB_RENDERER_REST_SECONDS 60
+
+static WebRenderer *web_renderers = NULL;
+static int web_renderer_most = 0;
+static pthread_cond_t web_renderer_free = PTHREAD_COND_INITIALIZER;
+
+// Starts a renderer in `renderer` (marked as starting); false when it
+// cannot be started.
+static bool web_renderer_start(WebRenderer *renderer) {
+    size_t count = 0;
+    while (environ[count] != NULL) {
+        count++;
+    }
+    char **environment = calloc(count + 3, sizeof(char *));
+    size_t used = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (strncmp(environ[index], "DESTRIER_PAGE_", 14) != 0) {
+            environment[used++] = environ[index];
+        }
+    }
+    char base[sizeof web_base + 32];
+    snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
+    environment[used++] = "DESTRIER_PAGE_RENDER=?serve";
+    environment[used++] = base;
+    environment[used] = NULL;
+    int in[2], out[2];
+    if (pipe(in) != 0) {
+        free(environment);
+        return false;
+    }
+    if (pipe(out) != 0) {
+        close(in[0]);
+        close(in[1]);
+        free(environment);
+        return false;
+    }
+    for (int index = 0; index < 2; index++) {
+        web_close_on_exec(in[index]);
+        web_close_on_exec(out[index]);
+    }
+    // Its answers go to descriptor 3: a descriptor that is 3 already would
+    // keep its close-on-exec, so it moves.
+    if (out[1] == 3) {
+        int moved = fcntl(out[1], F_DUPFD_CLOEXEC, 10);
+        close(out[1]);
+        out[1] = moved;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 3);
+    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+    char *arguments[] = {web_renderer_path, NULL};
+    pid_t child = 0;
+    int spawned = out[1] < 0 ? -1
+                             : posix_spawn(&child, web_renderer_path, &actions, NULL, arguments,
+                                           environment);
+    posix_spawn_file_actions_destroy(&actions);
+    free(environment);
+    close(in[0]);
+    if (out[1] >= 0) {
+        close(out[1]);
+    }
+    if (spawned != 0) {
+        close(in[1]);
+        close(out[0]);
+        return false;
+    }
+    renderer->pid = child;
+    renderer->to = in[1];
+    renderer->from = out[0];
+    return true;
+}
+
+// Stops a renderer that failed or took too long.
+static void web_renderer_stop(WebRenderer *renderer) {
+    kill(renderer->pid, SIGKILL);
+    close(renderer->to);
+    close(renderer->from);
+    while (waitpid(renderer->pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+    renderer->pid = 0;
+}
+
+// A free renderer, marked busy, or NULL when none can be started.
+static WebRenderer *web_renderer_take(void) {
+    pthread_mutex_lock(&web_renderer_lock);
+    if (web_renderers == NULL) {
+        web_renderer_most = thread_count > 2 ? thread_count : 2;
+        web_renderers = calloc((size_t)web_renderer_most, sizeof(WebRenderer));
+    }
+    for (;;) {
+        WebRenderer *empty = NULL;
+        for (int index = 0; index < web_renderer_most; index++) {
+            WebRenderer *renderer = &web_renderers[index];
+            if (renderer->pid > 0 && !renderer->busy) {
+                renderer->busy = true;
+                pthread_mutex_unlock(&web_renderer_lock);
+                return renderer;
+            }
+            if (renderer->pid == 0 && empty == NULL) {
+                empty = renderer;
+            }
+        }
+        if (empty != NULL) {
+            empty->pid = -1;
+            empty->busy = true;
+            pthread_mutex_unlock(&web_renderer_lock);
+            bool started = web_renderer_start(empty);
+            pthread_mutex_lock(&web_renderer_lock);
+            if (started) {
+                pthread_mutex_unlock(&web_renderer_lock);
+                return empty;
+            }
+            empty->pid = 0;
+            empty->busy = false;
+            pthread_cond_signal(&web_renderer_free);
+            pthread_mutex_unlock(&web_renderer_lock);
+            fprintf(stderr, "server: cannot start the page's renderer (%s): served as built\n",
+                    strerror(errno));
+            return NULL;
+        }
+        pthread_cond_wait(&web_renderer_free, &web_renderer_lock);
+    }
+}
+
+// Gives a renderer back; one that failed is stopped first.
+static void web_renderer_give(WebRenderer *renderer, bool worked) {
+    if (!worked) {
+        web_renderer_stop(renderer);
+    }
+    pthread_mutex_lock(&web_renderer_lock);
+    renderer->busy = false;
+    renderer->used = now();
+    pthread_cond_signal(&web_renderer_free);
+    pthread_mutex_unlock(&web_renderer_lock);
+}
+
+// Stops the renderers that rendered nothing for a while (see
+// WEB_RENDERER_REST_SECONDS). Called every second by the server's main
+// thread.
+static void web_renderers_rest(void) {
+    int64_t limit = now() - (int64_t)WEB_RENDERER_REST_SECONDS * 1000000000LL;
+    pthread_mutex_lock(&web_renderer_lock);
+    for (int index = 0; index < web_renderer_most; index++) {
+        WebRenderer *renderer = &web_renderers[index];
+        if (renderer->pid > 0 && !renderer->busy && renderer->used < limit) {
+            // Its end of input closes: it stops by itself.
+            close(renderer->to);
+            close(renderer->from);
+            while (waitpid(renderer->pid, NULL, 0) < 0 && errno == EINTR) {
+            }
+            renderer->pid = 0;
+        }
+    }
+    pthread_mutex_unlock(&web_renderer_lock);
+}
+
+// Sends `path` and `headers` to a renderer, and reads its answer into
+// `output` until `deadline` (CLOCK_MONOTONIC milliseconds). 1 when it
+// answered, 0 when it could not be asked (it had stopped), -1 when it
+// failed or took too long once asked.
+static int web_renderer_ask(WebRenderer *renderer, const char *path, const WebText *headers,
+                            WebText *output, long long deadline) {
+    WebText request = {0};
+    web_add_format(&request, "%zu %zu\n", strlen(path), headers->length);
+    web_add(&request, path, strlen(path));
+    web_add(&request, headers->bytes != NULL ? headers->bytes : "", headers->length);
+    size_t done = 0;
+    while (done < request.length) {
+        ssize_t wrote = write(renderer->to, request.bytes + done, request.length - done);
+        if (wrote < 0 && errno == EINTR) {
+            continue;
+        }
+        if (wrote <= 0) {
+            free(request.bytes);
+            return 0;
+        }
+        done += (size_t)wrote;
+    }
+    free(request.bytes);
+    // A line with the answer's length, then the answer.
+    long long wanted = -1;
+    size_t start = 0;
+    for (;;) {
+        if (wanted < 0) {
+            char *line = output->bytes == NULL ? NULL : memchr(output->bytes, '\n', output->length);
+            if (line != NULL) {
+                wanted = strtoll(output->bytes, NULL, 10);
+                start = (size_t)(line - output->bytes) + 1;
+            }
+        }
+        if (wanted >= 0 && output->length >= start + (size_t)wanted) {
+            memmove(output->bytes, output->bytes + start, (size_t)wanted);
+            output->length = (size_t)wanted;
+            return 1;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long left = deadline - ((long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+        if (left <= 0) {
+            return -1;
+        }
+        struct pollfd wait = {.fd = renderer->from, .events = POLLIN};
+        int ready = poll(&wait, 1, (int)left);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            return -1;
+        }
+        char chunk[16384];
+        ssize_t got = read(renderer->from, chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            // It stopped: a panic while rendering.
+            return -1;
+        }
+        web_add(output, chunk, (size_t)got);
+    }
+}
+
 // Runs the renderer for `path`, as `request` asked for it; its output, or
 // NULL when it failed or took too long. The page's fetches to this server
 // carry the request's `accept-language` and `language` cookie, which the
@@ -2498,26 +2758,7 @@ static char *web_render(const char *path, WebRequest *request, size_t *length) {
     if (renderer == NULL || web_base[0] == '\0' || !web_renderer_ready(renderer)) {
         return NULL;
     }
-    size_t count = 0;
-    while (environ[count] != NULL) {
-        count++;
-    }
-    char **environment = calloc(count + 4, sizeof(char *));
-    size_t used = 0;
-    for (size_t index = 0; index < count; index++) {
-        if (strncmp(environ[index], "DESTRIER_PAGE_", 12) != 0) {
-            environment[used++] = environ[index];
-        }
-    }
-    size_t room = strlen(path) + 32;
-    char *wanted = malloc(room);
-    snprintf(wanted, room, "DESTRIER_PAGE_RENDER=%s", path);
-    char base[sizeof web_base + 32];
-    snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
-    environment[used++] = wanted;
-    environment[used++] = base;
     WebText forwarded = {0};
-    web_add_format(&forwarded, "DESTRIER_PAGE_HEADERS=");
     const char *accept_language = web_header(request, "accept-language");
     if (accept_language != NULL) {
         web_add_format(&forwarded, "accept-language: %s\n", accept_language);
@@ -2527,98 +2768,36 @@ static char *web_render(const char *path, WebRequest *request, size_t *length) {
     if (cookie != NULL) {
         web_add_format(&forwarded, "cookie: %.*s\n", (int)cookie_length, cookie);
     }
-    web_add(&forwarded, "", 1);
-    environment[used++] = forwarded.bytes;
-    environment[used] = NULL;
-
-    int ends[2];
-    if (pipe(ends) != 0) {
-        free(environment);
-        free(wanted);
-        free(forwarded.bytes);
-        return NULL;
-    }
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
-    posix_spawn_file_actions_addclose(&actions, ends[0]);
-    posix_spawn_file_actions_addclose(&actions, ends[1]);
-    char *arguments[] = {web_renderer_path, NULL};
-    pid_t child;
-    int spawned = posix_spawn(&child, web_renderer_path, &actions, NULL, arguments, environment);
-    posix_spawn_file_actions_destroy(&actions);
-    free(environment);
-    free(wanted);
-    free(forwarded.bytes);
-    close(ends[1]);
-    if (spawned != 0) {
-        close(ends[0]);
-        return NULL;
-    }
-    WebText output = {0};
-    bool finished = false;
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
-    for (;;) {
+    long long deadline =
+        (long long)started.tv_sec * 1000 + started.tv_nsec / 1000000 + WEB_RENDER_MILLISECONDS;
+    WebText output = {0};
+    int answered = 0;
+    // A renderer that stopped while it waited is replaced once.
+    for (int attempt = 0; attempt < 2 && answered == 0; attempt++) {
+        WebRenderer *running = web_renderer_take();
+        if (running == NULL) {
+            break;
+        }
+        output.length = 0;
+        answered = web_renderer_ask(running, path, &forwarded, &output, deadline);
+        web_renderer_give(running, answered == 1);
+    }
+    free(forwarded.bytes);
+    if (answered != 1) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long spent = (long)(now.tv_sec - started.tv_sec) * 1000 +
-                     (now.tv_nsec - started.tv_nsec) / 1000000;
-        if (spent >= WEB_RENDER_MILLISECONDS) {
-            break;
-        }
-        struct pollfd wait = {.fd = ends[0], .events = POLLIN};
-        int ready = poll(&wait, 1, (int)(WEB_RENDER_MILLISECONDS - spent));
-        if (ready < 0 && errno == EINTR) {
-            continue;
-        }
-        if (ready <= 0) {
-            break;
-        }
-        char chunk[16384];
-        ssize_t got = read(ends[0], chunk, sizeof chunk);
-        if (got < 0 && errno == EINTR) {
-            continue;
-        }
-        if (got <= 0) {
-            finished = got == 0;
-            break;
-        }
-        web_add(&output, chunk, (size_t)got);
-    }
-    close(ends[0]);
-    if (!finished) {
-        kill(child, SIGKILL);
-    }
-    int code = 0;
-    while (waitpid(child, &code, 0) < 0 && errno == EINTR) {
-    }
-    if (!finished || !WIFEXITED(code) || WEXITSTATUS(code) != 0) {
+        long long at = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
         fprintf(stderr, "server: rendering %s failed%s: served as built\n", path,
-                finished ? "" : " (it took too long)");
+                at >= deadline ? " (it took too long)" : "");
         free(output.bytes);
         return NULL;
     }
-    // The page's HTML is between marks (see runtime.c, destrier_browser_next).
-    const char *start_mark = "\x1e\x1e" "destrier-page\n";
-    const char *end_mark = "\n\x1e\x1e";
-    char *start = output.bytes == NULL ? NULL
-                                       : memmem(output.bytes, output.length, start_mark,
-                                                strlen(start_mark));
-    char *end = NULL;
-    if (start != NULL) {
-        start += strlen(start_mark);
-        end = memmem(start, output.length - (size_t)(start - output.bytes), end_mark,
-                     strlen(end_mark));
+    if (output.bytes == NULL) {
+        output.bytes = calloc(1, 1);
     }
-    if (end == NULL) {
-        fprintf(stderr, "server: the page rendered nothing for %s: served as built\n", path);
-        free(output.bytes);
-        return NULL;
-    }
-    *length = (size_t)(end - start);
-    memmove(output.bytes, start, *length);
+    *length = output.length;
     return output.bytes;
 }
 
@@ -2834,6 +3013,11 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
         size_t pattern_length = (size_t)(line_end - at);
         if (pattern_length < sizeof pattern) {
             memcpy(pattern, at, pattern_length);
+            // Without a final `/` too: `/blog/{slug}/` is the page's
+            // `/blog/hello` and `/blog/hello/`.
+            while (pattern_length > 1 && pattern[pattern_length - 1] == '/') {
+                pattern_length--;
+            }
             pattern[pattern_length] = '\0';
             if (web_path_fits(pattern, path)) {
                 status = 200;
@@ -4360,11 +4544,13 @@ static void web_jobs_pause(int64_t milliseconds, uint64_t seen) {
         limit.tv_nsec -= 1000000000;
     }
     pthread_mutex_lock(&web_jobs_lock);
+    web_jobs_idle++;
     while (!web_jobs_stopping && web_jobs_generation == seen) {
         if (pthread_cond_timedwait(&web_jobs_changed, &web_jobs_lock, &limit) != 0) {
             break;
         }
     }
+    web_jobs_idle--;
     pthread_mutex_unlock(&web_jobs_lock);
 }
 
@@ -4397,29 +4583,35 @@ static void *web_jobs_main(void *argument) {
     return NULL;
 }
 
-// Starts what `app.serve` asked for.
+// Starts a runner. Called with web_jobs_lock held.
+static void web_jobs_add_runner(bool schedules) {
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, web_jobs_main, schedules ? (void *)1 : NULL) == 0) {
+        web_jobs_running++;
+        if (!schedules) {
+            web_job_runners++;
+        }
+    }
+    pthread_attr_destroy(&attributes);
+}
+
+// Starts what `app.serve` asked for: the schedule runner, and one job
+// runner (more start as jobs come, see web_jobs_grow).
 static void web_jobs_start(void) {
     pthread_mutex_lock(&web_jobs_lock);
     web_jobs_stopping = false;
-    pthread_mutex_unlock(&web_jobs_lock);
-    int count = web_job_workers + (web_job_schedules ? 1 : 0);
-    for (int index = 0; index < count; index++) {
-        pthread_attr_t attributes;
-        pthread_attr_init(&attributes);
-        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
-        pthread_t thread;
-        bool schedules = index == web_job_workers;
-        pthread_mutex_lock(&web_jobs_lock);
-        web_jobs_running++;
-        pthread_mutex_unlock(&web_jobs_lock);
-        if (pthread_create(&thread, &attributes, web_jobs_main, schedules ? (void *)1 : NULL) != 0) {
-            pthread_mutex_lock(&web_jobs_lock);
-            web_jobs_running--;
-            pthread_mutex_unlock(&web_jobs_lock);
-        }
-        pthread_attr_destroy(&attributes);
+    web_job_runners = 0;
+    if (web_job_workers > 0) {
+        web_jobs_add_runner(false);
     }
+    if (web_job_schedules) {
+        web_jobs_add_runner(true);
+    }
+    pthread_mutex_unlock(&web_jobs_lock);
 }
 
 // Stops the runners: each finishes the job it runs, for a while.
@@ -4439,6 +4631,7 @@ static bool web_jobs_stop(int seconds) {
     pthread_mutex_unlock(&web_jobs_lock);
     web_job_workers = 0;
     web_job_schedules = false;
+    web_job_runners = 0;
     return finished;
 }
 
@@ -4575,6 +4768,9 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         if (now() - swept >= 1000000000LL) {
             swept = now();
             web_sweep(WEB_WANT_TIME, false);
+#ifdef DESTRIER_FRONTEND
+            web_renderers_rest();
+#endif
         }
     }
     fprintf(stderr, "server: stopping\n");

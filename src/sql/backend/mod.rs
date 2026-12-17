@@ -333,7 +333,7 @@ pub trait Backend: Sync {
     // ----- Derived indexes -----------------------------------------------
 
     /// The statement that creates a derived index when the database does
-    /// not have it yet (spec item 154).
+    /// not have it yet (spec item 155).
     fn create_index(&self, schema: &Schema, index: &Index) -> String {
         let table = &schema.tables[index.table];
         let columns: Vec<String> = index
