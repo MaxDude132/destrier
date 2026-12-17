@@ -3848,6 +3848,15 @@ impl Checker {
                     if self.types.fits(&left_type, &right_type) {
                         return right_type;
                     }
+                    // Lists of two variants of one enum (or other types
+                    // with a common type) join as their items would in
+                    // one list.
+                    if let (Type::List(left_item), Type::List(right_item)) =
+                        (&left_type, &right_type)
+                        && let Some(joined) = self.types.join_mut(left_item, right_item)
+                    {
+                        return Type::List(Box::new(joined));
+                    }
                 }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
                 if same

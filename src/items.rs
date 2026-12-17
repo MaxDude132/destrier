@@ -70,6 +70,12 @@ pub fn is_flatten(name: &str) -> bool {
     name == FLATTEN
 }
 
+/// A span of its own for an expression the compiler writes for the code at
+/// `source`: errors in it point there.
+pub fn written_span(source: Span) -> Span {
+    fresh(source)
+}
+
 fn fresh(source: Span) -> Span {
     let start = NEXT_SPAN.fetch_add(1, Ordering::Relaxed);
     WRITTEN

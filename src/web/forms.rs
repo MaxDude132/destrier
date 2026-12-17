@@ -274,6 +274,7 @@ impl Rewriter {
 
 impl Visitor for Rewriter {
     fn expression(&mut self, expression: &mut Expression) {
+        named_form_message(expression);
         visit::walk_expression(self, expression);
         let span = expression.span;
         let ExpressionKind::Call { callee, arguments } = &mut expression.kind else {
@@ -319,4 +320,54 @@ impl Visitor for Rewriter {
             },
         );
     }
+}
+
+/// `form(on_submit_form = Msg.Saved, on_invalid = Msg.Invalid)`: the
+/// attribute the element takes is `on_submit_form(Msg.Saved, invalid =
+/// Msg.Invalid)`, which the rewriter then reads like any other.
+fn named_form_message(expression: &mut Expression) {
+    let ExpressionKind::Call { callee, arguments } = &mut expression.kind else {
+        return;
+    };
+    if !matches!(&callee.kind, ExpressionKind::Name(name) if name == "browser.form") {
+        return;
+    }
+    let named = |arguments: &Vec<Argument>, wanted: &str| {
+        arguments
+            .iter()
+            .position(|argument| argument.name.as_ref().is_some_and(|name| name.name == wanted))
+    };
+    let Some(at) = named(arguments, "on_submit_form") else {
+        return;
+    };
+    let invalid = named(arguments, "on_invalid").map(|index| arguments.remove(index));
+    let at = named(arguments, "on_submit_form").unwrap_or(at);
+    let message = std::mem::replace(
+        &mut arguments[at].value,
+        Expression {
+            kind: ExpressionKind::Unit,
+            span: Span::new(0, 0),
+        },
+    );
+    let span = message.span;
+    let mut values = vec![Argument {
+        name: None,
+        value: message,
+    }];
+    if let Some(mut invalid) = invalid {
+        if let Some(name) = &mut invalid.name {
+            name.name = "invalid".to_string();
+        }
+        values.push(invalid);
+    }
+    arguments[at].value = Expression {
+        kind: ExpressionKind::Call {
+            callee: Box::new(Expression {
+                kind: ExpressionKind::Name(CALLED.to_string()),
+                span: crate::items::written_span(span),
+            }),
+            arguments: values,
+        },
+        span: crate::items::written_span(span),
+    };
 }

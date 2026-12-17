@@ -1694,6 +1694,21 @@ impl Formatter<'_> {
     }
 
     fn arguments(&self, arguments: &[Argument]) -> Doc {
+        // A block after the call: `div(classes = "page") { ... }`, and
+        // `header { ... }` with no other argument.
+        if let [rest @ .., last] = arguments
+            && last
+                .name
+                .as_ref()
+                .is_some_and(|name| name.name == crate::items::BLOCK_ARGUMENT)
+            && let ExpressionKind::Block(block) = &last.value.kind
+        {
+            let block = self.block(block);
+            if rest.is_empty() {
+                return concat(vec![text(" "), block]);
+            }
+            return concat(vec![self.arguments(rest), text(" "), block]);
+        }
         // A lone `match`, `if` or `for` argument hugs the parentheses:
         // `print(match x {` ... `})`.
         if let [argument] = arguments
