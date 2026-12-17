@@ -174,6 +174,28 @@ impl Printer {
                 if let Some(limit) = &store.limit {
                     self.nested(|printer| printer.labelled("Limit", limit));
                 }
+                if let Some(location) = &store.location {
+                    self.nested(|printer| printer.labelled("On", location));
+                }
+            }
+            Item::Redis(block) => {
+                self.line(format!("Redis {}", block.name.name));
+                self.nested(|printer| {
+                    printer.labelled("On", &block.location);
+                    for key in &block.keys {
+                        let value = key
+                            .value_type
+                            .as_ref()
+                            .map(|ty| format!(": {}", type_text(ty)))
+                            .unwrap_or_default();
+                        printer.line(format!(
+                            "{} {}({}){value}",
+                            key.kind.word(),
+                            key.name.name,
+                            key.parameters.len()
+                        ));
+                    }
+                });
             }
             Item::Database(database) => {
                 self.line(format!("Database {}", database.name.name));
@@ -191,6 +213,12 @@ impl Printer {
                             DatabaseMember::Listed(name) => {
                                 printer.line(format!("Listed table {}", name.name))
                             }
+                            DatabaseMember::Key(key) => printer.line(format!(
+                                "{} {}({})",
+                                key.kind.word(),
+                                key.name.name,
+                                key.parameters.len()
+                            )),
                             DatabaseMember::View(view) => {
                                 printer.line(format!("View {}", view.name.name));
                                 printer.nested(|printer| printer.labelled("Query", &view.query));

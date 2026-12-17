@@ -26,6 +26,9 @@ pub enum Kind {
     /// A `uuid.Uuid`: `UUID` in Postgres, lowercase text in SQLite (spec
     /// item 147).
     Uuid,
+    /// A `Vector(n)` of `n` Floats: pgvector's `vector(n)` in Postgres,
+    /// `VECTOR(n)` in MySQL and MariaDB, `[1,2.5,3]` text in SQLite.
+    Vector(u32),
 }
 
 impl Kind {
@@ -38,6 +41,7 @@ impl Kind {
             Kind::Date => "Date",
             Kind::Instant => "Instant",
             Kind::Uuid => "Uuid",
+            Kind::Vector(_) => "List<Float>",
         }
     }
 }

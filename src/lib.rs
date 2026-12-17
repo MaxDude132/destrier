@@ -37,6 +37,7 @@ pub mod packages;
 pub mod pages_fix;
 pub mod parser;
 pub mod probes;
+pub mod redis;
 pub mod regex;
 pub mod server;
 pub mod source;

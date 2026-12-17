@@ -83,10 +83,26 @@ fn is_optional(column: &Column) -> bool {
 /// `name: Type unique = default on delete cascade`, with `type_override`
 /// for the type when given.
 fn column_text(column: &Column, name: &str, type_override: Option<&str>) -> String {
-    let mut text = format!(
-        "{name}: {}",
-        type_override.map_or_else(|| type_text(&column.field.type_expression), str::to_string)
-    );
+    let mut written =
+        type_override.map_or_else(|| type_text(&column.field.type_expression), str::to_string);
+    // `Vector(1536)`: its size, and its index when it is not optional.
+    if let Some((size, _)) = column.dimensions
+        && let Some(rest) = written.strip_prefix("Vector").map(str::to_string)
+        && (rest.is_empty() || rest == "?")
+    {
+        written = format!("Vector({size}){rest}");
+        if let Some((distance, _)) = &column.index
+            && rest.is_empty()
+        {
+            match distance {
+                Some(distance) => {
+                    let _ = write!(written, " (index = {})", distance.name);
+                }
+                None => written.push_str(" (index)"),
+            }
+        }
+    }
+    let mut text = format!("{name}: {written}");
     if let Some(default) = column.field.default.as_ref().and_then(literal_text) {
         let _ = write!(text, " = {default}");
     }

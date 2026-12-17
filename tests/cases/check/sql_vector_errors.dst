@@ -1,0 +1,21 @@
+// Mistakes with vector columns and distances.
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String (index)
+        plain: Vector
+        huge: Vector(20000)
+        loose: Vector(3)? (index)
+        keyed: Vector(3) unique
+        odd: Vector(3) (index = manhattan)
+        sized: Int
+        wide: Vector(3000) (index)
+        embedding: Vector(3)
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.order_by(Doc.title.distance([1.0])).all()!
+    Doc.filter(Doc.embedding.distance([1.0, 2.0, 3.0]) < Doc.sized).all()!
+}

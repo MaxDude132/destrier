@@ -84,6 +84,30 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
             if let Some(limit) = &mut store.limit {
                 visitor.expression(limit);
             }
+            if let Some(location) = &mut store.location {
+                visitor.expression(location);
+            }
+        }
+        Item::Redis(block) => {
+            visitor.expression(&mut block.location);
+            for key in &mut block.keys {
+                for parameter in &mut key.parameters {
+                    if let Parameter::Named {
+                        type_expression,
+                        default,
+                        ..
+                    } = parameter
+                    {
+                        visitor.type_expression(type_expression);
+                        if let Some(default) = default {
+                            visitor.expression(default);
+                        }
+                    }
+                }
+                if let Some(value_type) = &mut key.value_type {
+                    visitor.type_expression(value_type);
+                }
+            }
         }
         Item::Table(table) => {
             for column in &mut table.columns {

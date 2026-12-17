@@ -207,6 +207,7 @@ fn member_name(member: &DatabaseMember) -> &Identifier {
         DatabaseMember::Listed(name) => name,
         DatabaseMember::View(view) => &view.name,
         DatabaseMember::Trigger(trigger) => &trigger.name,
+        DatabaseMember::Key(key) => &key.name,
     }
 }
 
@@ -229,7 +230,7 @@ fn rename_references(state: &mut Database, from: &str, to: &str) {
                     trigger.table.name = to.to_string();
                 }
             }
-            DatabaseMember::View(_) | DatabaseMember::Listed(_) => {}
+            DatabaseMember::View(_) | DatabaseMember::Listed(_) | DatabaseMember::Key(_) => {}
         }
     }
 }

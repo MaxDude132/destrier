@@ -1537,6 +1537,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 void.fn_type(&[pointer, pointer], false)
             }
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
+            "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
+            "destrier_redis_subscribe" => void.fn_type(&[pointer; 5], false),
             "destrier_server_state"
             | "destrier_security_run"
             | "destrier_mail_run"

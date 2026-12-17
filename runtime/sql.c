@@ -16,6 +16,7 @@
 // the number of rows, then every cell, row after row.
 
 #include <ctype.h>
+#include <setjmp.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -77,6 +78,8 @@ void sqlite3_result_null(sqlite3_context *context);
 void sqlite3_result_text(sqlite3_context *context, const char *text, int bytes,
                          void (*destructor)(void *));
 void sqlite3_result_error_nomem(sqlite3_context *context);
+void sqlite3_result_error(sqlite3_context *context, const char *message, int bytes);
+void sqlite3_result_double(sqlite3_context *context, double value);
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -313,8 +316,16 @@ static char *unexpected_message(Expected *expected) {
 // (src/sql/backend/mod.rs, BACKENDS), which is the order of their sections
 // in a schema's text. DRIVER_INVALID: a `connect` URL of no known kind;
 // every use fails.
-enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_INVALID };
-#define DRIVER_COUNT 4
+enum {
+    DRIVER_SQLITE,
+    DRIVER_POSTGRES,
+    DRIVER_MYSQL,
+    DRIVER_MARIADB,
+    DRIVER_MONGO,
+    DRIVER_REDIS,
+    DRIVER_INVALID
+};
+#define DRIVER_COUNT 6
 
 // The sections of a schema's text (src/sql/schema.rs, `sections`): each
 // driver's statements creating it, then each driver's query describing an
@@ -327,6 +338,12 @@ enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_INVA
 
 static bool driver_is_mysql(int driver) {
     return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
+}
+
+// MongoDB and Redis: no SQL of their own; they run the statements' SQL
+// (mongo.c, redis_tables.c), and their schema changes are not undone.
+static bool driver_is_document(int driver) {
+    return driver == DRIVER_MONGO || driver == DRIVER_REDIS;
 }
 
 typedef struct Connection {
@@ -382,6 +399,8 @@ typedef struct Database {
     char *migrating;
     char *changed_schema;
     int applied;
+    // MongoDB: the schema's description (struct MongoMeta, mongo.c).
+    struct MongoMeta *_Atomic mongo_meta;
     struct Database *next;
 } Database;
 
@@ -415,6 +434,8 @@ static Database *database_for(const char *name, const char *driver, const char *
                            : strcmp(driver, "sqlite") == 0  ? DRIVER_SQLITE
                            : strcmp(driver, "mysql") == 0   ? DRIVER_MYSQL
                            : strcmp(driver, "mariadb") == 0 ? DRIVER_MARIADB
+                           : strcmp(driver, "mongo") == 0   ? DRIVER_MONGO
+                           : strcmp(driver, "redis") == 0   ? DRIVER_REDIS
                                                             : DRIVER_INVALID;
         char *test_address = test_database_address(name, database->driver, address);
         if (test_address != NULL) {
@@ -520,6 +541,26 @@ static char *mysql_compare(Connection *connection, const char *schema, const cha
                            bool *empty);
 static char *mysql_create(Connection *connection, const char *schema, const char *name,
                           const char *also);
+static char *mongo_connect(Database *database, Connection *connection);
+static void mongo_disconnect(Connection *connection);
+static char *mongo_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns,
+                           int64_t *changed);
+static char *mongo_compare(Connection *connection, const char *schema, const char *name,
+                           bool *empty);
+static char *mongo_create(Connection *connection, const char *schema, const char *name,
+                          const char *also);
+// Tables kept in Redis: redis_tables.c, included at the end of redis.c,
+// which every program using the `sql` module is built with.
+static char *redis_tables_connect(Database *database, Connection *connection);
+static void redis_tables_disconnect(Connection *connection);
+static char *redis_tables_execute(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed);
+static char *redis_tables_compare(Connection *connection, const char *schema, const char *name,
+                                  bool *empty);
+static char *redis_tables_create(Connection *connection, const char *schema, const char *name,
+                                 const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
@@ -532,6 +573,14 @@ static char *driver_execute(Connection *connection, const char *statement, List 
     if (driver_is_mysql(connection->driver)) {
         return mysql_execute(connection, statement, parameters, expected, cells, columns,
                              changed);
+    }
+    if (connection->driver == DRIVER_MONGO) {
+        return mongo_execute(connection, statement, parameters, expected, cells, columns,
+                             changed);
+    }
+    if (connection->driver == DRIVER_REDIS) {
+        return redis_tables_execute(connection, statement, parameters, expected, cells, columns,
+                                    changed);
     }
     return postgres_execute(connection, statement, parameters, expected, cells, columns,
                             changed);
@@ -552,6 +601,10 @@ static void connection_close(Connection *connection) {
         sqlite_disconnect(connection);
     } else if (driver_is_mysql(connection->driver)) {
         mysql_disconnect(connection);
+    } else if (connection->driver == DRIVER_MONGO) {
+        mongo_disconnect(connection);
+    } else if (connection->driver == DRIVER_REDIS) {
+        redis_tables_disconnect(connection);
     } else {
         postgres_disconnect(connection);
     }
@@ -677,11 +730,13 @@ static char *connection_take(Database *database, const char *schema, Connection 
         error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
                 : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
-                                                      : text_format(
-                                                            "unknown database URL `%s`: it starts "
-                                                            "with sqlite:, postgres://, mysql:// "
-                                                            "or mariadb://",
-                                                            database->address);
+                : database->driver == DRIVER_MONGO    ? mongo_connect(database, connection)
+                : database->driver == DRIVER_REDIS
+                    ? redis_tables_connect(database, connection)
+                    : text_format("unknown database URL `%s`: it starts with sqlite:, "
+                                  "postgres://, mysql://, mariadb://, mongodb://, redis:// or "
+                                  "rediss://",
+                                  database->address);
         if (error != NULL) {
             free(connection);
             connection = NULL;
@@ -812,6 +867,8 @@ typedef struct Transaction {
 static void transaction_unlock(Transaction *transaction) {
     if (transaction->named) {
         free(driver_command(transaction->connection, "DO RELEASE_ALL_LOCKS()"));
+    } else if (transaction->alone && driver_is_document(transaction->connection->driver)) {
+        free(driver_command(transaction->connection, "DESTRIER UNLOCK"));
     } else if (transaction->alone) {
         free(driver_command(transaction->connection,
                             "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
@@ -964,6 +1021,7 @@ static char *group_connection(Database *database, const char *schema, Connection
             database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
             : driver_is_mysql(database->driver)
                 ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
+                : driver_is_document(database->driver) ? "BEGIN"
                 : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
                               : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
@@ -971,9 +1029,14 @@ static char *group_connection(Database *database, const char *schema, Connection
         // same lock alone before it begins, so that it waits for those
         // running to end and new ones wait for it: a block that keeps
         // meeting others (a row everyone changes) still gets through.
-        bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
-        error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
-                      : NULL;
+        // MongoDB and Redis have no such lock: a lock document (mongo.c)
+        // or key (redis_tables.c) does the same.
+        bool alone = atomic_retrying &&
+                     (database->driver == DRIVER_POSTGRES || driver_is_document(database->driver));
+        error = !alone                             ? NULL
+                : driver_is_document(database->driver) ? driver_command(connection, "DESTRIER LOCK")
+                                                   : driver_command(connection,
+                                                                    "SELECT pg_advisory_lock(" ATOMIC_LOCK ")");
         // MySQL and MariaDB have no shared named lock: every atomic
         // transaction takes one of MYSQL_ATOMIC_SLOTS named locks, and one
         // running again takes them all, which does the same.
@@ -1149,6 +1212,16 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         cells_add(&cells, tagged('i', number, strlen(number)));
         return cells_list(&cells, 1, 0, info);
     }
+    // A value the program could not give (a vector of the wrong size):
+    // its failure, before the database is asked.
+    for (int64_t index = 0; parameters != NULL && index < parameters->length; index++) {
+        String *value;
+        memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+        if (value->length > 0 && value->bytes[0] == 'e') {
+            *error = string_from_c(value->bytes + 1);
+            return NULL;
+        }
+    }
     bool grouped = current_group != NULL;
     Connection *connection = NULL;
     char *failure = grouped ? group_connection(database, schema->bytes, &connection)
@@ -1281,6 +1354,104 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
     slot->statement = prepared;
 }
 
+// ----- Vectors -----
+
+// The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (grown as
+// needed): their count, or -1 when the text is not a vector.
+static int64_t vector_numbers(const char *text, size_t length, double **numbers) {
+    size_t at = 0;
+    while (at < length && isspace((unsigned char)text[at])) {
+        at++;
+    }
+    if (at >= length || text[at] != '[') {
+        return -1;
+    }
+    at++;
+    int64_t count = 0;
+    size_t room = 0;
+    for (;;) {
+        while (at < length && isspace((unsigned char)text[at])) {
+            at++;
+        }
+        if (at < length && text[at] == ']' && count == 0) {
+            return 0;
+        }
+        char piece[64];
+        size_t size = 0;
+        while (at < length && text[at] != ',' && text[at] != ']' && size + 1 < sizeof piece) {
+            piece[size++] = text[at++];
+        }
+        piece[size] = '\0';
+        char *end;
+        double number = strtod(piece, &end);
+        while (*end != '\0' && isspace((unsigned char)*end)) {
+            end++;
+        }
+        if (size == 0 || *end != '\0' || at >= length) {
+            return -1;
+        }
+        if ((size_t)count == room) {
+            room = room == 0 ? 16 : room * 2;
+            double *grown = realloc(*numbers, room * sizeof(double));
+            if (grown == NULL) {
+                return -1;
+            }
+            *numbers = grown;
+        }
+        (*numbers)[count++] = number;
+        if (text[at++] == ']') {
+            return count;
+        }
+    }
+}
+
+// `destrier_vector_distance(a, b, 'cosine' | 'l2' | 'inner_product')`, on
+// SQLite: the distance between two vectors kept as text, as pgvector
+// measures it (the inner product negated).
+static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_value **values) {
+    (void)count;
+    if (sqlite3_value_type(values[0]) == SQLITE_NULL ||
+        sqlite3_value_type(values[1]) == SQLITE_NULL) {
+        sqlite3_result_null(context);
+        return;
+    }
+    double *a = NULL;
+    double *b = NULL;
+    int64_t size_a = vector_numbers((const char *)sqlite3_value_text(values[0]),
+                                    (size_t)sqlite3_value_bytes(values[0]), &a);
+    int64_t size_b = vector_numbers((const char *)sqlite3_value_text(values[1]),
+                                    (size_t)sqlite3_value_bytes(values[1]), &b);
+    const char *kind = (const char *)sqlite3_value_text(values[2]);
+    if (size_a < 0 || size_b < 0) {
+        sqlite3_result_error(context, "a vector is written `[1,2.5,3]`", -1);
+    } else if (size_a != size_b) {
+        char message[96];
+        snprintf(message, sizeof message, "vectors of %" PRId64 " and %" PRId64 " dimensions",
+                 size_a, size_b);
+        sqlite3_result_error(context, message, -1);
+    } else {
+        double dot = 0, norm_a = 0, norm_b = 0, squares = 0;
+        for (int64_t index = 0; index < size_a; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+            norm_b += b[index] * b[index];
+            double difference = a[index] - b[index];
+            squares += difference * difference;
+        }
+        if (kind != NULL && strcmp(kind, "l2") == 0) {
+            sqlite3_result_double(context, sqrt(squares));
+        } else if (kind != NULL && strcmp(kind, "inner_product") == 0) {
+            sqlite3_result_double(context, -dot);
+        } else if (norm_a == 0 || norm_b == 0) {
+            sqlite3_result_null(context);
+        } else {
+            sqlite3_result_double(context, 1 - dot / (sqrt(norm_a) * sqrt(norm_b)));
+        }
+    }
+    free(a);
+    free(b);
+}
+
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
 // and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
 // `User.name.icontains(text)` then finds the same rows as on Postgres, whose
@@ -1349,6 +1520,8 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
     sqlite3_create_function_v2(db, "lower", 1, flags_case, NULL, sqlite_case, NULL, NULL, NULL);
     sqlite3_create_function_v2(db, "upper", 1, flags_case, &upper_flag, sqlite_case, NULL, NULL,
                                NULL);
+    sqlite3_create_function_v2(db, "destrier_vector_distance", 3, flags_case, NULL,
+                               sqlite_vector_distance, NULL, NULL, NULL);
     *out = db;
     return NULL;
 }
@@ -1445,6 +1618,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
         case 'd':  // a date, `YYYY-MM-DD`
         case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
         case 'u':  // a UUID, lowercase text (spec item 147)
+        case 'v':  // a vector, `[1,2.5,3]`
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;
@@ -3034,6 +3208,10 @@ static char *driver_compare(Connection *connection, const char *schema, const ch
     return connection->driver == DRIVER_SQLITE ? sqlite_compare(connection, schema, name, empty)
            : driver_is_mysql(connection->driver)
                ? mysql_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_compare(connection, schema, name, empty)
                : postgres_compare(connection, schema, name, empty);
 }
 
@@ -3042,6 +3220,10 @@ static char *driver_create(Connection *connection, const char *schema, const cha
     return connection->driver == DRIVER_SQLITE ? sqlite_create(connection, schema, name, also)
            : driver_is_mysql(connection->driver)
                ? mysql_create(connection, schema, name, also)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_create(connection, schema, name, also)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_create(connection, schema, name, also)
                : postgres_create(connection, schema, name, also);
 }
 
@@ -3069,6 +3251,9 @@ static char *driver_query(Connection *connection, const char *statement, Cells *
 
 // MySQL keys only text of a known length.
 static const char *migration_table_statement(int driver) {
+    if (driver_is_document(driver)) {
+        return "{\"create\": \"destrier_migration\"}";
+    }
     if (driver_is_mysql(driver)) {
         return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" VARCHAR(255) NOT "
                "NULL, \"name\" VARCHAR(255) NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY "
@@ -3084,6 +3269,20 @@ static char *migration_record(Connection *connection, const char *database,
                               const char *migration) {
     char *quoted_database = sql_text(database);
     char *quoted_name = sql_text(migration);
+    if (driver_is_document(connection->driver)) {
+        // The time as the program knows it, in UTC.
+        time_t now = time(NULL);
+        struct tm moment;
+        gmtime_r(&now, &moment);
+        char applied[32];
+        strftime(applied, sizeof applied, "'%Y-%m-%d %H:%M:%S'", &moment);
+        char *statement = text_format("INSERT INTO " MIGRATION_TABLE
+                                      " (\"database\", \"name\", \"applied\") VALUES (%s, %s, %s)",
+                                      quoted_database, quoted_name, applied);
+        free(quoted_database);
+        free(quoted_name);
+        return statement;
+    }
     char *statement = text_format(
         "INSERT INTO " MIGRATION_TABLE " VALUES (%s, %s, %s)", quoted_database, quoted_name,
         connection->driver == DRIVER_SQLITE   ? "datetime('now')"
@@ -3106,6 +3305,8 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
         : driver_is_mysql(connection->driver)
             ? "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
               "TABLE_NAME = 'destrier_migration'"
+        : driver_is_document(connection->driver)
+            ? "SELECT count(*) FROM \"destrier_migration\""
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
               "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
     char *failure = driver_query(connection, exists, &cells, &columns);
@@ -3315,7 +3516,7 @@ static char *run_each(Connection *connection, const char *script) {
             char *message = text_format("%s (in `%s`)", failure, shown);
             free(failure);
             failure = message;
-            if (driver_is_mysql(connection->driver)) {
+            if (driver_is_mysql(connection->driver) || driver_is_document(connection->driver)) {
                 Text applied = {0};
                 for (size_t done = 0; done < index; done++) {
                     const char *text = statements[done][0] == '\x1c' ? "a key dropped"
@@ -3479,7 +3680,7 @@ static List *migration_command(Database *database, const char *schema, const cha
             if (failure == NULL) {
                 failure = driver_command(connection, "BEGIN IMMEDIATE");
             }
-        } else if (driver_is_mysql(database->driver)) {
+        } else if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
             // Changes of the schema commit by themselves: the transaction
             // only holds a `data` block's statements and the record. The
             // lock taken at the start keeps other programs out.
@@ -3536,7 +3737,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         if (failure != NULL) {
             return migration_failed(error, failure);
         }
-        if (driver_is_mysql(database->driver)) {
+        if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
             free(database->changed_schema);
             database->changed_schema = copy_text(script);
             static pthread_once_t registered = PTHREAD_ONCE_INIT;
@@ -3619,3 +3820,4 @@ static List *migration_command(Database *database, const char *schema, const cha
 }
 
 #include "mysql.c"
+#include "mongo.c"

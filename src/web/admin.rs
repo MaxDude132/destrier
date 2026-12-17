@@ -573,6 +573,8 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     Kind::Date => "date",
                     Kind::Instant => "instant",
                     Kind::Uuid => "uuid",
+                    // Edited as its JSON list: `[0.1, 0.2]`.
+                    Kind::Vector(_) => "vector",
                 }
             };
             let base = match (&enumeration, column.kind) {
@@ -1182,6 +1184,8 @@ fn accounts_table(name: &str, span: Span) -> Table {
         on_delete: None,
         through: None,
         back: None,
+        dimensions: None,
+        index: None,
     };
     Table {
         name: identifier(name),

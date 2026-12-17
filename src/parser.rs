@@ -330,7 +330,10 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
                     || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "store")
                         && matches!(self.nth_kind(2), TokenKind::Identifier(_))
-                        && matches!(self.nth_kind(3), TokenKind::Colon)));
+                        && matches!(self.nth_kind(3), TokenKind::Colon))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "redis")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_))
+                        && matches!(self.nth_kind(3), TokenKind::Identifier(on) if on == "on")));
             if is_private {
                 self.advance();
                 let first = items.len();
@@ -350,6 +353,7 @@ impl Parser {
                         },
                         Item::App(app) => Some(&app.name),
                         Item::Store(store) => Some(&store.name),
+                        Item::Redis(block) => Some(&block.name),
                         Item::Statement(_)
                         | Item::Import(_)
                         | Item::Migration(_)
@@ -430,6 +434,20 @@ impl Parser {
                     && matches!(self.nth_kind(2), TokenKind::Colon) =>
             {
                 Ok(Item::Store(self.store()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "redis"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
+            {
+                let span = self.peek().span;
+                let block = self.redis()?;
+                Err(Diagnostic::error("Redis keys are declared in a database", span)
+                    .with_label("a `redis` block")
+                    .with_help(format!(
+                        "write `database {} on redis(url) {{ ... }}`: a database on Redis holds its keys and tables",
+                        block.name.name
+                    )))
             }
             TokenKind::Identifier(word)
                 if word == "foreign" && matches!(self.nth_kind(1), TokenKind::String(_)) =>
@@ -1145,7 +1163,34 @@ impl Parser {
             "`:` before the type of the store's values",
         )?;
         let value_type = self.type_expression()?;
+        let mut location = None;
         let mut limit = None;
+        if matches!(self.peek_kind(), TokenKind::Identifier(on) if on == "on") {
+            self.advance();
+            let mut place = self.expression()?;
+            // `on redis(url) (limit = 10)` reads as a call of the location:
+            // its named arguments are the settings.
+            if let ExpressionKind::Call { callee, arguments } = &place.kind
+                && matches!(callee.kind, ExpressionKind::Call { .. })
+                && !arguments.is_empty()
+                && arguments.iter().all(|argument| argument.name.is_some())
+            {
+                for argument in arguments {
+                    let setting = argument.name.clone().expect("named");
+                    if setting.name != "limit" {
+                        return Err(Diagnostic::error(
+                            format!("a store has no setting `{}`", setting.name),
+                            setting.span,
+                        )
+                        .with_label("unknown setting")
+                        .with_help("the setting of a store is `limit`, the most keys it keeps"));
+                    }
+                    limit = Some(argument.value.clone());
+                }
+                place = callee.as_ref().clone();
+            }
+            location = Some(place);
+        }
         if self.at(&TokenKind::LeftParenthesis) {
             self.advance();
             self.skip_newlines();
@@ -1184,6 +1229,77 @@ impl Parser {
             name,
             value_type,
             limit,
+            location,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`,
+    /// one key per line. None of the kind words is reserved.
+    fn redis(&mut self) -> Result<RedisBlock> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a name for the Redis keys")?;
+        self.advance(); // `on`
+        let location = self.with_no_block(true, |parser| parser.expression())?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the Redis keys")?
+            .span;
+        self.skip_newlines();
+        let mut keys = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            match self
+                .redis_key()
+                .and_then(|key| self.end_of_statement("Redis key").map(|()| key))
+            {
+                Ok(key) => keys.push(key),
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the Redis keys")?;
+        Ok(RedisBlock {
+            name,
+            location,
+            keys,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `kind Name(parameters): Type`; a counter has no type.
+    fn redis_key(&mut self) -> Result<RedisKey> {
+        let kind = match self.peek_kind() {
+            TokenKind::Identifier(word) => RedisKind::from_word(word),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return Err(self.expected(
+                "a Redis key: `value`, `counter`, `list`, `set`, `hash` or `channel`, then its name",
+            ));
+        };
+        let start = self.advance().span.start;
+        let name = self.identifier("the key's name")?;
+        let parameters = if self.at(&TokenKind::LeftParenthesis) {
+            self.parameters()?
+        } else {
+            Vec::new()
+        };
+        let value_type = if kind == RedisKind::Counter {
+            if self.at(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    "a counter holds an `Int`, so it has no type",
+                    self.peek().span,
+                )
+                .with_label("remove the type"));
+            }
+            None
+        } else {
+            self.expect(&TokenKind::Colon, "`:` before the type of the key's values")?;
+            Some(self.type_expression()?)
+        };
+        Ok(RedisKey {
+            kind,
+            name,
+            parameters,
+            value_type,
             span: self.span_from(start),
         })
     }
@@ -1254,8 +1370,14 @@ impl Parser {
                     "table" => self.table().map(DatabaseMember::Table),
                     "view" => self.view().map(DatabaseMember::View),
                     "trigger" => self.trigger().map(DatabaseMember::Trigger),
-                    _ => Err(self
-                        .expected("`table`, `view`, `trigger`, `languages` or `migrate on open`")),
+                    word if RedisKind::from_word(word).is_some()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                    {
+                        self.redis_key().map(DatabaseMember::Key)
+                    }
+                    _ => Err(self.expected(
+                        "`table`, `view`, `trigger`, a Redis key (`value`, `counter`, `list`, `set`, `hash`, `channel`), `languages` or `migrate on open`",
+                    )),
                 };
             match member.and_then(|member| {
                 self.end_of_statement("table, view and trigger")
@@ -1502,7 +1624,56 @@ impl Parser {
     /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
-        let field = self.field()?;
+        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")
+            && matches!(self.nth_kind(3), TokenKind::LeftParenthesis);
+        let mut dimensions = None;
+        let field = if sized {
+            // `embedding: Vector(1536)`: a vector column with its size.
+            let name = self.identifier("a field name")?;
+            self.expect(&TokenKind::Colon, "`:` and a type")?;
+            let type_name = self.identifier("a type")?;
+            let mut type_expression = TypeExpression {
+                span: type_name.span,
+                kind: TypeKind::Named {
+                    name: type_name,
+                    arguments: Vec::new(),
+                },
+            };
+            let start = self.advance().span.start;
+            let size = match self.peek_kind() {
+                TokenKind::Integer(size) => *size,
+                _ => {
+                    return Err(self
+                        .expected("the vector's number of dimensions")
+                        .with_help("like `Vector(1536)`"));
+                }
+            };
+            self.advance();
+            self.expect(&TokenKind::RightParenthesis, "`)`")?;
+            dimensions = Some((size, self.span_from(start)));
+            // `Vector(3)?`: a vector a row may not have.
+            if self.eat(&TokenKind::Question) {
+                type_expression = TypeExpression {
+                    span: self.span_from(type_expression.span.start),
+                    kind: TypeKind::Optional(Box::new(type_expression)),
+                };
+            }
+            let default = if self.eat(&TokenKind::Equal) {
+                self.skip_newlines();
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            Field {
+                name,
+                type_expression,
+                exposed: false,
+                default,
+            }
+        } else {
+            self.field()?
+        };
+        let mut index = None;
         let mut unique = false;
         let mut on_delete = None;
         let mut through = None;
@@ -1528,6 +1699,21 @@ impl Parser {
                 TokenKind::Identifier(word) if word == "unique" && !unique => {
                     self.advance();
                     unique = true;
+                }
+                TokenKind::LeftParenthesis
+                    if index.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "index") =>
+                {
+                    // `(index)` or `(index = l2)`.
+                    let start = self.advance().span.start;
+                    self.advance();
+                    let distance = if self.eat(&TokenKind::Equal) {
+                        Some(self.identifier("`cosine`, `l2` or `inner_product`")?)
+                    } else {
+                        None
+                    };
+                    self.expect(&TokenKind::RightParenthesis, "`)`")?;
+                    index = Some((distance, self.span_from(start)));
                 }
                 TokenKind::Identifier(word)
                     if word == "on"
@@ -1560,6 +1746,8 @@ impl Parser {
             on_delete,
             through,
             back,
+            dimensions,
+            index,
         })
     }
 

@@ -1,0 +1,16 @@
+// Distances of columns that are not vectors, or compared with columns.
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String
+        size: Float
+        embedding: Vector(3)
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.order_by(Doc.title.distance([1.0])).all()!
+    Doc.filter(Doc.embedding.distance([1.0, 2.0, 3.0]) < Doc.size).all()!
+    Doc.filter(Doc.size.l2_distance([1.0]) > 2.0).all()!
+}

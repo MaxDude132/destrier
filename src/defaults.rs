@@ -42,6 +42,9 @@ pub fn is_helper(name: &str) -> bool {
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let mut problems = crate::stores::expand(program, sources);
     if problems.is_empty() {
+        problems = crate::redis::expand(program, sources);
+    }
+    if problems.is_empty() {
         problems = crate::web::expand(program, sources);
     }
     if problems.is_empty() {

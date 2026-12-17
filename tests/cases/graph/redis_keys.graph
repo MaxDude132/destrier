@@ -1,0 +1,39 @@
+fun told
+  effects: redis Inbox
+  22: Inbox(1).push(Message(item, 0))!
+      effects: redis Inbox
+      may leave early
+
+fun visit
+  effects: redis Greeting, redis Hits (read), redis Hits, redis Online, redis Profiles, redis Sessions
+  26: Greeting.put("hello", expires = Duration.of_minutes(5))!
+      effects: redis Greeting
+      may leave early
+  27: Online.add(page)!
+      effects: redis Online
+      may leave early
+  28: Profiles.put(page, Message(page, 1))!
+      effects: redis Profiles
+      may leave early
+  29: Sessions.put(page, Message(page, 2))
+      effects: redis Sessions
+  30: Hits(page).add()!
+      effects: redis Hits (read), redis Hits
+      may leave early
+
+fun read
+  effects: redis Inbox (read), redis Inbox
+  34: first = Inbox(user).pop()!
+      effects: redis Inbox (read), redis Inbox
+      may leave early
+  35: rest = Inbox(user).items()!
+      effects: redis Inbox (read)
+      after: 34 (redis Inbox (read))
+      may leave early
+  36: first? { [first].append_all(rest) } else { rest }
+      after: 34 (first), 35 (rest)
+
+top level
+  effects: redis News
+  286: redis_subscribe#("News", Block#0.url(), "News", Handler#0)
+       effects: redis News
