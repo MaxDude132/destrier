@@ -1,0 +1,3360 @@
+// Tables kept in Redis (spec item 156): one more database driver of sql.c,
+// over the RESP client of redis.c (this file is included at its end, in
+// programs that use the `sql` module).
+//
+// The statements are the SQL every backend shares (the `redis` backend
+// renders them as the `mongo` one does), read once per text by mongo.c's
+// parser. Redis runs no query of its own, so this driver runs them: it
+// narrows the rows to read with Redis's sets and sorted sets, reads them,
+// and works the rest out itself (conditions with SQL's three values,
+// joins, subqueries, order, limits).
+//
+// How a table is kept, for a table `t`:
+//
+//     t:t:<id>            a hash: each column's value as the runtime's
+//                         tagged text (`i12`, `tAda`), null ones left out,
+//                         and `#` so that a row of nulls still exists
+//     t:t:ids             a sorted set of the rows' ids (scored by id)
+//     t:t:next            the last id given, counted with INCR
+//     t:t:v:<col>:<value> a set of the ids of the rows holding that value
+//                         (`n` for null), for every column but vectors
+//     t:t:n:<col>         a sorted set of the ids, scored by the column's
+//                         value, for Int and Float columns
+//
+// A condition `col = value`, `col IN (...)`, `col IS NULL`, a range on a
+// number or on the id, or `col IN (SELECT ...)` reads only the sets it
+// names; the rows read are then checked against the whole condition.
+//
+// Atomic: a transaction's reads WATCH every key they read, its writes are
+// held (with what they replaced) and sent at COMMIT in MULTI/EXEC; EXEC
+// failing means another client changed what it read, and the atomic block
+// runs again. A write outside a transaction does the same on its own. The
+// counters of ids are counted at once, outside the transaction, as SQL
+// databases count theirs.
+//
+// The schema: the `#` lines of the description (mongo.c's
+// `mongo_meta_parse`) give each table's columns, defaults, references and
+// unique keys, which this driver enforces. The description itself is kept
+// in `destrier:schema:<database>` and compared at connecting. Creating and
+// migrating run the MongoDB commands the `mongo` backend writes, as far as
+// they concern Redis: dropping and renaming collections (tables), and
+// updates adding, renaming and removing fields; the indexes of a table are
+// made again after its rows changed shape.
+
+#define RT_TRIES 100
+
+typedef struct RtRow {
+    int64_t key;
+    size_t count;
+    char **names;
+    String **values;
+} RtRow;
+
+typedef struct RtChange {
+    char *table;
+    int64_t key;
+    // The row as Redis has it (NULL: none), and as the transaction left it
+    // (NULL: deleted).
+    RtRow *original;
+    RtRow *current;
+} RtChange;
+
+typedef struct RtSavepoint {
+    char name[32];
+    RtChange *items;
+    size_t count;
+} RtSavepoint;
+
+typedef struct RtConn {
+    Redis *redis;
+    Database *owner;
+    bool in_transaction;
+    bool watching;
+    bool broken;
+    // A migration changed keys in this transaction: its reads are not
+    // watched (the migration lock keeps other programs out).
+    bool migrating;
+    RtChange *changes;
+    size_t change_count;
+    size_t change_capacity;
+    RtSavepoint savepoints[64];
+    int savepoint_count;
+    RtRow **rows;
+    size_t row_count;
+    size_t row_capacity;
+    // Who this connection is, in the lock of a block running alone and
+    // the list of running transactions; whether it holds the lock, and is
+    // listed.
+    char id[40];
+    bool alone;
+    bool entered;
+    // Tables whose rows a migration reshaped: their indexes are made again
+    // once the new description is known.
+    char **reshaped;
+    size_t reshaped_count;
+} RtConn;
+
+typedef struct RtResult {
+    size_t columns;
+    char **names;
+    String **cells;
+    size_t rows;
+    size_t capacity;
+} RtResult;
+
+typedef struct RtCached {
+    Select *select;
+    RtResult *result;
+} RtCached;
+
+typedef struct Rt {
+    RtConn *conn;
+    MongoMeta *meta;
+    List *parameters;
+    jmp_buf *fail;
+    char *failure;
+    // Reads are watched: in a transaction, or a write's.
+    bool watch;
+    RtRow *excluded;
+    RtCached *cached;
+    size_t cached_count;
+} Rt;
+
+static _Noreturn void rt_fail(Rt *rt, char *message) {
+    rt->failure = message;
+    longjmp(*rt->fail, 1);
+}
+
+// ----- Rows ----------------------------------------------------------------------------
+
+static RtRow *rt_row_new(RtConn *conn, int64_t key) {
+    RtRow *row = calloc(1, sizeof(RtRow));
+    if (row == NULL) {
+        out_of_memory();
+    }
+    row->key = key;
+    if (conn->row_count == conn->row_capacity) {
+        conn->row_capacity = conn->row_capacity == 0 ? 64 : conn->row_capacity * 2;
+        conn->rows = realloc(conn->rows, conn->row_capacity * sizeof(RtRow *));
+        if (conn->rows == NULL) {
+            out_of_memory();
+        }
+    }
+    conn->rows[conn->row_count++] = row;
+    return row;
+}
+
+// Sets `name` to `value` (retained by the row).
+static void rt_row_set(RtRow *row, const char *name, String *value) {
+    destrier_retain(value);
+    for (size_t index = 0; index < row->count; index++) {
+        if (strcmp(row->names[index], name) == 0) {
+            destrier_release(row->values[index]);
+            row->values[index] = value;
+            return;
+        }
+    }
+    row->names = realloc(row->names, (row->count + 1) * sizeof(char *));
+    row->values = realloc(row->values, (row->count + 1) * sizeof(String *));
+    if (row->names == NULL || row->values == NULL) {
+        out_of_memory();
+    }
+    row->names[row->count] = copy_text(name);
+    row->values[row->count++] = value;
+}
+
+// The value of `name` in `row`, or NULL when it has none (null).
+static String *rt_row_get(RtRow *row, const char *name) {
+    if (row == NULL) {
+        return NULL;
+    }
+    for (size_t index = 0; index < row->count; index++) {
+        if (strcmp(row->names[index], name) == 0) {
+            return row->values[index];
+        }
+    }
+    return NULL;
+}
+
+static RtRow *rt_row_copy(RtConn *conn, RtRow *row) {
+    RtRow *copy = rt_row_new(conn, row->key);
+    for (size_t index = 0; index < row->count; index++) {
+        rt_row_set(copy, row->names[index], row->values[index]);
+    }
+    return copy;
+}
+
+static void rt_row_free(RtRow *row) {
+    for (size_t index = 0; index < row->count; index++) {
+        free(row->names[index]);
+        destrier_release(row->values[index]);
+    }
+    free(row->names);
+    free(row->values);
+    free(row);
+}
+
+// Ends what a transaction (or a statement on its own) held.
+static void rt_forget(RtConn *conn) {
+    for (size_t index = 0; index < conn->change_count; index++) {
+        free(conn->changes[index].table);
+    }
+    conn->change_count = 0;
+    for (int index = 0; index < conn->savepoint_count; index++) {
+        for (size_t each = 0; each < conn->savepoints[index].count; each++) {
+            free(conn->savepoints[index].items[each].table);
+        }
+        free(conn->savepoints[index].items);
+    }
+    conn->savepoint_count = 0;
+    for (size_t index = 0; index < conn->row_count; index++) {
+        rt_row_free(conn->rows[index]);
+    }
+    conn->row_count = 0;
+}
+
+static RtChange *rt_change_find(RtConn *conn, const char *table, int64_t key) {
+    for (size_t index = conn->change_count; index > 0; index--) {
+        RtChange *change = &conn->changes[index - 1];
+        if (change->key == key && strcmp(change->table, table) == 0) {
+            return change;
+        }
+    }
+    return NULL;
+}
+
+// Records that the row `key` of `table` is now `current` (NULL: deleted);
+// `original` is the row as Redis has it, when it was not changed before.
+static void rt_change_put(RtConn *conn, const char *table, int64_t key, RtRow *original,
+                          RtRow *current) {
+    RtChange *change = rt_change_find(conn, table, key);
+    if (change != NULL) {
+        change->current = current;
+        return;
+    }
+    if (conn->change_count == conn->change_capacity) {
+        conn->change_capacity = conn->change_capacity == 0 ? 32 : conn->change_capacity * 2;
+        conn->changes = realloc(conn->changes, conn->change_capacity * sizeof(RtChange));
+        if (conn->changes == NULL) {
+            out_of_memory();
+        }
+    }
+    conn->changes[conn->change_count++] = (RtChange){copy_text(table), key, original, current};
+}
+
+static RtChange *rt_changes_copy(RtConn *conn) {
+    RtChange *items = malloc((conn->change_count + 1) * sizeof(RtChange));
+    if (items == NULL) {
+        out_of_memory();
+    }
+    for (size_t index = 0; index < conn->change_count; index++) {
+        items[index] = conn->changes[index];
+        items[index].table = copy_text(conn->changes[index].table);
+    }
+    return items;
+}
+
+static void rt_changes_restore(RtConn *conn, RtChange *items, size_t count) {
+    for (size_t index = 0; index < conn->change_count; index++) {
+        free(conn->changes[index].table);
+    }
+    conn->change_count = 0;
+    for (size_t index = 0; index < count; index++) {
+        rt_change_put(conn, items[index].table, items[index].key, items[index].original,
+                      items[index].current);
+    }
+}
+
+// ----- Values --------------------------------------------------------------------------
+
+static String *rt_null(void) {
+    return tagged_c('n', "");
+}
+
+static bool rt_is_null(const String *value) {
+    return value == NULL || value->bytes[0] == 'n';
+}
+
+static bool rt_numeric(const String *value) {
+    char tag = value->bytes[0];
+    return tag == 'i' || tag == 'r' || tag == 'b';
+}
+
+static double rt_number(const String *value) {
+    switch (value->bytes[0]) {
+    case 'i':
+        return (double)strtoll(value->bytes + 1, NULL, 10);
+    case 'b':
+        return value->bytes[1] == '1' ? 1 : 0;
+    default:
+        return strtod(value->bytes + 1, NULL);
+    }
+}
+
+static String *rt_real(double number) {
+    Text text = {0};
+    mjson_number(&text, number);
+    String *cell = tagged_c('r', text.bytes);
+    free(text.bytes);
+    return cell;
+}
+
+static String *rt_integer(int64_t number) {
+    char digits[32];
+    snprintf(digits, sizeof digits, "%" PRId64, number);
+    return tagged_c('i', digits);
+}
+
+static String *rt_bool(bool value) {
+    return tagged_c('b', value ? "1" : "0");
+}
+
+// A value as a column of `kind` keeps it: an Int in a Float column is a
+// Float, text of a Date column is a Date. A new reference.
+static String *rt_as_kind(String *value, char kind) {
+    if (rt_is_null(value)) {
+        return rt_null();
+    }
+    char tag = value->bytes[0];
+    if (kind == 'r' && (tag == 'i' || tag == 'b')) {
+        return rt_real(rt_number(value));
+    }
+    if (kind == 'r' && tag == 'r') {
+        return rt_real(rt_number(value));
+    }
+    if (kind == 'b' && (tag == 'i' || tag == 'r')) {
+        return rt_bool(rt_number(value) != 0);
+    }
+    if (strchr("tdsu", kind) != NULL && kind != tag && strchr("tdsu", tag) != NULL) {
+        return tagged(kind, value->bytes + 1, (size_t)value->length - 1);
+    }
+    destrier_retain(value);
+    return value;
+}
+
+// SQL's order of two values that are not null: numbers by value, before
+// text, which is ordered by its bytes.
+static int rt_order(const String *a, const String *b) {
+    bool a_number = rt_numeric(a);
+    bool b_number = rt_numeric(b);
+    if (a_number && b_number) {
+        if (a->bytes[0] == 'i' && b->bytes[0] == 'i') {
+            int64_t x = strtoll(a->bytes + 1, NULL, 10);
+            int64_t y = strtoll(b->bytes + 1, NULL, 10);
+            return x < y ? -1 : x > y ? 1 : 0;
+        }
+        double x = rt_number(a);
+        double y = rt_number(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+    }
+    if (a_number != b_number) {
+        return a_number ? -1 : 1;
+    }
+    size_t length_a = (size_t)a->length - 1;
+    size_t length_b = (size_t)b->length - 1;
+    int found = memcmp(a->bytes + 1, b->bytes + 1, length_a < length_b ? length_a : length_b);
+    if (found != 0) {
+        return found < 0 ? -1 : 1;
+    }
+    return length_a < length_b ? -1 : length_a > length_b ? 1 : 0;
+}
+
+// The order of rows: null first.
+static int rt_sort_order(const String *a, const String *b) {
+    bool a_null = rt_is_null(a);
+    bool b_null = rt_is_null(b);
+    if (a_null || b_null) {
+        return a_null && b_null ? 0 : a_null ? -1 : 1;
+    }
+    return rt_order(a, b);
+}
+
+// Whether a condition's value holds: 1, 0, or -1 for null.
+static int rt_truth(const String *value) {
+    if (rt_is_null(value)) {
+        return -1;
+    }
+    if (rt_numeric(value)) {
+        return rt_number(value) != 0;
+    }
+    return 0;
+}
+
+static String *rt_truth_value(int truth) {
+    return truth < 0 ? rt_null() : rt_bool(truth == 1);
+}
+
+// The text of a value, for `||`.
+static void rt_text_of(Text *out, const String *value) {
+    if (value->bytes[0] == 'b') {
+        text_add_c(out, value->bytes[1] == '1' ? "1" : "0");
+        return;
+    }
+    text_add(out, value->bytes + 1, (size_t)value->length - 1);
+}
+
+// SQL's LIKE: `%` any text, `_` one character, `\` taking the next as it is.
+static bool rt_like(const char *text, const char *text_end, const char *pattern,
+                    const char *pattern_end) {
+    while (pattern < pattern_end) {
+        char letter = *pattern;
+        if (letter == '%') {
+            while (pattern < pattern_end && *pattern == '%') {
+                pattern++;
+            }
+            if (pattern == pattern_end) {
+                return true;
+            }
+            for (const char *at = text; at <= text_end; at++) {
+                if (rt_like(at, text_end, pattern, pattern_end)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (text >= text_end) {
+            return false;
+        }
+        if (letter == '_') {
+            text++;
+            while (text < text_end && (*(const unsigned char *)text & 0xC0) == 0x80) {
+                text++;
+            }
+            pattern++;
+            continue;
+        }
+        if (letter == '\\' && pattern + 1 < pattern_end) {
+            pattern++;
+            letter = *pattern;
+        }
+        if (*text != letter) {
+            return false;
+        }
+        text++;
+        pattern++;
+    }
+    return text == text_end;
+}
+
+// Lower or upper case: ASCII letters, and those of Latin-1 (À to Þ).
+static String *rt_case(const String *value, bool lower) {
+    String *out = tagged(value->bytes[0], value->bytes + 1, (size_t)value->length - 1);
+    unsigned char *bytes = (unsigned char *)out->bytes + 1;
+    size_t length = (size_t)out->length - 1;
+    for (size_t index = 0; index < length; index++) {
+        unsigned char letter = bytes[index];
+        if (lower && letter >= 'A' && letter <= 'Z') {
+            bytes[index] = (unsigned char)(letter + 32);
+        } else if (!lower && letter >= 'a' && letter <= 'z') {
+            bytes[index] = (unsigned char)(letter - 32);
+        } else if (letter == 0xC3 && index + 1 < length) {
+            unsigned char next = bytes[index + 1];
+            if (lower && next >= 0x80 && next <= 0x9E && next != 0x97) {
+                bytes[index + 1] = (unsigned char)(next + 0x20);
+            } else if (!lower && next >= 0xA0 && next <= 0xBE && next != 0xB7) {
+                bytes[index + 1] = (unsigned char)(next - 0x20);
+            }
+            index++;
+        }
+    }
+    return out;
+}
+
+// ----- Talking to Redis ----------------------------------------------------------------
+
+static RdReply *rt_read(Rt *rt) {
+    RdReply *reply = rd_read(rt->conn->redis);
+    if (reply == NULL) {
+        rt->conn->broken = true;
+        rt_fail(rt, copy_text("the connection to Redis broke"));
+    }
+    return reply;
+}
+
+static void rt_flush(Rt *rt) {
+    if (!rd_flush(rt->conn->redis)) {
+        rt->conn->broken = true;
+        rt_fail(rt, copy_text("the connection to Redis broke"));
+    }
+}
+
+// Sends one command and gives its reply; an error reply fails the
+// statement.
+static RdReply *rt_call(Rt *rt, size_t count, const char *const *words, const size_t *lengths) {
+    rd_queue(rt->conn->redis, count, words, lengths);
+    rt_flush(rt);
+    RdReply *reply = rt_read(rt);
+    if (reply->kind == '-') {
+        char *message = text_format("Redis refused a command: %s", reply->text);
+        rd_reply_free(reply);
+        rt_fail(rt, message);
+    }
+    return reply;
+}
+
+// Queues WATCH of `key` when reads are watched (its reply is read by
+// `rt_skip_watch`).
+static bool rt_queue_watch(Rt *rt, const char *key, size_t length) {
+    if (!rt->watch) {
+        return false;
+    }
+    rd_queue(rt->conn->redis, 2, (const char *const[]){"WATCH", key},
+             (const size_t[]){5, length});
+    rt->conn->watching = true;
+    return true;
+}
+
+static void rt_skip_watch(Rt *rt, bool queued) {
+    if (queued) {
+        RdReply *reply = rt_read(rt);
+        rd_reply_free(reply);
+    }
+}
+
+static char *rt_key(const char *table, int64_t key) {
+    return text_format("t:%s:%" PRId64, table, key);
+}
+
+// `t:<table>:v:<column>:<value>`, the value's bytes as they are.
+static void rt_value_key(Text *out, const char *table, const char *column, const String *value) {
+    out->length = 0;
+    text_add_c(out, "t:");
+    text_add_c(out, table);
+    text_add_c(out, ":v:");
+    text_add_c(out, column);
+    text_add_c(out, ":");
+    if (rt_is_null(value)) {
+        text_add_c(out, "n");
+    } else {
+        text_add(out, value->bytes, (size_t)value->length);
+    }
+}
+
+// ----- Sets of ids -----------------------------------------------------------------------
+
+typedef struct RtIds {
+    int64_t *items;
+    size_t count;
+    size_t capacity;
+} RtIds;
+
+static void rt_ids_add(RtIds *ids, int64_t id) {
+    if (ids->count == ids->capacity) {
+        ids->capacity = ids->capacity == 0 ? 64 : ids->capacity * 2;
+        ids->items = realloc(ids->items, ids->capacity * sizeof(int64_t));
+        if (ids->items == NULL) {
+            out_of_memory();
+        }
+    }
+    ids->items[ids->count++] = id;
+}
+
+static int rt_id_order(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// Sorted, each once.
+static void rt_ids_settle(RtIds *ids) {
+    if (ids->count == 0) {
+        return;
+    }
+    qsort(ids->items, ids->count, sizeof(int64_t), rt_id_order);
+    size_t kept = 1;
+    for (size_t index = 1; index < ids->count; index++) {
+        if (ids->items[index] != ids->items[kept - 1]) {
+            ids->items[kept++] = ids->items[index];
+        }
+    }
+    ids->count = kept;
+}
+
+// The ids of a reply listing them.
+static void rt_ids_of(RtIds *ids, RdReply *reply) {
+    for (size_t index = 0; reply->kind == '*' && index < reply->count; index++) {
+        RdReply *item = reply->items[index];
+        if (item->kind == '$' || item->kind == '+') {
+            rt_ids_add(ids, strtoll(item->text, NULL, 10));
+        } else if (item->kind == ':') {
+            rt_ids_add(ids, item->number);
+        }
+    }
+}
+
+// The ids in `key`, a set (SMEMBERS) or sorted set (`words` read it).
+static void rt_read_ids(Rt *rt, RtIds *ids, size_t count, const char *const *words,
+                        const size_t *lengths, const char *key, size_t key_length) {
+    bool queued = rt_queue_watch(rt, key, key_length);
+    rd_queue(rt->conn->redis, count, words, lengths);
+    rt_flush(rt);
+    rt_skip_watch(rt, queued);
+    RdReply *reply = rt_read(rt);
+    if (reply->kind == '-') {
+        char *message = text_format("Redis refused a command: %s", reply->text);
+        rd_reply_free(reply);
+        rt_fail(rt, message);
+    }
+    rt_ids_of(ids, reply);
+    rd_reply_free(reply);
+}
+
+static void rt_set_ids(Rt *rt, RtIds *ids, const char *table, const char *column,
+                       const String *value) {
+    Text key = {0};
+    rt_value_key(&key, table, column, value);
+    rt_read_ids(rt, ids, 2, (const char *const[]){"SMEMBERS", key.bytes},
+                (const size_t[]){8, key.length}, key.bytes, key.length);
+    free(key.bytes);
+}
+
+static void rt_all_ids(Rt *rt, RtIds *ids, const char *table) {
+    char *key = text_format("t:%s:ids", table);
+    rt_read_ids(rt, ids, 4, (const char *const[]){"ZRANGE", key, "0", "-1"}, NULL, key,
+                strlen(key));
+    free(key);
+}
+
+// The ids whose score (in `key`, a sorted set) is in the range.
+static void rt_range_ids(Rt *rt, RtIds *ids, const char *key, const char *low, const char *high) {
+    rt_read_ids(rt, ids, 4, (const char *const[]){"ZRANGEBYSCORE", key, low, high}, NULL, key,
+                strlen(key));
+}
+
+// ----- Reading rows ----------------------------------------------------------------------
+
+static bool rt_table_has_id(MetaTable *table) {
+    return table == NULL || table->has_id;
+}
+
+// A row from a hash's fields and values.
+static RtRow *rt_row_of(Rt *rt, MetaTable *meta, int64_t key, RdReply *reply) {
+    if (reply->kind != '*' || reply->count == 0) {
+        return NULL;
+    }
+    RtRow *row = rt_row_new(rt->conn, key);
+    if (meta != NULL && meta->has_id) {
+        String *id = rt_integer(key);
+        rt_row_set(row, "id", id);
+        destrier_release(id);
+    }
+    for (size_t index = 0; index + 1 < reply->count; index += 2) {
+        RdReply *field = reply->items[index];
+        RdReply *value = reply->items[index + 1];
+        if (field->text == NULL || strcmp(field->text, "#") == 0 || value->text == NULL ||
+            value->length == 0) {
+            continue;
+        }
+        String *cell = tagged(value->text[0], value->text + 1, value->length - 1);
+        rt_row_set(row, field->text, cell);
+        destrier_release(cell);
+    }
+    return row;
+}
+
+// The rows of `keys` in `table`, as the transaction sees them, in the
+// keys' order; rows that do not exist are left out.
+static size_t rt_fetch(Rt *rt, const char *table, RtIds *keys, RtRow ***out) {
+    MetaTable *meta = meta_table(rt->meta, table);
+    RtRow **rows = calloc(keys->count + 1, sizeof(RtRow *));
+    bool *asked = calloc(keys->count + 1, sizeof(bool));
+    if (rows == NULL || asked == NULL) {
+        out_of_memory();
+    }
+    size_t asked_count = 0;
+    for (size_t index = 0; index < keys->count; index++) {
+        RtChange *change = rt_change_find(rt->conn, table, keys->items[index]);
+        if (change != NULL) {
+            rows[index] = change->current;
+            continue;
+        }
+        char *key = rt_key(table, keys->items[index]);
+        rt_queue_watch(rt, key, strlen(key));
+        rd_queue(rt->conn->redis, 2, (const char *const[]){"HGETALL", key}, NULL);
+        free(key);
+        asked[index] = true;
+        asked_count++;
+    }
+    if (asked_count > 0) {
+        rt_flush(rt);
+        for (size_t index = 0; index < keys->count; index++) {
+            if (!asked[index]) {
+                continue;
+            }
+            rt_skip_watch(rt, rt->watch);
+            RdReply *reply = rt_read(rt);
+            rows[index] = rt_row_of(rt, meta, keys->items[index], reply);
+            rd_reply_free(reply);
+        }
+    }
+    free(asked);
+    size_t kept = 0;
+    for (size_t index = 0; index < keys->count; index++) {
+        if (rows[index] != NULL) {
+            rows[kept++] = rows[index];
+        }
+    }
+    *out = rows;
+    return kept;
+}
+
+// One row, as the transaction sees it; NULL when there is none.
+static RtRow *rt_fetch_one(Rt *rt, const char *table, int64_t key) {
+    RtIds keys = {0};
+    rt_ids_add(&keys, key);
+    RtRow **rows = NULL;
+    size_t count = rt_fetch(rt, table, &keys, &rows);
+    RtRow *row = count > 0 ? rows[0] : NULL;
+    free(rows);
+    free(keys.items);
+    return row;
+}
+
+// The row as Redis has it, for a change: the transaction's original when
+// it changed the row before.
+static RtRow *rt_original(Rt *rt, const char *table, RtRow *row) {
+    RtChange *change = rt_change_find(rt->conn, table, row->key);
+    return change != NULL ? change->original : row;
+}
+
+// The rows of `table` holding `value` in `column`, as the transaction sees
+// them.
+static size_t rt_rows_holding(Rt *rt, const char *table, const char *column, String *value,
+                              RtRow ***out) {
+    RtIds ids = {0};
+    if (strcmp(column, "id") == 0) {
+        if (value->bytes[0] == 'i') {
+            rt_ids_add(&ids, strtoll(value->bytes + 1, NULL, 10));
+        }
+    } else {
+        rt_set_ids(rt, &ids, table, column, value);
+    }
+    for (size_t index = 0; index < rt->conn->change_count; index++) {
+        RtChange *change = &rt->conn->changes[index];
+        if (change->current != NULL && strcmp(change->table, table) == 0) {
+            rt_ids_add(&ids, change->key);
+        }
+    }
+    rt_ids_settle(&ids);
+    RtRow **rows = NULL;
+    size_t count = rt_fetch(rt, table, &ids, &rows);
+    free(ids.items);
+    size_t kept = 0;
+    for (size_t index = 0; index < count; index++) {
+        String *held = rt_row_get(rows[index], column);
+        bool same = rt_is_null(value) ? rt_is_null(held)
+                                       : !rt_is_null(held) && rt_order(held, value) == 0;
+        if (same) {
+            rows[kept++] = rows[index];
+        }
+    }
+    *out = rows;
+    return kept;
+}
+
+// ----- Evaluating ----------------------------------------------------------------------
+
+typedef struct RtSource {
+    const char *alias;
+    const char *table;
+    MetaTable *meta;
+    // A subquery's: its columns' names, and its rows.
+    RtResult *result;
+    Select *select;
+} RtSource;
+
+typedef struct RtScope {
+    RtSource *sources;
+    size_t count;
+    RtRow **tuple;
+    // An aggregate's rows: each a tuple.
+    RtRow ***tuples;
+    size_t tuple_count;
+    bool aggregating;
+    struct RtScope *outer;
+} RtScope;
+
+static String *rt_eval(Rt *rt, Node *node, RtScope *scope);
+static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer);
+
+static bool rt_source_has(RtSource *source, const char *name) {
+    if (source->result != NULL) {
+        for (size_t index = 0; index < source->result->columns; index++) {
+            if (strcmp(source->result->names[index], name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (source->meta == NULL) {
+        // A table the schema does not describe (`destrier_migration`).
+        return true;
+    }
+    if (strcmp(name, "id") == 0) {
+        return source->meta->has_id;
+    }
+    return meta_column(source->meta, name) != NULL;
+}
+
+static bool rt_source_named(RtSource *source, const char *name) {
+    // A table given another name is known by that name only.
+    return strcmp(source->alias, name) == 0;
+}
+
+// Where a column is: its scope and source.
+static bool rt_locate(RtScope *scope, Node *column, RtScope **found_scope, size_t *found) {
+    for (RtScope *level = scope; level != NULL; level = level->outer) {
+        for (size_t index = 0; index < level->count; index++) {
+            RtSource *source = &level->sources[index];
+            bool match = column->table != NULL ? rt_source_named(source, column->table)
+                                               : rt_source_has(source, column->name);
+            if (match) {
+                *found_scope = level;
+                *found = index;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static String *rt_column(Rt *rt, Node *node, RtScope *scope) {
+    RtScope *level = NULL;
+    size_t index = 0;
+    if (!rt_locate(scope, node, &level, &index)) {
+        rt_fail(rt, text_format("no such column: %s%s%s", node->table != NULL ? node->table : "",
+                                node->table != NULL ? "." : "", node->name));
+    }
+    String *value = rt_row_get(level->tuple[index], node->name);
+    if (value == NULL) {
+        return rt_null();
+    }
+    destrier_retain(value);
+    return value;
+}
+
+static RtResult *rt_subquery(Rt *rt, Select *select, RtScope *scope) {
+    if (!correlated(select)) {
+        for (size_t index = 0; index < rt->cached_count; index++) {
+            if (rt->cached[index].select == select) {
+                return rt->cached[index].result;
+            }
+        }
+        RtResult *result = rt_select(rt, select, NULL);
+        rt->cached = realloc(rt->cached, (rt->cached_count + 1) * sizeof(RtCached));
+        if (rt->cached == NULL) {
+            out_of_memory();
+        }
+        rt->cached[rt->cached_count++] = (RtCached){select, result};
+        return result;
+    }
+    return rt_select(rt, select, scope);
+}
+
+static void rt_result_free(RtResult *result) {
+    if (result == NULL) {
+        return;
+    }
+    for (size_t index = 0; index < result->rows * result->columns; index++) {
+        destrier_release(result->cells[index]);
+    }
+    free(result->cells);
+    free(result);
+}
+
+// Frees a subquery's result unless it is kept.
+static void rt_subquery_done(Rt *rt, Select *select, RtResult *result) {
+    if (correlated(select)) {
+        rt_result_free(result);
+    }
+    (void)rt;
+}
+
+static String *rt_compare(char operator, String *left, String *right) {
+    if (rt_is_null(left) || rt_is_null(right)) {
+        return rt_null();
+    }
+    int order = rt_order(left, right);
+    bool holds = operator == '='   ? order == 0
+                 : operator == '!' ? order != 0
+                 : operator == '<' ? order < 0
+                 : operator == 'l' ? order <= 0
+                 : operator == '>' ? order > 0
+                                   : order >= 0;
+    return rt_bool(holds);
+}
+
+// `value IN (items)` with SQL's three values.
+static int rt_membership(String *value, String **items, size_t count) {
+    if (rt_is_null(value)) {
+        return -1;
+    }
+    bool unknown = false;
+    for (size_t index = 0; index < count; index++) {
+        if (rt_is_null(items[index])) {
+            unknown = true;
+        } else if (rt_order(value, items[index]) == 0) {
+            return 1;
+        }
+    }
+    return unknown ? -1 : 0;
+}
+
+static String *rt_arithmetic(Rt *rt, char operator, String *left, String *right) {
+    if (operator == '|') {
+        if (rt_is_null(left) || rt_is_null(right)) {
+            return rt_null();
+        }
+        Text text = {0};
+        rt_text_of(&text, left);
+        rt_text_of(&text, right);
+        String *cell = tagged('t', text.bytes != NULL ? text.bytes : "", text.length);
+        free(text.bytes);
+        return cell;
+    }
+    if (rt_is_null(left) || rt_is_null(right)) {
+        return rt_null();
+    }
+    if (!rt_numeric(left) || !rt_numeric(right)) {
+        rt_fail(rt, copy_text("arithmetic on a value that is not a number"));
+    }
+    if (left->bytes[0] != 'r' && right->bytes[0] != 'r') {
+        int64_t x = (int64_t)rt_number(left);
+        int64_t y = (int64_t)rt_number(right);
+        if (left->bytes[0] == 'i') {
+            x = strtoll(left->bytes + 1, NULL, 10);
+        }
+        if (right->bytes[0] == 'i') {
+            y = strtoll(right->bytes + 1, NULL, 10);
+        }
+        switch (operator) {
+        case '+':
+            return rt_integer(x + y);
+        case '-':
+            return rt_integer(x - y);
+        case '*':
+            return rt_integer(x * y);
+        default:
+            return y == 0 ? rt_null() : rt_integer(x / y);
+        }
+    }
+    double x = rt_number(left);
+    double y = rt_number(right);
+    switch (operator) {
+    case '+':
+        return rt_real(x + y);
+    case '-':
+        return rt_real(x - y);
+    case '*':
+        return rt_real(x * y);
+    default:
+        return y == 0 ? rt_null() : rt_real(x / y);
+    }
+}
+
+static String *rt_distance(Rt *rt, String *a, String *b, String *kind) {
+    if (rt_is_null(a) || rt_is_null(b)) {
+        return rt_null();
+    }
+    double *x = NULL;
+    double *y = NULL;
+    int64_t size_x = vector_numbers(a->bytes + 1, (size_t)a->length - 1, &x);
+    int64_t size_y = vector_numbers(b->bytes + 1, (size_t)b->length - 1, &y);
+    if (size_x < 0 || size_y < 0 || size_x != size_y) {
+        free(x);
+        free(y);
+        rt_fail(rt, size_x < 0 || size_y < 0
+                        ? copy_text("a vector is written `[1,2.5,3]`")
+                        : text_format("vectors of %" PRId64 " and %" PRId64 " dimensions", size_x,
+                                      size_y));
+    }
+    double dot = 0, norm_x = 0, norm_y = 0, squares = 0;
+    for (int64_t index = 0; index < size_x; index++) {
+        dot += x[index] * y[index];
+        norm_x += x[index] * x[index];
+        norm_y += y[index] * y[index];
+        double difference = x[index] - y[index];
+        squares += difference * difference;
+    }
+    free(x);
+    free(y);
+    const char *which = kind != NULL && !rt_is_null(kind) ? kind->bytes + 1 : "cosine";
+    if (strcmp(which, "l2") == 0) {
+        return rt_real(sqrt(squares));
+    }
+    if (strcmp(which, "inner_product") == 0) {
+        return rt_real(-dot);
+    }
+    if (norm_x == 0 || norm_y == 0) {
+        return rt_null();
+    }
+    return rt_real(1 - dot / (sqrt(norm_x) * sqrt(norm_y)));
+}
+
+static String *rt_aggregate(Rt *rt, Node *node, RtScope *scope) {
+    const char *name = node->name;
+    bool star = node->count == 0 || node->items[0]->kind == N_STAR;
+    RtRow **saved = scope->tuple;
+    int64_t count = 0;
+    String *best = NULL;
+    double total = 0;
+    bool real = false;
+    int64_t integer_total = 0;
+    for (size_t index = 0; index < scope->tuple_count; index++) {
+        scope->tuple = scope->tuples[index];
+        if (star) {
+            count++;
+            continue;
+        }
+        String *value = rt_eval(rt, node->items[0], scope);
+        if (rt_is_null(value)) {
+            destrier_release(value);
+            continue;
+        }
+        count++;
+        if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
+            int order = best == NULL ? 0 : rt_order(value, best);
+            if (best == NULL || (name[1] == 'i' ? order < 0 : order > 0)) {
+                if (best != NULL) {
+                    destrier_release(best);
+                }
+                best = value;
+                continue;
+            }
+        } else if (strcmp(name, "sum") == 0 || strcmp(name, "avg") == 0) {
+            if (value->bytes[0] == 'i' && !real) {
+                integer_total += strtoll(value->bytes + 1, NULL, 10);
+            } else {
+                real = true;
+            }
+            total += rt_number(value);
+        }
+        destrier_release(value);
+    }
+    scope->tuple = saved;
+    if (strcmp(name, "count") == 0) {
+        return rt_integer(count);
+    }
+    if (strcmp(name, "min") == 0 || strcmp(name, "max") == 0) {
+        return best != NULL ? best : rt_null();
+    }
+    if (count == 0) {
+        return rt_null();
+    }
+    if (strcmp(name, "sum") == 0) {
+        return real ? rt_real(total) : rt_integer(integer_total);
+    }
+    return rt_real(total / (double)count);
+}
+
+static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
+    switch (node->kind) {
+    case N_PARAMETER: {
+        String *value = mongo_parameter(rt->parameters, node->integer);
+        if (value == NULL) {
+            rt_fail(rt, text_format("no value is given for $%" PRId64, node->integer));
+        }
+        destrier_retain(value);
+        return value;
+    }
+    case N_TEXT:
+        return tagged_c('t', node->name);
+    case N_INTEGER:
+        return rt_integer(node->integer);
+    case N_REAL:
+        return rt_real(node->real);
+    case N_TRUE:
+        return rt_bool(true);
+    case N_FALSE:
+        return rt_bool(false);
+    case N_NULL:
+        return rt_null();
+    case N_COLUMN:
+        return rt_column(rt, node, scope);
+    case N_EXCLUDED: {
+        String *value = rt_row_get(rt->excluded, node->name);
+        if (value == NULL) {
+            return rt_null();
+        }
+        destrier_retain(value);
+        return value;
+    }
+    case N_ARITHMETIC: {
+        String *left = rt_eval(rt, node->items[0], scope);
+        String *right = rt_eval(rt, node->items[1], scope);
+        String *value = rt_arithmetic(rt, node->operator, left, right);
+        destrier_release(left);
+        destrier_release(right);
+        return value;
+    }
+    case N_NEGATE: {
+        String *inner = rt_eval(rt, node->items[0], scope);
+        String *zero = rt_integer(0);
+        String *value = rt_arithmetic(rt, '-', zero, inner);
+        destrier_release(zero);
+        destrier_release(inner);
+        return value;
+    }
+    case N_NOT: {
+        String *inner = rt_eval(rt, node->items[0], scope);
+        int truth = rt_truth(inner);
+        destrier_release(inner);
+        return rt_truth_value(truth < 0 ? -1 : !truth);
+    }
+    case N_AND:
+    case N_OR: {
+        String *left = rt_eval(rt, node->items[0], scope);
+        int a = rt_truth(left);
+        destrier_release(left);
+        if (node->kind == N_AND && a == 0) {
+            return rt_bool(false);
+        }
+        if (node->kind == N_OR && a == 1) {
+            return rt_bool(true);
+        }
+        String *right = rt_eval(rt, node->items[1], scope);
+        int b = rt_truth(right);
+        destrier_release(right);
+        if (node->kind == N_AND) {
+            return rt_truth_value(b == 0 ? 0 : (a < 0 || b < 0) ? -1 : 1);
+        }
+        return rt_truth_value(b == 1 ? 1 : (a < 0 || b < 0) ? -1 : 0);
+    }
+    case N_COMPARE: {
+        String *left = rt_eval(rt, node->items[0], scope);
+        String *right = rt_eval(rt, node->items[1], scope);
+        String *value = rt_compare(node->operator, left, right);
+        destrier_release(left);
+        destrier_release(right);
+        return value;
+    }
+    case N_IS_NULL: {
+        String *inner = rt_eval(rt, node->items[0], scope);
+        bool null = rt_is_null(inner);
+        destrier_release(inner);
+        return rt_bool(node->negated ? !null : null);
+    }
+    case N_LIKE: {
+        String *value = rt_eval(rt, node->items[0], scope);
+        String *pattern = rt_eval(rt, node->items[1], scope);
+        String *result;
+        if (rt_is_null(value) || rt_is_null(pattern)) {
+            result = rt_null();
+        } else {
+            Text text = {0};
+            rt_text_of(&text, value);
+            const char *bytes = text.bytes != NULL ? text.bytes : "";
+            result = rt_bool(rt_like(bytes, bytes + text.length, pattern->bytes + 1,
+                                     pattern->bytes + pattern->length));
+            free(text.bytes);
+        }
+        destrier_release(value);
+        destrier_release(pattern);
+        return result;
+    }
+    case N_IN_LIST: {
+        String *value = rt_eval(rt, node->items[0], scope);
+        size_t count = node->count - 1;
+        String **items = calloc(count + 1, sizeof(String *));
+        if (items == NULL) {
+            out_of_memory();
+        }
+        for (size_t index = 0; index < count; index++) {
+            items[index] = rt_eval(rt, node->items[index + 1], scope);
+        }
+        int truth = rt_membership(value, items, count);
+        for (size_t index = 0; index < count; index++) {
+            destrier_release(items[index]);
+        }
+        free(items);
+        destrier_release(value);
+        return rt_truth_value(truth < 0 ? -1 : node->negated ? !truth : truth);
+    }
+    case N_IN_SELECT: {
+        String *value = rt_eval(rt, node->items[0], scope);
+        RtResult *result = rt_subquery(rt, node->select, scope);
+        String **items = calloc(result->rows + 1, sizeof(String *));
+        if (items == NULL) {
+            out_of_memory();
+        }
+        for (size_t index = 0; index < result->rows; index++) {
+            items[index] = result->cells[index * result->columns];
+        }
+        int truth = rt_membership(value, items, result->rows);
+        free(items);
+        rt_subquery_done(rt, node->select, result);
+        destrier_release(value);
+        return rt_truth_value(truth < 0 ? -1 : node->negated ? !truth : truth);
+    }
+    case N_EXISTS: {
+        RtResult *result = rt_subquery(rt, node->select, scope);
+        bool any = result->rows > 0;
+        rt_subquery_done(rt, node->select, result);
+        return rt_bool(node->negated ? !any : any);
+    }
+    case N_SELECT: {
+        RtResult *result = rt_subquery(rt, node->select, scope);
+        String *value = result->rows > 0 && result->columns > 0 ? result->cells[0] : NULL;
+        if (value != NULL) {
+            destrier_retain(value);
+        } else {
+            value = rt_null();
+        }
+        rt_subquery_done(rt, node->select, result);
+        return value;
+    }
+    case N_CALL: {
+        if (is_aggregate(node)) {
+            if (scope == NULL || !scope->aggregating) {
+                rt_fail(rt, text_format("%s() is used outside a select's columns", node->name));
+            }
+            return rt_aggregate(rt, node, scope);
+        }
+        if (strcmp(node->name, "coalesce") == 0) {
+            for (size_t index = 0; index < node->count; index++) {
+                String *value = rt_eval(rt, node->items[index], scope);
+                if (!rt_is_null(value)) {
+                    return value;
+                }
+                destrier_release(value);
+            }
+            return rt_null();
+        }
+        if ((strcmp(node->name, "lower") == 0 || strcmp(node->name, "upper") == 0) &&
+            node->count == 1) {
+            String *value = rt_eval(rt, node->items[0], scope);
+            if (rt_is_null(value) || rt_numeric(value)) {
+                return value;
+            }
+            String *changed = rt_case(value, node->name[0] == 'l');
+            destrier_release(value);
+            return changed;
+        }
+        if (strcmp(node->name, "length") == 0 && node->count == 1) {
+            String *value = rt_eval(rt, node->items[0], scope);
+            if (rt_is_null(value)) {
+                return value;
+            }
+            int64_t letters = 0;
+            for (int64_t index = 1; index < value->length; index++) {
+                letters += (value->bytes[index] & 0xC0) != 0x80;
+            }
+            destrier_release(value);
+            return rt_integer(letters);
+        }
+        if (strcmp(node->name, "destrier_vector_distance") == 0 && node->count == 3) {
+            String *a = rt_eval(rt, node->items[0], scope);
+            String *b = rt_eval(rt, node->items[1], scope);
+            String *kind = rt_eval(rt, node->items[2], scope);
+            String *value = rt_distance(rt, a, b, kind);
+            destrier_release(a);
+            destrier_release(b);
+            destrier_release(kind);
+            return value;
+        }
+        rt_fail(rt, text_format("Redis cannot run the function %s", node->name));
+    }
+    case N_STAR:
+    default:
+        rt_fail(rt, copy_text("Redis cannot run this statement: an unexpected value"));
+    }
+}
+
+static int rt_holds(Rt *rt, Node *condition, RtScope *scope) {
+    if (condition == NULL) {
+        return 1;
+    }
+    String *value = rt_eval(rt, condition, scope);
+    int truth = rt_truth(value);
+    destrier_release(value);
+    return truth;
+}
+
+static bool rt_has_aggregate(Node *node) {
+    if (node == NULL) {
+        return false;
+    }
+    if (is_aggregate(node)) {
+        return true;
+    }
+    for (size_t index = 0; index < node->count; index++) {
+        if (rt_has_aggregate(node->items[index])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ----- Narrowing the rows read -------------------------------------------------------------
+
+typedef struct RtQuery {
+    Select *select;
+    RtScope scope;
+    // The tuples kept, each `scope.count` rows.
+    RtRow ***tuples;
+    size_t tuple_count;
+    size_t tuple_capacity;
+    // Enough tuples kept to stop (a limit with no order).
+    size_t enough;
+} RtQuery;
+
+// Which of the query's sources a column of it is, or -1 when it is not
+// one of them (an outer row's).
+static int rt_source_of(RtQuery *query, Node *column) {
+    for (size_t index = 0; index < query->scope.count; index++) {
+        RtSource *source = &query->scope.sources[index];
+        bool match = column->table != NULL ? rt_source_named(source, column->table)
+                                           : rt_source_has(source, column->name);
+        if (match) {
+            return (int)index;
+        }
+    }
+    return -1;
+}
+
+// Whether `node` can be worked out with the sources before `level` (and
+// outer rows).
+static bool rt_bound(RtQuery *query, Node *node, size_t level) {
+    switch (node->kind) {
+    case N_PARAMETER:
+    case N_TEXT:
+    case N_INTEGER:
+    case N_REAL:
+    case N_TRUE:
+    case N_FALSE:
+    case N_NULL:
+        return true;
+    case N_NEGATE:
+        return rt_bound(query, node->items[0], level);
+    case N_COLUMN: {
+        int source = rt_source_of(query, node);
+        return source < (int)level;
+    }
+    default:
+        return false;
+    }
+}
+
+// The column of source `level` that `node` is, if it is one.
+static bool rt_is_column_of(RtQuery *query, Node *node, size_t level) {
+    return node->kind == N_COLUMN && rt_source_of(query, node) == (int)level;
+}
+
+static void rt_ids_intersect(RtIds *into, RtIds *with, bool *first) {
+    rt_ids_settle(with);
+    if (*first) {
+        free(into->items);
+        *into = *with;
+        *first = false;
+        return;
+    }
+    size_t kept = 0;
+    size_t other = 0;
+    for (size_t index = 0; index < into->count; index++) {
+        while (other < with->count && with->items[other] < into->items[index]) {
+            other++;
+        }
+        if (other < with->count && with->items[other] == into->items[index]) {
+            into->items[kept++] = into->items[index];
+        }
+    }
+    into->count = kept;
+    free(with->items);
+}
+
+static bool rt_indexed(MetaColumn *column) {
+    return column != NULL && column->kind != 'v';
+}
+
+// The ids of the rows holding `value` (null holds none).
+static void rt_equal_ids(Rt *rt, RtSource *source, MetaColumn *column, const char *name,
+                         String *value, RtIds *ids) {
+    if (rt_is_null(value)) {
+        return;
+    }
+    if (strcmp(name, "id") == 0) {
+        if (rt_numeric(value)) {
+            double number = rt_number(value);
+            if (number == (double)(int64_t)number) {
+                rt_ids_add(ids, (int64_t)number);
+            }
+        }
+        return;
+    }
+    String *kept = rt_as_kind(value, column->kind);
+    rt_set_ids(rt, ids, source->table, name, kept);
+    destrier_release(kept);
+}
+
+// What one condition (a part of an AND) says of the ids of source
+// `level`: false when it says nothing.
+static bool rt_narrow(Rt *rt, RtQuery *query, size_t level, Node *condition, RtIds *ids) {
+    RtSource *source = &query->scope.sources[level];
+    if (source->meta == NULL) {
+        return false;
+    }
+    switch (condition->kind) {
+    case N_COMPARE: {
+        Node *column = condition->items[0];
+        Node *value = condition->items[1];
+        char operator = condition->operator;
+        if (!rt_is_column_of(query, column, level)) {
+            Node *swap = column;
+            column = value;
+            value = swap;
+            operator = operator == '<'   ? '>'
+                       : operator == 'l' ? 'g'
+                       : operator == '>' ? '<'
+                       : operator == 'g' ? 'l'
+                                         : operator;
+        }
+        if (!rt_is_column_of(query, column, level) || !rt_bound(query, value, level) ||
+            operator == '!') {
+            return false;
+        }
+        bool is_id = strcmp(column->name, "id") == 0;
+        MetaColumn *meta = is_id ? NULL : meta_column(source->meta, column->name);
+        if (!is_id && !rt_indexed(meta)) {
+            return false;
+        }
+        String *known = rt_eval(rt, value, &query->scope);
+        if (operator == '=') {
+            rt_equal_ids(rt, source, meta, column->name, known, ids);
+            destrier_release(known);
+            return true;
+        }
+        if ((!is_id && meta->kind != 'i' && meta->kind != 'r') ||
+            (!rt_is_null(known) && !rt_numeric(known))) {
+            destrier_release(known);
+            return false;
+        }
+        if (rt_is_null(known)) {
+            destrier_release(known);
+            return true;
+        }
+        Text bound = {0};
+        if (operator == '<' || operator == '>') {
+            text_add_c(&bound, "(");
+        }
+        Text number = {0};
+        mjson_number(&number, rt_number(known));
+        text_add_c(&bound, number.bytes);
+        free(number.bytes);
+        destrier_release(known);
+        char *key = is_id ? text_format("t:%s:ids", source->table)
+                          : text_format("t:%s:n:%s", source->table, column->name);
+        bool upward = operator == '>' || operator == 'g';
+        rt_range_ids(rt, ids, key, upward ? bound.bytes : "-inf", upward ? "+inf" : bound.bytes);
+        free(key);
+        free(bound.bytes);
+        return true;
+    }
+    case N_IN_LIST: {
+        Node *column = condition->items[0];
+        if (condition->negated || !rt_is_column_of(query, column, level)) {
+            return false;
+        }
+        bool is_id = strcmp(column->name, "id") == 0;
+        MetaColumn *meta = is_id ? NULL : meta_column(source->meta, column->name);
+        if (!is_id && !rt_indexed(meta)) {
+            return false;
+        }
+        for (size_t index = 1; index < condition->count; index++) {
+            if (!rt_bound(query, condition->items[index], level)) {
+                return false;
+            }
+        }
+        for (size_t index = 1; index < condition->count; index++) {
+            String *known = rt_eval(rt, condition->items[index], &query->scope);
+            rt_equal_ids(rt, source, meta, column->name, known, ids);
+            destrier_release(known);
+        }
+        return true;
+    }
+    case N_IN_SELECT: {
+        Node *column = condition->items[0];
+        if (condition->negated || !rt_is_column_of(query, column, level) ||
+            correlated(condition->select)) {
+            return false;
+        }
+        bool is_id = strcmp(column->name, "id") == 0;
+        MetaColumn *meta = is_id ? NULL : meta_column(source->meta, column->name);
+        if (!is_id && !rt_indexed(meta)) {
+            return false;
+        }
+        RtResult *result = rt_subquery(rt, condition->select, NULL);
+        for (size_t index = 0; index < result->rows; index++) {
+            rt_equal_ids(rt, source, meta, column->name, result->cells[index * result->columns],
+                         ids);
+        }
+        return true;
+    }
+    case N_IS_NULL: {
+        Node *column = condition->items[0];
+        if (condition->negated || !rt_is_column_of(query, column, level)) {
+            return false;
+        }
+        MetaColumn *meta = meta_column(source->meta, column->name);
+        if (!rt_indexed(meta)) {
+            return false;
+        }
+        String *null = rt_null();
+        rt_set_ids(rt, ids, source->table, column->name, null);
+        destrier_release(null);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static void rt_conjuncts(Node *node, Node ***items, size_t *count) {
+    if (node == NULL) {
+        return;
+    }
+    if (node->kind == N_AND) {
+        rt_conjuncts(node->items[0], items, count);
+        rt_conjuncts(node->items[1], items, count);
+        return;
+    }
+    *items = realloc(*items, (*count + 1) * sizeof(Node *));
+    if (*items == NULL) {
+        out_of_memory();
+    }
+    (*items)[(*count)++] = node;
+}
+
+// The ids of the rows of source `level` to read.
+static void rt_candidates(Rt *rt, RtQuery *query, size_t level, RtIds *out) {
+    RtSource *source = &query->scope.sources[level];
+    Select *select = query->select;
+    Node **conditions = NULL;
+    size_t count = 0;
+    if (level == 0) {
+        rt_conjuncts(select->where, &conditions, &count);
+    } else {
+        Join *join = &select->joins[level - 1];
+        rt_conjuncts(join->on, &conditions, &count);
+        if (!join->keep) {
+            rt_conjuncts(select->where, &conditions, &count);
+        }
+    }
+    bool first = true;
+    RtIds ids = {0};
+    for (size_t index = 0; index < count; index++) {
+        RtIds found = {0};
+        if (rt_narrow(rt, query, level, conditions[index], &found)) {
+            rt_ids_intersect(&ids, &found, &first);
+        } else {
+            free(found.items);
+        }
+    }
+    free(conditions);
+    if (first) {
+        rt_all_ids(rt, &ids, source->table);
+    }
+    for (size_t index = 0; index < rt->conn->change_count; index++) {
+        RtChange *change = &rt->conn->changes[index];
+        if (change->current != NULL && strcmp(change->table, source->table) == 0) {
+            rt_ids_add(&ids, change->key);
+        }
+    }
+    rt_ids_settle(&ids);
+    *out = ids;
+}
+
+// ----- Selects -----------------------------------------------------------------------------
+
+static void rt_keep(RtQuery *query) {
+    if (query->tuple_count == query->tuple_capacity) {
+        query->tuple_capacity = query->tuple_capacity == 0 ? 64 : query->tuple_capacity * 2;
+        query->tuples = realloc(query->tuples, query->tuple_capacity * sizeof(RtRow **));
+        if (query->tuples == NULL) {
+            out_of_memory();
+        }
+    }
+    RtRow **tuple = malloc((query->scope.count + 1) * sizeof(RtRow *));
+    if (tuple == NULL) {
+        out_of_memory();
+    }
+    memcpy(tuple, query->scope.tuple, query->scope.count * sizeof(RtRow *));
+    query->tuples[query->tuple_count++] = tuple;
+}
+
+// A subquery source's rows, as rows named by its columns.
+static size_t rt_result_rows(Rt *rt, RtResult *result, RtRow ***out) {
+    RtRow **rows = calloc(result->rows + 1, sizeof(RtRow *));
+    if (rows == NULL) {
+        out_of_memory();
+    }
+    for (size_t row = 0; row < result->rows; row++) {
+        rows[row] = rt_row_new(rt->conn, (int64_t)row);
+        for (size_t column = 0; column < result->columns; column++) {
+            rt_row_set(rows[row], result->names[column],
+                       result->cells[row * result->columns + column]);
+        }
+    }
+    *out = rows;
+    return result->rows;
+}
+
+static void rt_join(Rt *rt, RtQuery *query, size_t level) {
+    if (query->enough > 0 && query->tuple_count >= query->enough) {
+        return;
+    }
+    Select *select = query->select;
+    if (level == query->scope.count) {
+        if (rt_holds(rt, select->where, &query->scope) == 1) {
+            rt_keep(query);
+        }
+        return;
+    }
+    RtSource *source = &query->scope.sources[level];
+    RtRow **rows = NULL;
+    size_t count = 0;
+    if (source->select != NULL) {
+        RtResult *result = rt_select(rt, source->select, query->scope.outer);
+        count = rt_result_rows(rt, result, &rows);
+        rt_result_free(result);
+    } else {
+        RtIds ids = {0};
+        rt_candidates(rt, query, level, &ids);
+        count = rt_fetch(rt, source->table, &ids, &rows);
+        free(ids.items);
+    }
+    Join *join = level > 0 ? &select->joins[level - 1] : NULL;
+    bool matched = false;
+    for (size_t index = 0; index < count; index++) {
+        query->scope.tuple[level] = rows[index];
+        if (join != NULL && rt_holds(rt, join->on, &query->scope) != 1) {
+            continue;
+        }
+        matched = true;
+        rt_join(rt, query, level + 1);
+        if (query->enough > 0 && query->tuple_count >= query->enough) {
+            break;
+        }
+    }
+    if (join != NULL && join->keep && !matched) {
+        query->scope.tuple[level] = NULL;
+        rt_join(rt, query, level + 1);
+    }
+    query->scope.tuple[level] = NULL;
+    free(rows);
+}
+
+typedef struct RtSorted {
+    RtRow **tuple;
+    String **keys;
+    size_t position;
+} RtSorted;
+
+static _Thread_local Select *rt_sorting;
+
+static int rt_sorted_order(const void *a, const void *b) {
+    const RtSorted *x = a;
+    const RtSorted *y = b;
+    for (size_t index = 0; index < rt_sorting->order_count; index++) {
+        int order = rt_sort_order(x->keys[index], y->keys[index]);
+        if (order != 0) {
+            return rt_sorting->order[index].descending ? -order : order;
+        }
+    }
+    return x->position < y->position ? -1 : x->position > y->position ? 1 : 0;
+}
+
+// The value of an `ORDER BY` key: a column of the select's (by its name)
+// when no source has that name.
+static String *rt_order_key(Rt *rt, Select *select, Node *key, RtScope *scope) {
+    if (key->kind == N_COLUMN && key->table == NULL) {
+        RtScope *level = NULL;
+        size_t found = 0;
+        if (!rt_locate(scope, key, &level, &found)) {
+            for (size_t index = 0; index < select->column_count; index++) {
+                if (strcmp(select->names[index], key->name) == 0) {
+                    return rt_eval(rt, select->columns[index], scope);
+                }
+            }
+        }
+    }
+    return rt_eval(rt, key, scope);
+}
+
+static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
+    RtQuery query = {0};
+    query.select = select;
+    size_t count = select->has_from ? 1 + select->join_count : 0;
+    RtSource *sources = calloc(count + 1, sizeof(RtSource));
+    RtRow **tuple = calloc(count + 1, sizeof(RtRow *));
+    if (sources == NULL || tuple == NULL) {
+        out_of_memory();
+    }
+    for (size_t index = 0; index < count; index++) {
+        Source *from = index == 0 ? &select->from : &select->joins[index - 1].source;
+        RtSource *source = &sources[index];
+        source->alias = from->alias;
+        source->table = from->table;
+        source->select = from->select;
+        if (from->table != NULL) {
+            source->meta = meta_table(rt->meta, from->table);
+        } else if (from->select != NULL) {
+            // Its columns' names (the rows are read when joined).
+            RtResult *names = calloc(1, sizeof(RtResult));
+            if (names == NULL) {
+                out_of_memory();
+            }
+            names->columns = from->select->column_count;
+            names->names = from->select->names;
+            source->result = names;
+        }
+    }
+    query.scope = (RtScope){sources, count, tuple, NULL, 0, false, outer};
+    bool grouped = false;
+    for (size_t index = 0; index < select->column_count; index++) {
+        grouped = grouped || rt_has_aggregate(select->columns[index]);
+    }
+    if (!grouped && select->order_count == 0 && select->limit >= 0) {
+        query.enough = (size_t)(select->limit + select->offset);
+        if (query.enough == 0) {
+            query.enough = 1;
+        }
+    }
+    if (count == 0) {
+        if (rt_holds(rt, select->where, &query.scope) == 1) {
+            rt_keep(&query);
+        }
+    } else {
+        rt_join(rt, &query, 0);
+    }
+    RtResult *result = calloc(1, sizeof(RtResult));
+    if (result == NULL) {
+        out_of_memory();
+    }
+    result->columns = select->column_count;
+    result->names = select->names;
+    if (grouped) {
+        // One row, of the aggregates over every tuple.
+        RtRow **none = calloc(count + 1, sizeof(RtRow *));
+        if (none == NULL) {
+            out_of_memory();
+        }
+        query.scope.tuple = query.tuple_count > 0 ? query.tuples[0] : none;
+        query.scope.tuples = query.tuples;
+        query.scope.tuple_count = query.tuple_count;
+        query.scope.aggregating = true;
+        result->capacity = select->column_count + 1;
+        result->cells = calloc(result->capacity, sizeof(String *));
+        if (result->cells == NULL) {
+            out_of_memory();
+        }
+        for (size_t column = 0; column < select->column_count; column++) {
+            result->cells[column] = rt_eval(rt, select->columns[column], &query.scope);
+        }
+        result->rows = 1;
+        free(none);
+    } else {
+        RtSorted *sorted = calloc(query.tuple_count + 1, sizeof(RtSorted));
+        if (sorted == NULL) {
+            out_of_memory();
+        }
+        for (size_t index = 0; index < query.tuple_count; index++) {
+            sorted[index].tuple = query.tuples[index];
+            sorted[index].position = index;
+            if (select->order_count > 0) {
+                sorted[index].keys = calloc(select->order_count, sizeof(String *));
+                if (sorted[index].keys == NULL) {
+                    out_of_memory();
+                }
+                query.scope.tuple = query.tuples[index];
+                for (size_t key = 0; key < select->order_count; key++) {
+                    sorted[index].keys[key] =
+                        rt_order_key(rt, select, select->order[key].value, &query.scope);
+                }
+            }
+        }
+        if (select->order_count > 0) {
+            Select *saved = rt_sorting;
+            rt_sorting = select;
+            qsort(sorted, query.tuple_count, sizeof(RtSorted), rt_sorted_order);
+            rt_sorting = saved;
+        }
+        size_t start = select->offset > 0 ? (size_t)select->offset : 0;
+        size_t end = query.tuple_count;
+        if (select->limit >= 0 && start + (size_t)select->limit < end) {
+            end = start + (size_t)select->limit;
+        }
+        for (size_t index = start; index < end; index++) {
+            query.scope.tuple = sorted[index].tuple;
+            for (size_t column = 0; column < select->column_count; column++) {
+                String *cell = rt_eval(rt, select->columns[column], &query.scope);
+                size_t at = result->rows * result->columns + column;
+                if (at >= result->capacity) {
+                    result->capacity = result->capacity == 0 ? 64 : result->capacity * 2;
+                    while (result->capacity <= at) {
+                        result->capacity *= 2;
+                    }
+                    result->cells = realloc(result->cells, result->capacity * sizeof(String *));
+                    if (result->cells == NULL) {
+                        out_of_memory();
+                    }
+                }
+                result->cells[at] = cell;
+            }
+            result->rows++;
+        }
+        for (size_t index = 0; index < query.tuple_count; index++) {
+            if (sorted[index].keys != NULL) {
+                for (size_t key = 0; key < select->order_count; key++) {
+                    destrier_release(sorted[index].keys[key]);
+                }
+                free(sorted[index].keys);
+            }
+        }
+        free(sorted);
+    }
+    for (size_t index = 0; index < query.tuple_count; index++) {
+        free(query.tuples[index]);
+    }
+    free(query.tuples);
+    for (size_t index = 0; index < count; index++) {
+        free(sources[index].result);
+    }
+    free(sources);
+    free(tuple);
+    return result;
+}
+
+// ----- Writing ---------------------------------------------------------------------------
+
+// A default, written as JSON by the backend, as a value of `kind`.
+static String *rt_default(Rt *rt, const char *json, char kind) {
+    char *wrapped = text_format("{\"v\":%s}", json);
+    Bson value = {0};
+    char *failure = mjson_to_bson(wrapped, NULL, &value);
+    free(wrapped);
+    if (failure != NULL) {
+        rt_fail(rt, failure);
+    }
+    BsonIter found;
+    String *cell = bson_find((const unsigned char *)value.text.bytes, "v", &found)
+                       ? cell_of(found.type, found.value, found.length)
+                       : rt_null();
+    bson_free(&value);
+    if (kind == 'v' && cell->bytes[0] == 't') {
+        String *vector = tagged('v', cell->bytes + 1, (size_t)cell->length - 1);
+        destrier_release(cell);
+        return vector;
+    }
+    String *kept = rt_as_kind(cell, kind);
+    destrier_release(cell);
+    return kept;
+}
+
+static void rt_check_not_null(Rt *rt, MetaTable *meta, RtRow *row) {
+    for (size_t index = 0; meta != NULL && index < meta->count; index++) {
+        MetaColumn *column = &meta->columns[index];
+        if (!column->optional && rt_is_null(rt_row_get(row, column->name))) {
+            rt_fail(rt, text_format("NOT NULL constraint failed: %s.%s", meta->name,
+                                    column->name));
+        }
+    }
+}
+
+static bool rt_same(const String *a, const String *b) {
+    if (rt_is_null(a) || rt_is_null(b)) {
+        return rt_is_null(a) && rt_is_null(b);
+    }
+    return a->length == b->length && memcmp(a->bytes, b->bytes, (size_t)a->length) == 0;
+}
+
+// Each reference of `row` (changed since `before`) is to a row that exists.
+static void rt_check_references(Rt *rt, MetaTable *meta, RtRow *row, RtRow *before) {
+    for (size_t index = 0; meta != NULL && index < meta->count; index++) {
+        MetaColumn *column = &meta->columns[index];
+        String *value = rt_row_get(row, column->name);
+        if (column->reference == NULL || rt_is_null(value) ||
+            (before != NULL && rt_same(value, rt_row_get(before, column->name)))) {
+            continue;
+        }
+        bool exists = value->bytes[0] == 'i' &&
+                      rt_fetch_one(rt, column->reference,
+                                   strtoll(value->bytes + 1, NULL, 10)) != NULL;
+        if (!exists) {
+            rt_fail(rt, text_format("FOREIGN KEY constraint failed: %s.%s refers to a row of %s "
+                                    "that does not exist",
+                                    meta->name, column->name, column->reference));
+        }
+    }
+}
+
+// Whether a row other than `row` holds its values of the columns `names`
+// (separated by commas). A null value clashes with none.
+static bool rt_clashes(Rt *rt, MetaTable *meta, RtRow *row, const char *names) {
+    char *copy = copy_text(names);
+    char **parts = NULL;
+    size_t count = split_in_place(copy, ',', &parts);
+    bool clash = false;
+    bool complete = count > 0;
+    for (size_t index = 0; index < count; index++) {
+        complete = complete && !rt_is_null(rt_row_get(row, parts[index]));
+    }
+    if (complete) {
+        RtRow **rows = NULL;
+        size_t found =
+            rt_rows_holding(rt, meta->name, parts[0], rt_row_get(row, parts[0]), &rows);
+        for (size_t each = 0; each < found && !clash; each++) {
+            if (rows[each]->key == row->key) {
+                continue;
+            }
+            bool same = true;
+            for (size_t index = 1; index < count && same; index++) {
+                same = rt_same(rt_row_get(rows[each], parts[index]),
+                               rt_row_get(row, parts[index]));
+            }
+            clash = same;
+        }
+        free(rows);
+    }
+    free(parts);
+    free(copy);
+    return clash;
+}
+
+// The unique key of `row` that another row holds too, or NULL. Keys whose
+// values did not change since `before` are not looked at.
+static const char *rt_unique_clash(Rt *rt, MetaTable *meta, RtRow *row, RtRow *before) {
+    for (size_t index = 0; meta != NULL && index < meta->count + meta->together_count;
+         index++) {
+        const char *names = NULL;
+        if (index < meta->count) {
+            if (!meta->columns[index].unique) {
+                continue;
+            }
+            names = meta->columns[index].name;
+        } else {
+            names = meta->together[index - meta->count];
+        }
+        if (before != NULL) {
+            char *copy = copy_text(names);
+            char **parts = NULL;
+            size_t count = split_in_place(copy, ',', &parts);
+            bool unchanged = true;
+            for (size_t each = 0; each < count; each++) {
+                unchanged = unchanged && rt_same(rt_row_get(row, parts[each]),
+                                                 rt_row_get(before, parts[each]));
+            }
+            free(parts);
+            free(copy);
+            if (unchanged) {
+                continue;
+            }
+        }
+        if (rt_clashes(rt, meta, row, names)) {
+            return names;
+        }
+    }
+    return NULL;
+}
+
+static _Noreturn void rt_unique_fail(Rt *rt, MetaTable *meta, const char *names) {
+    Text message = {0};
+    text_add_c(&message, "UNIQUE constraint failed: ");
+    char *copy = copy_text(names);
+    char **parts = NULL;
+    size_t count = split_in_place(copy, ',', &parts);
+    for (size_t index = 0; index < count; index++) {
+        text_add_c(&message, index > 0 ? ", " : "");
+        text_add_c(&message, meta->name);
+        text_add_c(&message, ".");
+        text_add_c(&message, parts[index]);
+    }
+    free(parts);
+    free(copy);
+    rt_fail(rt, message.bytes);
+}
+
+static RtScope rt_row_scope(RtSource *source, const char *table, MetaTable *meta, RtRow **tuple) {
+    *source = (RtSource){table, table, meta, NULL, NULL};
+    return (RtScope){source, 1, tuple, NULL, 0, false, NULL};
+}
+
+static void rt_returning(Rt *rt, Parsed *parsed, MetaTable *meta, RtRow *row, Cells *cells) {
+    RtSource source;
+    RtRow *tuple[1] = {row};
+    RtScope scope = rt_row_scope(&source, parsed->table, meta, tuple);
+    for (size_t index = 0; index < parsed->returning_count; index++) {
+        cells_add(cells, rt_eval(rt, parsed->returning[index], &scope));
+    }
+}
+
+// Sets the assignments on `row`, checked.
+static void rt_update_row(Rt *rt, const char *table, MetaTable *meta, RtRow *row,
+                          Assignment *set, size_t count) {
+    RtSource source;
+    RtRow *tuple[1] = {row};
+    RtScope scope = rt_row_scope(&source, table, meta, tuple);
+    RtRow *changed = rt_row_copy(rt->conn, row);
+    for (size_t index = 0; index < count; index++) {
+        if (strcmp(set[index].column, "id") == 0) {
+            continue;
+        }
+        MetaColumn *column = meta_column(meta, set[index].column);
+        String *value = rt_eval(rt, set[index].value, &scope);
+        String *kept = column != NULL ? rt_as_kind(value, column->kind) : value;
+        if (column != NULL) {
+            destrier_release(value);
+        }
+        rt_row_set(changed, set[index].column, kept);
+        destrier_release(kept);
+    }
+    rt_check_not_null(rt, meta, changed);
+    rt_check_references(rt, meta, changed, row);
+    const char *clash = rt_unique_clash(rt, meta, changed, row);
+    if (clash != NULL) {
+        rt_unique_fail(rt, meta, clash);
+    }
+    RtChange *before = rt_change_find(rt->conn, table, row->key);
+    rt_change_put(rt->conn, table, row->key, before != NULL ? before->original : row, changed);
+}
+
+// The next id of `table`, counted at once (an id is never given twice,
+// even when a transaction is undone).
+static int64_t rt_next_id(Rt *rt, const char *table) {
+    char *key = text_format("t:%s:next", table);
+    for (;;) {
+        RdReply *reply = rt_call(rt, 2, (const char *const[]){"INCR", key}, NULL);
+        int64_t id = reply->number;
+        rd_reply_free(reply);
+        // An id given by hand may have taken it.
+        if (rt_fetch_one(rt, table, id) == NULL && rt_change_find(rt->conn, table, id) == NULL) {
+            free(key);
+            return id;
+        }
+    }
+}
+
+// The rows of `table` where `condition` holds, in the order of their ids.
+static size_t rt_matching(Rt *rt, const char *table, Node *condition, RtRow ***out) {
+    Select select = {0};
+    select.has_from = true;
+    select.from.table = (char *)table;
+    select.from.alias = (char *)table;
+    select.where = condition;
+    select.limit = -1;
+    RtSource source = {table, table, meta_table(rt->meta, table), NULL, NULL};
+    RtRow *tuple[1] = {NULL};
+    RtQuery query = {0};
+    query.select = &select;
+    query.scope = (RtScope){&source, 1, tuple, NULL, 0, false, NULL};
+    rt_join(rt, &query, 0);
+    RtRow **rows = calloc(query.tuple_count + 1, sizeof(RtRow *));
+    if (rows == NULL) {
+        out_of_memory();
+    }
+    for (size_t index = 0; index < query.tuple_count; index++) {
+        rows[index] = query.tuples[index][0];
+        free(query.tuples[index]);
+    }
+    free(query.tuples);
+    *out = rows;
+    return query.tuple_count;
+}
+
+static int64_t rt_insert_one(Rt *rt, Parsed *parsed, MetaTable *meta, String **values,
+                             Cells *cells) {
+    const char *table = parsed->table;
+    RtRow *row = rt_row_new(rt->conn, 0);
+    bool id_given = false;
+    for (size_t index = 0; index < parsed->column_count; index++) {
+        const char *name = parsed->columns[index];
+        if (strcmp(name, "id") == 0) {
+            if (!rt_is_null(values[index])) {
+                id_given = true;
+                row->key = (int64_t)rt_number(values[index]);
+            }
+            continue;
+        }
+        MetaColumn *column = meta_column(meta, name);
+        String *kept = column != NULL ? rt_as_kind(values[index], column->kind) : values[index];
+        if (column == NULL) {
+            destrier_retain(kept);
+        }
+        rt_row_set(row, name, kept);
+        destrier_release(kept);
+    }
+    for (size_t index = 0; meta != NULL && index < meta->count; index++) {
+        MetaColumn *column = &meta->columns[index];
+        if (rt_row_get(row, column->name) == NULL && column->fallback != NULL) {
+            String *fallback = rt_default(rt, column->fallback, column->kind);
+            rt_row_set(row, column->name, fallback);
+            destrier_release(fallback);
+        }
+    }
+    if (meta != NULL && meta->has_id && id_given) {
+        String *id = rt_integer(row->key);
+        rt_row_set(row, "id", id);
+        destrier_release(id);
+    }
+    if (parsed->conflict == 'i') {
+        if ((id_given && rt_fetch_one(rt, table, row->key) != NULL) ||
+            rt_unique_clash(rt, meta, row, NULL) != NULL) {
+            return 0;
+        }
+    }
+    if (parsed->conflict == 'u') {
+        // The rows holding the insert's values of the key: updated instead.
+        RtRow **found = NULL;
+        size_t count = 0;
+        if (parsed->key_count > 0) {
+            String *first = strcmp(parsed->keys[0], "id") == 0 && id_given
+                                ? rt_row_get(row, "id")
+                                : rt_row_get(row, parsed->keys[0]);
+            if (!rt_is_null(first)) {
+                count = rt_rows_holding(rt, table, parsed->keys[0], first, &found);
+            }
+        }
+        size_t kept = 0;
+        for (size_t each = 0; each < count; each++) {
+            bool same = true;
+            for (size_t index = 1; index < parsed->key_count && same; index++) {
+                String *mine = rt_row_get(row, parsed->keys[index]);
+                same = !rt_is_null(mine) &&
+                       rt_same(rt_row_get(found[each], parsed->keys[index]), mine);
+            }
+            if (same) {
+                found[kept++] = found[each];
+            }
+        }
+        if (kept > 0) {
+            rt->excluded = row;
+            for (size_t each = 0; each < kept; each++) {
+                rt_update_row(rt, table, meta, found[each], parsed->set, parsed->set_count);
+                if (parsed->returning_count > 0) {
+                    RtChange *change = rt_change_find(rt->conn, table, found[each]->key);
+                    rt_returning(rt, parsed, meta, change->current, cells);
+                }
+            }
+            rt->excluded = NULL;
+            free(found);
+            return 1;
+        }
+        free(found);
+    }
+    rt_check_not_null(rt, meta, row);
+    rt_check_references(rt, meta, row, NULL);
+    if (id_given) {
+        if (rt_fetch_one(rt, table, row->key) != NULL) {
+            rt_fail(rt, text_format("UNIQUE constraint failed: %s.id", table));
+        }
+    } else {
+        row->key = rt_next_id(rt, table);
+        if (meta != NULL && meta->has_id) {
+            String *id = rt_integer(row->key);
+            rt_row_set(row, "id", id);
+            destrier_release(id);
+        }
+    }
+    const char *clash = rt_unique_clash(rt, meta, row, NULL);
+    if (clash != NULL) {
+        rt_unique_fail(rt, meta, clash);
+    }
+    RtChange *before = rt_change_find(rt->conn, table, row->key);
+    rt_change_put(rt->conn, table, row->key, before != NULL ? before->original : NULL, row);
+    if (parsed->returning_count > 0) {
+        rt_returning(rt, parsed, meta, row, cells);
+    }
+    return 1;
+}
+
+static int64_t rt_insert(Rt *rt, Parsed *parsed, Cells *cells, int64_t *columns) {
+    MetaTable *meta = meta_table(rt->meta, parsed->table);
+    *columns = (int64_t)parsed->returning_count;
+    size_t count = parsed->column_count;
+    String **values = calloc(count + 1, sizeof(String *));
+    if (values == NULL) {
+        out_of_memory();
+    }
+    int64_t changed = 0;
+    if (parsed->select == NULL) {
+        for (size_t index = 0; index < count; index++) {
+            values[index] = rt_eval(rt, parsed->values[index], NULL);
+        }
+        changed = rt_insert_one(rt, parsed, meta, values, cells);
+        for (size_t index = 0; index < count; index++) {
+            destrier_release(values[index]);
+        }
+    } else {
+        RtResult *result = rt_select(rt, parsed->select, NULL);
+        for (size_t row = 0; row < result->rows; row++) {
+            for (size_t index = 0; index < count; index++) {
+                values[index] = index < result->columns
+                                    ? result->cells[row * result->columns + index]
+                                    : NULL;
+                if (values[index] == NULL) {
+                    values[index] = rt_null();
+                } else {
+                    destrier_retain(values[index]);
+                }
+            }
+            changed += rt_insert_one(rt, parsed, meta, values, cells);
+            for (size_t index = 0; index < count; index++) {
+                destrier_release(values[index]);
+            }
+        }
+        rt_result_free(result);
+    }
+    free(values);
+    return changed;
+}
+
+static int64_t rt_update(Rt *rt, Parsed *parsed, Cells *cells, int64_t *columns) {
+    MetaTable *meta = meta_table(rt->meta, parsed->table);
+    *columns = (int64_t)parsed->returning_count;
+    RtRow **rows = NULL;
+    size_t count = rt_matching(rt, parsed->table, parsed->where, &rows);
+    for (size_t index = 0; index < count; index++) {
+        rt_update_row(rt, parsed->table, meta, rows[index], parsed->set, parsed->set_count);
+    }
+    for (size_t index = 0; index < count && parsed->returning_count > 0; index++) {
+        RtChange *change = rt_change_find(rt->conn, parsed->table, rows[index]->key);
+        rt_returning(rt, parsed, meta, change->current, cells);
+    }
+    free(rows);
+    return (int64_t)count;
+}
+
+// Deletes `rows` of `table`, doing first what the references to them say:
+// deleting the rows referring to them (cascade), clearing the reference
+// (clear), or failing (restrict).
+static void rt_delete_rows(Rt *rt, const char *table, RtRow **rows, size_t count, int depth) {
+    if (depth > 32) {
+        rt_fail(rt, copy_text("references cascade too deeply"));
+    }
+    MongoMeta *meta = rt->meta;
+    for (size_t index = 0; meta != NULL && index < meta->count; index++) {
+        MetaTable *other = &meta->tables[index];
+        for (size_t each = 0; each < other->count; each++) {
+            MetaColumn *column = &other->columns[each];
+            if (column->reference == NULL || strcmp(column->reference, table) != 0) {
+                continue;
+            }
+            for (size_t row = 0; row < count; row++) {
+                String *id = rt_integer(rows[row]->key);
+                RtRow **referring = NULL;
+                size_t found = rt_rows_holding(rt, other->name, column->name, id, &referring);
+                destrier_release(id);
+                if (found > 0 && column->on_delete == 'r') {
+                    free(referring);
+                    rt_fail(rt, text_format("FOREIGN KEY constraint failed: rows of %s refer to "
+                                            "the row of %s being deleted",
+                                            other->name, table));
+                }
+                if (column->on_delete == 'n') {
+                    for (size_t each_row = 0; each_row < found; each_row++) {
+                        RtRow *cleared = rt_row_copy(rt->conn, referring[each_row]);
+                        String *null = rt_null();
+                        rt_row_set(cleared, column->name, null);
+                        destrier_release(null);
+                        RtChange *before =
+                            rt_change_find(rt->conn, other->name, cleared->key);
+                        rt_change_put(rt->conn, other->name, cleared->key,
+                                      before != NULL ? before->original : referring[each_row],
+                                      cleared);
+                    }
+                } else if (found > 0) {
+                    rt_delete_rows(rt, other->name, referring, found, depth + 1);
+                }
+                free(referring);
+            }
+        }
+    }
+    for (size_t row = 0; row < count; row++) {
+        RtChange *before = rt_change_find(rt->conn, table, rows[row]->key);
+        rt_change_put(rt->conn, table, rows[row]->key,
+                      before != NULL ? before->original : rows[row], NULL);
+    }
+}
+
+static int64_t rt_delete(Rt *rt, Parsed *parsed) {
+    RtRow **rows = NULL;
+    size_t count = rt_matching(rt, parsed->table, parsed->where, &rows);
+    if (count > 0) {
+        rt_delete_rows(rt, parsed->table, rows, count, 0);
+    }
+    free(rows);
+    return (int64_t)count;
+}
+
+// ----- Committing ------------------------------------------------------------------------
+
+typedef struct RtWords {
+    const char *words[8];
+    size_t lengths[8];
+    size_t count;
+} RtWords;
+
+static void rt_send(Rt *rt, size_t *queued, size_t count, const char *const *words,
+                    const size_t *lengths) {
+    rd_queue(rt->conn->redis, count, words, lengths);
+    (*queued)++;
+}
+
+static bool rt_number_kind(char kind) {
+    return kind == 'i' || kind == 'r';
+}
+
+// The commands keeping `column`'s indexes of the row `key`, from `before`
+// to `after` (either NULL: no row).
+static void rt_queue_index(Rt *rt, const char *table, MetaColumn *column, int64_t key,
+                           String *before, String *after, bool existed, bool exists,
+                           size_t *queued) {
+    if (!rt_indexed(column)) {
+        return;
+    }
+    if (existed && exists && rt_same(before, after)) {
+        return;
+    }
+    char id[32];
+    snprintf(id, sizeof id, "%" PRId64, key);
+    Text set = {0};
+    if (existed) {
+        rt_value_key(&set, table, column->name, before);
+        rt_send(rt, queued, 3, (const char *const[]){"SREM", set.bytes, id},
+                (const size_t[]){4, set.length, strlen(id)});
+    }
+    if (exists) {
+        rt_value_key(&set, table, column->name, after);
+        rt_send(rt, queued, 3, (const char *const[]){"SADD", set.bytes, id},
+                (const size_t[]){4, set.length, strlen(id)});
+    }
+    free(set.bytes);
+    if (rt_number_kind(column->kind)) {
+        char *sorted = text_format("t:%s:n:%s", table, column->name);
+        if (existed && !rt_is_null(before) && (!exists || rt_is_null(after))) {
+            rt_send(rt, queued, 3, (const char *const[]){"ZREM", sorted, id}, NULL);
+        }
+        if (exists && !rt_is_null(after)) {
+            Text score = {0};
+            mjson_number(&score, rt_number(after));
+            rt_send(rt, queued, 4, (const char *const[]){"ZADD", sorted, score.bytes, id}, NULL);
+            free(score.bytes);
+        }
+        free(sorted);
+    }
+}
+
+// The commands making one change.
+static void rt_queue_change(Rt *rt, RtChange *change, size_t *queued) {
+    MetaTable *meta = meta_table(rt->meta, change->table);
+    RtRow *before = change->original;
+    RtRow *after = change->current;
+    if (before == NULL && after == NULL) {
+        return;
+    }
+    char *key = rt_key(change->table, change->key);
+    char *ids = text_format("t:%s:ids", change->table);
+    char id[32];
+    snprintf(id, sizeof id, "%" PRId64, change->key);
+    if (after == NULL) {
+        rt_send(rt, queued, 2, (const char *const[]){"DEL", key}, NULL);
+        rt_send(rt, queued, 3, (const char *const[]){"ZREM", ids, id}, NULL);
+    } else {
+        // The fields set (not null, changed) and those now null.
+        size_t room = after->count + (before != NULL ? before->count : 0) + 4;
+        const char **words = calloc(room * 2, sizeof(char *));
+        size_t *lengths = calloc(room * 2, sizeof(size_t));
+        const char **gone = calloc(room, sizeof(char *));
+        if (words == NULL || lengths == NULL || gone == NULL) {
+            out_of_memory();
+        }
+        size_t count = 0;
+        words[count] = "HSET";
+        lengths[count++] = 4;
+        words[count] = key;
+        lengths[count++] = strlen(key);
+        if (before == NULL) {
+            words[count] = "#";
+            lengths[count++] = 1;
+            words[count] = "";
+            lengths[count++] = 0;
+        }
+        for (size_t index = 0; index < after->count; index++) {
+            const char *name = after->names[index];
+            String *value = after->values[index];
+            if (strcmp(name, "id") == 0 || rt_is_null(value) ||
+                rt_same(value, rt_row_get(before, name))) {
+                continue;
+            }
+            words[count] = name;
+            lengths[count++] = strlen(name);
+            words[count] = value->bytes;
+            lengths[count++] = (size_t)value->length;
+        }
+        if (count > 2) {
+            rt_send(rt, queued, count, words, lengths);
+        }
+        size_t gone_count = 0;
+        gone[gone_count++] = "HDEL";
+        gone[gone_count++] = key;
+        for (size_t index = 0; before != NULL && index < before->count; index++) {
+            const char *name = before->names[index];
+            if (strcmp(name, "id") != 0 && !rt_is_null(before->values[index]) &&
+                rt_is_null(rt_row_get(after, name))) {
+                gone[gone_count++] = name;
+            }
+        }
+        if (gone_count > 2) {
+            rt_send(rt, queued, gone_count, gone, NULL);
+        }
+        free(words);
+        free(lengths);
+        free(gone);
+        if (before == NULL) {
+            rt_send(rt, queued, 4, (const char *const[]){"ZADD", ids, id, id}, NULL);
+        }
+    }
+    for (size_t index = 0; meta != NULL && index < meta->count; index++) {
+        MetaColumn *column = &meta->columns[index];
+        rt_queue_index(rt, change->table, column, change->key, rt_row_get(before, column->name),
+                       rt_row_get(after, column->name), before != NULL, after != NULL, queued);
+    }
+    free(ids);
+    free(key);
+}
+
+// Sends the held changes in MULTI/EXEC: false when another client changed
+// what was read (watched) first.
+static bool rt_commit(Rt *rt) {
+    RtConn *conn = rt->conn;
+    bool any = false;
+    for (size_t index = 0; index < conn->change_count && !any; index++) {
+        any = conn->changes[index].original != conn->changes[index].current;
+    }
+    if (!any) {
+        if (conn->watching) {
+            RdReply *reply = rt_call(rt, 1, (const char *const[]){"UNWATCH"}, NULL);
+            rd_reply_free(reply);
+            conn->watching = false;
+        }
+        return true;
+    }
+    rd_queue(conn->redis, 1, (const char *const[]){"MULTI"}, NULL);
+    size_t queued = 0;
+    for (size_t index = 0; index < conn->change_count; index++) {
+        rt_queue_change(rt, &conn->changes[index], &queued);
+    }
+    rd_queue(conn->redis, 1, (const char *const[]){"EXEC"}, NULL);
+    rt_flush(rt);
+    char *problem = NULL;
+    RdReply *exec = NULL;
+    for (size_t index = 0; index < queued + 2; index++) {
+        RdReply *reply = rd_read(conn->redis);
+        if (reply == NULL) {
+            conn->broken = true;
+            free(problem);
+            rt_fail(rt, copy_text("the connection to Redis broke while a transaction's writes "
+                                  "were sent; they may not have been made"));
+        }
+        if (reply->kind == '-' && problem == NULL) {
+            problem = copy_text(reply->text);
+        }
+        if (index == queued + 1) {
+            exec = reply;
+        } else {
+            rd_reply_free(reply);
+        }
+    }
+    conn->watching = false;
+    bool conflict = exec->kind == '_';
+    rd_reply_free(exec);
+    if (!conflict && problem != NULL) {
+        rt_fail(rt, text_format("Redis refused a transaction's writes: %s", problem));
+    }
+    free(problem);
+    return !conflict;
+}
+
+// ----- The lock of an atomic block running again -------------------------------------------
+//
+// As on Postgres and MongoDB, an atomic block whose transaction conflicted
+// runs again alone: it takes `destrier:lock:<database>` (for a minute at
+// most, so that a program that dies holding it does not hold it for ever)
+// and waits for the transactions listed in `destrier:running:<database>`
+// (a sorted set of connections, scored by when they stop counting) to
+// end; a transaction begins once no block runs alone.
+
+#define RT_LOCK_MILLISECONDS 60000
+
+static RdReply *rt_lock_call(RtConn *conn, size_t count, const char *const *words, char **failure) {
+    RdReply *reply = rd_call(conn->redis, count, words, NULL);
+    if (reply == NULL) {
+        conn->broken = true;
+        *failure = copy_text("the connection to Redis broke");
+        return NULL;
+    }
+    if (reply->kind == '-') {
+        *failure = text_format("Redis refused a command: %s", reply->text);
+        rd_reply_free(reply);
+        return NULL;
+    }
+    return reply;
+}
+
+static char *rt_running(RtConn *conn, bool add) {
+    char *key = text_format("destrier:running:%s", conn->owner->name);
+    char until[32];
+    snprintf(until, sizeof until, "%" PRId64, milliseconds_now() + RT_LOCK_MILLISECONDS);
+    char *failure = NULL;
+    RdReply *reply =
+        add ? rt_lock_call(conn, 4, (const char *const[]){"ZADD", key, until, conn->id}, &failure)
+            : rt_lock_call(conn, 3, (const char *const[]){"ZREM", key, conn->id}, &failure);
+    rd_reply_free(reply);
+    free(key);
+    return failure;
+}
+
+// Whether another connection holds the lock.
+static char *rt_lock_held(RtConn *conn, bool *held) {
+    char *key = text_format("destrier:lock:%s", conn->owner->name);
+    char *failure = NULL;
+    RdReply *reply = rt_lock_call(conn, 2, (const char *const[]){"GET", key}, &failure);
+    free(key);
+    *held = reply != NULL && reply->kind == '$' && strcmp(reply->text, conn->id) != 0;
+    rd_reply_free(reply);
+    return failure;
+}
+
+// Before a transaction: listed first, then the lock checked, so that a
+// block starting to run alone and this one never miss each other.
+static char *rt_enter(RtConn *conn) {
+    if (conn->alone) {
+        return NULL;
+    }
+    int64_t limit = milliseconds_now() + RT_LOCK_MILLISECONDS;
+    for (;;) {
+        char *failure = rt_running(conn, true);
+        if (failure != NULL) {
+            return failure;
+        }
+        conn->entered = true;
+        bool held = false;
+        failure = rt_lock_held(conn, &held);
+        if (failure != NULL || !held || milliseconds_now() > limit) {
+            return failure;
+        }
+        conn->entered = false;
+        failure = rt_running(conn, false);
+        while (failure == NULL && held && milliseconds_now() <= limit) {
+            struct timespec pause = {0, 2 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+            failure = rt_lock_held(conn, &held);
+        }
+        if (failure != NULL) {
+            return failure;
+        }
+    }
+}
+
+static void rt_leave(RtConn *conn) {
+    if (conn->entered) {
+        conn->entered = false;
+        free(rt_running(conn, false));
+    }
+}
+
+static char *rt_lock_take(RtConn *conn) {
+    rt_leave(conn);
+    char *key = text_format("destrier:lock:%s", conn->owner->name);
+    char *running = text_format("destrier:running:%s", conn->owner->name);
+    char milliseconds[16];
+    snprintf(milliseconds, sizeof milliseconds, "%d", RT_LOCK_MILLISECONDS);
+    int64_t limit = milliseconds_now() + RT_LOCK_MILLISECONDS;
+    char *failure = NULL;
+    while (failure == NULL) {
+        RdReply *reply = rt_lock_call(
+            conn, 6, (const char *const[]){"SET", key, conn->id, "NX", "PX", milliseconds},
+            &failure);
+        bool taken = reply != NULL && reply->kind == '+';
+        rd_reply_free(reply);
+        if (taken) {
+            conn->alone = true;
+            break;
+        }
+        if (failure == NULL && milliseconds_now() > limit) {
+            failure = text_format("the lock of %s stayed taken", conn->owner->name);
+        }
+        struct timespec pause = {0, 2 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    // Then the transactions running end.
+    while (failure == NULL && milliseconds_now() <= limit) {
+        char now[32];
+        snprintf(now, sizeof now, "(%" PRId64, milliseconds_now());
+        RdReply *reply =
+            rt_lock_call(conn, 4, (const char *const[]){"ZCOUNT", running, now, "+inf"}, &failure);
+        bool any = reply != NULL && reply->number > 0;
+        rd_reply_free(reply);
+        if (!any) {
+            break;
+        }
+        struct timespec pause = {0, 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    free(key);
+    free(running);
+    return failure;
+}
+
+static void rt_lock_give_back(RtConn *conn) {
+    if (!conn->alone) {
+        return;
+    }
+    conn->alone = false;
+    char *key = text_format("destrier:lock:%s", conn->owner->name);
+    bool held = false;
+    char *failure = rt_lock_held(conn, &held);
+    if (failure == NULL && !held) {
+        RdReply *reply = rt_lock_call(conn, 2, (const char *const[]){"DEL", key}, &failure);
+        rd_reply_free(reply);
+    }
+    free(failure);
+    free(key);
+}
+
+// ----- Running statements ------------------------------------------------------------------
+
+static void rt_cached_free(Rt *rt) {
+    for (size_t index = 0; index < rt->cached_count; index++) {
+        rt_result_free(rt->cached[index].result);
+    }
+    free(rt->cached);
+    rt->cached = NULL;
+    rt->cached_count = 0;
+}
+
+// Runs one statement: reads are watched when `watch`; writes are held.
+static char *rt_statement(RtConn *conn, Parsed *parsed, List *parameters, Cells *cells,
+                          int64_t *columns, int64_t *changed, bool watch) {
+    jmp_buf fail;
+    Rt rt = {0};
+    rt.conn = conn;
+    rt.meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    rt.parameters = parameters;
+    rt.fail = &fail;
+    rt.watch = watch;
+    if (setjmp(fail) != 0) {
+        rt_cached_free(&rt);
+        return rt.failure != NULL ? rt.failure : copy_text("the statement failed");
+    }
+    if (parsed->kind == S_SELECT) {
+        RtResult *result = rt_select(&rt, parsed->select, NULL);
+        for (size_t index = 0; index < result->rows * result->columns; index++) {
+            cells_add(cells, result->cells[index]);
+        }
+        *columns = (int64_t)result->columns;
+        free(result->cells);
+        free(result);
+    } else if (parsed->kind == S_INSERT) {
+        *changed = rt_insert(&rt, parsed, cells, columns);
+    } else if (parsed->kind == S_UPDATE) {
+        *changed = rt_update(&rt, parsed, cells, columns);
+    } else {
+        *changed = rt_delete(&rt, parsed);
+    }
+    rt_cached_free(&rt);
+    return NULL;
+}
+
+// Runs `commit` (or UNWATCH) with a failure caught.
+static char *rt_finish(RtConn *conn, bool commit, bool *conflict) {
+    jmp_buf fail;
+    Rt rt = {0};
+    rt.conn = conn;
+    rt.meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    rt.fail = &fail;
+    *conflict = false;
+    if (setjmp(fail) != 0) {
+        return rt.failure;
+    }
+    if (commit) {
+        *conflict = !rt_commit(&rt);
+    } else if (conn->watching) {
+        RdReply *reply = rt_call(&rt, 1, (const char *const[]){"UNWATCH"}, NULL);
+        rd_reply_free(reply);
+        conn->watching = false;
+    }
+    return NULL;
+}
+
+#define RT_CONFLICT "another client changed what this transaction read on Redis"
+
+static char *rt_transaction_statement(RtConn *conn, Parsed *parsed) {
+    switch (parsed->action) {
+    case 'B': {
+        char *failure = rt_enter(conn);
+        if (failure != NULL) {
+            return failure;
+        }
+        rt_forget(conn);
+        conn->in_transaction = true;
+        conn->migrating = false;
+        return NULL;
+    }
+    case 'K':
+        return rt_lock_take(conn);
+    case 'U':
+        rt_lock_give_back(conn);
+        return NULL;
+    case 'C':
+    case 'R': {
+        bool conflict = false;
+        char *failure = rt_finish(conn, parsed->action == 'C', &conflict);
+        rt_forget(conn);
+        rt_leave(conn);
+        conn->in_transaction = false;
+        conn->migrating = false;
+        if (failure == NULL && conflict) {
+            if (current_group != NULL) {
+                atomic_conflict = true;
+            }
+            failure = copy_text(RT_CONFLICT);
+        }
+        return failure;
+    }
+    case 'S':
+        if (conn->savepoint_count < 64) {
+            RtSavepoint *mark = &conn->savepoints[conn->savepoint_count++];
+            snprintf(mark->name, sizeof mark->name, "%s", parsed->savepoint);
+            mark->items = rt_changes_copy(conn);
+            mark->count = conn->change_count;
+        }
+        return NULL;
+    case 'L':
+    case 'T':
+        for (int index = conn->savepoint_count - 1; index >= 0; index--) {
+            RtSavepoint *mark = &conn->savepoints[index];
+            if (strcmp(mark->name, parsed->savepoint) != 0) {
+                continue;
+            }
+            if (parsed->action == 'T') {
+                rt_changes_restore(conn, mark->items, mark->count);
+            }
+            // Those after it end; it ends too when released.
+            int keep = parsed->action == 'T' ? index + 1 : index;
+            for (int each = conn->savepoint_count - 1; each >= keep; each--) {
+                for (size_t item = 0; item < conn->savepoints[each].count; item++) {
+                    free(conn->savepoints[each].items[item].table);
+                }
+                free(conn->savepoints[each].items);
+            }
+            conn->savepoint_count = keep;
+            return NULL;
+        }
+        return NULL;
+    default:
+        return NULL;
+    }
+}
+
+// ----- The schema's commands ---------------------------------------------------------------
+
+typedef struct RtCommand {
+    RtConn *conn;
+    jmp_buf *fail;
+    char *failure;
+} RtCommand;
+
+static RdReply *rtc_call(RtCommand *command, size_t count, const char *const *words,
+                         const size_t *lengths) {
+    RdReply *reply = rd_call(command->conn->redis, count, words, lengths);
+    if (reply == NULL) {
+        command->conn->broken = true;
+        command->failure = copy_text("the connection to Redis broke");
+        longjmp(*command->fail, 1);
+    }
+    if (reply->kind == '-') {
+        command->failure = text_format("Redis refused a command: %s", reply->text);
+        rd_reply_free(reply);
+        longjmp(*command->fail, 1);
+    }
+    return reply;
+}
+
+typedef void (*RtEachKey)(RtCommand *command, const char *key, size_t length, void *context);
+
+// Each key matching `pattern`.
+static void rtc_scan(RtCommand *command, const char *pattern, RtEachKey each, void *context) {
+    char cursor[32] = "0";
+    // The keys first, then what is done with them: SCAN may give a key
+    // again once renamed.
+    Text keys = {0};
+    size_t count = 0;
+    do {
+        RdReply *reply = rtc_call(
+            command, 6,
+            (const char *const[]){"SCAN", cursor, "MATCH", pattern, "COUNT", "1000"}, NULL);
+        if (reply->kind != '*' || reply->count < 2) {
+            rd_reply_free(reply);
+            break;
+        }
+        snprintf(cursor, sizeof cursor, "%s",
+                 reply->items[0]->text != NULL ? reply->items[0]->text : "0");
+        RdReply *found = reply->items[1];
+        for (size_t index = 0; index < found->count; index++) {
+            uint32_t length = (uint32_t)found->items[index]->length;
+            text_add(&keys, (const char *)&length, sizeof length);
+            text_add(&keys, found->items[index]->text, length);
+            count++;
+        }
+        rd_reply_free(reply);
+    } while (strcmp(cursor, "0") != 0);
+    size_t at = 0;
+    for (size_t index = 0; index < count; index++) {
+        uint32_t length;
+        memcpy(&length, keys.bytes + at, sizeof length);
+        at += sizeof length;
+        char *key = allocate_bytes(length + 1);
+        memcpy(key, keys.bytes + at, length);
+        key[length] = '\0';
+        at += length;
+        each(command, key, length, context);
+        free(key);
+    }
+    free(keys.bytes);
+}
+
+static void rtc_delete_key(RtCommand *command, const char *key, size_t length, void *context) {
+    (void)context;
+    RdReply *reply = rtc_call(command, 2, (const char *const[]){"UNLINK", key},
+                              (const size_t[]){6, length});
+    rd_reply_free(reply);
+}
+
+typedef struct RtRename {
+    size_t from_length;
+    const char *to;
+} RtRename;
+
+static void rtc_rename_key(RtCommand *command, const char *key, size_t length, void *context) {
+    RtRename *rename = context;
+    Text target = {0};
+    text_add_c(&target, rename->to);
+    text_add(&target, key + rename->from_length, length - rename->from_length);
+    RdReply *reply = rtc_call(command, 3, (const char *const[]){"RENAME", key, target.bytes},
+                              (const size_t[]){6, length, target.length});
+    rd_reply_free(reply);
+    free(target.bytes);
+}
+
+static void rtc_mark_reshaped(RtConn *conn, const char *table) {
+    for (size_t index = 0; index < conn->reshaped_count; index++) {
+        if (strcmp(conn->reshaped[index], table) == 0) {
+            return;
+        }
+    }
+    conn->reshaped = realloc(conn->reshaped, (conn->reshaped_count + 1) * sizeof(char *));
+    if (conn->reshaped == NULL) {
+        out_of_memory();
+    }
+    conn->reshaped[conn->reshaped_count++] = copy_text(table);
+}
+
+static void rtc_drop(RtCommand *command, const char *table) {
+    char *pattern = text_format("t:%s:*", table);
+    rtc_scan(command, pattern, rtc_delete_key, NULL);
+    free(pattern);
+}
+
+// The ids of a table's rows.
+static void rtc_ids(RtCommand *command, const char *table, RtIds *ids) {
+    char *key = text_format("t:%s:ids", table);
+    RdReply *reply = rtc_call(command, 4, (const char *const[]){"ZRANGE", key, "0", "-1"}, NULL);
+    rt_ids_of(ids, reply);
+    rd_reply_free(reply);
+    free(key);
+}
+
+// An update of every row of a table (a migration's): `$unset`, `$rename`
+// and `$set` of fields, on the rows that `filter` (`{}` or `{field:
+// {$exists: false}}`) picks.
+static void rtc_update(RtCommand *command, const char *table, const unsigned char *filter,
+                       const unsigned char *change) {
+    const char *absent = NULL;
+    BsonIter condition;
+    bson_iter_start(&condition, filter);
+    if (bson_next(&condition)) {
+        absent = condition.key;
+    }
+    RtIds ids = {0};
+    rtc_ids(command, table, &ids);
+    for (size_t row = 0; row < ids.count; row++) {
+        char *key = text_format("t:%s:%" PRId64, table, ids.items[row]);
+        if (absent != NULL) {
+            RdReply *reply =
+                rtc_call(command, 3, (const char *const[]){"HEXISTS", key, absent}, NULL);
+            bool has = reply->number != 0;
+            rd_reply_free(reply);
+            if (has) {
+                free(key);
+                continue;
+            }
+        }
+        BsonIter operation;
+        bson_iter_start(&operation, change);
+        while (bson_next(&operation)) {
+            BsonIter field;
+            bson_iter_start(&field, operation.value);
+            while (bson_next(&field)) {
+                RdReply *reply = NULL;
+                if (strcmp(operation.key, "$unset") == 0) {
+                    reply = rtc_call(command, 3, (const char *const[]){"HDEL", key, field.key},
+                                     NULL);
+                } else if (strcmp(operation.key, "$rename") == 0) {
+                    const char *to = bson_text(&field);
+                    RdReply *old =
+                        rtc_call(command, 3, (const char *const[]){"HGET", key, field.key}, NULL);
+                    if (old->kind == '$' && to != NULL) {
+                        reply = rtc_call(command, 4, (const char *const[]){"HSET", key, to, old->text},
+                                         (const size_t[]){4, strlen(key), strlen(to), old->length});
+                        rd_reply_free(reply);
+                        reply = rtc_call(command, 3,
+                                         (const char *const[]){"HDEL", key, field.key}, NULL);
+                    }
+                    rd_reply_free(old);
+                } else if (strcmp(operation.key, "$set") == 0) {
+                    String *cell = cell_of(field.type, field.value, field.length);
+                    if (rt_is_null(cell)) {
+                        reply = rtc_call(command, 3,
+                                         (const char *const[]){"HDEL", key, field.key}, NULL);
+                    } else {
+                        reply = rtc_call(command, 4,
+                                         (const char *const[]){"HSET", key, field.key, cell->bytes},
+                                         (const size_t[]){4, strlen(key), strlen(field.key),
+                                                          (size_t)cell->length});
+                    }
+                    destrier_release(cell);
+                }
+                rd_reply_free(reply);
+            }
+        }
+        free(key);
+    }
+    free(ids.items);
+    rtc_mark_reshaped(command->conn, table);
+}
+
+// A table's indexes made again from its rows (the values kept as its
+// columns' kinds), after a migration.
+static void rtc_reindex(RtCommand *command, MetaTable *meta) {
+    char *pattern = text_format("t:%s:v:*", meta->name);
+    rtc_scan(command, pattern, rtc_delete_key, NULL);
+    free(pattern);
+    pattern = text_format("t:%s:n:*", meta->name);
+    rtc_scan(command, pattern, rtc_delete_key, NULL);
+    free(pattern);
+    RtIds ids = {0};
+    rtc_ids(command, meta->name, &ids);
+    for (size_t row = 0; row < ids.count; row++) {
+        char *key = text_format("t:%s:%" PRId64, meta->name, ids.items[row]);
+        char id[32];
+        snprintf(id, sizeof id, "%" PRId64, ids.items[row]);
+        RdReply *reply = rtc_call(command, 2, (const char *const[]){"HGETALL", key}, NULL);
+        for (size_t index = 0; index < meta->count; index++) {
+            MetaColumn *column = &meta->columns[index];
+            String *value = NULL;
+            for (size_t each = 0; reply->kind == '*' && each + 1 < reply->count; each += 2) {
+                RdReply *field = reply->items[each];
+                RdReply *held = reply->items[each + 1];
+                if (field->text != NULL && strcmp(field->text, column->name) == 0 &&
+                    held->length > 0) {
+                    value = tagged(held->text[0], held->text + 1, held->length - 1);
+                }
+            }
+            String *kept = value != NULL ? rt_as_kind(value, column->kind) : rt_null();
+            if (value != NULL && !rt_same(value, kept)) {
+                RdReply *done = rtc_call(
+                    command, 4, (const char *const[]){"HSET", key, column->name, kept->bytes},
+                    (const size_t[]){4, strlen(key), strlen(column->name), (size_t)kept->length});
+                rd_reply_free(done);
+            }
+            if (value != NULL) {
+                destrier_release(value);
+            }
+            if (rt_indexed(column)) {
+                Text set = {0};
+                rt_value_key(&set, meta->name, column->name, kept);
+                RdReply *done = rtc_call(command, 3, (const char *const[]){"SADD", set.bytes, id},
+                                         (const size_t[]){4, set.length, strlen(id)});
+                rd_reply_free(done);
+                free(set.bytes);
+                if (rt_number_kind(column->kind) && !rt_is_null(kept)) {
+                    char *sorted = text_format("t:%s:n:%s", meta->name, column->name);
+                    Text score = {0};
+                    mjson_number(&score, rt_number(kept));
+                    done = rtc_call(command, 4,
+                                    (const char *const[]){"ZADD", sorted, score.bytes, id}, NULL);
+                    rd_reply_free(done);
+                    free(score.bytes);
+                    free(sorted);
+                }
+            }
+            destrier_release(kept);
+        }
+        rd_reply_free(reply);
+        free(key);
+    }
+    free(ids.items);
+}
+
+// A MongoDB command of the schema's creation or migrations (written as
+// JSON by the `mongo` backend), as far as it concerns Redis.
+static char *rt_json_command(RtConn *conn, const char *json, List *parameters) {
+    Bson bson = {0};
+    char *failure = mjson_to_bson(json, parameters, &bson);
+    if (failure != NULL) {
+        return failure;
+    }
+    jmp_buf fail;
+    RtCommand command = {conn, &fail, NULL};
+    if (setjmp(fail) != 0) {
+        bson_free(&bson);
+        return command.failure;
+    }
+    const unsigned char *document = (const unsigned char *)bson.text.bytes;
+    BsonIter first;
+    bson_iter_start(&first, document);
+    if (!bson_next(&first)) {
+        bson_free(&bson);
+        return NULL;
+    }
+    const char *name = first.key;
+    const char *table = bson_text(&first);
+    if (conn->in_transaction) {
+        // Reads after it in the migration are not watched: it changes
+        // what they would watch.
+        conn->migrating = true;
+    }
+    if (strcmp(name, "drop") == 0 && table != NULL) {
+        rtc_drop(&command, table);
+    } else if (strcmp(name, "renameCollection") == 0 && table != NULL) {
+        BsonIter to;
+        if (bson_find(document, "to", &to) && bson_text(&to) != NULL) {
+            char *from = text_format("t:%s:", table);
+            char *target = text_format("t:%s:", bson_text(&to));
+            char *pattern = text_format("t:%s:*", table);
+            rtc_drop(&command, bson_text(&to));
+            RtRename rename = {strlen(from), target};
+            rtc_scan(&command, pattern, rtc_rename_key, &rename);
+            rtc_mark_reshaped(conn, bson_text(&to));
+            free(from);
+            free(target);
+            free(pattern);
+        }
+    } else if (strcmp(name, "update") == 0 && table != NULL) {
+        BsonIter updates;
+        if (bson_find(document, "updates", &updates) && updates.type == 0x04) {
+            BsonIter each;
+            bson_iter_start(&each, updates.value);
+            while (bson_next(&each)) {
+                BsonIter filter;
+                BsonIter change;
+                if (each.type == 0x03 && bson_find(each.value, "q", &filter) &&
+                    bson_find(each.value, "u", &change) && change.type == 0x03) {
+                    rtc_update(&command, table, filter.value, change.value);
+                }
+            }
+        }
+    } else if (strcmp(name, "create") != 0 && strcmp(name, "createIndexes") != 0 &&
+               strcmp(name, "collMod") != 0 && strcmp(name, "dropIndexes") != 0) {
+        bson_free(&bson);
+        return text_format("Redis cannot run the command `%s`", name);
+    }
+    bson_free(&bson);
+    return NULL;
+}
+
+// The key keeping a database's schema description.
+static char *rt_schema_key(RtConn *conn) {
+    return text_format("destrier:schema:%s", conn->owner->name);
+}
+
+// A schema's description: what the driver enforces from now on. Tables a
+// migration reshaped get their indexes again, and the description is
+// kept as the database's.
+static char *rt_description(RtConn *conn, const char *text) {
+    mongo_meta_set(conn->owner, text);
+    MongoMeta *meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    jmp_buf fail;
+    RtCommand command = {conn, &fail, NULL};
+    if (setjmp(fail) != 0) {
+        return command.failure;
+    }
+    for (size_t index = 0; index < conn->reshaped_count; index++) {
+        MetaTable *table = meta_table(meta, conn->reshaped[index]);
+        if (table != NULL) {
+            rtc_reindex(&command, table);
+        }
+        free(conn->reshaped[index]);
+        conn->reshaped[index] = NULL;
+    }
+    conn->reshaped_count = 0;
+    char *key = rt_schema_key(conn);
+    RdReply *reply = rtc_call(&command, 3, (const char *const[]){"SET", key, text}, NULL);
+    rd_reply_free(reply);
+    free(key);
+    return NULL;
+}
+
+// ----- The driver ------------------------------------------------------------------------
+
+static char *redis_tables_connect(Database *database, Connection *connection) {
+    RdAddress address;
+    memset(&address, 0, sizeof address);
+    char *failure = rd_address_parse(database->address, &address);
+    Redis *redis = failure == NULL ? rd_open(&address, &failure) : NULL;
+    rd_address_free(&address);
+    if (redis == NULL) {
+        char *message = text_format("cannot connect to Redis: %s",
+                                    failure != NULL ? failure : "unknown reason");
+        free(failure);
+        return message;
+    }
+    RtConn *conn = calloc(1, sizeof(RtConn));
+    if (conn == NULL) {
+        out_of_memory();
+    }
+    conn->redis = redis;
+    conn->owner = database;
+    unsigned char random[16];
+    if (destrier_random_bytes(random, sizeof random) != 0) {
+        memset(random, 0, sizeof random);
+        snprintf((char *)random, sizeof random, "%ld", (long)getpid());
+    }
+    for (size_t index = 0; index < sizeof random; index++) {
+        snprintf(conn->id + index * 2, 3, "%02x", random[index]);
+    }
+    connection->handle = conn;
+    return NULL;
+}
+
+static void redis_tables_disconnect(Connection *connection) {
+    RtConn *conn = connection->handle;
+    if (conn == NULL) {
+        return;
+    }
+    rt_forget(conn);
+    rt_leave(conn);
+    rt_lock_give_back(conn);
+    free(conn->changes);
+    free(conn->rows);
+    for (size_t index = 0; index < conn->reshaped_count; index++) {
+        free(conn->reshaped[index]);
+    }
+    free(conn->reshaped);
+    rd_close(conn->redis);
+    free(conn);
+}
+
+static char *redis_tables_execute(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed) {
+    (void)expected;
+    RtConn *conn = connection->handle;
+    const char *start = statement;
+    while (isspace((unsigned char)*start)) {
+        start++;
+    }
+    // `DESTRIER_REDIS_LOG=1`: each statement the driver runs, to stderr.
+    static _Atomic int logging = -1;
+    if (atomic_load_explicit(&logging, memory_order_relaxed) < 0) {
+        const char *value = getenv("DESTRIER_REDIS_LOG");
+        atomic_store_explicit(&logging, value != NULL && strcmp(value, "1") == 0,
+                              memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&logging, memory_order_relaxed) == 1) {
+        fprintf(stderr, "redis %s: %.300s\n", conn->owner->name, start);
+    }
+    char *failure = NULL;
+    if (*start == '#' || strncmp(start, "collection ", 11) == 0) {
+        failure = rt_description(conn, start);
+        connection->broken = conn->broken;
+        return failure;
+    }
+    if (*start == '{') {
+        // One command, or several separated by \x1c.
+        char *copy = copy_text(start);
+        char *each = copy;
+        while (failure == NULL && each != NULL) {
+            char *next = strchr(each, '\x1c');
+            if (next != NULL) {
+                *next++ = '\0';
+            }
+            failure = rt_json_command(conn, each, parameters);
+            each = next;
+        }
+        free(copy);
+        connection->broken = conn->broken;
+        return failure;
+    }
+    Parsed *parsed = NULL;
+    failure = statement_parsed(start, &parsed);
+    if (failure != NULL) {
+        return failure;
+    }
+    if (parsed->kind == S_TRANSACTION) {
+        failure = rt_transaction_statement(conn, parsed);
+        connection->broken = conn->broken;
+        return failure;
+    }
+    if (atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire) == NULL) {
+        // No description given yet (applying migrations): the one kept.
+        char *key = rt_schema_key(conn);
+        RdReply *reply = rd_call(conn->redis, 2, (const char *const[]){"GET", key}, NULL);
+        free(key);
+        if (reply != NULL && reply->kind == '$') {
+            mongo_meta_set(conn->owner, reply->text);
+        }
+        rd_reply_free(reply);
+    }
+    bool writes = parsed->kind != S_SELECT;
+    if (conn->in_transaction) {
+        // A failed write leaves nothing of itself behind.
+        RtChange *saved = writes ? rt_changes_copy(conn) : NULL;
+        size_t saved_count = conn->change_count;
+        failure = rt_statement(conn, parsed, parameters, cells, columns, changed,
+                               !conn->migrating);
+        if (saved != NULL) {
+            if (failure != NULL) {
+                rt_changes_restore(conn, saved, saved_count);
+            }
+            for (size_t index = 0; index < saved_count; index++) {
+                free(saved[index].table);
+            }
+            free(saved);
+        }
+        connection->broken = conn->broken;
+        return failure;
+    }
+    if (!writes) {
+        failure = rt_statement(conn, parsed, parameters, cells, columns, changed, false);
+        rt_forget(conn);
+        connection->broken = conn->broken;
+        return failure;
+    }
+    // A write on its own: all or nothing, tried again when another client
+    // changed what it read.
+    for (int tries = 0;; tries++) {
+        failure = rt_statement(conn, parsed, parameters, cells, columns, changed, true);
+        bool conflict = false;
+        char *ended = rt_finish(conn, failure == NULL, &conflict);
+        rt_forget(conn);
+        if (failure == NULL) {
+            failure = ended;
+        } else {
+            free(ended);
+        }
+        if (failure != NULL || !conflict || conn->broken) {
+            break;
+        }
+        if (tries >= RT_TRIES) {
+            failure = copy_text(RT_CONFLICT);
+            break;
+        }
+        cells_free(cells);
+        *columns = 0;
+        *changed = 0;
+        struct timespec pause = {0, (long)(1 + tries % 8) * 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    connection->broken = conn->broken;
+    return failure;
+}
+
+static char *redis_tables_compare(Connection *connection, const char *schema, const char *name,
+                                  bool *empty) {
+    RtConn *conn = connection->handle;
+    char *creation = schema_section(schema, DRIVER_REDIS);
+    if (creation[0] == '!') {
+        char *message = text_format("%s cannot be kept on Redis: %s", name, creation + 1);
+        free(creation);
+        return message;
+    }
+    free(creation);
+    char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_REDIS));
+    mongo_meta_set(conn->owner, expected);
+    *empty = false;
+    char *key = rt_schema_key(conn);
+    RdReply *reply = rd_call(conn->redis, 2, (const char *const[]){"GET", key}, NULL);
+    free(key);
+    if (reply == NULL || reply->kind == '-') {
+        char *message = text_format("cannot read the schema of %s: %s", name,
+                                    reply == NULL ? "the connection to Redis broke"
+                                                  : reply->text);
+        connection->broken = reply == NULL;
+        conn->broken = reply == NULL;
+        rd_reply_free(reply);
+        free(expected);
+        return message;
+    }
+    char *failure = NULL;
+    if (reply->kind != '$') {
+        *empty = true;
+    } else {
+        char *found_copy = copy_text(reply->text);
+        char *expected_copy = copy_text(expected);
+        char **found_lines = NULL;
+        char **expected_lines = NULL;
+        size_t found_count = description_lines(found_copy, &found_lines);
+        size_t expected_count = description_lines(expected_copy, &expected_lines);
+        const char *missing = NULL;
+        const char *extra = NULL;
+        for (size_t index = 0; index < expected_count && missing == NULL; index++) {
+            if (!has_line(found_lines, found_count, expected_lines[index])) {
+                missing = expected_lines[index];
+            }
+        }
+        for (size_t index = 0; index < found_count && extra == NULL; index++) {
+            if (!has_line(expected_lines, expected_count, found_lines[index])) {
+                extra = found_lines[index];
+            }
+        }
+        if (missing != NULL) {
+            failure = text_format(
+                "the database does not match the schema declared for %s: it has no %s", name,
+                missing);
+        } else if (extra != NULL) {
+            failure = text_format("the database does not match the schema declared for %s: it "
+                                  "has %s, which the schema does not declare",
+                                  name, extra);
+        }
+        free(found_lines);
+        free(expected_lines);
+        free(found_copy);
+        free(expected_copy);
+    }
+    rd_reply_free(reply);
+    free(expected);
+    return failure;
+}
+
+static char *redis_tables_create(Connection *connection, const char *schema, const char *name,
+                                 const char *also) {
+    RtConn *conn = connection->handle;
+    char *creation = schema_section(schema, DRIVER_REDIS);
+    char *failure = mongo_script(connection, creation, "\x1f");
+    free(creation);
+    if (failure == NULL && also != NULL) {
+        failure = mongo_script(connection, also, ";\n");
+    }
+    if (failure == NULL) {
+        char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_REDIS));
+        failure = rt_description(conn, expected);
+        free(expected);
+    }
+    if (failure != NULL) {
+        char *message = text_format("cannot create the tables of %s: %s", name, failure);
+        free(failure);
+        return message;
+    }
+    return NULL;
+}

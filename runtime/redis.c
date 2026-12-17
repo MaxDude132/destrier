@@ -1369,3 +1369,8 @@ void destrier_redis_subscribe(String *target, String *url, String *key, Closure 
     }
     pthread_detach(thread);
 }
+
+// Tables kept in Redis, for programs that use the `sql` module.
+#ifdef DESTRIER_SQL
+#include "redis_tables.c"
+#endif

@@ -49,6 +49,7 @@ const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
+const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled.a"));
@@ -570,9 +571,13 @@ pub fn link_program(
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_MAIL".into());
     }
-    if uses.redis {
+    // Tables may be kept in Redis: a program using SQL gets the Redis part
+    // too, with its tables (redis_tables.c).
+    if uses.redis || uses.sql {
         source.push_str("\n#include \"redis.c\"\n");
         std::fs::write(work.path.join("redis.c"), REDIS_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("redis_tables.c"), REDIS_TABLES_RUNTIME)
+            .map_err(write_error)?;
         extra.push("-DDESTRIER_REDIS".into());
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
@@ -777,6 +782,7 @@ fn compiled_runtime(
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
         REDIS_RUNTIME,
+        REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
     ] {
         key.add(part.as_bytes());

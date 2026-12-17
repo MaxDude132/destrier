@@ -79,8 +79,9 @@ fun mongo(url: String) -> Location {
 //
 // `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
 // `postgres://...` (also `postgresql://...`), `mysql://...`,
-// `mariadb://...` or `mongodb://...` (MongoDB is left out when the schema
-// uses raw SQL, views or triggers). Any other URL fails every statement with a `SqlError`.
+// `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`;
+// MongoDB and Redis are left out when the schema uses raw SQL, views or
+// triggers). Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
@@ -93,6 +94,9 @@ fun connect(url: String) -> Location {
     }
     if url.starts_with("mongodb://") {
         return Location("mongo", url)
+    }
+    if url.starts_with("redis://") || url.starts_with("rediss://") {
+        return Location("redis", url)
     }
     if url.starts_with("sqlite:") {
         path = url.slice(7, url.length())

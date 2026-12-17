@@ -145,9 +145,9 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                         keys[0].span,
                     )
                     .with_label("a Redis key")
-                    .with_help(format!(
-                        "declare the database `on redis(url)`, or keep the keys in a database of their own on Redis"
-                    )),
+                    .with_help(
+                        "declare the database `on redis(url)`, or keep the keys in a database of their own on Redis",
+                    ),
                 );
             }
             blocks.push(RedisBlock {

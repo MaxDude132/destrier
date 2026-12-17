@@ -31,17 +31,18 @@ pub fn excluded(reason: &str) -> String {
     format!("{EXCLUDED}{reason}")
 }
 
-/// Why a schema cannot run on MongoDB, when it cannot.
-pub fn unsupported(schema: &Schema) -> Option<String> {
+/// Why a schema cannot run on `database` (MongoDB or Redis), when it
+/// cannot.
+pub fn unsupported(schema: &Schema, database: &str) -> Option<String> {
     if !schema.views.is_empty() {
         return Some(format!(
-            "the database {} has views, which MongoDB does not run",
+            "the database {} has views, which {database} does not run",
             schema.short
         ));
     }
     if !schema.triggers.is_empty() {
         return Some(format!(
-            "the database {} has triggers, which MongoDB does not run",
+            "the database {} has triggers, which {database} does not run",
             schema.short
         ));
     }
@@ -393,6 +394,14 @@ impl Backend for Mongo {
         "mongo"
     }
 
+    fn runs_sql(&self) -> bool {
+        false
+    }
+
+    fn title(&self) -> &'static str {
+        "MongoDB"
+    }
+
     fn column_type(&self, kind: Kind) -> String {
         bson_type(kind).to_string()
     }
@@ -418,7 +427,7 @@ impl Backend for Mongo {
     }
 
     fn creation(&self, schema: &Schema, order: &[usize]) -> Vec<String> {
-        if let Some(reason) = unsupported(schema) {
+        if let Some(reason) = unsupported(schema, self.title()) {
             return vec![excluded(&reason)];
         }
         let mut commands: Vec<String> = order

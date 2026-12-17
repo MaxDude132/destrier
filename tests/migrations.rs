@@ -2,7 +2,8 @@
 //! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
 //! Postgres (whose database they empty first, like `tests/sql.rs`); the
 //! same on MySQL and MariaDB with `DESTRIER_MYSQL_URL` and
-//! `DESTRIER_MARIADB_URL`, and on MongoDB with `DESTRIER_MONGO_URL`.
+//! `DESTRIER_MARIADB_URL`, on MongoDB with `DESTRIER_MONGO_URL`, and on
+//! Redis with `DESTRIER_REDIS_URL`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -937,15 +938,19 @@ fn mysql_like(variable: &str, function: &str) {
 /// tests of views, triggers and raw SQL are left out.
 fn on_server(url: &str, function: &str, emptying: &str, sql: bool) {
     let location = format!("{function}({url:?})");
-    let reset_work = work(&format!("{function}-reset"));
-    write(
-        &reset_work,
-        "reset.dst",
-        &format!(
-            "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n{emptying}}}\n\nrun()!\n"
-        ),
+    let reset = format!(
+        "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! SqlError {{\n{emptying}}}\n\nrun()!\n"
     );
+    on_server_with(function, &location, &reset, sql);
+}
+
+/// The migration tests on the database at `location`, emptied by the
+/// program `reset`.
+fn on_server_with(function: &str, location: &str, reset: &str, sql: bool) {
+    let location = location.to_string();
+    let reset_work = work(&format!("{function}-reset"));
+    write(&reset_work, "reset.dst", reset);
     let clear = || {
         succeeds(&reset_work, &["run", "reset.dst"], "");
     };
@@ -985,6 +990,20 @@ fn mysql() {
 #[test]
 fn mariadb() {
     mysql_like("DESTRIER_MARIADB_URL", "mariadb");
+}
+
+/// Tables kept in Redis, through `connect`: the tests without raw SQL.
+#[test]
+fn redis() {
+    let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
+        eprintln!("skipped: set DESTRIER_REDIS_URL to test redis");
+        return;
+    };
+    let reset = format!(
+        "from redis import redis, RedisError\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
+         fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+    );
+    on_server_with("connect", &format!("connect({url:?})"), &reset, false);
 }
 
 #[test]

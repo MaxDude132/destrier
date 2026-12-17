@@ -1,8 +1,9 @@
 # Redis
 
-A [store](stores.md) lives in the memory of one process. When several server processes (or a server and a worker) must share counters, queues, sessions or messages, keep them in [Redis](https://redis.io). The `redis` module does it two ways:
+A [store](stores.md) lives in the memory of one process. When several server processes (or a server and a worker) must share counters, queues, sessions or messages, keep them in [Redis](https://redis.io). The `redis` module does it three ways:
 
-- **Declared keys**: a `redis` block lists the keys a program uses, each with its kind and the type of its values, like the tables of a [database](sql.md).
+- **Tables**: `database Cache on redis(url) { table ... }` keeps tables in Redis, with the functions tables have on every [database](sql.md) (see [Tables on Redis](#tables-on-redis)).
+- **Declared keys**: the same database lists the keys a program uses, each with its kind and the type of its values, beside its tables.
 - **Stores kept in Redis**: `store Sessions: Session on redis(url)` is a store with the same functions, shared by every process.
 
 The client is part of the runtime: it speaks Redis's protocol itself, over TLS for `rediss://` URLs, with no library to install. Values are kept as [JSON](json.md), so any type works: numbers, text, lists, maps, your own classes.
@@ -60,6 +61,30 @@ Every function can fail with a `RedisError` (no connection, a refused sign-in, a
 Every kind but `channel` also has `forget()` (deletes the key), `expire(after: Duration)` (the key is gone once that much time has passed) and `exists() -> Bool`. Each class has `redis_key()`, the key's name in Redis.
 
 A `list` with `push` and `pop` is a queue: one process pushes jobs, others pop them.
+
+## Tables on Redis
+
+A database on Redis may hold tables, written as on any database, and its keys beside them:
+
+```destrier check
+from redis import redis
+from sql import SqlError
+
+database Shop on redis("redis://localhost:6379") {
+    table Product {
+        name: String unique
+        price: Float
+        stock: Int = 0
+    }
+    counter Views(product: Int)
+}
+
+fun cheap() -> List<Product> ! SqlError {
+    Product.filter(Product.price < 10.0).order_by(Product.name).all()
+}
+```
+
+Filters on a column use a set of ids that Redis keeps for each of its values (and a sorted set for numbers), so `Product.filter(Product.name == "lamp")` reads one set and one row. Atomic blocks watch what they read and write all at once when they end, running again when another client changed it. What differs from the SQL databases is listed under [Redis](sql.md#redis) in the `sql` module; raw SQL is not available, and `run` is.
 
 ## Channels
 

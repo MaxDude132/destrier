@@ -951,9 +951,11 @@ impl<'p> Index<'p> {
                         match member {
                             DatabaseMember::Table(table) => index.table(table),
                             DatabaseMember::Key(key) => {
-                                index
-                                    .declarations
-                                    .push((key.name.name.clone(), key.name.span, key.span));
+                                index.declarations.push((
+                                    key.name.name.clone(),
+                                    key.name.span,
+                                    key.span,
+                                ));
                                 for parameter in &key.parameters {
                                     if let Parameter::Named {
                                         type_expression, ..
@@ -1754,7 +1756,8 @@ fn database_member_symbol(text: &str, member: &DatabaseMember) -> Value {
             trigger.span,
             trigger.name.span,
             Vec::new(),
-        ),        DatabaseMember::Key(key) => {
+        ),
+        DatabaseMember::Key(key) => {
             symbol(text, &key.name.name, 8, key.span, key.name.span, Vec::new())
         }
     }

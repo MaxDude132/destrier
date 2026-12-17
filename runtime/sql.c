@@ -316,8 +316,16 @@ static char *unexpected_message(Expected *expected) {
 // (src/sql/backend/mod.rs, BACKENDS), which is the order of their sections
 // in a schema's text. DRIVER_INVALID: a `connect` URL of no known kind;
 // every use fails.
-enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_MONGO, DRIVER_INVALID };
-#define DRIVER_COUNT 5
+enum {
+    DRIVER_SQLITE,
+    DRIVER_POSTGRES,
+    DRIVER_MYSQL,
+    DRIVER_MARIADB,
+    DRIVER_MONGO,
+    DRIVER_REDIS,
+    DRIVER_INVALID
+};
+#define DRIVER_COUNT 6
 
 // The sections of a schema's text (src/sql/schema.rs, `sections`): each
 // driver's statements creating it, then each driver's query describing an
@@ -330,6 +338,12 @@ enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_MONG
 
 static bool driver_is_mysql(int driver) {
     return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
+}
+
+// MongoDB and Redis: no SQL of their own; they run the statements' SQL
+// (mongo.c, redis_tables.c), and their schema changes are not undone.
+static bool driver_is_document(int driver) {
+    return driver == DRIVER_MONGO || driver == DRIVER_REDIS;
 }
 
 typedef struct Connection {
@@ -421,6 +435,7 @@ static Database *database_for(const char *name, const char *driver, const char *
                            : strcmp(driver, "mysql") == 0   ? DRIVER_MYSQL
                            : strcmp(driver, "mariadb") == 0 ? DRIVER_MARIADB
                            : strcmp(driver, "mongo") == 0   ? DRIVER_MONGO
+                           : strcmp(driver, "redis") == 0   ? DRIVER_REDIS
                                                             : DRIVER_INVALID;
         char *test_address = test_database_address(name, database->driver, address);
         if (test_address != NULL) {
@@ -535,6 +550,17 @@ static char *mongo_compare(Connection *connection, const char *schema, const cha
                            bool *empty);
 static char *mongo_create(Connection *connection, const char *schema, const char *name,
                           const char *also);
+// Tables kept in Redis: redis_tables.c, included at the end of redis.c,
+// which every program using the `sql` module is built with.
+static char *redis_tables_connect(Database *database, Connection *connection);
+static void redis_tables_disconnect(Connection *connection);
+static char *redis_tables_execute(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed);
+static char *redis_tables_compare(Connection *connection, const char *schema, const char *name,
+                                  bool *empty);
+static char *redis_tables_create(Connection *connection, const char *schema, const char *name,
+                                 const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
@@ -551,6 +577,10 @@ static char *driver_execute(Connection *connection, const char *statement, List 
     if (connection->driver == DRIVER_MONGO) {
         return mongo_execute(connection, statement, parameters, expected, cells, columns,
                              changed);
+    }
+    if (connection->driver == DRIVER_REDIS) {
+        return redis_tables_execute(connection, statement, parameters, expected, cells, columns,
+                                    changed);
     }
     return postgres_execute(connection, statement, parameters, expected, cells, columns,
                             changed);
@@ -573,6 +603,8 @@ static void connection_close(Connection *connection) {
         mysql_disconnect(connection);
     } else if (connection->driver == DRIVER_MONGO) {
         mongo_disconnect(connection);
+    } else if (connection->driver == DRIVER_REDIS) {
+        redis_tables_disconnect(connection);
     } else {
         postgres_disconnect(connection);
     }
@@ -699,11 +731,12 @@ static char *connection_take(Database *database, const char *schema, Connection 
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
                 : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
                 : database->driver == DRIVER_MONGO    ? mongo_connect(database, connection)
-                                                      : text_format(
-                                                            "unknown database URL `%s`: it starts "
-                                                            "with sqlite:, postgres://, mysql://, "
-                                                            "mariadb:// or mongodb://",
-                                                            database->address);
+                : database->driver == DRIVER_REDIS
+                    ? redis_tables_connect(database, connection)
+                    : text_format("unknown database URL `%s`: it starts with sqlite:, "
+                                  "postgres://, mysql://, mariadb://, mongodb://, redis:// or "
+                                  "rediss://",
+                                  database->address);
         if (error != NULL) {
             free(connection);
             connection = NULL;
@@ -834,7 +867,7 @@ typedef struct Transaction {
 static void transaction_unlock(Transaction *transaction) {
     if (transaction->named) {
         free(driver_command(transaction->connection, "DO RELEASE_ALL_LOCKS()"));
-    } else if (transaction->alone && transaction->connection->driver == DRIVER_MONGO) {
+    } else if (transaction->alone && driver_is_document(transaction->connection->driver)) {
         free(driver_command(transaction->connection, "DESTRIER UNLOCK"));
     } else if (transaction->alone) {
         free(driver_command(transaction->connection,
@@ -988,7 +1021,7 @@ static char *group_connection(Database *database, const char *schema, Connection
             database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
             : driver_is_mysql(database->driver)
                 ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
-                : database->driver == DRIVER_MONGO ? "BEGIN"
+                : driver_is_document(database->driver) ? "BEGIN"
                 : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
                               : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
@@ -996,11 +1029,12 @@ static char *group_connection(Database *database, const char *schema, Connection
         // same lock alone before it begins, so that it waits for those
         // running to end and new ones wait for it: a block that keeps
         // meeting others (a row everyone changes) still gets through.
-        // MongoDB has no such lock: a lock document does the same (mongo.c).
+        // MongoDB and Redis have no such lock: a lock document (mongo.c)
+        // or key (redis_tables.c) does the same.
         bool alone = atomic_retrying &&
-                     (database->driver == DRIVER_POSTGRES || database->driver == DRIVER_MONGO);
+                     (database->driver == DRIVER_POSTGRES || driver_is_document(database->driver));
         error = !alone                             ? NULL
-                : database->driver == DRIVER_MONGO ? driver_command(connection, "DESTRIER LOCK")
+                : driver_is_document(database->driver) ? driver_command(connection, "DESTRIER LOCK")
                                                    : driver_command(connection,
                                                                     "SELECT pg_advisory_lock(" ATOMIC_LOCK ")");
         // MySQL and MariaDB have no shared named lock: every atomic
@@ -3176,6 +3210,8 @@ static char *driver_compare(Connection *connection, const char *schema, const ch
                ? mysql_compare(connection, schema, name, empty)
            : connection->driver == DRIVER_MONGO
                ? mongo_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_compare(connection, schema, name, empty)
                : postgres_compare(connection, schema, name, empty);
 }
 
@@ -3186,6 +3222,8 @@ static char *driver_create(Connection *connection, const char *schema, const cha
                ? mysql_create(connection, schema, name, also)
            : connection->driver == DRIVER_MONGO
                ? mongo_create(connection, schema, name, also)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_create(connection, schema, name, also)
                : postgres_create(connection, schema, name, also);
 }
 
@@ -3213,7 +3251,7 @@ static char *driver_query(Connection *connection, const char *statement, Cells *
 
 // MySQL keys only text of a known length.
 static const char *migration_table_statement(int driver) {
-    if (driver == DRIVER_MONGO) {
+    if (driver_is_document(driver)) {
         return "{\"create\": \"destrier_migration\"}";
     }
     if (driver_is_mysql(driver)) {
@@ -3231,7 +3269,7 @@ static char *migration_record(Connection *connection, const char *database,
                               const char *migration) {
     char *quoted_database = sql_text(database);
     char *quoted_name = sql_text(migration);
-    if (connection->driver == DRIVER_MONGO) {
+    if (driver_is_document(connection->driver)) {
         // The time as the program knows it, in UTC.
         time_t now = time(NULL);
         struct tm moment;
@@ -3267,7 +3305,7 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
         : driver_is_mysql(connection->driver)
             ? "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
               "TABLE_NAME = 'destrier_migration'"
-        : connection->driver == DRIVER_MONGO
+        : driver_is_document(connection->driver)
             ? "SELECT count(*) FROM \"destrier_migration\""
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
               "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
@@ -3478,7 +3516,7 @@ static char *run_each(Connection *connection, const char *script) {
             char *message = text_format("%s (in `%s`)", failure, shown);
             free(failure);
             failure = message;
-            if (driver_is_mysql(connection->driver) || connection->driver == DRIVER_MONGO) {
+            if (driver_is_mysql(connection->driver) || driver_is_document(connection->driver)) {
                 Text applied = {0};
                 for (size_t done = 0; done < index; done++) {
                     const char *text = statements[done][0] == '\x1c' ? "a key dropped"
@@ -3642,7 +3680,7 @@ static List *migration_command(Database *database, const char *schema, const cha
             if (failure == NULL) {
                 failure = driver_command(connection, "BEGIN IMMEDIATE");
             }
-        } else if (driver_is_mysql(database->driver) || database->driver == DRIVER_MONGO) {
+        } else if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
             // Changes of the schema commit by themselves: the transaction
             // only holds a `data` block's statements and the record. The
             // lock taken at the start keeps other programs out.
@@ -3699,7 +3737,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         if (failure != NULL) {
             return migration_failed(error, failure);
         }
-        if (driver_is_mysql(database->driver) || database->driver == DRIVER_MONGO) {
+        if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
             free(database->changed_schema);
             database->changed_schema = copy_text(script);
             static pthread_once_t registered = PTHREAD_ONCE_INIT;

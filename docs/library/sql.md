@@ -164,7 +164,7 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 }
 ```
 
-- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...`, `mariadb://...` or `mongodb://...`, read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs. A database that runs raw SQL, or has views or triggers, cannot be on MongoDB: a `mongodb://` URL then fails when the database is first used, naming why.
+- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...`, `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs. A database that runs raw SQL, or has views or triggers, cannot be on MongoDB or Redis: such a URL then fails when the database is first used, naming why.
 
 ```destrier check
 from sql import connect, SqlError
@@ -181,6 +181,7 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
 - `mysql(url)` (MySQL 8.0 or later) and `mariadb(url)` (MariaDB 10.6 or later): `mysql://user:password@host:port/name?ssl-mode=...` (`mariadb://` the same). The user defaults to `USER`, the password to `MYSQL_PWD` (else none), the host to `localhost` and the port to 3306; a host starting with `/`, or `?socket=/path`, is the server's Unix socket. Signing in works with `caching_sha2_password` (MySQL's default: over TLS or a socket, or else with the server's RSA key) and `mysql_native_password`. The two are separate kinds, as their SQL differs: a `mysql` URL on a MariaDB server (or the other way round) fails with a `SqlError` saying which it is. See [MySQL and MariaDB](#mysql-and-mariadb) for what differs.
 - `mongo(url)` (MongoDB 6.0 or later, run as a replica set): `mongodb://user:password@host:port/name?tls=true&authSource=admin`. A user signs in with `SCRAM-SHA-256`, against `authSource` (`admin` when not given); the host defaults to `localhost` and the port to 27017. `mongodb+srv://` is not read: give the members' address. See [MongoDB](#mongodb) for what differs.
+- `redis(url)`, from the [`redis`](redis.md) module: tables kept in Redis, with the URLs of that module. See [Redis](#redis) for what differs.
 - `ssl-mode` is read as MySQL's client reads it: `DISABLED`, `PREFERRED` (the default), `REQUIRED`, `VERIFY_CA` and `VERIFY_IDENTITY`, with the trusted authorities in `ssl-ca=path` (libpq's words, `sslmode=require` and so on, work too).
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `dst`.
 
@@ -214,6 +215,17 @@ Tables are collections, with the same functions as on the other databases: the c
 - A change of the schema (a migration's) commits what came before it, as on MySQL: when a migration fails after one, `dst migrate` lists what was applied.
 - There is no raw SQL, no views and no triggers: a database fixed to `mongo(...)` that has them does not compile. Instead, `Shop.command(json)` sends a MongoDB command written as JSON (`"\{\"count\": \"user\"}"`) and gives the reply as JSON; it exists only on a database fixed to `mongo(...)`. In a migration's `data` block, the SQL that `dst migrations make` writes runs on MongoDB too.
 - Text compares exactly, as on the other databases; `contains`, `starts_with` and `icontains` are regular expressions.
+
+### Redis
+
+A database fixed to `redis(url)` (from the [`redis`](redis.md) module) keeps its tables in Redis, with the same functions as on the other databases, and may also declare Redis's own keys and channels (see [Redis](redis.md)). Redis runs no queries: the runtime runs each statement itself, reading only what Redis's own structures point it to. What differs:
+
+- A row is a hash, `t:<table>:<id>`; its `id` is an `Int` counted per table. Every column but vectors is indexed: a set of the ids of the rows holding each value, and for `Int` and `Float` columns a sorted set by value. A condition `==`, `in`, `== none`, or a range on a number or on `id` reads only those sets; the rows found are then checked against the whole condition, and what the sets cannot answer (`contains`, a computed value) is worked out on those rows. A filter with no such part reads every row of the table, so filter on columns where you can.
+- Defaults, columns that may not be `none`, references (and what deleting a referenced row does) and unique columns are enforced by the runtime. The schema is kept in Redis (`destrier:schema:<database>`) and checked when the database is first used; migrations change the rows, and make a reshaped table's indexes again.
+- `atomic` blocks read with `WATCH` and write in one `MULTI`/`EXEC` when they end: when another client changed what a block read, it runs again, as on Postgres. Each statement outside a block does the same on its own.
+- There is no raw SQL, no views and no triggers, as on MongoDB; `run([...])` sends any Redis command instead. In a migration's `data` block, the SQL that `dst migrations make` writes runs on Redis too.
+- Text compares exactly; `lower` (and so `icontains`) knows the letters of ASCII and Latin-1.
+- `DESTRIER_REDIS_LOG=1` prints each statement the runtime runs.
 
 ## Rows: the table functions
 

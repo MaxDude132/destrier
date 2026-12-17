@@ -355,13 +355,13 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         .collect();
     let backends: Vec<Vec<&'static dyn Backend>> = backends;
     for (index, schema) in schemas.iter().enumerate() {
-        if backends[index]
-            .iter()
-            .all(|backend| backend.driver() == "mongo")
-            && let Some(reason) = backend::mongo_unsupported(schema)
+        if let [only] = backends[index][..]
+            && !only.runs_sql()
+            && let Some(reason) = backend::unsupported(schema, only.title())
         {
             errors.push(
-                Diagnostic::error(reason, schema.span).with_label("this database is on MongoDB"),
+                Diagnostic::error(reason, schema.span)
+                    .with_label(format!("this database is on {}", only.title())),
             );
         }
     }
@@ -383,6 +383,21 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     };
 
     // The calls first: raw statements add functions to their database.
+    let redis_keys = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Class(class)
+                if class
+                    .methods
+                    .iter()
+                    .any(|method| method.name.name == "redis_key") =>
+            {
+                Some(class.name.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
     let mut rewriter = Rewriter {
         generator: &mut generator,
         scopes: Vec::new(),
@@ -390,6 +405,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         errors: Vec::new(),
         qualifier: None,
         joins: None,
+        redis_keys,
     };
     for item in &program.items {
         if let Item::Function(function) = item
@@ -490,6 +506,9 @@ struct Generator<'a> {
 
 /// The backends a database at `location` may be.
 fn backends_of(location: &Expression) -> Vec<&'static dyn Backend> {
+    if crate::redis::on_redis(location) {
+        return vec![&backend::Redis];
+    }
     if let ExpressionKind::Call { callee, .. } = &location.kind
         && let ExpressionKind::Name(name) = &callee.kind
         && let Some(driver) = name.strip_prefix("sql.")
@@ -798,25 +817,26 @@ impl Generator<'_> {
     }
 
     fn database(&mut self, index: usize, creation: &str) {
-        // Raw SQL leaves MongoDB out of a database any backend may hold.
-        let mongo = self.backends[index]
-            .iter()
-            .position(|backend| backend.driver() == "mongo");
-        let only_mongo = mongo.is_some() && self.backends[index].len() == 1;
+        // Raw SQL leaves MongoDB and Redis out of a database any backend
+        // may hold.
+        let only_mongo = matches!(self.backends[index][..], [only] if only.driver() == "mongo");
         let raw = self.raw.iter().any(|statement| statement.schema == index);
         let owned;
         let mut creation = creation;
-        if raw && mongo.is_some() {
-            let position = BACKENDS
-                .iter()
-                .position(|backend| backend.driver() == "mongo")
-                .unwrap_or_default();
+        if raw {
             let mut sections: Vec<String> = creation.split('\x1e').map(str::to_string).collect();
-            if position < sections.len() {
-                sections[position] = backend::mongo_excluded(&format!(
-                    "the database {} runs raw SQL, which MongoDB has not got",
-                    self.schemas[index].short
-                ));
+            for backend in &self.backends[index] {
+                let position = BACKENDS
+                    .iter()
+                    .position(|each| each.driver() == backend.driver())
+                    .unwrap_or_default();
+                if !backend.runs_sql() && position < sections.len() {
+                    sections[position] = backend::excluded(&format!(
+                        "the database {} runs raw SQL, which {} has not got",
+                        self.schemas[index].short,
+                        backend.title()
+                    ));
+                }
             }
             owned = sections.join("\x1e");
             creation = &owned;
@@ -2244,6 +2264,9 @@ struct Rewriter<'g, 'a> {
     qualifier: Option<String>,
     /// The relations a condition reads, joined (see [`Joins`]).
     joins: Option<Joins>,
+    /// The classes of Redis keys (`value Greeting: String`), whose `get()`
+    /// is their own.
+    redis_keys: std::collections::HashSet<String>,
 }
 
 /// A condition reading many-to-many relations (`Project.technologies.name
@@ -2665,8 +2688,16 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             return true;
         }
-        // `query.get()`: the only row of a query.
-        if method == "get" && arguments.is_empty() {
+        // `query.get()`: the only row of a query (not a Redis key's value:
+        // `Greeting.get()`, `Hits(page).get()`).
+        let redis_key = match &object.kind {
+            ExpressionKind::Name(name) => self.redis_keys.contains(name),
+            ExpressionKind::Call { callee, .. } => {
+                matches!(&callee.kind, ExpressionKind::Name(name) if self.redis_keys.contains(name))
+            }
+            _ => false,
+        };
+        if method == "get" && arguments.is_empty() && !redis_key {
             let span = expression.span;
             let object = (**object).clone();
             *expression = call(crate::sql::field(object, "only#", span), Vec::new(), span);
@@ -2690,23 +2721,25 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         span: Span,
     ) -> Option<Expression> {
         let error = |message: &str, at: Span| Diagnostic::error(message.to_string(), at);
-        // A migration's `data` block may: MongoDB runs the SQL that
-        // `dst migrations make` writes there.
+        // A migration's `data` block may: MongoDB and Redis run the SQL
+        // that `dst migrations make` writes there.
         if !self.generator.historical[schema]
-            && self.generator.backends[schema]
-                .iter()
-                .all(|backend| backend.driver() == "mongo")
+            && let [only] = self.generator.backends[schema][..]
+            && !only.runs_sql()
         {
             let short = self.schemas()[schema].short.clone();
+            let help = if only.driver() == "mongo" {
+                format!("send a MongoDB command as JSON with `{short}.command(\"\\{{...}}\")`")
+            } else {
+                format!("send a Redis command with `{short}.run([...])`")
+            };
             self.errors.push(
                 error(
-                    &format!("`{method}` runs SQL, which MongoDB has not got"),
+                    &format!("`{method}` runs SQL, which {} has not got", only.title()),
                     span,
                 )
-                .with_label("this database is on MongoDB")
-                .with_help(format!(
-                    "send a MongoDB command as JSON with `{short}.command(\"\\{{...}}\")`"
-                )),
+                .with_label(format!("this database is on {}", only.title()))
+                .with_help(help),
             );
             return None;
         }

@@ -1,18 +1,21 @@
 //! The kinds of database, each a [`Backend`] writing its own text for the
 //! database-neutral statements of [`super::query`], for the schemas of
 //! [`super::schema`] and for the migrations of [`super::migrate`]: SQLite
-//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]). A new kind of database is one
+//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]),
+//! MongoDB ([`Mongo`]) and Redis ([`Redis`]). A new kind of database is one
 //! more backend here, listed in [`BACKENDS`], with its driver in the runtime
 //! (`runtime/sql.c`).
 
 mod mongo;
 mod mysql;
 mod postgres;
+mod redis;
 mod sqlite;
 
-pub use mongo::{Mongo, excluded as mongo_excluded, unsupported as mongo_unsupported};
+pub use mongo::{Mongo, excluded, unsupported};
 pub use mysql::{EACH, MARIADB, MYSQL, Mysql, THEN};
 pub use postgres::Postgres;
+pub use redis::Redis;
 pub use sqlite::Sqlite;
 
 use super::analyze::{Kind, Operation};
@@ -28,6 +31,18 @@ use std::fmt::Write;
 pub trait Backend: Sync {
     /// The driver of a `sql.Location` this backend serves.
     fn driver(&self) -> &'static str;
+
+    /// Whether the database runs SQL of its own: raw SQL, views and
+    /// triggers. MongoDB and Redis do not (their drivers run the
+    /// statements' SQL themselves).
+    fn runs_sql(&self) -> bool {
+        true
+    }
+
+    /// The database's name, for messages.
+    fn title(&self) -> &'static str {
+        "SQL"
+    }
 
     // ----- Statements ----------------------------------------------------
 
@@ -627,7 +642,7 @@ fn trigger_timing(schema: &Schema, trigger: usize) -> (&'static str, &'static st
 /// Every backend, in the order of the runtime's sections for them (the
 /// creation statements, the statements of a migration) and the order the
 /// generated code tries them.
-pub static BACKENDS: [&dyn Backend; 5] = [&Sqlite, &Postgres, &MYSQL, &MARIADB, &Mongo];
+pub static BACKENDS: [&dyn Backend; 6] = [&Sqlite, &Postgres, &MYSQL, &MARIADB, &Mongo, &Redis];
 
 /// The backend of a driver.
 pub fn backend(driver: &str) -> Option<&'static dyn Backend> {
