@@ -218,6 +218,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<(PointerValue<'ctx>, usize)> {
         let class = self.class_of(instance);
+        // A generic class's default instance holds the type arguments of
+        // wherever it was first made (`Handler.Message<Msg>`): an instance
+        // for other arguments (`Handler.Message<Never>`) keeps its own.
+        if !self.checked.types.classes[class].type_parameters.is_empty() {
+            return Ok((object, instance));
+        }
         let Some(default) = self.default_instance(class) else {
             return Ok((object, instance));
         };

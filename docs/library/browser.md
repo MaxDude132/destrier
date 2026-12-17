@@ -4,6 +4,8 @@
 from browser import Page, Html, Step, div, button, h1, text, on_click
 ```
 
+> Elements take their attributes by name and their children as a block (`div(classes = "card") { h2 { title } }`) instead of two lists (`div([classes("card")], [h2([], [text(title)])])`). `dst fix` rewrites old pages.
+
 The `browser` module writes the page side of a web app in Destrier. The program is compiled to WebAssembly with `dst build --target web` and runs in the page. It is built the way Elm builds pages:
 
 - a **state**, any value (usually a class);
@@ -15,7 +17,7 @@ Events on the page (a click, typing) send messages; the page calls `update`, the
 ## A counter
 
 ```destrier fails
-from browser import Page, Html, Step, div, button, h1, text, on_click, classes
+from browser import Page, Html, Step, div, button, h1
 
 enum Msg {
     Increment
@@ -28,12 +30,12 @@ class Counter {
 }
 
 fun view(counter: Counter) -> Html<Msg> {
-    div([classes("counter")], [
-        h1([], [text("Count: {counter.count}")]),
-        button([on_click(Msg.Decrement)], [text("-")]),
-        button([on_click(Msg.Increment)], [text("+")]),
-        button([on_click(Msg.Reset)], [text("Reset")]),
-    ])
+    div(classes = "counter") {
+        h1 { "Count: {counter.count}" }
+        button(on_click = Msg.Decrement) { "-" }
+        button(on_click = Msg.Increment) { "+" }
+        button(on_click = Msg.Reset) { "Reset" }
+    }
 }
 
 fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
@@ -67,7 +69,7 @@ The folder is the whole app: serve it with any static file server, or put it on 
 Messages are usually an enum, so that `update` must handle every kind (a `match` that misses one does not compile). A message can carry values: `Typed { text: String }`. A variant with fields written without parentheses, `Msg.Typed`, is a function that makes one, which is what events that give a value take:
 
 ```destrier
-from browser import Page, Html, Step, div, input, text, value, on_input
+from browser import Page, Html, Step, div, input, text
 
 enum Msg {
     Typed { text: String }
@@ -78,7 +80,10 @@ class Form {
 }
 
 fun view(form: Form) -> Html<Msg> {
-    div([], [input([value(form.name), on_input(Msg.Typed)]), text("Hello, {form.name}")])
+    div {
+        input(value = form.name, on_input = Msg.Typed)
+        "Hello, {form.name}"
+    }
 }
 
 fun update(form: Form, message: Msg) -> Step<Form, Msg> {
@@ -97,43 +102,74 @@ print(page.send(Msg.Typed("Ada")).html())
 
 ## HTML
 
-`Html<M>` is a piece of the page whose events send messages of type `M`. Elements take a list of attributes and a list of children; `text` is text, always escaped.
+`Html<M>` is a piece of the page whose events send messages of type `M`. An element function takes its attributes by name and its children as a block after the call, one per line; a string in the block is text, always escaped. `if`, `?` and `for` in the block add children only when they apply (see [Items written out](../tutorial.md#items-written-out-conditions-and-blocks)), and lines that bind a name are not children:
+
+```destrier
+from browser import Html, div, h2, p, ul, li, a, link_to, html_text
+
+class Post {
+    title: String
+    tags: List<String>
+    draft: Bool = false
+}
+
+fun card(post: Post) -> Html<String> {
+    div(classes = "card", id = "post-1") {
+        count = post.tags.length()
+        h2 { post.title }
+        if post.draft { p(classes = "muted") { "Draft" } }
+        ul { for tag in post.tags { li { tag } } }
+        a(href = "/tags", tooltip = "{count} tags") { "All tags" }
+    }
+}
+
+print(html_text(card(Post("Hello", ["news", "life"], draft = true))))
+```
+
+```text output
+<div class="card" id="post-1"><h2>Hello</h2><p class="muted">Draft</p><ul><li>news</li><li>life</li></ul><a title="2 tags" href="/tags">All tags</a></div>
+```
+
+A function of your own that takes a `List<Html<M>>` last takes a block the same way, so components are plain functions: `fun panel<M>(title: String, children: List<Html<M>>) -> Html<M>` is called `panel("Settings") { ... }`. Children already in a list are given as `children = items`.
 
 | Function | Gives |
 | --- | --- |
-| `div`, `span`, `p`, `a`, `button`, `ul`, `ol`, `li` | `(attributes, children)`: that element |
+| `div`, `span`, `p`, `a`, `button`, `ul`, `ol`, `li` | That element |
 | `main`, `header`, `footer`, `nav`, `section`, `article`, `aside` | Page structure |
 | `h1` to `h6`, `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `figure`, `figcaption`, `dl`, `dt`, `dd` | Text |
 | `picture`, `video`, `audio`, `iframe` | Media |
 | `form`, `label`, `fieldset`, `legend`, `textarea`, `select`, `option`, `optgroup` | Forms |
 | `table`, `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` | Tables |
-| `input`, `img`, `source`, `br`, `hr` | `(attributes)`: elements without children |
-| `element(tag, attributes, children)` | Any other element |
-| `text(value)` | Text |
-| `unsafe_html(tag, attributes, markup)` | An element whose content is `markup`, HTML put in as it is (see below) |
+| `input`, `img`, `source`, `br`, `hr` | Elements without children (no block) |
+| `link_to(to)` | A link to one of the page's routes (see [routes](#pages-and-links-routes)) |
+| `element(tag)` | Any other element, with `attributes = [...]` |
+| `text(value)` | Text, where a value of type `Html` is needed outside a block |
+| `unsafe_html(markup, tag = "div")` | An element whose content is `markup`, HTML put in as it is (see below) |
 
-| Attribute | |
+Every element takes these by name, each left out when not given:
+
+| Named attribute | |
 | --- | --- |
-| `classes("card selected")` | The `class` attribute |
-| `id`, `style`, `href`, `src`, `alt`, `name`, `placeholder`, `target`, `rel`, `role`, `srcset`, `loading`, `autocomplete`, `pattern`, `min`, `max`, `step`, `action`, `method`, `scope`, `poster`, `sandbox`, `allow` | That attribute, from text |
-| `value(text)` | An input's or textarea's text, or the option a select shows, kept in step with the state |
-| `kind("checkbox")` | An input's `type` (`type` is a keyword) |
-| `label_for("email")` | A label's `for` (`for` is a keyword) |
-| `tooltip(text)` | The `title` attribute (`title` is the command that sets the page's title) |
-| `rows(3)`, `cols(40)`, `max_length(80)`, `colspan(2)`, `rowspan(2)`, `tab_index(0)` | Those attributes, from numbers |
-| `checked`, `disabled`, `selected`, `multiple`, `required`, `readonly`, `autofocus`, `hidden`, `controls`, `autoplay`, `muted`, `loop` | `(on)`: on or off |
-| `aria("label", "Close")`, `data("id", "7")` | `aria-label`, `data-id` |
-| `attribute(name, value)` | Any other attribute |
+| `classes = "card selected"` | The `class` attribute |
+| `id`, `style`, `role` | That attribute, from text |
+| `tooltip = text` | The `title` attribute (`title` is the command that sets the page's title) |
+| `hidden = true`, `tab_index = 0` | Those attributes |
+| `aria = Map("label" -> "Close")`, `data = Map("id" -> "7")` | `aria-label`, `data-id` |
+| `on_click = message` | Sends `message` on a click |
+| `attributes = [...]` | Any other, as attribute values (below) |
+
+And each element its own: `href`, `target`, `rel` and `download` on `a`; `src`, `alt`, `width`, `height`, `loading` and `srcset` on `img`; `kind` (the `type`, a keyword), `name`, `value`, `placeholder`, `checked`, `disabled`, `required`, `readonly`, `autofocus`, `min`, `max`, `step`, `max_length`, `pattern`, `accept`, `autocomplete`, `on_input`, `on_change`, `on_check` and `on_key` on `input`; `action`, `method`, `on_submit`, `on_submit_form` and `on_invalid` on `form`; `label_for` (`for`) on `label`; `rows`, `cols` and `value` on `textarea`; `value`, `multiple` and `on_change` on `select`; `colspan`, `rowspan` and `scope` on cells; `controls`, `autoplay`, `muted`, `loop` and `poster` on media; the paint attributes on SVG elements (below). `dst check` lists them, and the editor completes them.
+
+`value` keeps an input's or textarea's text, or the option a select shows, in step with the state. The attribute functions (`classes("card")`, `href(url)`, `attribute(name, value)`, `on(name, message)` for any other DOM event, such as `"dblclick"`) give values for `attributes = [...]`, for an attribute that has no name of its own or one chosen while the program runs.
 
 | Event | Sends |
 | --- | --- |
-| `on_click(message)` | `message` |
-| `on_submit(message)` | `message` when a form is sent (Enter in one of its inputs, or a button in it); the page does not reload |
-| `on_submit_form(make, invalid = ...)` | `make(value)` when a form is sent, its fields read into a class (see below) |
-| `on_input(make)` | `make(text)` on each change of an input's or textarea's text |
-| `on_change(make)` | `make(text)` when a change is committed (a select, an input losing focus) |
-| `on_check(make)` | `make(checked)` when a checkbox changes |
-| `on(name, message)` | `message` on any other DOM event (`"dblclick"`) |
+| `on_click = message` | `message` |
+| `on_submit = message` | `message` when a form is sent (Enter in one of its inputs, or a button in it); the page does not reload |
+| `on_submit_form = make`, `on_invalid = ...` | `make(value)` when a form is sent, its fields read into a class (see below) |
+| `on_input = make` | `make(text)` on each change of an input's or textarea's text |
+| `on_change = make` | `make(text)` when a change is committed (a select, an input losing focus) |
+| `on_check = make` | `make(checked)` when a checkbox changes |
 
 `html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
 
@@ -142,8 +178,7 @@ print(page.send(Msg.Typed("Ada")).html())
 A short form can keep each field in the state with `on_input`, as above. A longer one is easier read all at once when it is sent: `on_submit_form` reads the form's named fields into a class, the way a server's `Form<T>` reads a posted form. The message names the class: a variant holding one value of it, or a function taking one.
 
 ```destrier
-from browser import Page, Html, Step, FormProblem, form, input, select, option, button, text
-from browser import on_submit_form, name, kind, value
+from browser import Page, Html, Step, FormProblem, form, input, select, option, button
 
 class Signup {
     email: String
@@ -159,17 +194,17 @@ enum Msg {
 }
 
 fun view(shown: String) -> Html<Msg> {
-    form([on_submit_form(Msg.Sent, invalid = Msg.Invalid)], [
-        input([name("email"), kind("email")]),
-        input([name("age"), kind("number")]),
-        select([name("plan"), value("pro")], [
-            option([value("free")], [text("Free")]),
-            option([value("pro")], [text("Pro")]),
-        ]),
-        input([name("news"), kind("checkbox")]),
-        input([name("bio")]),
-        button([], [text("Sign up")]),
-    ])
+    form(on_submit_form = Msg.Sent, on_invalid = Msg.Invalid) {
+        input(name = "email", kind = "email")
+        input(name = "age", kind = "number")
+        select(name = "plan", value = "pro") {
+            option(value = "free") { "Free" }
+            option(value = "pro") { "Pro" }
+        }
+        input(name = "news", kind = "checkbox")
+        input(name = "bio")
+        button { "Sign up" }
+    }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
@@ -177,13 +212,19 @@ fun update(shown: String, message: Msg) -> Step<String, Msg> {
         "{each.field}: {each.message}"
     }
     match message {
-        Msg.Sent { signup } => Step("{signup.email}, {signup.age}, {signup.plan}, {signup.news}, {signup.bio ?? "no bio"}")
+        Msg.Sent { signup } => Step(
+            "{signup.email}, {signup.age}, {signup.plan}, {signup.news}, {signup.bio ?? "no bio"}",
+        )
         Msg.Invalid { problems } => Step(problems.map(problem).join("; "))
     }
 }
 
 page = Page("", view, update).test()
-print(page.submit(["email" -> "ada@example.com", "age" -> "36", "plan" -> "pro", "news" -> "on", "bio" -> ""]).state)
+print(
+    page.submit(
+        ["email" -> "ada@example.com", "age" -> "36", "plan" -> "pro", "news" -> "on", "bio" -> ""],
+    ).state,
+)
 print(page.submit(["email" -> "ada@example.com", "age" -> "old", "plan" -> "free"]).state)
 ```
 
@@ -203,7 +244,7 @@ A message or class that does not fit is found when the program is built: a varia
 `text` always escapes, so formatted content written as HTML, such as a blog post's body, would show its tags. `unsafe_html` puts markup in the page as it is:
 
 ```destrier
-from browser import Html, div, h1, text, unsafe_html, classes, html_text
+from browser import Html, div, h1, unsafe_html, html_text
 
 class Post {
     title: String
@@ -212,10 +253,10 @@ class Post {
 }
 
 fun view(post: Post) -> Html<String> {
-    div([], [
-        h1([], [text(post.title)]),
-        unsafe_html("article", [classes("prose")], post.body),
-    ])
+    div {
+        h1 { post.title }
+        unsafe_html(post.body, tag = "article", classes = "prose")
+    }
 }
 
 print(html_text(view(Post("Hello <world>", "<p>My <em>first</em> post.</p>"))))
@@ -236,16 +277,26 @@ Events inside the markup (a link's click, say) do not send messages: links and f
 `svg` draws in the page: icons, charts, shapes. The page makes the `svg` element and everything inside it as SVG elements, so the browser draws them like an `<svg>` written in an HTML file. Inside a `foreignObject`, children are HTML again.
 
 ```destrier
-from browser import Html, div, text, html_text, svg, path, circle, view_box, d, fill, stroke, stroke_width, width, height
+from browser import Html, div, html_text, svg, path, circle
 
 fun check<M>() -> Html<M> {
-    svg([view_box("0 0 24 24"), width("24"), height("24"), fill("none"), stroke("currentColor"), stroke_width("2")], [
-        circle([]),
-        path([d("M5 12 l5 5 l9 -9")]),
-    ])
+    svg(
+        view_box = "0 0 24 24",
+        width = "24",
+        height = "24",
+        fill = "none",
+        stroke = "currentColor",
+        stroke_width = "2",
+    ) {
+        circle()
+        path(d = "M5 12 l5 5 l9 -9")
+    }
 }
 
-print(html_text(div([], [check(), text("Saved")])))
+print(html_text(div {
+    check()
+    "Saved"
+}))
 ```
 
 ```text output
@@ -254,20 +305,20 @@ print(html_text(div([], [check(), text("Saved")])))
 
 | Function | Gives |
 | --- | --- |
-| `svg`, `g`, `defs` | `(attributes, children)`: a drawing, a group, definitions |
-| `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon` | `(attributes)`: that shape |
-| `svg_text(attributes, children)` | SVG's `<text>`: words drawn in the picture |
-| `element(tag, attributes, children)` | Any other SVG element (`"linearGradient"`, `"use"`, `"foreignObject"`) |
+| `svg`, `g`, `defs` | A drawing, a group, definitions |
+| `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon` | That shape (no block) |
+| `svg_text` | SVG's `<text>`: words drawn in the picture |
+| `element(tag)` | Any other SVG element (`"linearGradient"`, `"use"`, `"foreignObject"`) |
 
-| Attribute | |
+| Named attribute | |
 | --- | --- |
-| `view_box("0 0 24 24")` | The drawing's own coordinates (`viewBox`) |
+| `view_box = "0 0 24 24"` | The drawing's own coordinates (`viewBox`) |
 | `width`, `height` | Its size on the page |
-| `d(shape)` | A path's shape |
+| `d = shape` | A path's shape |
 | `fill`, `stroke`, `stroke_width` | Colors and outline; `"currentColor"` takes the text's color, so an icon follows the text around it |
-| `attribute(name, value)` | Any other (`attribute("cx", "12")`, `attribute("points", "0,0 4,4")`); names keep their case |
+| `attributes = [attribute(name, value)]` | Any other (`attribute("cx", "12")`, `attribute("points", "0,0 4,4")`); names keep their case |
 
-An icon copied from an icon set is its `<path d="...">` lines written as `path([d("...")])`, in an `svg` with the same `viewBox`.
+An icon copied from an icon set is its `<path d="...">` lines written as `path(d = "...")`, in an `svg` with the same `viewBox`.
 
 ## Commands
 
@@ -287,7 +338,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path([
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
 ```destrier
-from browser import Page, Html, Step, Fetched, div, button, text, on_click, fetch
+from browser import Page, Html, Step, Fetched, div, button, fetch
 from json import parse
 
 class Quote {
@@ -304,7 +355,10 @@ class Quotes {
 }
 
 fun view(quotes: Quotes) -> Html<Msg> {
-    div([], [text(quotes.shown), button([on_click(Msg.More)], [text("Another")])])
+    div {
+        quotes.shown
+        button(on_click = Msg.More) { "Another" }
+    }
 }
 
 fun update(quotes: Quotes, message: Msg) -> Step<Quotes, Msg> {
@@ -333,7 +387,19 @@ print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
 By default the page's title is the program's name and its head holds nothing else. `Page(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
 
 ```destrier
-from browser import Page, Html, Step, Head, div, text, meta, meta_property, icon, link, stylesheet, script, inline_script, head_tag
+from browser import Page,
+    Html,
+    Step,
+    Head,
+    div,
+    meta,
+    meta_property,
+    icon,
+    link,
+    stylesheet,
+    script,
+    inline_script,
+    head_tag
 
 enum Msg {
     Nothing
@@ -347,7 +413,10 @@ head = Head(
         meta_property("og:title", "Maxime Toussaint"),
         icon("/static/favicon.png"),
         link("preconnect", "https://fonts.googleapis.com"),
-        head_tag("link", ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""]),
+        head_tag(
+            "link",
+            ["rel" -> "preconnect", "href" -> "https://fonts.gstatic.com", "crossorigin" -> ""],
+        ),
         stylesheet("https://fonts.googleapis.com/css2?family=Inter&display=swap"),
         script("https://cdn.tailwindcss.com"),
         inline_script("tailwind.config = \{ darkMode: 'class' }"),
@@ -355,7 +424,7 @@ head = Head(
 )
 
 fun view(count: Int) -> Html<Msg> {
-    div([], [text("Hello")])
+    div { "Hello" }
 }
 
 fun update(count: Int, message: Msg) -> Step<Int, Msg> {
@@ -398,7 +467,7 @@ A `{` in a string starts an interpolation, so write `\{` for a literal brace in 
 A site with several pages gives each URL its own view, written like a server's routes: `app = Page(...)`, then a function annotated `@app.route(path)` for each URL. The view takes the state first; a `{name}` part of the path is the parameter of that name, and other parameters are read from the query (`?page=2`). Values may be `String`, `Int`, `Float` or `Bool`; query values may be optional (`String?`) or have a default.
 
 ```destrier fails
-from browser import Page, Html, Step, Location, Fetched, div, h1, p, a, href, text, link_to, url_for, fetch
+from browser import Page, Html, Step, Location, Fetched, div, h1, p, a, link_to, url_for, fetch
 
 enum Msg {
     Opened { at: Location }
@@ -413,26 +482,30 @@ app = Page(Blog(), not_found, update, opened = Msg.Opened)
 
 @app.route("/")
 fun home(blog: Blog) -> Html<Msg> {
-    div([], [
-        h1([], [text("My blog")]),
-        link_to(url_for(post, slug = "hello-world"), [text("Hello, world")]),
-        link_to(url_for(archive, year = 2026, page = 2), [text("2026, page 2")]),
-    ])
+    div {
+        h1 { "My blog" }
+        link_to(url_for(post, slug = "hello-world")) { "Hello, world" }
+        link_to(url_for(archive, year = 2026, page = 2)) { "2026, page 2" }
+    }
 }
 
 @app.route("/blog/{slug}")
 fun post(blog: Blog, slug: String) -> Html<Msg> {
-    div([], [h1([], [text(slug)]), p([], [text(blog.post)]), a([href("/")], [text("Home")])])
+    div {
+        h1 { slug }
+        p { blog.post }
+        a(href = "/") { "Home" }
+    }
 }
 
 @app.route("/archive/{year}")
 fun archive(blog: Blog, year: Int, page: Int = 1) -> Html<Msg> {
-    h1([], [text("{year}, page {page}")])
+    h1 { "{year}, page {page}" }
 }
 
 // The view for URLs no route matches.
 fun not_found(blog: Blog) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -464,7 +537,7 @@ A page with routes loads its files from the site's root (`/destrier.js`, `/app.w
 A route with values matches URLs whose content may not exist: `/blog/no-such-post` matches `/blog/{slug}`. Rendered by a server, it would answer 200 with a "Not found" view, which search engines take for a page to index (a "soft 404"). The page says what the status is with the `status(code)` command, typically once the fetch for the content says it is missing:
 
 ```destrier check
-from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, status, replace
+from browser import Page, Html, Step, Fetched, Location, h1, fetch, title, status, replace
 
 enum Msg {
     Opened { at: Location }
@@ -481,11 +554,11 @@ app = Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/p
 
 @app.route("/blog/{slug}")
 fun post(blog: Blog, slug: String) -> Html<Msg> {
-    if blog.found { h1([], [text(blog.post)]) } else { not_found(blog) }
+    if blog.found { h1 { blog.post } } else { not_found(blog) }
 }
 
 fun not_found(blog: Blog) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -519,7 +592,7 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 `page.test().open(url)` goes to a URL in a test, `opened` message included:
 
 ```destrier
-from browser import Page, Html, Step, Location, h1, text
+from browser import Page, Html, Step, Location, h1
 
 enum Msg {
     Opened { at: Location }
@@ -529,11 +602,11 @@ app = Page(0, missing, update, opened = Msg.Opened)
 
 @app.route("/tags/{name}")
 fun tag(visits: Int, name: String, page: Int = 1) -> Html<Msg> {
-    h1([], [text("{name}, page {page} (visit {visits})")])
+    h1 { "{name}, page {page} (visit {visits})" }
 }
 
 fun missing(visits: Int) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(visits: Int, message: Msg) -> Step<Int, Msg> {
@@ -580,7 +653,7 @@ A page's HTML is made by its program, in the browser. Search engines and link pr
 - **For each request, on a Destrier server.** A server built with `frontend = "web/app.dst"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20; as in the browser, a step's other commands, such as `title`, run before its fetches' messages come), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". Those fetches carry the request's `Accept-Language` header and its `language` cookie (the default cookie of the `languages()` middleware), so a handler reading `lang: Language` answers in the visitor's language, and the page is sent with `vary: accept-language, cookie`; other cookies, such as a session's, are not passed on, so the render shows what a visitor who is not signed in sees. The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
 
 ```destrier check
-from browser import Page, Html, Step, Fetched, div, h1, p, text, title, fetch
+from browser import Page, Html, Step, Fetched, div, h1, p, title, fetch
 
 enum Msg {
     Loaded { reply: Fetched }
@@ -591,7 +664,10 @@ class Post {
 }
 
 fun view(post: Post) -> Html<Msg> {
-    div([], [h1([], [text(post.heading)]), p([], [text("Written in Destrier.")])])
+    div {
+        h1 { post.heading }
+        p { "Written in Destrier." }
+    }
 }
 
 fun update(post: Post, message: Msg) -> Step<Post, Msg> {
@@ -600,7 +676,13 @@ fun update(post: Post, message: Msg) -> Step<Post, Msg> {
     }
 }
 
-page = Page(Post(), view, update, run = [title("Blog"), fetch("/api/latest", Msg.Loaded)], paths = ["/", "/about"])
+page = Page(
+    Post(),
+    view,
+    update,
+    run = [title("Blog"), fetch("/api/latest", Msg.Loaded)],
+    paths = ["/", "/about"],
+)
 ```
 
 ### Content while building

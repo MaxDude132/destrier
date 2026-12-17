@@ -1,0 +1,81 @@
+// Spec item 158: conditional and `for` items in list literals, a block
+// after a call filling its last list parameter, and items converted through
+// the item type's `from`.
+
+enum Node {
+    Text { text: String }
+    Tag { name: String, children: List<Node> }
+
+    fun from(text: String) -> Node { Node.Text(text) }
+}
+
+fun tag(name: String, children: List<Node> = []) -> Node {
+    Node.Tag(name, children)
+}
+
+fun shown(node: Node) -> String {
+    match node {
+        Node.Text { text } => text
+        Node.Tag { name, children } => "<{name}>{children.map(shown).join("")}</{name}>"
+    }
+}
+
+fun names(first: String, rest: List<String>) -> String {
+    ([first] + rest).join(", ")
+}
+
+fun total(numbers: List<Int>) -> Int {
+    numbers.fold(0, add)
+}
+
+fun add(sum: Int, number: Int) -> Int {
+    sum + number
+}
+
+admin = true
+guest: String? = none
+team = ["Ada", "Cy"]
+
+print([
+    "Max",
+    if admin { "Root" },
+    if !admin { "Nobody" },
+    guest? { "{guest} (guest)" },
+    for name in team { name },
+])
+
+// Several items in one `for` body; a binding is no item.
+print([
+    0,
+    for n in 1..=3 {
+        square = n * n
+        n
+        square
+    },
+])
+
+print(names("Max") {
+    "Ada"
+    if admin { "Root" }
+    fun loud(name: String) -> String { name.uppercase() }
+    for name in team { loud(name) }
+})
+
+print(total {
+    1
+    2
+    3
+})
+
+empty = names("Solo") {}
+print(empty)
+
+// Strings become nodes through `Node.from`, nested blocks included.
+page = tag("div") {
+    "Hello"
+    tag("ul") {
+        for name in team { tag("li") { name } }
+    }
+    tag("br")
+}
+print(shown(page))

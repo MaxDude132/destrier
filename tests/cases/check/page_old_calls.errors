@@ -1,0 +1,9 @@
+error: this page builds its HTML the old way
+ --> check/page_old_calls.dst:6:5
+  |
+6 |     div([classes("card")], [h1([], [text("Hello")])])
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ attributes and children given as lists
+  = help: elements take their attributes by name and their children as a block: `div(classes = "card") { h2 { title } }`
+  = help: `dst fix check/page_old_calls.dst` rewrites the file
+
+1 error found in check/page_old_calls.dst

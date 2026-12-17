@@ -350,6 +350,9 @@ fn named_form_message(expression: &mut Expression) {
         },
     );
     let span = message.span;
+    // The call stands where `on_submit_form` is written, which diagnostics
+    // about the form point at.
+    let written = arguments[at].name.as_ref().map_or(span, |name| name.span);
     let mut values = vec![Argument {
         name: None,
         value: message,
@@ -368,6 +371,6 @@ fn named_form_message(expression: &mut Expression) {
             }),
             arguments: values,
         },
-        span: crate::items::written_span(span),
+        span: written,
     };
 }

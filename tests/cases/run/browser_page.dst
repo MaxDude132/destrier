@@ -1,7 +1,7 @@
 // A page tried without a browser: `page.test()` sends messages to `update`
 // and shows the view as HTML.
 from browser import Page, Html, Step, Fetched, div, ul, li, input, button, text
-from browser import classes, value, checked, kind, on_click, on_input, on_check, fetch, after, html_text, unsafe_html
+from browser import fetch, after, html_text, unsafe_html
 
 enum Msg {
     Typed { text: String }
@@ -19,21 +19,24 @@ class Todo {
 
 fun view(todo: Todo) -> Html<Msg> {
     fun item(name: String) -> Html<Msg> {
-        li([], [text(name)])
+        li { name }
     }
-    div([classes("todo")], [
-        input([value(todo.draft), on_input(Msg.Typed)]),
-        input([kind("checkbox"), checked(todo.done), on_check(Msg.Toggle)]),
-        button([on_click(Msg.Add)], [text("Add <it>")]),
-        ul([], todo.items.map(item)),
-        div([], []),
-    ])
+    div(classes = "todo") {
+        input(value = todo.draft, on_input = Msg.Typed)
+        input(kind = "checkbox", checked = todo.done, on_check = Msg.Toggle)
+        button(on_click = Msg.Add) { "Add <it>" }
+        ul(children = todo.items.map(item))
+        div()
+    }
 }
 
 fun update(todo: Todo, message: Msg) -> Step<Todo, Msg> {
     match message {
         Msg.Typed { text } => Step(todo.with(draft = text))
-        Msg.Add => Step(todo.with(draft = "", items = todo.items.append(todo.draft)), [after(10, Msg.Tick)])
+        Msg.Add => Step(
+            todo.with(draft = "", items = todo.items.append(todo.draft)),
+            [after(10, Msg.Tick)],
+        )
         Msg.Toggle { done } => Step(todo.with(done = done))
         Msg.Tick => Step(todo, [fetch("/api/save", Msg.Saved, method = "POST")])
         Msg.Saved { reply } => Step(todo.with(draft = "{reply.status}"))
@@ -52,5 +55,7 @@ ticked = added.send(Msg.Toggle(true)).send(Msg.Tick)
 print(ticked.state.done)
 print(ticked.run.length())
 print(ticked.send(Msg.Saved(Fetched(201, "\{}"))).state.draft)
-print(html_text(div([], [text("a & b")])))
-print(html_text(div([], [unsafe_html("article", [classes("post")], "<p>a &amp; <em>b</em></p>")])))
+print(html_text(div { "a & b" }))
+print(
+    html_text(div { unsafe_html("<p>a &amp; <em>b</em></p>", tag = "article", classes = "post") }),
+)

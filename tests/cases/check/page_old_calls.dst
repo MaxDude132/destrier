@@ -1,0 +1,7 @@
+// Spec item 158: a page still written with lists of attributes and children
+// gets one error at its first old call, naming `dst fix`.
+from browser import Html, div, h1, text, classes
+
+fun view() -> Html<String> {
+    div([classes("card")], [h1([], [text("Hello")])])
+}

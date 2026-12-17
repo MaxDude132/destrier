@@ -1,7 +1,7 @@
 // Pages in the browser, Elm style: a state, a pure `view` giving the page's
 // HTML for a state, and a pure `update` giving the next state for a message.
 //
-//     from browser import Page, Html, Step, div, button, text, on_click
+//     from browser import Page, Html, Step, div, button
 //
 //     enum Msg {
 //         Add
@@ -12,7 +12,10 @@
 //     }
 //
 //     fun view(counter: Counter) -> Html<Msg> {
-//         div([], [text("{counter.count}"), button([on_click(Msg.Add)], [text("+")])])
+//         div(classes = "counter") {
+//             "{counter.count}"
+//             button(on_click = Msg.Add) { "+" }
+//         }
 //     }
 //
 //     fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
@@ -2193,7 +2196,7 @@ fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
 //         Invalid { problems: List<FormProblem> }
 //     }
 //
-// `form([on_submit_form(Msg.SignIn, invalid = Msg.Invalid)], [...])` sends
+// `form(on_submit_form = Msg.SignIn, on_invalid = Msg.Invalid) { ... }` sends
 // `SignIn` with a `Login` made from the form's `email` and `remember` fields
 // when it is sent. The page stays.
 //
@@ -2406,7 +2409,7 @@ fun fetch<M>(
 }
 
 // Sends the file chosen in the page's file input with the id `input`
-// (`element("input", [kind("file"), attribute("id", "photo")], [])`) to
+// (`input(kind = "file", id = "photo")`) to
 // `url`, as a form with the file under `field`: a POST the server reads
 // with `Form<...>` and an `Upload` or `Image` field. No file chosen sends an
 // empty form.

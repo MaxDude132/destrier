@@ -327,11 +327,11 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         program.items.extend(written.items);
     }
     let (checked, diagnostics) = checker::check_program(program);
-    if checked.block_parameters.is_empty() && checked.item_conversions.is_empty() {
-        return (checked, pointed(diagnostics));
-    }
     if !diagnostics.is_empty() {
-        return (checked, pointed(diagnostics));
+        return (checked, old_pages(pointed(diagnostics), sources));
+    }
+    if checked.block_parameters.is_empty() && checked.item_conversions.is_empty() {
+        return (checked, diagnostics);
     }
     let mut rewriter = Rewriter {
         parameters: &checked.block_parameters,
@@ -342,6 +342,35 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     }
     let (checked, diagnostics) = checker::check_program(program);
     (checked, pointed(diagnostics))
+}
+
+/// The errors of a file that still writes its elements the old way
+/// (`div([classes("card")], [text("Hi")])`) given as one, pointing at the
+/// first such call and naming `dst fix`, rather than as the argument types
+/// that no longer fit.
+fn old_pages(diagnostics: Vec<Diagnostic>, sources: &SourceMap) -> Vec<Diagnostic> {
+    let mut out = diagnostics;
+    for file in &sources.files {
+        let range = file.base..=file.base + file.text.len();
+        if !out.iter().any(|diagnostic| range.contains(&diagnostic.span.start)) {
+            continue;
+        }
+        let Some(local) = crate::pages_fix::first_old_call(&file.text) else {
+            continue;
+        };
+        out.retain(|diagnostic| !range.contains(&diagnostic.span.start));
+        let span = Span {
+            start: file.base + local.start,
+            end: file.base + local.end,
+        };
+        out.push(
+            Diagnostic::error("this page builds its HTML the old way", span)
+                .with_label("attributes and children given as lists")
+                .with_help("elements take their attributes by name and their children as a block: `div(classes = \"card\") { h2 { title } }`")
+                .with_help(format!("`dst fix {}` rewrites the file", file.name)),
+        );
+    }
+    out
 }
 
 /// Diagnostics pointing at the code the lowering stands for.
