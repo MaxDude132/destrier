@@ -69,6 +69,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `now()` waits for the work above it | 2026-12-14 | [item 78](spec-questions.md#item-78) |
 | Items with effects run together when targets differ | 2026-12-14 | [item 79](spec-questions.md#item-79) |
 | Optional chaining left out for now; strings may span lines | 2026-12-14 | [item 80](spec-questions.md#item-80), [item 83](spec-questions.md#item-83) |
+| A block after a call fills its last `List` parameter; list items may be `if`, `?` and `for`; items convert through the item type's `from`. Page elements take attributes by name and children as a block; `dst fix` rewrites old pages | 2026-12-17 | [item 159](spec-questions.md#item-159) |
 
 ## Tooling
 

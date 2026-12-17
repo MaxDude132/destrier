@@ -1038,6 +1038,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         match (target, &value.ty) {
             (CType::Optional(_), CType::None) => Ok(self.none_of(target)),
+            (CType::Never, CType::None) => {
+                // `none` for an `M?` whose `M` holds nothing (`Never?`,
+                // which is `Never`): a value no code reads.
+                Ok(self.zero(target))
+            }
             (CType::Optional(inner), CType::Optional(actual)) => {
                 let present = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;

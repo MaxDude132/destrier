@@ -1,0 +1,27 @@
+error: `area` is missing argument `height`
+  --> check/list_blocks.dst:20:7
+   |
+20 | print(area(2) {
+   |       ^^^^^^^^^ incomplete call
+
+error: `area` takes no list, so it can't take a block
+  --> check/list_blocks.dst:20:15
+   |
+20 | print(area(2) {
+   |               ^ a block here gives the items of a list
+   = help: a block after a call fills its last parameter of type `List<T>`
+
+error: list items must have one type, but this one is `String` and the ones before are `Int`
+  --> check/list_blocks.dst:25:5
+   |
+25 |     "two"
+   |     ^^^^^ different type
+   = help: lists in V1 hold values of one type
+
+error: expected `List<Point>`, found `List<String>`
+  --> check/list_blocks.dst:27:14
+   |
+27 | print(points {
+   |              ^ argument `all`
+
+4 errors found in check/list_blocks.dst

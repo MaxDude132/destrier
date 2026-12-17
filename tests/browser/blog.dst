@@ -1,7 +1,21 @@
 // A routed blog page for tests/browser.rs: each post comes from the server,
 // so a deep link rendered by the server must hold its text. A post the
 // server does not have answers 404; one it moved redirects.
-from browser import Page, Html, Step, Fetched, Location, div, h1, p, text, fetch, title, set_meta, link_to, url_for, status, replace
+from browser import Page,
+    Html,
+    Step,
+    Fetched,
+    Location,
+    div,
+    h1,
+    p,
+    fetch,
+    title,
+    set_meta,
+    link_to,
+    url_for,
+    status,
+    replace
 
 enum Msg {
     Opened { at: Location }
@@ -20,13 +34,19 @@ app = Page(Blog(), missing, update, opened = Msg.Opened, paths_from = ["/api/pat
 
 @app.route("/")
 fun home(blog: Blog) -> Html<Msg> {
-    div([], [h1([], [text("Blog")]), link_to(url_for(post, slug = "hello"), [text("Hello")])])
+    div {
+        h1 { "Blog" }
+        link_to(url_for(post, slug = "hello")) { "Hello" }
+    }
 }
 
 @app.route("/blog/{slug}")
 fun post(blog: Blog, slug: String) -> Html<Msg> {
     if blog.found {
-        div([], [h1([], [text("Post {slug}")]), p([], [text(blog.body)])])
+        div {
+            h1 { "Post {slug}" }
+            p { blog.body }
+        }
     } else {
         missing(blog)
     }
@@ -35,11 +55,11 @@ fun post(blog: Blog, slug: String) -> Html<Msg> {
 // A post read without `status`: a fetch's 404 still makes the render a 404.
 @app.route("/plain/{slug}")
 fun plain(blog: Blog, slug: String) -> Html<Msg> {
-    if blog.found { p([], [text(blog.body)]) } else { missing(blog) }
+    if blog.found { p { blog.body } } else { missing(blog) }
 }
 
 fun missing(blog: Blog) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -59,7 +79,10 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
             // A renamed post: its new address follows.
             Step(blog, [status(301), replace(reply.body.slice(6, reply.body.length()))])
         } else {
-            Step(blog.with(body = reply.body, found = true), [title("Post: {reply.body}"), set_meta("description", reply.body)])
+            Step(
+                blog.with(body = reply.body, found = true),
+                [title("Post: {reply.body}"), set_meta("description", reply.body)],
+            )
         }
     }
 }

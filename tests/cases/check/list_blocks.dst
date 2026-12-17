@@ -1,0 +1,29 @@
+// Spec item 159: a block after a call needs a `List` parameter, and its
+// items must fit the item type or convert through its `from`.
+
+class Point {
+    x: Int
+}
+
+fun area(width: Int, height: Int) -> Int {
+    width * height
+}
+
+fun sum(numbers: List<Int>) -> Int {
+    numbers.length()
+}
+
+fun points(all: List<Point>) -> Int {
+    all.length()
+}
+
+print(area(2) {
+    3
+})
+print(sum {
+    1
+    "two"
+})
+print(points {
+    "here"
+})

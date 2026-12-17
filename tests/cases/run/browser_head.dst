@@ -4,7 +4,6 @@ from browser import Page,
     Step,
     Head,
     div,
-    text,
     meta,
     meta_property,
     stylesheet,
@@ -16,7 +15,7 @@ from browser import Page,
     head_tag
 
 fun view(count: Int) -> Html<Int> {
-    div([], [text("{count}")])
+    div { "{count}" }
 }
 
 fun update(count: Int, message: Int) -> Step<Int, Int> {

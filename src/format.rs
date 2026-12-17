@@ -79,6 +79,12 @@ pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    Ok(format_program(&program, text))
+}
+
+/// Prints `program`, read as written from `text` and possibly changed since,
+/// keeping the comments of `text`.
+pub fn format_program(program: &Program, text: &str) -> String {
     let formatter = Formatter {
         text,
         comments: lexer::comments(text)
@@ -90,7 +96,7 @@ pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
             .collect(),
         private: program.private.iter().map(|name| name.span).collect(),
     };
-    let doc = formatter.program(&program);
+    let doc = formatter.program(program);
     let mut out = align_comments(&render(&doc));
     // One newline at the end, none for an empty file.
     let trimmed = out.trim_end().len();
@@ -98,7 +104,7 @@ pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok(out)
+    out
 }
 
 // ----- Documents -----------------------------------------------------------
@@ -1752,6 +1758,21 @@ impl Formatter<'_> {
     }
 
     fn arguments(&self, arguments: &[Argument]) -> Doc {
+        // A block after the call: `div(classes = "page") { ... }`, and
+        // `header { ... }` with no other argument.
+        if let [rest @ .., last] = arguments
+            && last
+                .name
+                .as_ref()
+                .is_some_and(|name| name.name == crate::items::BLOCK_ARGUMENT)
+            && let ExpressionKind::Block(block) = &last.value.kind
+        {
+            let block = self.block(block);
+            if rest.is_empty() {
+                return concat(vec![text(" "), block]);
+            }
+            return concat(vec![self.arguments(rest), text(" "), block]);
+        }
         // A lone `match`, `if` or `for` argument hugs the parentheses:
         // `print(match x {` ... `})`.
         if let [argument] = arguments

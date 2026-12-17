@@ -248,6 +248,81 @@ Bo is 9
 
 A list item is read with `items[index]`, which can fail (see [Failures](#failures-t--e)), or with `items.get(index)`, which gives a `T?` (see [Missing values](#missing-values-t)). The [text, lists and numbers reference](library/text-lists-numbers.md) lists every method.
 
+### Items written out: conditions and blocks
+
+An item of a list literal can be an `if` without `else` (its item is there only when the condition holds), a presence check `value? { ... }` (only when the value is there, as in [Missing values](#missing-values-t)), or a `for` (one item per round). Each body gives one item or more:
+
+```destrier
+admin = true
+guest: String? = "Bo"
+team = ["Ada", "Cy"]
+everyone = [
+    "Max",
+    if admin { "Root" },
+    guest? { "{guest} (guest)" },
+    for name in team { name },
+]
+print(everyone)
+```
+
+```text output
+["Max", "Root", "Bo (guest)", "Ada", "Cy"]
+```
+
+A block written after a call is the call's last `List` parameter, its lines the items, one per line. Lines that bind a name or declare a local function are not items, and `if`, `?` and `for` work as in a list literal. `name { ... }` with no parentheses calls `name` with the block alone:
+
+```destrier
+fun names(first: String, rest: List<String>) -> String {
+    ([first] + rest).join(", ")
+}
+
+admin = true
+team = ["Ada", "Cy"]
+print(names("Max") {
+    "Ada"
+    if admin { "Root" }
+    for name in team {
+        count = name.length()
+        "{name} ({count})"
+    }
+})
+```
+
+```text output
+Max, Ada, Root, Ada (3), Cy (2)
+```
+
+When the list's item type is a class or an enum with a static `from` taking one value, an item of another type goes through it: with `fun from(text: String) -> Cell` on `Cell`, the item `"plain text"` of a `List<Cell>` is `Cell.from("plain text")`. This is how a page writes its text as plain strings ([Pages in the browser](library/browser.md)):
+
+```destrier
+enum Cell {
+    Text { text: String }
+    Number { value: Int }
+
+    fun from(text: String) -> Cell { Cell.Text(text) }
+}
+
+fun shown(cell: Cell) -> String {
+    match cell {
+        Cell.Text { text } => text
+        Cell.Number { value } => "#{value}"
+    }
+}
+
+fun row(name: String, cells: List<Cell>) -> String {
+    "{name}: {cells.map(shown).join(" | ")}"
+}
+
+print(row("first") {
+    "plain text"
+    Cell.Number(7)
+})
+```
+
+```text output
+first: plain text | #7
+```
+
 ## Classes and shapes
 
 A class has fields and methods. Every class gets a constructor taking its fields, positionally or by name. Inside a method, the object is `self`, which is never written as a parameter.

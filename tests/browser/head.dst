@@ -5,8 +5,6 @@ from browser import Page,
     Head,
     div,
     button,
-    text,
-    on_click,
     title,
     set_meta,
     language,
@@ -46,7 +44,10 @@ head = Head(
 )
 
 fun view(count: Int) -> Html<Msg> {
-    div([], [text("{count}"), button([on_click(Msg.Rename)], [text("rename")])])
+    div {
+        "{count}"
+        button(on_click = Msg.Rename) { "rename" }
+    }
 }
 
 fun update(count: Int, message: Msg) -> Step<Int, Msg> {
