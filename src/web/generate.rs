@@ -2486,6 +2486,7 @@ fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
                 on_delete: None,
                 through: None,
                 back: None,
+                index: None,
             })
             .collect(),
         span,

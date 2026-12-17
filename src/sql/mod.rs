@@ -27,6 +27,7 @@
 pub mod analyze;
 pub mod backend;
 pub mod fetch;
+pub mod indexes;
 pub mod make;
 pub mod migrate;
 pub mod query;
@@ -364,6 +365,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         raw: Vec::new(),
         top_level: Vec::new(),
         backends,
+        uses: vec![indexes::Uses::default(); schemas.len()],
     };
 
     // The calls first: raw statements add functions to their database.
@@ -374,6 +376,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         errors: Vec::new(),
         qualifier: None,
         joins: None,
+        chains: HashMap::new(),
     };
     for item in &program.items {
         if let Item::Function(function) = item
@@ -386,15 +389,43 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     for item in &mut program.items {
         rewriter.item(item);
     }
+    // Statements `dst migrate` does not run still make indexes.
+    for mut item in std::mem::take(&mut program.set_aside) {
+        rewriter.item(&mut item);
+    }
+    let mut chains: Vec<Chain> = rewriter.chains.drain().map(|(_, chain)| chain).collect();
+    chains.sort_by_key(|chain| (chain.table.schema, chain.table.table));
+    for chain in chains {
+        let schema = chain.table.schema;
+        if !rewriter.generator.historical[schema] {
+            rewriter.generator.uses[schema].query(
+                &schemas[schema],
+                chain.table.table,
+                chain.condition.as_ref(),
+                &chain.order,
+            );
+        }
+    }
     let mut errors = rewriter.errors;
     if !errors.is_empty() {
         return errors;
     }
-    for (index, creation) in creations.iter().enumerate() {
-        generator.database(index, creation);
-        for table in 0..schemas[index].tables.len() {
+    for (index, schema) in schemas.iter().enumerate() {
+        generator.database(index);
+        for table in 0..schema.tables.len() {
             generator.table(index, table);
         }
+    }
+    // The schema's text, once every statement is written: with the indexes
+    // the program's queries need.
+    for (index, creation) in creations.iter_mut().enumerate() {
+        if !generator.historical[index] {
+            let derived = indexes::derive(&schemas[index], &generator.uses[index]);
+            add_indexes(creation, &schemas[index], &derived);
+        }
+        generator.source = generator
+            .source
+            .replace(&schema_marker(index), &literal(creation));
     }
 
     let top_level = std::mem::take(&mut generator.top_level);
@@ -434,6 +465,44 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     Vec::new()
 }
 
+/// Where the generated code has the text of a database's schema, which
+/// is known once every statement is written.
+fn schema_marker(index: usize) -> String {
+    format!("\u{4}schema{index}\u{4}")
+}
+
+/// Adds the sections of the derived indexes to a schema's text: each
+/// backend's statements, their names, then each backend's query listing
+/// those the database has (see [`schema::sections`]).
+fn add_indexes(creation: &mut String, schema: &Schema, derived: &[indexes::Index]) {
+    if derived.is_empty() {
+        return;
+    }
+    while creation.split('\x1e').count() < schema::sections::indexes(0) {
+        creation.push('\x1e');
+    }
+    for backend in BACKENDS {
+        let statements: Vec<String> = derived
+            .iter()
+            .map(|index| backend.create_index(schema, index))
+            .collect();
+        creation.push('\x1e');
+        creation.push_str(&statements.join("\x1f"));
+    }
+    let names: Vec<&str> = derived.iter().map(|index| index.name.as_str()).collect();
+    creation.push('\x1e');
+    creation.push_str(&names.join("\x1f"));
+    let tables: Vec<String> = schema
+        .tables
+        .iter()
+        .map(|table| table.sql.clone())
+        .collect();
+    for backend in BACKENDS {
+        creation.push('\x1e');
+        creation.push_str(&backend.indexes_query(&tables));
+    }
+}
+
 // ----- Writing the generated code ------------------------------------------------
 
 /// A raw statement's function, written after the calls are rewritten.
@@ -450,6 +519,9 @@ struct RawStatement {
 
 struct Generator<'a> {
     schemas: &'a [Schema],
+    /// How the program and the generated code read each database's
+    /// tables, which its derived indexes serve.
+    uses: Vec<indexes::Uses>,
     /// The name each database's statements run under: its own, or for the
     /// database a migration's `data` block sees, the real one's.
     keys: Vec<String>,
@@ -653,6 +725,9 @@ impl Generator<'_> {
         statement: &query::Statement,
         splices: &[&str],
     ) -> String {
+        if !self.historical[schema] {
+            self.uses[schema].statement(&self.schemas[schema], statement);
+        }
         let texts: Vec<String> = self.backends[schema]
             .iter()
             .map(|backend| backend.statement(statement))
@@ -668,6 +743,9 @@ impl Generator<'_> {
         condition: &Condition,
         splices: &[&str],
     ) -> String {
+        if !self.historical[schema] {
+            self.uses[schema].condition_alone(&self.schemas[schema], None, condition);
+        }
         let texts: Vec<String> = self.backends[schema]
             .iter()
             .map(|backend| backend.condition(condition))
@@ -770,7 +848,7 @@ impl Generator<'_> {
         format!("    fun migrate#() -> Unit ! {sql}.SqlError {{\n{body}    }}\n\n")
     }
 
-    fn database(&mut self, index: usize, creation: &str) {
+    fn database(&mut self, index: usize) {
         let schema = &self.schemas[index];
         let class = self.name(&schema.name);
         let sql = self.sql();
@@ -782,7 +860,7 @@ impl Generator<'_> {
         let _ = writeln!(
             self.source,
             "class {class} {{\n    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
-            literal(creation)
+            schema_marker(index)
         );
         // The driver its statements are picked by: the real database's for
         // the one a migration's `data` block sees.
@@ -2139,6 +2217,19 @@ struct Rewriter<'g, 'a> {
     qualifier: Option<String>,
     /// The relations a condition reads, joined (see [`Joins`]).
     joins: Option<Joins>,
+    /// The queries of the program built in one chain of calls
+    /// (`Order.filter(...).order_by(...)`), by the span of the chain's last
+    /// call so far: what the derived indexes are made for (see
+    /// [`indexes`]).
+    chains: HashMap<Span, Chain>,
+}
+
+/// A query built in one chain of calls: its table, its conditions joined
+/// and its order.
+struct Chain {
+    table: TableId,
+    condition: Option<Condition>,
+    order: Vec<OrderKey>,
 }
 
 /// A condition reading many-to-many relations (`Project.technologies.name
@@ -2556,6 +2647,13 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             *expression = call(crate::sql::field(object, "only#", span), Vec::new(), span);
             return true;
         }
+        // Calls that leave a query's conditions and order as they are keep
+        // its chain going.
+        if matches!(method.as_str(), "limit" | "skip" | "language")
+            && let Some(chain) = self.chains.remove(&object.span)
+        {
+            self.chains.insert(expression.span, chain);
+        }
         match method.as_str() {
             "filter" | "exclude" | "get" => self.rewrite_condition(expression, &method),
             "order_by" => self.rewrite_order(expression),
@@ -2928,6 +3026,26 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         };
         let span = expression.span;
         let text = self.rendered(table.schema, span, |backend| backend.condition(&condition));
+        let narrowed = if method == "exclude" {
+            Condition::Not(Box::new(condition.clone()))
+        } else {
+            condition.clone()
+        };
+        let chain = match self.chains.remove(&receiver.span) {
+            Some(mut chain) if chain.table == table => {
+                chain.condition = Some(match chain.condition {
+                    Some(earlier) => earlier.and(narrowed),
+                    None => narrowed,
+                });
+                chain
+            }
+            _ => Chain {
+                table,
+                condition: Some(narrowed),
+                order: Vec::new(),
+            },
+        };
+        self.chains.insert(span, chain);
         let mut receiver = receiver;
         if receiver_is_table {
             receiver = name_expression(&self.table_info(table).class, receiver.span);
@@ -3863,6 +3981,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             return true;
         }
         let span = expression.span;
+        let on_table = matches!(&receiver.kind, ExpressionKind::Name(name) if self.table_named(name).is_some());
         let receiver = match &receiver.kind {
             ExpressionKind::Name(name) if self.table_named(name).is_some() => {
                 name_expression(&self.table_info(table).class, receiver.span)
@@ -3917,6 +4036,26 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             self.picked(table.schema, span, texts)
         };
+        // A later `order_by` replaces an earlier one. The order of a query
+        // built elsewhere (a variable, a function's result) is left out:
+        // its conditions are not known here.
+        match self.chains.remove(&receiver.span) {
+            Some(mut chain) if chain.table == table => {
+                chain.order = keys.clone();
+                self.chains.insert(span, chain);
+            }
+            _ if on_table => {
+                self.chains.insert(
+                    span,
+                    Chain {
+                        table,
+                        condition: None,
+                        order: keys.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
         *expression = call(field(receiver, "order_by#", span), vec![text], span);
         true
     }

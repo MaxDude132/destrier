@@ -974,3 +974,47 @@ fn mysql() {
 fn mariadb() {
     mysql_like("DESTRIER_MARIADB_URL", "mariadb");
 }
+
+/// `dst migrate` makes the indexes the program's queries need, its
+/// top-level statements' too, and lists those no query of the program
+/// uses any more without dropping them (spec item 154).
+#[test]
+fn migrate_lists_unused_indexes() {
+    let work = work("indexes");
+    let source = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table Task {
+        status: String
+        created: Int
+    }
+}
+
+Task.create("open", 1)!
+print(Task.filter(Task.status == "open").order_by(Task.created).count()!)
+"#;
+    write(&work, "app.dst", source);
+    succeeds(&work, &["migrations", "make", "app.dst"], "");
+    let applied = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(!applied.contains("not used"), "{applied}");
+    write(
+        &work,
+        "app.dst",
+        &source.replace(
+            "Task.filter(Task.status == \"open\").order_by(Task.created)",
+            "Task.filter(Task.created > 0)",
+        ),
+    );
+    let listed = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(
+        listed.contains(
+            "Shop: index dst_task_status_created of table task is not used by this program; to drop it: DROP INDEX \"dst_task_status_created\""
+        ),
+        "{listed}"
+    );
+    // Listed, not dropped: it is still there the next time.
+    let again = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(again.contains("dst_task_status_created"), "{again}");
+    assert!(!again.contains("dst_task_created "), "{again}");
+    let _ = std::fs::remove_dir_all(&work);
+}

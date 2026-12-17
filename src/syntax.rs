@@ -31,6 +31,10 @@ pub struct Program {
     /// name), with the span of the declaration's name it stands for: what
     /// the language server finds, renames and completes. Set by the loader.
     pub imported_names: Vec<(Span, Span)>,
+    /// The program's own statements when it only applies migrations (`dst
+    /// migrate`): not run, but the indexes derived from its queries are
+    /// read from them too (spec item 154).
+    pub set_aside: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -354,6 +358,11 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
+    /// `(index)`: the database keeps an index on the column, for raw SQL
+    /// the compiler cannot read (it derives the indexes of the queries it
+    /// does read, spec item 154). The name is a vector distance,
+    /// `(index = l2)`, which plain columns do not take.
+    pub index: Option<(Option<Identifier>, Span)>,
 }
 
 /// What deleting a referenced row does to the rows referring to it.

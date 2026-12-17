@@ -780,6 +780,12 @@ impl Formatter<'_> {
         if column.unique {
             parts.push(text(" unique"));
         }
+        if let Some((distance, _)) = &column.index {
+            parts.push(text(match distance {
+                Some(distance) => format!(" (index = {})", distance.name),
+                None => " (index)".to_string(),
+            }));
+        }
         if let Some((action, _)) = column.on_delete {
             parts.push(text(format!(" on delete {}", action.word())));
         }

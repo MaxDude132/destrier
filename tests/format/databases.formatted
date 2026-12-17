@@ -5,6 +5,7 @@ database Shop on sqlite("shop.db") { // where the shop lives
     table User { // people
         name: String
         email: String unique // one account each
+        code: String (index)
     }
     view BigOrder {
         "SELECT * FROM \"order\" WHERE total > 100 AND total < 100000 AND user_id IS NOT NULL"

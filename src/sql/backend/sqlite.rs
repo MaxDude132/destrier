@@ -10,6 +10,14 @@ use crate::sql::schema::{self, Schema, quote};
 pub struct Sqlite;
 
 impl Backend for Sqlite {
+    fn indexes_query(&self, tables: &[String]) -> String {
+        format!(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE {} AND tbl_name IN ({})",
+            super::prefix_pattern(),
+            super::text_list(tables)
+        )
+    }
+
     fn driver(&self) -> &'static str {
         "sqlite"
     }

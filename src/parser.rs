@@ -373,6 +373,7 @@ impl Parser {
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
             imported_names: Vec::new(),
+            set_aside: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -1494,7 +1495,7 @@ impl Parser {
         })
     }
 
-    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
+    /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
         let field = self.field()?;
@@ -1502,8 +1503,23 @@ impl Parser {
         let mut on_delete = None;
         let mut through = None;
         let mut back = None;
+        let mut index = None;
         loop {
             match self.peek_kind() {
+                TokenKind::LeftParenthesis
+                    if index.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "index") =>
+                {
+                    let start = self.advance().span.start;
+                    self.advance();
+                    let mut distance = None;
+                    if matches!(self.peek_kind(), TokenKind::Equal) {
+                        self.advance();
+                        distance = Some(self.identifier("a distance")?);
+                    }
+                    self.expect(&TokenKind::RightParenthesis, "`)` after `(index`")?;
+                    index = Some((distance, self.span_from(start)));
+                }
                 TokenKind::Identifier(word)
                     if word == "through"
                         && through.is_none()
@@ -1555,6 +1571,7 @@ impl Parser {
             on_delete,
             through,
             back,
+            index,
         })
     }
 
