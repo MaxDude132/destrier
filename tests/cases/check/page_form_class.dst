@@ -1,6 +1,6 @@
 // `on_submit_form` needs a message naming the class the form fills, and
 // fields a form can give.
-from browser import Html, form, on_submit_form, text
+from browser import Html, form, text
 
 class Photo {
     title: String
@@ -18,9 +18,5 @@ fun make(text: String) -> Msg {
 }
 
 fun views() -> List<Html<Msg>> {
-    [
-        form([on_submit_form(Msg.Saved)], []),
-        form([on_submit_form(Msg.Two)], []),
-        form([on_submit_form(make)], []),
-    ]
+    [form(on_submit_form = Msg.Saved), form(on_submit_form = Msg.Two), form(on_submit_form = make)]
 }

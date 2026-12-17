@@ -132,3 +132,46 @@ fn fixes_text_given_where_bytes_are_wanted() {
         "from http import Request, Response\n\nname = \"Ada\"\nfirst = Response(200, \"OK\", Map(), \"hello\".to_bytes())\nsecond = Request(\"PUT\", \"/users/1\", Map(), (\"\\{\\\"name\\\": \\\"\" + name + \"\\\"}\").to_bytes())\nthird = Response(200, \"OK\", Map(), name.to_bytes())\nprint(first.status + third.status)\nprint(second.method)\n"
     );
 }
+
+#[test]
+fn fixes_pages_built_with_lists_in_lists() {
+    // Since spec item 159 elements take their attributes by name and their
+    // children as a block.
+    let path = place("pages");
+    let before = r#"from browser import Html, div, h2, p, a, input, unsafe_html, text, classes, href, aria, data, on_click, attribute
+
+fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> {
+    div([classes("card"), aria("label", "Post"), data("id", "7"), attribute("lang", "en")], [
+        h2([], [text(title)]),
+        p([on_click("open")], [text("Read"), a([href("/post")], [text("more")])]),
+        input([classes("search")]),
+        unsafe_html("article", [classes("prose")], body),
+        div([], more),
+    ])
+}
+"#;
+    let after = r#"from browser import Html, div, h2, p, a, input, unsafe_html, attribute
+
+fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> {
+    div(
+        classes = "card",
+        aria = Map("label" -> "Post"),
+        data = Map("id" -> "7"),
+        attributes = [attribute("lang", "en")],
+    ) {
+        h2 { title }
+        p(on_click = "open") {
+            "Read"
+            a(href = "/post") { "more" }
+        }
+        input(classes = "search")
+        unsafe_html(body, tag = "article", classes = "prose")
+        div(children = more)
+    }
+}
+"#;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 7);
+    assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
+}

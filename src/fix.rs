@@ -25,6 +25,10 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
     let formatted = crate::format::format(text).is_ok_and(|formatted| formatted == text);
     let mut text = text.to_string();
     let mut applied = 0;
+    if let Some((migrated, count)) = crate::pages_fix::migrate(&text) {
+        text = migrated;
+        applied += count;
+    }
     for _ in 0..ROUNDS {
         let (fixes, count) = fixes_for(path, &text, &root);
         if fixes.is_empty() {

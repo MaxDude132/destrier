@@ -1,6 +1,6 @@
 // The notes page: lists the server's notes, adds and removes them.
 from browser import Page, Html, Step, Fetched, div, h1, ul, li, span, form, input, button, text
-from browser import classes, value, placeholder, on_input, on_submit, on_click, fetch
+from browser import fetch
 from json import parse, to_json
 from shared import Note, NewNote
 
@@ -21,26 +21,30 @@ class Notes {
 
 fun view(notes: Notes) -> Html<Msg> {
     fun item(note: Note) -> Html<Msg> {
-        li([], [span([], [text(note.text)]), button([on_click(Msg.Remove(note.id))], [text("x")])])
+        li {
+            span { note.text }
+            button(on_click = Msg.Remove(note.id)) { "x" }
+        }
     }
-    div([classes("notes")], [
-        h1([], [text("Notes ({notes.items.length()})")]),
-        form([on_submit(Msg.Add)], [
-            input([value(notes.draft), placeholder("A new note"), on_input(Msg.Typed)]),
-            button([], [text("Add")]),
-        ]),
-        div([classes("problem")], [text(notes.problem)]),
-        ul([], notes.items.map(item)),
-    ])
+    div(classes = "notes") {
+        h1 { "Notes ({notes.items.length()})" }
+        form(on_submit = Msg.Add) {
+            input(value = notes.draft, placeholder = "A new note", on_input = Msg.Typed)
+            button { "Add" }
+        }
+        div(classes = "problem") { notes.problem }
+        ul(children = notes.items.map(item))
+    }
 }
 
 fun update(notes: Notes, message: Msg) -> Step<Notes, Msg> {
     match message {
         Msg.Loaded { reply } => Step(listed(notes, reply))
         Msg.Typed { text } => Step(notes.with(draft = text))
-        Msg.Add => Step(notes, [
-            fetch("/api/notes", Msg.Added, method = "POST", body = to_json(NewNote(notes.draft))),
-        ])
+        Msg.Add => Step(
+            notes,
+            [fetch("/api/notes", Msg.Added, method = "POST", body = to_json(NewNote(notes.draft)))],
+        )
         Msg.Added { reply } => if reply.ok() {
             Step(notes.with(draft = "", problem = ""), [fetch("/api/notes", Msg.Loaded)])
         } else {

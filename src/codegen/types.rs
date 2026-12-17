@@ -70,7 +70,11 @@ impl CType {
     }
     pub fn optional(inner: CType) -> CType {
         match inner {
-            CType::Unit | CType::Never | CType::None | CType::Optional(_) => inner,
+            // `M?` where `M` holds nothing (`Never`, such as the message type
+            // of a piece of a page built before it is placed) can only be
+            // absent: it is `none`, not a value that never comes.
+            CType::Never => CType::None,
+            CType::Unit | CType::None | CType::Optional(_) => inner,
             _ => CType::Optional(Rc::new(inner)),
         }
     }
