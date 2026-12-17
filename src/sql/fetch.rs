@@ -212,6 +212,32 @@ impl Fetcher<'_> {
     }
 
     fn expression(&mut self, expression: &mut Expression) {
+        // `sql.sql_batch_of(row)`: the row's batch when it is a table's
+        // row, else none; `sql.sql_column_of(row, "field")`: the field's
+        // column in its query's cells, else -1.
+        if let Some(position) = self.checked.batch_values.get(&expression.span).copied()
+            && let ExpressionKind::Call { callee, arguments } = &mut expression.kind
+        {
+            let batch = matches!(&callee.kind, ExpressionKind::Name(name) if name.ends_with("sql_batch_of"));
+            let span = expression.span;
+            let value = arguments.first().map(|argument| argument.value.clone());
+            expression.kind = match (batch, position, value) {
+                (true, Some(_), Some(mut value)) => {
+                    self.expression(&mut value);
+                    ExpressionKind::Field {
+                        object: Box::new(value),
+                        field: Identifier {
+                            name: "batch#".to_string(),
+                            span,
+                        },
+                    }
+                }
+                (true, _, _) => ExpressionKind::None,
+                (false, Some(index), _) => ExpressionKind::Integer(index as i64),
+                (false, None, _) => ExpressionKind::Integer(-1),
+            };
+            return;
+        }
         match &mut expression.kind {
             ExpressionKind::Field { object, field } => {
                 self.expression(object);

@@ -1214,8 +1214,11 @@ typedef struct RowBatch {
     pthread_mutex_t lock;
     // Signalled when a slot is put, for the threads waiting on it.
     pthread_cond_t put;
+    // Grown when a slot past the end is claimed: a query comparing a
+    // column with a row's value has a slot of its own, numbered across the
+    // program.
     int64_t count;
-    RowBatchSlot slots[];
+    RowBatchSlot *slots;
 } RowBatch;
 
 static void drop_batch(Object *object) {
@@ -1223,39 +1226,60 @@ static void drop_batch(Object *object) {
     for (int64_t slot = 0; slot < batch->count; slot++) {
         destrier_release(batch->slots[slot].object);
     }
+    free(batch->slots);
     pthread_mutex_destroy(&batch->lock);
     pthread_cond_destroy(&batch->put);
 }
 
 // Ints come as the words generated code holds (see small_value).
+static int64_t batch_slot_of(int64_t word) {
+    return is_small(word) ? word >> 1 : -1;
+}
 
 // A new batch of `count` slots (at least one), holding `rows` (whose
 // reference it takes) in slot 0.
 String *destrier_sql_batch_new(void *rows, int64_t count_word) {
-    int64_t count = is_small(count_word) ? count_word >> 1 : 1;
+    int64_t count = batch_slot_of(count_word);
     if (count < 1) {
         count = 1;
     }
-    RowBatch *batch = destrier_allocate((int64_t)sizeof(RowBatch) + count * (int64_t)sizeof(RowBatchSlot),
-                                     drop_batch);
+    RowBatch *batch = destrier_allocate((int64_t)sizeof(RowBatch), drop_batch);
     batch->length = 0;
     pthread_mutex_init(&batch->lock, NULL);
     pthread_cond_init(&batch->put, NULL);
     batch->count = count;
-    memset(batch->slots, 0, (size_t)count * sizeof(RowBatchSlot));
+    batch->slots = calloc((size_t)count, sizeof(RowBatchSlot));
+    if (batch->slots == NULL) {
+        out_of_memory();
+    }
     batch->slots[0].object = rows;
     return (String *)batch;
 }
 
+// Makes room for `slot` (the lock held).
+static void batch_reach(RowBatch *batch, int64_t slot) {
+    if (slot < batch->count) {
+        return;
+    }
+    int64_t count = slot + 1 > batch->count * 2 ? slot + 1 : batch->count * 2;
+    RowBatchSlot *slots = realloc(batch->slots, (size_t)count * sizeof(RowBatchSlot));
+    if (slots == NULL) {
+        out_of_memory();
+    }
+    memset(slots + batch->count, 0, (size_t)(count - batch->count) * sizeof(RowBatchSlot));
+    batch->slots = slots;
+    batch->count = count;
+}
+
 // The object in `slot` (another reference), or NULL.
 void *destrier_sql_batch_get(String *value, int64_t slot_word) {
-    int64_t slot = is_small(slot_word) ? slot_word >> 1 : -1;
+    int64_t slot = batch_slot_of(slot_word);
     RowBatch *batch = (RowBatch *)value;
-    if (batch == NULL || slot < 0 || slot >= batch->count) {
+    if (batch == NULL || slot < 0) {
         return NULL;
     }
     pthread_mutex_lock(&batch->lock);
-    void *found = batch->slots[slot].object;
+    void *found = slot < batch->count ? batch->slots[slot].object : NULL;
     destrier_retain(found);
     pthread_mutex_unlock(&batch->lock);
     return found;
@@ -1267,12 +1291,13 @@ void *destrier_sql_batch_get(String *value, int64_t slot_word) {
 // thread is reading for it, waits for that thread to put it (a second at
 // most, after which the caller reads its own row alone), and gives false.
 bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
-    int64_t slot = is_small(slot_word) ? slot_word >> 1 : -1;
+    int64_t slot = batch_slot_of(slot_word);
     RowBatch *batch = (RowBatch *)value;
-    if (batch == NULL || slot < 0 || slot >= batch->count) {
+    if (batch == NULL || slot < 0) {
         return false;
     }
     pthread_mutex_lock(&batch->lock);
+    batch_reach(batch, slot);
     bool claimed = batch->slots[slot].object == NULL && !batch->slots[slot].loading;
     if (claimed) {
         batch->slots[slot].loading = true;
@@ -1293,13 +1318,14 @@ bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
 // Puts `object` (taking its reference; NULL to leave the slot empty) in
 // `slot`, replacing what it held, and ends the caller's claim.
 void destrier_sql_batch_put(String *value, int64_t slot_word, void *object) {
-    int64_t slot = is_small(slot_word) ? slot_word >> 1 : -1;
+    int64_t slot = batch_slot_of(slot_word);
     RowBatch *batch = (RowBatch *)value;
-    if (batch == NULL || slot < 0 || slot >= batch->count) {
+    if (batch == NULL || slot < 0) {
         destrier_release(object);
         return;
     }
     pthread_mutex_lock(&batch->lock);
+    batch_reach(batch, slot);
     void *old = batch->slots[slot].object;
     batch->slots[slot].object = object;
     batch->slots[slot].loading = false;

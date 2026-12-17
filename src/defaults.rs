@@ -65,7 +65,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         return (checker::check_program(&empty).0, problems);
     }
     let (checked, diagnostics) = check_defaults(program, sources);
-    if !diagnostics.is_empty() || checked.fetches.is_empty() {
+    if !diagnostics.is_empty() || (checked.fetches.is_empty() && checked.batch_values.is_empty()) {
         return (checked, diagnostics);
     }
     crate::sql::fetch::rewrite(program, sources, &checked);
