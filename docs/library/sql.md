@@ -338,7 +338,51 @@ Alice
 
 Reading a reference of a row fetches the row it refers to: `order.user` is a `User ! SqlError`, read from the database when the expression runs. No `get` is needed.
 
-In a `for` loop over a list of rows, reading a reference of the loop's row would run one query per row. The compiler sees it and fetches all the rows the loop needs before it starts, with one query, then reads them from there:
+Reading references one row at a time never runs one query per row (N+1). The rows one query reads (`all()`, a relation's `all()`, raw SQL rows) remember that they were read together: the first time a reference is read on one of them, the rows it refers to are fetched for all of them, with one query, and the others read theirs from there. It does not matter how the row is reached: a `for` loop, a helper function called with the row, `map`, recursion, a list filtered first. A chain (`order.user!.company!`) costs one query per step, not per row:
+
+```destrier
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+fun line(order: Order) -> String ! SqlError {
+    "{order.total} for {order.user!.name}"
+}
+
+fun run() -> Unit ! SqlError {
+    ana = User.create("Ana")!
+    ben = User.create("Ben")!
+    Order.create(ana.id, 12.5)!
+    Order.create(ben.id, 8.0)!
+    Order.create(ana.id, 40.0)!
+    // Two queries in all: the orders, then their users.
+    for order in Order.order_by(Order.total).all()! {
+        print(line(order)!)
+    }
+}
+
+run()!
+```
+
+```text output
+8.0 for Ben
+12.5 for Ana
+40.0 for Ana
+```
+
+In a `for` loop over a list of rows, references read on the loop's row are also fetched before the loop starts, in loops nested inside too. Reading together never changes what a row sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own, one query per row. Rows are fetched by groups of at most 10000 ids per query. `DESTRIER_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+
+### Queries per row
+
+A query written for each row, comparing a column with a field of the row, is read for all the rows of the row's query at once too: the compiler rewrites it into one query with `IN (...)`, made the first time, and each row takes its part:
 
 ```destrier
 from sql import sqlite, SqlError
@@ -357,11 +401,10 @@ fun run() -> Unit ! SqlError {
     ana = User.create("Ana")!
     ben = User.create("Ben")!
     Order.create(ana.id, 12.5)!
-    Order.create(ben.id, 8.0)!
     Order.create(ana.id, 40.0)!
-    // Two queries in all: the orders, then their users.
-    for order in Order.order_by(Order.total).all()! {
-        print("{order.total} for {order.user!.name}")
+    // Two queries in all: the users, then the orders of all of them.
+    for user in User.all()! {
+        print("{user.name}: {Order.filter(Order.user_id == user.id).count()!}")
     }
 }
 
@@ -369,12 +412,11 @@ run()!
 ```
 
 ```text output
-8.0 for Ben
-12.5 for Ana
-40.0 for Ana
+Ana: 2
+Ben: 0
 ```
 
-This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `DESTRIER_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+This is done for `filter` and `get` whose condition holds `Table.column == name.field` (an `Int` or `String` column, and the field of a row read by a query), joined with `&&` to anything else that does not read the row; `order_by`, `skip`, `limit` and `count` after it are applied to each row's part. Any other query that reads the row of a `for` loop over rows (`Order.total > user.cap`, a value computed from the row first, raw SQL) would run once per row: it is a compile error, with a way out in its help. Writes (`update`, `delete`, `execute`) per row are allowed.
 
 ## Many-to-many relations
 
@@ -478,7 +520,7 @@ The link table is an ordinary table too: `Role.filter(Role.hours > 10)`.
 
 The rows themselves are never deleted by these: `technology.delete()` deletes a technology (and its links).
 
-In a `for` loop over a list of rows, `project.technologies.all()` (or `first`, `count`, `exists`) on the loop's row is read from one query made before the loop for every row of the list, as [references](#references-are-fetched) are; if the loop writes either table, each is read again on its own.
+`project.technologies.all()` (or `first`, `count`, `exists`) on a row read by a query is read from one query for every row of that query, as [references](#references-are-fetched) are, whether in a `for` loop, a helper or `map`; if a loop writes either table, each is read again on its own.
 
 ### Conditions through relations
 
@@ -886,7 +928,7 @@ Its `to_string()` is `"database: message"`, with the database's own message: `Sh
 - Undoing a migration: a mistake is fixed by a new migration.
 - Column types beyond those in the table above (times of day, bytes, JSON), and keys other than `id`.
 - Changing a vector column's size in a migration: add a new column instead. Half-precision and sparse vectors.
-- Fetching ahead for loops written as `map` with a function, rather than `for`.
+- Reading per-row queries together beyond `Table.column == row.field` (ranges, values computed from the row): those are compile errors inside a `for` loop over rows, and not checked for rows reached otherwise (a helper called with one row).
 - Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.
 - Sorting by the rows of a relation (`order_by(Project.technologies.name)`), and relations in `update` values.
