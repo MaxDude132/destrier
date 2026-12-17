@@ -1148,18 +1148,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: this.builder.build_load(llvm, slot, "")?,
                     ty: ty.clone(),
                 };
-                // The method takes both values; they are borrowed here.
-                sides.push(this.own(value, false)?);
+                sides.push(value);
             }
             let right = sides.pop().expect("right");
             let left = sides.pop().expect("left");
-            let order = this.call_method_values(callable, left, vec![right], span)?;
-            let sign = this
-                .call_runtime_value(
-                    "destrier_int_compare",
-                    &[order.value, this.small_int(0).into()],
-                )?
-                .into_int_value();
+            // Both values are borrowed here: lent as they are where the
+            // method borrows them (see borrow.rs), so a comparison inside a
+            // map or a sort counts no references; counted otherwise.
+            let order = this.call_borrowing(callable, left, vec![right], span)?;
+            // The sign, inline for a small `Int` (a call for a big one).
+            let zero = this.small_int(0);
+            let word = order.value.into_int_value();
+            let above = this.int_compare(IntPredicate::SGT, word, zero)?;
+            let below = this.int_compare(IntPredicate::SLT, word, zero)?;
+            let above = this.builder.build_int_z_extend(above, i64_type, "")?;
+            let below = this.builder.build_int_z_extend(below, i64_type, "")?;
+            let sign = this.builder.build_int_sub(above, below, "")?;
             this.release(order.value, &CType::Int)?;
             this.builder.build_return(Some(&sign))?;
             Ok(())
@@ -1542,22 +1546,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let CType::Class(instance) = *pair else {
                     return Err(CodegenError::new("internal error: entries are pairs", span));
                 };
-                let keys = self.call_runtime_value("destrier_map_list", &[map, self.flag(true)])?;
-                let values =
-                    self.call_runtime_value("destrier_map_list", &[map, self.flag(false)])?;
                 let info = self.type_info(&CType::Class(instance))?;
                 let builder = self.pair_builder(instance)?;
                 let entries = self.call_runtime_value(
-                    "destrier_list_zip",
+                    "destrier_map_entries",
                     &[
-                        keys,
-                        values,
+                        map,
                         info.into(),
                         builder.as_global_value().as_pointer_value().into(),
                     ],
                 )?;
-                self.release(keys, &CType::List(Rc::new(key_type.clone())))?;
-                self.release(values, &CType::List(Rc::new(value_type.clone())))?;
                 Value {
                     value: entries,
                     ty: CType::List(pair.clone()),
@@ -1800,7 +1798,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `void build(ptr first, ptr second, ptr out)`: a pair object from two
     /// owned values in memory, for the runtime.
-    fn pair_builder(&mut self, instance: usize) -> Result<FunctionValue<'ctx>> {
+    pub(super) fn pair_builder(&mut self, instance: usize) -> Result<FunctionValue<'ctx>> {
         let pointer = self.pointer_type();
         let function_type = self
             .context

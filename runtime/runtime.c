@@ -6341,25 +6341,40 @@ int64_t destrier_compare_string(void *left, void *right) {
 // and keys come out in order. Nodes are shared between maps and counted like
 // any object. A set is a map whose values take no room.
 
-typedef struct MapNode {
-    Object header;
+// The key and value types of a map's nodes, one pair for each pair of
+// types (`map_types`), so a node keeps one pointer for both.
+typedef struct MapTypes {
     const TypeInfo *key_type;
     const TypeInfo *value_type;
+} MapTypes;
+
+// A node is laid out so that what a lookup reads at each step (both
+// children, the key's summary and the key itself, at most 8 bytes for every
+// key type) is 32 bytes in a row, so it rarely spans two cache lines.
+typedef struct MapNode {
+    Object header;
+    const MapTypes *types;
+    int32_t height;
+    // For string keys, the key's first 8 bytes and its length (at most
+    // UINT32_MAX, enough to compare with keys of up to 8 bytes; see
+    // `compare_to_node`), so a lookup rarely has to read the key itself.
+    uint32_t key_length;
     struct MapNode *left;
     struct MapNode *right;
-    int64_t height;
-    // For string keys, the key's first 8 bytes and its length (see
-    // `compare_to_node`), so a lookup rarely has to read the key itself.
     uint64_t key_prefix;
-    int64_t key_length;
     // The key, then the value at `value_offset`.
     _Alignas(8) char entry[];
 } MapNode;
+
+// An AVL tree of n nodes is at most 1.45 log2(n + 2) high, so a path never
+// has more nodes than this in any tree that fits in memory.
+#define MAP_PATH_LIMIT 96
 
 typedef struct Map {
     Object header;
     const TypeInfo *key_type;
     const TypeInfo *value_type;
+    const MapTypes *types;
     CompareFunction compare;
     MapNode *root;
     int64_t length;
@@ -6391,9 +6406,60 @@ static void release_entry(const TypeInfo *key_type, const TypeInfo *value_type, 
     }
 }
 
+static const MapTypes no_types = {&no_value, &no_value};
+
+// Pairs of types handed out by `map_types`: read without a lock, added under
+// one. A program has a fixed number of map types, so the table never fills
+// in practice; past that, maps get a pair of their own that is never freed.
+#define MAP_TYPE_SLOTS 1024
+static struct {
+    MapTypes types;
+    _Atomic bool ready;
+} map_type_table[MAP_TYPE_SLOTS];
+static pthread_mutex_t map_type_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const MapTypes *map_types(const TypeInfo *key_type, const TypeInfo *value_type) {
+    uint64_t hash = ((uint64_t)(uintptr_t)key_type * 0x9E3779B97F4A7C15u) ^
+                    ((uint64_t)(uintptr_t)value_type * 0xC2B2AE3D27D4EB4Fu);
+    size_t start = (size_t)(hash >> 40) % MAP_TYPE_SLOTS;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            pthread_mutex_lock(&map_type_lock);
+        }
+        for (size_t step = 0; step < MAP_TYPE_SLOTS; step++) {
+            size_t index = (start + step) % MAP_TYPE_SLOTS;
+            if (!atomic_load_explicit(&map_type_table[index].ready, memory_order_acquire)) {
+                if (pass == 0) {
+                    break;
+                }
+                map_type_table[index].types.key_type = key_type;
+                map_type_table[index].types.value_type = value_type;
+                atomic_store_explicit(&map_type_table[index].ready, true, memory_order_release);
+                pthread_mutex_unlock(&map_type_lock);
+                return &map_type_table[index].types;
+            }
+            const MapTypes *types = &map_type_table[index].types;
+            if (types->key_type == key_type && types->value_type == value_type) {
+                if (pass == 1) {
+                    pthread_mutex_unlock(&map_type_lock);
+                }
+                return types;
+            }
+        }
+    }
+    pthread_mutex_unlock(&map_type_lock);
+    MapTypes *types = malloc(sizeof(MapTypes));
+    if (types == NULL) {
+        out_of_memory();
+    }
+    types->key_type = key_type;
+    types->value_type = value_type;
+    return types;
+}
+
 static void map_node_drop(Object *object) {
     MapNode *node = (MapNode *)object;
-    release_entry(node->key_type, node->value_type, node->entry);
+    release_entry(node->types->key_type, node->types->value_type, node->entry);
     destrier_release(node->left);
     destrier_release(node->right);
 }
@@ -6403,7 +6469,7 @@ static void map_drop(Object *object) {
 }
 
 static inline int64_t node_height(const MapNode *node) {
-    return node == NULL ? 0 : node->height;
+    return node == NULL ? 0 : (int64_t)node->height;
 }
 
 // The map's key order, without a call for the usual key types.
@@ -6449,7 +6515,7 @@ static inline void set_key_summary(const Map *map, MapNode *node) {
     if (string_keys(map)) {
         const String *key = *(String *const *)node->entry;
         node->key_prefix = string_prefix(key);
-        node->key_length = key->length;
+        node->key_length = key->length > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)key->length;
     }
 }
 
@@ -6463,7 +6529,8 @@ static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t 
         }
         const String *text = *(String *const *)key;
         if (text->length <= 8 || node->key_length <= 8) {
-            return text->length < node->key_length ? -1 : (text->length > node->key_length ? 1 : 0);
+            int64_t length = (int64_t)node->key_length;
+            return text->length < length ? -1 : (text->length > length ? 1 : 0);
         }
         return string_order(text, *(String *const *)node->entry);
     }
@@ -6590,13 +6657,12 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
                       bool retain) {
     int64_t size = entry_size(map->key_type, map->value_type);
     MapNode *node = destrier_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
-    node->key_type = map->key_type;
-    node->value_type = map->value_type;
+    node->types = map->types;
     node->left = left;
     node->right = right;
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
-    node->height = 1 + (left_height > right_height ? left_height : right_height);
+    node->height = (int32_t)(1 + (left_height > right_height ? left_height : right_height));
     memcpy(node->entry, entry, (size_t)size);
     set_key_summary(map, node);
     if (retain) {
@@ -6700,6 +6766,7 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
     Map *result = destrier_allocate((int64_t)sizeof(Map), map_drop);
     result->key_type = map->key_type;
     result->value_type = map->value_type;
+    result->types = map->types;
     result->compare = map->compare;
     result->root = root;
     result->length = length;
@@ -6712,6 +6779,7 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
     Map *map = destrier_allocate((int64_t)sizeof(Map), map_drop);
     map->key_type = key_type;
     map->value_type = value_type == NULL ? &no_value : value_type;
+    map->types = map_types(map->key_type, map->value_type);
     map->compare = compare;
     map->root = NULL;
     map->length = 0;
@@ -6722,17 +6790,40 @@ int64_t destrier_map_length(Map *map) {
     return map->length;
 }
 
+// Where this thread's last lookup found its key, as the turns taken from the
+// root: `map.with(key, f(map.get(key)))`, the usual way to update a value,
+// then replaces the value without comparing keys down the tree again
+// (`replace_found`), which checks that the turns still lead to an equal key.
+static _Thread_local struct {
+    const Map *map;
+    const MapNode *node;
+    int64_t depth;
+    uint64_t turns;
+} last_found;
+
 // The value slot for `key` (borrowed) inside the map, or NULL.
 void *destrier_map_find(Map *map, void *key) {
     MapNode *node = map->root;
     uint64_t prefix = key_prefix(map, key);
+    // Directions taken, one bit per level (left = 0), kept only when the
+    // key is found. An AVL tree 64 levels deep would hold over 2^44 nodes,
+    // more than any memory, so one word is enough.
+    uint64_t turns = 0;
+    int64_t depth = 0;
     while (node != NULL) {
         int64_t order = compare_to_node(map, key, prefix, node);
         if (order == 0) {
+            last_found.map = map;
+            last_found.node = node;
+            last_found.depth = depth;
+            last_found.turns = turns;
             return node->entry + value_offset(map->key_type);
         }
+        turns |= (uint64_t)(order > 0) << (depth & 63);
         node = order < 0 ? node->left : node->right;
+        depth++;
     }
+    last_found.map = NULL;
     return NULL;
 }
 
@@ -6787,7 +6878,7 @@ static MapNode *own_node(const Map *map, MapNode *node) {
 static inline void set_height(MapNode *node) {
     int64_t left = node_height(node->left);
     int64_t right = node_height(node->right);
-    node->height = 1 + (left > right ? left : right);
+    node->height = (int32_t)(1 + (left > right ? left : right));
 }
 
 // A node only its parent holds whose children changed, rotated in place when
@@ -6863,8 +6954,7 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
         memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
         node->right = NULL;
         // The entry moved out: free the node without releasing it.
-        node->key_type = &no_value;
-        node->value_type = &no_value;
+        node->types = &no_types;
         destrier_release(node);
         return right;
     }
@@ -6897,6 +6987,38 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
     return rebalance_owned(map, node);
 }
 
+// Replaces the entry of the key the thread's last lookup found in `map`
+// (which only the caller holds) when following that lookup's turns from the
+// root still leads to an equal key and only its parent holds each node on
+// the way; false, changing nothing, otherwise. A key has one place in the
+// tree, so a path from the root ending at an equal key is the key's path,
+// whatever happened to the map since the lookup.
+static bool replace_found(Map *map, char *entry, uint64_t prefix) {
+    if (last_found.map != map) {
+        return false;
+    }
+    last_found.map = NULL;
+    if (last_found.depth >= 64) {
+        return false;
+    }
+    MapNode *node = map->root;
+    for (int64_t level = 0; level < last_found.depth; level++) {
+        if (node == NULL || !only_holder(node)) {
+            return false;
+        }
+        bool right = (last_found.turns >> level) & 1;
+        node = right ? node->right : node->left;
+    }
+    if (node != last_found.node || !only_holder(node) ||
+        compare_to_node(map, entry, prefix, node) != 0) {
+        return false;
+    }
+    keep_stored_key(map, entry, node);
+    release_entry(map->key_type, map->value_type, node->entry);
+    memcpy(node->entry, entry, (size_t)entry_size(map->key_type, map->value_type));
+    return true;
+}
+
 // `destrier_map_with` that takes over the reference to `map`, and changes it
 // in place when nothing else holds it.
 Map *destrier_map_with_owned(Map *map, void *key, void *value) {
@@ -6910,8 +7032,12 @@ Map *destrier_map_with_owned(Map *map, void *key, void *value) {
     if (map->value_type->size > 0) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
+    uint64_t prefix = key_prefix(map, entry);
+    if (replace_found(map, entry, prefix)) {
+        return map;
+    }
     bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, key_prefix(map, entry), &added);
+    map->root = map_insert_owned(map, map->root, entry, prefix, &added);
     map->length += added ? 1 : 0;
     return map;
 }
@@ -6949,6 +7075,83 @@ List *destrier_map_list(Map *map, int64_t keys) {
     list->length = 0;
     collect_entries(map, map->root, list, keys != 0);
     return list;
+}
+
+typedef void (*EntryBuilder)(void *key, void *value, void *out);
+
+static void collect_pairs(const Map *map, const MapNode *node, List *list, EntryBuilder build) {
+    while (node != NULL) {
+        collect_pairs(map, node->left, list, build);
+        char key[map->key_type->size > 0 ? map->key_type->size : 1];
+        char value[map->value_type->size > 0 ? map->value_type->size : 1];
+        memcpy(key, node->entry, (size_t)map->key_type->size);
+        memcpy(value, node->entry + value_offset(map->key_type), (size_t)map->value_type->size);
+        retain_entry(map->key_type, map->value_type, (char *)node->entry);
+        build(key, value, list->data + list->length * list->element->size);
+        list->length++;
+        node = node->right;
+    }
+}
+
+// The entries as pairs in key order, in one walk of the tree: `build` makes
+// a pair from an owned key and value.
+List *destrier_map_entries(Map *map, const TypeInfo *pair_type, EntryBuilder build) {
+    List *list = destrier_list_new(pair_type, map->length);
+    list->length = 0;
+    collect_pairs(map, map->root, list, build);
+    return list;
+}
+
+// ----- Walking a map in a loop ------------------------------------------------
+//
+// `for entry in map` walks the tree in key order without first making a list
+// of its entries: the cursor holds the map (so its nodes stay alive) and the
+// path still to visit (at most `MAP_PATH_LIMIT` nodes).
+
+typedef struct MapCursor {
+    Object header;
+    Map *map;
+    int64_t depth;
+    const MapNode *path[MAP_PATH_LIMIT];
+} MapCursor;
+
+static void map_cursor_drop(Object *object) {
+    destrier_release(((MapCursor *)object)->map);
+}
+
+static inline void cursor_descend(MapCursor *cursor, const MapNode *node) {
+    while (node != NULL) {
+        cursor->path[cursor->depth++] = node;
+        node = node->left;
+    }
+}
+
+// A cursor before the first entry of `map` (borrowed).
+MapCursor *destrier_map_cursor(Map *map) {
+    MapCursor *cursor = destrier_allocate((int64_t)sizeof(MapCursor), map_cursor_drop);
+    destrier_retain(map);
+    cursor->map = map;
+    cursor->depth = 0;
+    cursor_descend(cursor, map->root);
+    return cursor;
+}
+
+// The next entry as a pair built into `out` (key and value retained for
+// it), or false after the last one.
+bool destrier_map_cursor_next(MapCursor *cursor, EntryBuilder build, void *out) {
+    if (cursor->depth == 0) {
+        return false;
+    }
+    const MapNode *node = cursor->path[--cursor->depth];
+    cursor_descend(cursor, node->right);
+    const Map *map = cursor->map;
+    char key[map->key_type->size > 0 ? map->key_type->size : 1];
+    char value[map->value_type->size > 0 ? map->value_type->size : 1];
+    memcpy(key, node->entry, (size_t)map->key_type->size);
+    memcpy(value, node->entry + value_offset(map->key_type), (size_t)map->value_type->size);
+    retain_entry(map->key_type, map->value_type, (char *)node->entry);
+    build(key, value, out);
+    return true;
 }
 
 // The entries of a tree in key order, into `out` (pointers to the entries).

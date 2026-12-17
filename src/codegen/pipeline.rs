@@ -28,6 +28,19 @@ use inkwell::values::BasicValueEnum;
 use std::rc::Rc;
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
+    /// Whether a `for` statement over a list would run its items one after
+    /// the other, as written: neither part of the body run ahead
+    /// (`lower_pipelined_for`) nor items with effects run together
+    /// (`lower_keyed_for`).
+    pub(super) fn for_runs_in_order(
+        &mut self,
+        variable: &Identifier,
+        element: &CType,
+        body: &Block,
+    ) -> bool {
+        self.prepare_count(body) == 0 && self.keyed_for_keys(variable, element, body).is_none()
+    }
+
     /// How many leading statements of a `for` body may run ahead of the
     /// loop, or 0 when the loop should run as written.
     fn prepare_count(&mut self, body: &Block) -> usize {
@@ -389,6 +402,36 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Some(keys)
     }
 
+    /// The keys telling the items of a `for` statement apart, when its items
+    /// may run at the same time (see `lower_keyed_for`).
+    fn keyed_for_keys(
+        &mut self,
+        variable: &Identifier,
+        element: &CType,
+        body: &Block,
+    ) -> Option<Vec<ItemKey>> {
+        if matches!(self.state().returns.base(), Returns::Inferring(_)) || body_may_leave(body) {
+            return None;
+        }
+        let plan = self.plans.get(&body.span).cloned()?;
+        if plan.nodes.len() != body.statements.len() {
+            return None;
+        }
+        let mut targets = Targets::new();
+        for node in &plan.nodes {
+            targets.extend(node.effects.iter().cloned());
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let item = FilePath::Local(variable.name.clone());
+        let keys = item_keys(&targets, &|path| *path == item)?;
+        if keys.iter().any(|key| key.path.is_none()) && *element != CType::String {
+            return None;
+        }
+        Some(keys)
+    }
+
     /// Compiles a `for` statement over a list whose items may run at the same
     /// time (spec item 79): its body acts on targets the runtime can tell
     /// apart item by item, and never leaves the function. Returns false,
@@ -404,29 +447,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(false);
         };
         let element = (**element).clone();
-        if matches!(self.state().returns.base(), Returns::Inferring(_)) || body_may_leave(body) {
-            return Ok(false);
-        }
-        let Some(plan) = self.plans.get(&body.span).cloned() else {
+        let Some(keys) = self.keyed_for_keys(variable, &element, body) else {
             return Ok(false);
         };
-        if plan.nodes.len() != body.statements.len() {
-            return Ok(false);
-        }
-        let mut targets = Targets::new();
-        for node in &plan.nodes {
-            targets.extend(node.effects.iter().cloned());
-        }
-        if targets.is_empty() {
-            return Ok(false);
-        }
-        let item = FilePath::Local(variable.name.clone());
-        let Some(keys) = item_keys(&targets, &|path| *path == item) else {
-            return Ok(false);
-        };
-        if keys.iter().any(|key| key.path.is_none()) && element != CType::String {
-            return Ok(false);
-        }
 
         // The bindings the body uses from around it.
         let mut names = Vec::new();

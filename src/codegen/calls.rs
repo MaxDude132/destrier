@@ -604,6 +604,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.call_with_values(callable, Some(receiver), arguments, span, false)
     }
 
+    /// A method called on borrowed values: a borrowed parameter gets the
+    /// value as it is, an owned one a counted reference.
+    pub(super) fn call_borrowing(
+        &mut self,
+        callable: Callable,
+        receiver: Value<'ctx>,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let arguments = arguments.into_iter().map(|value| (value, false)).collect();
+        self.call_with_arguments(callable, Some((receiver, false)), arguments, span, false)
+    }
+
     fn call_with_values(
         &mut self,
         callable: Callable,

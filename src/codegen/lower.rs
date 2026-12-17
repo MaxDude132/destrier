@@ -2743,6 +2743,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         iterable: &Expression,
         body: &Block,
     ) -> Result<Value<'ctx>> {
+        if let Some(value) = self.lower_map_walk(variable, iterable, body)? {
+            return Ok(value);
+        }
         let (source, owned) = self.lower_operand(iterable)?;
         if !self.debugging()
             && (self.lower_keyed_for(variable, &source, owned, body)?
@@ -2754,6 +2757,90 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             });
         }
         self.run_for(variable, source, owned, iterable.span, body, None)
+    }
+
+    /// `for entry in map { ... }` (`map.entries()` after type checking) run
+    /// in order: a walk of the map's tree, one pair at a time, instead of a
+    /// list of every entry made first. `None` when the loop is not one.
+    fn lower_map_walk(
+        &mut self,
+        variable: &Identifier,
+        iterable: &Expression,
+        body: &Block,
+    ) -> Result<Option<Value<'ctx>>> {
+        let ExpressionKind::Call { callee, arguments } = &iterable.kind else {
+            return Ok(None);
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return Ok(None);
+        };
+        if field.name != "entries" || !arguments.is_empty() {
+            return Ok(None);
+        }
+        let map_type = self.checked.expression_types.get(&object.span).cloned();
+        if !matches!(
+            map_type.as_ref().and_then(|ty| self.concretize(ty)),
+            Some(CType::Map(..))
+        ) {
+            return Ok(None);
+        }
+        let entries = self.checked.expression_types.get(&iterable.span).cloned();
+        let Some(CType::List(pair)) = entries.as_ref().and_then(|ty| self.concretize(ty)) else {
+            return Ok(None);
+        };
+        let CType::Class(instance) = *pair else {
+            return Ok(None);
+        };
+        if !self.debugging() && !self.for_runs_in_order(variable, &pair, body) {
+            return Ok(None);
+        }
+        let (source, owned) = self.lower_operand(object)?;
+        if source.ty == CType::Never {
+            return Ok(Some(Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            }));
+        }
+        self.push_scope();
+        if owned {
+            self.bind(" source", source.value, source.ty.clone(), true);
+        }
+        let cursor = self.call_runtime_value("destrier_map_cursor", &[source.value])?;
+        // An object released at the end of the scope, or when the body
+        // leaves the function early, like a generator's iterator.
+        self.bind(" cursor", cursor, CType::Generator(pair.clone()), true);
+        let builder = self.pair_builder(instance)?;
+        let slot = self.entry_alloca(&pair)?;
+        let header = self.append_block("for.header");
+        let body_start = self.append_block("for.body");
+        let exit = self.append_block("for.exit");
+        self.builder.build_unconditional_branch(header)?;
+        self.builder.position_at_end(header);
+        let more = self
+            .call_runtime_value(
+                "destrier_map_cursor_next",
+                &[
+                    cursor,
+                    builder.as_global_value().as_pointer_value().into(),
+                    slot.into(),
+                ],
+            )?
+            .into_int_value();
+        self.builder
+            .build_conditional_branch(more, body_start, exit)?;
+        self.builder.position_at_end(body_start);
+        let item = self.builder.build_load(self.llvm_type(&pair), slot, "")?;
+        self.push_scope();
+        self.bind(&variable.name, item, (*pair).clone(), true);
+        self.loop_body(body, None)?;
+        self.pop_scope()?;
+        self.builder.build_unconditional_branch(header)?;
+        self.builder.position_at_end(exit);
+        self.pop_scope()?;
+        Ok(Some(Value {
+            value: self.unit_value(),
+            ty: CType::Unit,
+        }))
     }
 
     /// `(for item in items { ... }).to_list()` whose body may leave the

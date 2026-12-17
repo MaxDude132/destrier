@@ -1,0 +1,27 @@
+// Class keys: 20,000 points as keys, 500,000 updates, then 500,000 lookups.
+class Point {
+    x: Int
+    y: Int
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+    fun compare(other: Point) -> Int {
+        if self.x != other.x { self.x - other.x } else { self.y - other.y }
+    }
+}
+fun point(n: Int) -> Point {
+    m = n * 7919 % 20000
+    Point(m / 100, m % 100)
+}
+fun count(counts: Map<Point, Int>, n: Int) -> Map<Point, Int> {
+    key = point(n)
+    counts.with(key, (counts.get(key) ?? 0) + 1)
+}
+empty: Map<Point, Int> = Map()
+counts = (0..500000).fold(empty, count)
+fun read_back(counts: Map<Point, Int>) -> Int {
+    fun look(total: Int, n: Int) -> Int {
+        total + (counts.get(point(n)) ?? 0)
+    }
+    (0..500000).fold(0, look)
+}
+print(counts.length())
+print(read_back(counts))
