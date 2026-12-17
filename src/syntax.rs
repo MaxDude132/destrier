@@ -31,6 +31,10 @@ pub struct Program {
     /// name), with the span of the declaration's name it stands for: what
     /// the language server finds, renames and completes. Set by the loader.
     pub imported_names: Vec<(Span, Span)>,
+    /// The program's own statements when it only applies migrations (`dst
+    /// migrate`): not run, but the indexes derived from its queries are
+    /// read from them too (spec item 158).
+    pub set_aside: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -431,8 +435,11 @@ pub struct Column {
     pub back: Option<Identifier>,
     /// `Vector(1536)`: a vector column's number of dimensions.
     pub dimensions: Option<(i64, Span)>,
-    /// `(index)` or `(index = l2)`, after a vector column: an approximate
-    /// search index, by the distance given (cosine when none is).
+    /// `(index)`: the database keeps an index on the column, for raw SQL
+    /// the compiler cannot read (it derives the indexes of the queries it
+    /// does read, spec item 158). After a vector column, `(index)` or
+    /// `(index = l2)` is an approximate search index, by the distance given
+    /// (cosine when none is).
     pub index: Option<(Option<Identifier>, Span)>,
 }
 

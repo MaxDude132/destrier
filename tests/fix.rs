@@ -135,7 +135,7 @@ fn fixes_text_given_where_bytes_are_wanted() {
 
 #[test]
 fn fixes_pages_built_with_lists_in_lists() {
-    // Since spec item 158 elements take their attributes by name and their
+    // Since spec item 159 elements take their attributes by name and their
     // children as a block.
     let path = place("pages");
     let before = r#"from browser import Html, div, h2, p, a, input, unsafe_html, text, classes, href, aria, data, on_click, attribute

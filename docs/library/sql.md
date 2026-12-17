@@ -70,6 +70,7 @@ database Name on location {
 
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
 - `unique` after a field's type makes the column unique.
+- `(index)` after it keeps an index on the column, for raw SQL; the queries the compiler reads get their [indexes](#indexes) without it.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `dst migrations make`.
@@ -192,7 +193,9 @@ Each database keeps a pool of connections, shared by the statements that run at 
 The declaration is the database's schema: the compiler knows every table, reference, view and trigger, and so every table a statement can reach. When a program first uses a database:
 
 - if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
-- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there.
+- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
+
+Then the [indexes](#indexes) the program's queries need are made, those the database does not have yet.
 
 To change a schema that a database already has, write [migrations](#migrations). Once a database has migrations, a program also checks that the database has had exactly its migrations.
 
@@ -610,6 +613,39 @@ run()!
 A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
 
 Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
+
+## Indexes
+
+The compiler reads every query of the program, so it knows which indexes they need: each table gets them when the program first uses its database, on SQLite, Postgres, MySQL and MariaDB (not yet on MongoDB and Redis). Nothing is written for it.
+
+- A query's index holds the columns it compares with `==` (or reads with `contains` on a list of values, or compares with `none`), then the columns of its `order_by`, or else one column it compares with `<`, `<=`, `>` or `>=`. `Task.filter(Task.team == team && Task.status == "open").order_by(Task.created)` gives an index on `(team_id, status, created)`.
+- One index serves every query whose `==` columns it starts with, in any order, followed by its order: the query above's index also serves `Task.filter(Task.status == "done" && Task.team == team)` and `Task.filter(Task.team == team)`, so they make none of their own. The compiler orders an index's columns so that it serves as many queries as it can.
+- A query comparing `id`, a `unique` column or a unique key's columns with `==` needs no index: the database has one already.
+- `||` gives an index for each side, when each side narrows the table: a side with only a text match (`contains`, `starts_with`...) reads every row anyway, so the other side gets none. Text matches, `!=` and `!` make no index, since an ordinary one would not help them.
+- Every reference column is indexed: deleting the row it refers to reads it, and so do queries through it. The link tables of [many-to-many relations](#many-to-many-relations) and the tables of [translated columns](#translated-columns) get the indexes their queries need too.
+- Rows come in the order of an `order_by` only: without one, the database picks, and an index can change its pick (an `||` read through two indexes, for example). Sort the rows whose order matters.
+- A query is read as one chain of calls: `Task.filter(...).order_by(...).limit(10)`. A query kept in a variable and narrowed later gives an index for each part.
+
+[Raw SQL](#raw-sql) is not read, so a column can be marked to be indexed whatever the queries are:
+
+```destrier check
+from sql import sqlite
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        code: String (index)
+        price: Float
+    }
+}
+```
+
+The indexes are named `dst_`, the table's name, then the columns' (`dst_task_team_id_status_created`), and are only ever added: a program never drops one, since another program using the same database may need it. `dst migrate` lists the indexes named so that the program no longer uses, with the statement dropping each, for you to run when no program needs it:
+
+```text
+Shop: index dst_task_status_created of table task is not used by this program; to drop it: DROP INDEX "dst_task_status_created"
+```
+
+The schema check ignores indexes, so adding them never makes a database differ from its declaration, and a migration does not list them. An index that cannot be made is said on standard error, and the program goes on without it. On MySQL and MariaDB a `TEXT` column (a `String` that is not `unique`) is indexed by its first 191 characters, which keeps four of them within InnoDB's limit; on MySQL the index a reference gets replaces the one the server makes for it. On a large table, making an index takes a while and holds writes to the table (on Postgres, it is not made `CONCURRENTLY`), so deploy a program with new queries when the table can wait, or make the index yourself first under its name: a program finds it there and leaves it.
 
 ## Raw SQL
 

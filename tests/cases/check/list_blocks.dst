@@ -1,4 +1,4 @@
-// Spec item 158: a block after a call needs a `List` parameter, and its
+// Spec item 159: a block after a call needs a `List` parameter, and its
 // items must fit the item type or convert through its `from`.
 
 class Point {

@@ -1,4 +1,4 @@
-// Spec item 158: conditional and `for` items in list literals, a block
+// Spec item 159: conditional and `for` items in list literals, a block
 // after a call filling its last list parameter, and items converted through
 // the item type's `from`.
 

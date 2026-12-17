@@ -533,9 +533,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        program
-            .items
-            .retain(|item| !matches!(item, destrier::syntax::Item::Statement(_)));
+        let (statements, items) = std::mem::take(&mut program.items)
+            .into_iter()
+            .partition(|item| matches!(item, destrier::syntax::Item::Statement(_)));
+        program.items = items;
+        program.set_aside = statements;
     }
     if command == "admin-account"
         && let Err(problem) = destrier::web::admin::adding_account(&mut program, &mut source)

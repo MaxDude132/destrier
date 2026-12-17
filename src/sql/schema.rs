@@ -105,6 +105,8 @@ pub struct TableColumn {
     pub kind: Kind,
     pub optional: bool,
     pub unique: bool,
+    /// `(index)`: indexed whatever the program's queries are, for raw SQL.
+    pub index: bool,
     pub default: Option<Expression>,
     pub reference: Option<Reference>,
     /// For a column holding an enum: the enum's name. Its kind is `String`:
@@ -113,7 +115,7 @@ pub struct TableColumn {
     pub enumeration: Option<String>,
     /// For a vector column declared with `(index)`: the distance its
     /// approximate search index is built for.
-    pub index: Option<super::query::Distance>,
+    pub vector_index: Option<super::query::Distance>,
 }
 
 #[derive(Clone, Debug)]
@@ -322,15 +324,26 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             kind: Kind::Int,
             optional: false,
             unique: false,
+            index: false,
             default: None,
             reference: None,
             enumeration: None,
-            index: None,
+            vector_index: None,
         }];
         let mut translated = Vec::new();
         for column in &table.columns {
             let field = &column.field;
             let name = &field.name.name;
+            if let Some((_, span)) = &column.index
+                && (relation_target(&field.type_expression).is_some()
+                    || matches!(&field.type_expression.kind, TypeKind::Named { name, .. } if matches!(name.name.as_str(), "Translated" | "sql.Translated")))
+            {
+                errors.push(
+                    Diagnostic::error("only a column of the table itself takes `(index)`", *span)
+                        .with_label("not a column of this table")
+                        .with_help("a relation's link table and a translated column's table are indexed as their queries need"),
+                );
+            }
             if name == "id" {
                 errors.push(
                     Diagnostic::error("every table already has an `id` column", field.name.span)
@@ -405,15 +418,13 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         .with_label("not a `Vector`"),
                 );
             }
-            if let Some((_, span)) = &column.index
+            if let Some((Some(distance), _)) = &column.index
                 && !vector
             {
                 errors.push(
-                    Diagnostic::error("only a vector column has a search index", *span)
-                        .with_label("not a `Vector`")
-                        .with_help(
-                            "other columns are found by their values: `unique` makes one an index",
-                        ),
+                    Diagnostic::error("only vector columns take a distance", distance.span)
+                        .with_label("a distance")
+                        .with_help("write `(index)` for a plain column"),
                 );
             }
             if vector {
@@ -457,10 +468,11 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: field.default.clone(),
                         reference: None,
                         enumeration: None,
-                index: None,
+                vector_index: None,
                     });
                 }
                 (None, Some(target)) => {
@@ -491,6 +503,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind: Kind::Int,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: None,
                         reference: Some(Reference {
                             name: name.clone(),
@@ -498,7 +511,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                             on_delete,
                         }),
                         enumeration: None,
-                index: None,
+                vector_index: None,
                     });
                 }
                 // Any other name is taken to be an enum, which the
@@ -509,10 +522,11 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind: Kind::String,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: field.default.clone(),
                         reference: None,
                         enumeration: type_name.clone(),
-                        index: None,
+                        vector_index: None,
                     });
                 }
                 (None, None) => errors.push(
@@ -824,7 +838,8 @@ fn vector_column(
         default: column.field.default.clone(),
         reference: None,
         enumeration: None,
-        index,
+        index: false,
+        vector_index: index,
     })
 }
 
@@ -1031,6 +1046,7 @@ fn read_relation(
                 kind: Kind::Int,
                 optional: false,
                 unique: false,
+                index: false,
                 default: None,
                 reference: Some(Reference {
                     name: name.to_string(),
@@ -1038,7 +1054,7 @@ fn read_relation(
                     on_delete: OnDelete::Cascade,
                 }),
                 enumeration: None,
-                index: None,
+                vector_index: None,
             };
             let from = format!("{from_name}_id");
             let to = format!("{to_name}_id");
@@ -1052,10 +1068,11 @@ fn read_relation(
                         kind: Kind::Int,
                         optional: false,
                         unique: false,
+                        index: false,
                         default: None,
                         reference: None,
                         enumeration: None,
-                        index: None,
+                        vector_index: None,
                     },
                     reference(&from_name, owner),
                     reference(&to_name, target),
@@ -1428,6 +1445,23 @@ pub mod sections {
     pub fn added(index: usize) -> usize {
         3 * BACKENDS.len() + 1 + index
     }
+
+    /// The statements that create the derived indexes, for the backend at
+    /// `index` (spec item 158).
+    pub fn indexes(index: usize) -> usize {
+        4 * BACKENDS.len() + 1 + index
+    }
+
+    /// The names of the derived indexes, in the order of their statements.
+    pub fn index_names() -> usize {
+        5 * BACKENDS.len() + 1
+    }
+
+    /// The query listing the derived indexes a database has, for the
+    /// backend at `index`.
+    pub fn index_list(index: usize) -> usize {
+        5 * BACKENDS.len() + 2 + index
+    }
 }
 
 impl TableColumn {
@@ -1438,10 +1472,11 @@ impl TableColumn {
             kind,
             optional,
             unique: false,
+            index: false,
             default: None,
             reference: None,
             enumeration: None,
-            index: None,
+            vector_index: None,
         }
     }
 }

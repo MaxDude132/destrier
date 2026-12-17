@@ -19,9 +19,10 @@ pub use redis::Redis;
 pub use sqlite::Sqlite;
 
 use super::analyze::{Kind, Operation};
+use super::indexes::{self, Index};
 use super::migrate::Change;
 use super::query::*;
-use super::schema::{Schema, TableColumn, plain_text, quote};
+use super::schema::{Schema, Table, TableColumn, plain_text, quote};
 use crate::syntax::{Expression, ExpressionKind, OnDelete, UnaryOperator};
 use std::fmt::Write;
 
@@ -423,6 +424,40 @@ pub trait Backend: Sync {
         statements
     }
 
+    // ----- Derived indexes -----------------------------------------------
+
+    /// The statement that creates a derived index when the database does
+    /// not have it yet (spec item 158).
+    fn create_index(&self, schema: &Schema, index: &Index) -> String {
+        let table = &schema.tables[index.table];
+        let columns: Vec<String> = index
+            .columns
+            .iter()
+            .map(|name| self.index_column(table, name))
+            .collect();
+        format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
+            quote(&index.name),
+            quote(&table.sql),
+            columns.join(", ")
+        )
+    }
+
+    /// A column of an index, as `CREATE INDEX` names it.
+    fn index_column(&self, table: &Table, name: &str) -> String {
+        let _ = table;
+        quote(name)
+    }
+
+    /// A query giving the name and table of each index of these tables
+    /// whose name starts with [`indexes::PREFIX`]: those the compiler
+    /// derived, for this program or another. Empty for a backend that does
+    /// not keep the derived indexes (yet): the runtime then makes none.
+    fn indexes_query(&self, tables: &[String]) -> String {
+        let _ = tables;
+        String::new()
+    }
+
     // ----- Migrations ----------------------------------------------------
 
     /// The statements that apply one migration file's change to the schema.
@@ -650,4 +685,18 @@ pub fn backend(driver: &str) -> Option<&'static dyn Backend> {
         .iter()
         .copied()
         .find(|backend| backend.driver() == driver)
+}
+
+/// The names of `tables` as SQL text literals, joined by commas.
+pub fn text_list(tables: &[String]) -> String {
+    tables
+        .iter()
+        .map(|name| format!("'{}'", name.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The `LIKE` pattern of a derived index's name.
+pub fn prefix_pattern() -> String {
+    format!("'{}%' ESCAPE '!'", indexes::PREFIX.replace('_', "!_"))
 }

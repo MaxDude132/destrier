@@ -1,5 +1,5 @@
 //! `dst fix` for pages written before elements took named attributes and a
-//! block of children (spec item 155).
+//! block of children (spec item 159).
 //!
 //! `div([classes("card"), on_click(Msg.Open)], [h2([], [text(post.title)])])`
 //! becomes

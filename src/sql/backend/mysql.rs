@@ -51,6 +51,45 @@ pub static MARIADB: Mysql = Mysql { mariadb: true };
 const TABLE_OPTIONS: &str = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 
 impl Backend for Mysql {
+    fn indexes_query(&self, tables: &[String]) -> String {
+        format!(
+            "SELECT DISTINCT INDEX_NAME, TABLE_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME LIKE {} AND TABLE_NAME IN ({})",
+            super::prefix_pattern(),
+            super::text_list(tables)
+        )
+    }
+
+    /// Neither server has `IF NOT EXISTS` for every version (MySQL has
+    /// none): the runtime creates only the indexes the database lacks.
+    fn create_index(&self, schema: &Schema, index: &crate::sql::indexes::Index) -> String {
+        let table = &schema.tables[index.table];
+        let columns: Vec<String> = index
+            .columns
+            .iter()
+            .map(|name| self.index_column(table, name))
+            .collect();
+        format!(
+            "CREATE INDEX {} ON {} ({})",
+            quote(&index.name),
+            quote(&table.sql),
+            columns.join(", ")
+        )
+    }
+
+    /// A `TEXT` column is indexed by its first 191 characters, which keeps
+    /// four of them within InnoDB's 3072 bytes.
+    fn index_column(&self, table: &crate::sql::schema::Table, name: &str) -> String {
+        let text = table
+            .columns
+            .iter()
+            .any(|column| column.name == name && column.kind == Kind::String && !column.unique);
+        if text {
+            format!("{}(191)", quote(name))
+        } else {
+            quote(name)
+        }
+    }
+
     fn driver(&self) -> &'static str {
         if self.mariadb { "mariadb" } else { "mysql" }
     }
@@ -254,15 +293,14 @@ impl Backend for Mysql {
             return indexes;
         }
         for table in &schema.tables {
-            let found = table
-                .columns
-                .iter()
-                .find(|column| matches!(column.index, Some(Distance::Cosine | Distance::L2)));
+            let found = table.columns.iter().find(|column| {
+                matches!(column.vector_index, Some(Distance::Cosine | Distance::L2))
+            });
             if let Some(column) = found {
                 indexes.push((
                     table.sql.clone(),
                     column.name.clone(),
-                    column.index.expect("indexed"),
+                    column.vector_index.expect("indexed"),
                 ));
             }
         }

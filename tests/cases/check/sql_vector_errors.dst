@@ -3,7 +3,7 @@ from sql import sqlite, SqlError
 
 database Library on sqlite(":memory:") {
     table Doc {
-        title: String (index)
+        title: String (index = l2)
         plain: Vector
         huge: Vector(20000)
         loose: Vector(3)? (index)
