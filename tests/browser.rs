@@ -1797,3 +1797,132 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
     );
     assert_eq!(cached(&cache, "program-"), 4);
 }
+
+#[test]
+fn a_server_keeps_a_few_renderers_and_replaces_one_that_fails() {
+    if !tools() {
+        return;
+    }
+    let work = work("renderers");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, Location, p, text, fetch
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+app = Page("...", missing, update, opened = Msg.Opened)
+
+// A route ending in `/`: its deep links are the page's too.
+@app.route("/words/{word}/")
+fun word_page(shown: String, word: String) -> Html<Msg> {
+    p([], [text(shown)])
+}
+
+fun missing(shown: String) -> Html<Msg> {
+    p([], [text("missing")])
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => Step(shown, [fetch("/api/words/{at.params.get("word") ?? ""}", Msg.Loaded)])
+        Msg.Loaded { reply } => if reply.body == "boom" { panic("the render broke") } else { Step(reply.body) }
+    }
+}
+
+app.start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/api/words/{word}")
+fun said(word: String) -> String {
+    word
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .env("DESTRIER_THREADS", "2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let (status, body) = get_html(port, "/words/hello/");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<p>hello</p>"));
+    // Many requests at once share the renderers: at most one per thread.
+    let asking: Vec<_> = (0..24)
+        .map(|index| {
+            std::thread::spawn(move || {
+                let (status, body) = get_html(port, &format!("/words/w{index}/"));
+                assert!(status.contains("200"), "{status}");
+                let page = String::from_utf8_lossy(&body).into_owned();
+                assert!(page.contains(&format!("<p>w{index}</p>")), "{page}");
+            })
+        })
+        .collect();
+    for each in asking {
+        each.join().unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let renderers = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter(|stat| {
+                // The parent's id is the fourth field, after the name.
+                let after = stat.rsplit(')').next().unwrap_or("");
+                after.split_whitespace().nth(1) == Some(&child.id().to_string())
+            })
+            .count();
+        assert!(
+            (1..=2).contains(&renderers),
+            "{renderers} renderers for 2 threads"
+        );
+    }
+    // A render that panics: the page as built, and why on the server's
+    // standard error; the next render works.
+    let (status, body) = get_html(port, "/words/boom/");
+    assert!(status.contains("200"), "{status}");
+    assert!(!String::from_utf8_lossy(&body).contains("<p>boom</p>"));
+    let said: Vec<String> = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .take_while(|line| !line.contains("served as built"))
+        .collect();
+    assert!(
+        said.iter().any(|line| line.contains("the render broke")),
+        "{said:?}"
+    );
+    let (_, body) = get_html(port, "/words/again/");
+    assert!(String::from_utf8_lossy(&body).contains("<p>again</p>"));
+    let _ = child.kill();
+    let _ = child.wait();
+}
