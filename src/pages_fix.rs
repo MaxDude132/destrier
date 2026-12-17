@@ -209,15 +209,24 @@ impl Rewriter {
             return;
         };
         let accepts: HashSet<&str> = parameters.iter().map(String::as_str).collect();
-        let old: Vec<Expression> = arguments.iter().map(|argument| argument.value.clone()).collect();
+        let old: Vec<Expression> = arguments
+            .iter()
+            .map(|argument| argument.value.clone())
+            .collect();
         // The old positional forms: what comes before the attributes, the
         // attributes, the children (or the markup).
         let (leading, attributes, rest): (Vec<Expression>, Expression, Option<Expression>) =
             match (name.as_str(), old.as_slice()) {
-                ("link_to", [to, children]) => (vec![to.clone()], empty_list(to.span), Some(children.clone())),
-                ("element", [tag, attributes, children]) => {
-                    (vec![tag.clone()], attributes.clone(), Some(children.clone()))
-                }
+                ("link_to", [to, children]) => (
+                    vec![to.clone()],
+                    empty_list(to.span),
+                    Some(children.clone()),
+                ),
+                ("element", [tag, attributes, children]) => (
+                    vec![tag.clone()],
+                    attributes.clone(),
+                    Some(children.clone()),
+                ),
                 ("element", [tag, attributes]) => (vec![tag.clone()], attributes.clone(), None),
                 ("unsafe_html", [_, attributes, _]) => (Vec::new(), attributes.clone(), None),
                 (_, [attributes, children]) if accepts.contains("children") => {
@@ -252,7 +261,11 @@ impl Rewriter {
                 ExpressionKind::List(items) => {
                     let statements = items
                         .iter()
-                        .map(|item| Statement::Expression(self.text_of(item).unwrap_or_else(|| item.clone())))
+                        .map(|item| {
+                            Statement::Expression(
+                                self.text_of(item).unwrap_or_else(|| item.clone()),
+                            )
+                        })
                         .collect();
                     new.push(Argument {
                         name: Some(Identifier {
@@ -313,11 +326,14 @@ impl Rewriter {
                 ("on_submit_form", [message]) if accepts.contains("on_submit_form") => {
                     given.push(named("on_submit_form", (*message).clone(), item.span));
                     taken.insert(name.clone());
-                    if let Some(invalid) = arguments
-                        .iter()
-                        .find(|argument| argument.name.as_ref().is_some_and(|n| n.name == "invalid"))
-                    {
-                        given.push(named("on_invalid", invalid.value.clone(), invalid.value.span));
+                    if let Some(invalid) = arguments.iter().find(|argument| {
+                        argument.name.as_ref().is_some_and(|n| n.name == "invalid")
+                    }) {
+                        given.push(named(
+                            "on_invalid",
+                            invalid.value.clone(),
+                            invalid.value.span,
+                        ));
                     }
                 }
                 (_, [value])

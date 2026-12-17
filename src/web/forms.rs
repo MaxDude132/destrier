@@ -333,9 +333,12 @@ fn named_form_message(expression: &mut Expression) {
         return;
     }
     let named = |arguments: &Vec<Argument>, wanted: &str| {
-        arguments
-            .iter()
-            .position(|argument| argument.name.as_ref().is_some_and(|name| name.name == wanted))
+        arguments.iter().position(|argument| {
+            argument
+                .name
+                .as_ref()
+                .is_some_and(|name| name.name == wanted)
+        })
     };
     let Some(at) = named(arguments, "on_submit_form") else {
         return;

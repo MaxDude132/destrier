@@ -2794,7 +2794,10 @@ impl Checker {
                 let info = &self.types.classes[*class];
                 let base = info.instance_of.as_ref().map_or(*class, |(base, _)| *base);
                 let info = &self.types.classes[base];
-                let from = info.static_methods.iter().find(|method| method.name == "from")?;
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
                 let [(_, parameter)] = from.parameters.as_slice() else {
                     return None;
                 };
@@ -2812,7 +2815,10 @@ impl Checker {
                 let info = &self.types.enums[*id];
                 let base = info.instance_of.as_ref().map_or(*id, |(base, _)| *base);
                 let info = &self.types.enums[base];
-                let from = info.static_methods.iter().find(|method| method.name == "from")?;
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
                 let [(_, parameter)] = from.parameters.as_slice() else {
                     return None;
                 };
@@ -5214,7 +5220,9 @@ impl Checker {
                 Some(name) if name.name == crate::items::BLOCK_ARGUMENT => parameters
                     .iter()
                     .rfind(|(_, ty)| matches!(ty, Type::List(_))),
-                Some(name) => parameters.iter().find(|(parameter, _)| *parameter == name.name),
+                Some(name) => parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name),
             };
             let hint = match parameter {
                 Some((_, Type::List(item))) => Some((**item).clone()),

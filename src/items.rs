@@ -352,7 +352,10 @@ fn old_pages(diagnostics: Vec<Diagnostic>, sources: &SourceMap) -> Vec<Diagnosti
     let mut out = diagnostics;
     for file in &sources.files {
         let range = file.base..=file.base + file.text.len();
-        if !out.iter().any(|diagnostic| range.contains(&diagnostic.span.start)) {
+        if !out
+            .iter()
+            .any(|diagnostic| range.contains(&diagnostic.span.start))
+        {
             continue;
         }
         let Some(local) = crate::pages_fix::first_old_call(&file.text) else {
