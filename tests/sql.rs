@@ -1499,6 +1499,7 @@ database Board on connect(environment("INDEX_DATABASE") ?? "sqlite:board.db") {
         created: Int
         title: String
         code: String (index)
+        due: Int?
     }
 }
 
@@ -1506,8 +1507,9 @@ fun run() -> Unit ! SqlError {
     // Rows of an earlier run go first; the indexes stay.
     Team.filter(Team.id > 0).delete()!
     team = Team.create("core")!
-    Task.create(team.id, "open", 1, "first", "a")!
-    Task.create(team.id, "done", 2, "second", "b")!
+    Task.create(team.id, "open", 1, "first", "a", 4)!
+    Task.create(team.id, "done", 2, "second", "b", none)!
+    Task.create(team.id, "late", 3, "third", "c", 9)!
     open = Task.filter(Task.team == team && Task.status == "open").order_by(Task.created).all()!
     // Served by the index above: it starts with `status` and `team_id`.
     print(Task.filter(Task.status == "done" && Task.team == team).count()!)
@@ -1520,6 +1522,12 @@ fun run() -> Unit ! SqlError {
     // directions of the order.
     latest = tasks_in_order().filter(Task.title == "second").limit(1).all()!
     print(latest.map(title_of).join(""))
+    // A column that may be none: none first going up and last going down,
+    // on every database, read from one index both ways.
+    up = Task.filter(Task.team == team).order_by(Task.due, Task.title.descending()).all()!
+    print(up.map(title_of).join(" "))
+    down = Task.filter(Task.team == team).order_by(Task.due.descending(), Task.title).all()!
+    print(down.map(title_of).join(" "))
 }
 
 fun title_of(task: Task) -> String {
@@ -1533,7 +1541,8 @@ fun tasks_in_order() -> Task.Query {
 run()!
 "#;
 
-const INDEXED_OUTPUT: &str = "1\n1\nfirst\ncore\n1\nsecond\n";
+const INDEXED_OUTPUT: &str =
+    "1\n2\nfirst\ncore\n1\nsecond\nsecond first third\nthird first second\n";
 
 /// The `CREATE INDEX` statements a run of `program` sent to `url`.
 fn indexes_made(work: &Path, program: &Path, url: &str) -> Vec<String> {
@@ -1580,6 +1589,7 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
         names,
         [
             "dst_task_code",
+            "dst_task_team_id_due_title_desc",
             "dst_task_team_id_status_created",
             "dst_task_title_status_created_desc",
         ],
@@ -1589,6 +1599,19 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
         made.iter()
             .any(|statement| statement.contains("\"created\" DESC)")),
         "a descending column on {kind}: {made:?}"
+    );
+    // Postgres puts NULL last going up unless told: the index says where,
+    // as the order does, so that it is read with no sort after it.
+    let nullable = if kind == "postgres" {
+        "\"due\" NULLS FIRST, \"title\" DESC)"
+    } else if kind.starts_with('m') {
+        "\"due\", \"title\"(191) DESC)"
+    } else {
+        "\"due\", \"title\" DESC)"
+    };
+    assert!(
+        made.iter().any(|statement| statement.contains(nullable)),
+        "a column that may be none on {kind}: {made:?}"
     );
     if kind.starts_with('m') {
         assert!(
