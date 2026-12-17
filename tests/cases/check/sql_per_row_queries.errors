@@ -1,0 +1,15 @@
+error: this query would run once for each `user` of the loop
+  --> check/sql_per_row_queries.dst:20:15
+   |
+20 |         print(Order.filter(Order.total > user.cap).count()!)
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ one query per row (N+1)
+   = help: compare a column with a field of `user` (`Table.column == user.field`), which is read for every row at once, or read the rows before the loop with one query and look them up in it
+
+error: this query would run once for each `user` of the loop
+  --> check/sql_per_row_queries.dst:22:15
+   |
+22 |         print(Order.filter(Order.user_id == id).count()!)
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ one query per row (N+1)
+   = help: compare a column with a field of `user` (`Table.column == user.field`), which is read for every row at once, or read the rows before the loop with one query and look them up in it
+
+2 errors found in check/sql_per_row_queries.dst
