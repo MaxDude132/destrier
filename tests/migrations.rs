@@ -64,6 +64,22 @@ fn fails(work: &Path, arguments: &[&str]) -> String {
     text(&output.stderr)
 }
 
+/// `dst migrate app.dst`'s output, without the line listing the index the
+/// table renamed from `order` keeps on Postgres, MySQL and MariaDB (SQLite
+/// builds the table again, without it): the program makes
+/// `dst_purchase_user_id` and lists the old one for dropping (spec item
+/// 154).
+fn migrated(work: &Path) -> String {
+    succeeds(work, &["migrate", "app.dst"], "")
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("Shop: index dst_order_user_id of table purchase is not used")
+                && line.contains("DROP INDEX \"dst_order_user_id\""))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 fn write(work: &Path, file: &str, source: &str) {
     std::fs::write(work.join(file), source).expect("the file is written");
 }
@@ -169,7 +185,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "2 users, 2 notes\n"
     );
     assert!(
-        succeeds(work, &["migrate", "app.dst"], "").contains("has migrations"),
+        migrated(work).contains("has migrations"),
         "no migrations to apply yet"
     );
 
@@ -179,7 +195,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let errors = fails(work, &["run", "app.dst"]);
     assert!(errors.contains("no record of its migrations"), "{errors}");
     assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
+        migrated(work),
         "Shop: recorded 0001_initial, which the database already had\nShop: up to date\n"
     );
     assert_eq!(
@@ -268,16 +284,14 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         ),
         "{errors}"
     );
+    let applied = migrated(work);
     assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
+        applied,
         "Shop: applied 0002_second\nShop: applied 0003_second_backfill\n\
          Shop: applied 0004_second_contract\n"
     );
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), SECOND_OUTPUT);
-    assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
-        "Shop: up to date\n"
-    );
+    assert_eq!(migrated(work), "Shop: up to date\n");
     assert_eq!(
         succeeds(work, &["migrations", "make", "app.dst"], ""),
         "Shop: no changes\n"
@@ -321,10 +335,7 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
          User.create(\"Ana\")!\n    }\n}\n",
     );
-    assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
-        "Shop: applied 0001_initial\n"
-    );
+    assert_eq!(migrated(work), "Shop: applied 0001_initial\n");
     write(work, "app.dst", &declaration("        age: Int?\n"));
     write(
         work,
@@ -415,7 +426,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     declare("        day: Date\n");
     succeeds(work, &["migrations", "make", "shop.dst"], "");
     assert!(read(work, "migrations/Shop/0001_initial.dst").contains("day: Date"));
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     script(
         "seed.dst",
         "Sale.create(\"Ana\", Date.of(2024, 2, 29)!)!\n\
@@ -441,7 +452,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
             text.replace("TODO_seen", "Instant.of_unix_seconds(1700000000)")
         ),
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     script(
         "check.dst",
         "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()! {\n    \
@@ -468,7 +479,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         .expect("a backfill file");
     let text = read(work, &format!("migrations/Shop/{generated}"));
     assert!(text.contains("row.day.to_string()"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "Ana 2024-02-29\nBen 1999-12-31\n"
@@ -496,7 +507,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     };
     declare("Item", "", "print(Item.count()!)\n");
     succeeds(work, &["migrations", "make", "app.dst"], "");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
 
     declare(
         "Item",
@@ -510,7 +521,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         text.contains("add Item.tags: List<Tag> back items"),
         "{text}"
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n1\n");
 
     // Renamed: the link table follows, its links kept.
@@ -522,7 +533,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          print(Product.filter(Product.tags.name == \"cheap\").count()!)\n",
     );
     succeeds(work, &["migrations", "make", "app.dst"], "y\n");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "pen: 2\n1\n");
 
     // Dropped, which throws the links away.
@@ -530,7 +541,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrations", "make", "app.dst"], "");
     let text = read(work, "migrations/Shop/0004_drop_product_tags.dst");
     assert!(text.contains("destructive drop Product.tags"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
@@ -579,7 +590,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let text = read(work, "shop/migrations/Shop/0001_initial.dst");
     assert!(text.contains("create table User"), "{text}");
     assert!(text.contains("create table Order"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 
     // A column added in the table's own file.
@@ -589,7 +600,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     assert!(text.contains("add User.email: String"), "{text}");
     // Not migrated yet: the program refuses the old schema.
     assert!(fails(work, &["run", "app.dst"]).contains("0002_add_user_email"));
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n");
 
     // A `data` block sees the tables, and the enum of the table's file.
@@ -600,7 +611,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          for user in User.all()! {\n            user.with(status = Status.Gone).save()!\n        }\n        \
          print(\"orders: {Order.count()!}\")\n    }\n}\n",
     );
-    assert!(succeeds(work, &["migrate", "app.dst"], "").contains("orders: 2"));
+    assert!(migrated(work).contains("orders: 2"));
 }
 
 /// Steps that throw data away must say so.
@@ -664,7 +675,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          first.translate(\"fr\", title = \"Bonjour\")!\n\
          for post in Post.order_by(Post.title.in(\"fr\")).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.summary.in(\"fr\") ?? \"-\"}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour -\nb World -\n"
@@ -690,7 +701,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.body.in(\"fr\")}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour (empty)\nb World (empty)\n"
@@ -708,7 +719,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Hello\nb World\n"
@@ -881,10 +892,7 @@ fn failing_migration_kept(work: &Path, function: &str, location: &str, clear: &d
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
          User.create(\"Ana\")!\n    }\n}\n",
     );
-    assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
-        "Shop: applied 0001_initial\n"
-    );
+    assert_eq!(migrated(work), "Shop: applied 0001_initial\n");
     write(work, "app.dst", &declaration("        age: Int?\n"));
     write(
         work,
