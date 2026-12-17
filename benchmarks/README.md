@@ -27,6 +27,8 @@ To see where a benchmark spends its time, build it and run it under perf
 | `map_small_unshared` | 200,000 maps of 12 string keys built one key at a time |
 | `map_small_shared` | a 12-key map changed 200,000 times while it stays in use |
 | `map_literal_keys` | lookups by literal long keys in a map built from computed text (interned keys, spec item 118) |
+| `map_class_keys` | a 20,000-key map whose keys are a class with `equals` and `compare`, updated 500,000 times, then read (spec item 162) |
+| `map_loop` | a `for` over a 300,000-entry map, ten times (the loop walks the tree, spec item 162) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.

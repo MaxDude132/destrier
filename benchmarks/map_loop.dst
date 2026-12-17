@@ -1,0 +1,16 @@
+// A `for` over a 300,000-entry map, ten times.
+fun word(n: Int) -> String {
+    "w{n}"
+}
+fun add(m: Map<String, Int>, n: Int) -> Map<String, Int> {
+    m.with(word(n), n)
+}
+empty: Map<String, Int> = Map()
+m = (0..300000).fold(empty, add)
+for round in 0..10 {
+    for entry in m {
+        if entry.second % 100000 == 7 {
+            print("{entry.first} {entry.second}")
+        }
+    }
+}

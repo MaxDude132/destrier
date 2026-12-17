@@ -1,5 +1,5 @@
 // Loops over maps walk the tree, updates after a lookup reuse its path, and
-// class keys compare without counting references (spec item 159).
+// class keys compare without counting references (spec item 162).
 class Version {
     major: Int
     minor: Int
