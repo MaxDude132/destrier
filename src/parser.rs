@@ -377,6 +377,7 @@ impl Parser {
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
             imported_names: Vec::new(),
+            set_aside: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
@@ -1616,7 +1617,7 @@ impl Parser {
         })
     }
 
-    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
+    /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
         let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")

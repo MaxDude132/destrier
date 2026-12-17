@@ -335,6 +335,12 @@ enum {
 #define SECTION_EXPECTED(driver) (DRIVER_COUNT + 2 * (driver) + 1)
 #define SECTION_HISTORY (3 * DRIVER_COUNT)
 #define SECTION_ADDED(driver) (3 * DRIVER_COUNT + 1 + (driver))
+// Then the indexes derived from the program's queries (spec item 158): each
+// driver's statements creating them, their names, each driver's query
+// listing those a database has.
+#define SECTION_INDEXES(driver) (4 * DRIVER_COUNT + 1 + (driver))
+#define SECTION_INDEX_NAMES (5 * DRIVER_COUNT + 1)
+#define SECTION_INDEX_LIST(driver) (5 * DRIVER_COUNT + 2 + (driver))
 
 static bool driver_is_mysql(int driver) {
     return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
@@ -562,6 +568,7 @@ static char *redis_tables_compare(Connection *connection, const char *schema, co
 static char *redis_tables_create(Connection *connection, const char *schema, const char *name,
                                  const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
+static void indexes_made(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -746,6 +753,7 @@ static char *connection_take(Database *database, const char *schema, Connection 
         if (error == NULL) {
             error = schema_ready(database, connection, schema);
             if (error == NULL) {
+                indexes_made(database, connection, schema);
                 database->ready = true;
             }
         }
@@ -3433,6 +3441,125 @@ static char *schema_ready(Database *database, Connection *connection, const char
     return failure;
 }
 
+// ----- Derived indexes ------------------------------------------------------------------
+
+// The derived indexes a database has, as cells: name, table, name, table...
+static char *indexes_found(Connection *connection, const char *schema, Cells *found) {
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    int64_t columns = 0;
+    char *failure = list[0] == '\0' ? NULL : driver_query(connection, list, found, &columns);
+    free(list);
+    return failure;
+}
+
+static bool index_found(Cells *found, const char *name) {
+    for (size_t index = 0; index < found->count; index += 2) {
+        if (strcmp(found->items[index]->bytes + 1, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Creates the indexes derived from the program's queries that the database
+// lacks, when the program first uses it. Indexes are only ever added: one
+// the program no longer needs may serve another program, and `dst migrate`
+// lists it. A failure is said on standard error and the program goes on:
+// the statements give the same rows without the index.
+static void indexes_made(Database *database, Connection *connection, const char *schema) {
+    char *names_text = schema_section(schema, SECTION_INDEX_NAMES);
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    bool kept = list[0] != '\0';
+    free(list);
+    // A backend with no query listing them (MongoDB, Redis) keeps none.
+    if (names_text[0] == '\0' || !kept) {
+        free(names_text);
+        return;
+    }
+    char *statements_text = schema_section(schema, SECTION_INDEXES(connection->driver));
+    char **names = NULL;
+    char **statements = NULL;
+    size_t count = split_in_place(names_text, '\x1f', &names);
+    size_t statement_count = split_in_place(statements_text, '\x1f', &statements);
+    Cells found = {0};
+    char *failure = indexes_found(connection, schema, &found);
+    if (failure != NULL) {
+        fprintf(stderr, "%s: cannot read the indexes of the database: %s\n", database->name,
+                failure);
+        free(failure);
+        count = 0;
+    }
+    for (size_t index = 0; index < count && index < statement_count; index++) {
+        if (index_found(&found, names[index])) {
+            continue;
+        }
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: %s\n", database->name, statements[index]);
+        }
+        char *error = driver_command(connection, statements[index]);
+        if (error == NULL) {
+            continue;
+        }
+        // Another program starting at the same time may have made it.
+        Cells again = {0};
+        char *second = indexes_found(connection, schema, &again);
+        bool made = second == NULL && index_found(&again, names[index]);
+        free(second);
+        cells_free(&again);
+        if (!made) {
+            fprintf(stderr, "%s: cannot create the index %s: %s\n", database->name, names[index],
+                    error);
+        }
+        free(error);
+    }
+    cells_free(&found);
+    free(names);
+    free(statements);
+    free(names_text);
+    free(statements_text);
+}
+
+// Says which derived indexes the database has that this program does not
+// derive, with the statement dropping each (`dst migrate`).
+static void indexes_unused(Connection *connection, const char *schema, const char *name) {
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    bool kept = list[0] != '\0';
+    free(list);
+    if (!kept) {
+        return;
+    }
+    Cells found = {0};
+    char *failure = indexes_found(connection, schema, &found);
+    if (failure != NULL) {
+        fprintf(stderr, "%s: cannot read the indexes of the database: %s\n", name, failure);
+        free(failure);
+        return;
+    }
+    char *names_text = schema_section(schema, SECTION_INDEX_NAMES);
+    char **names = NULL;
+    size_t count = split_in_place(names_text, '\x1f', &names);
+    for (size_t index = 0; index + 1 < found.count; index += 2) {
+        const char *index_name = found.items[index]->bytes + 1;
+        const char *table = found.items[index + 1]->bytes + 1;
+        if (has_line(names, count, index_name)) {
+            continue;
+        }
+        if (driver_is_mysql(connection->driver)) {
+            printf("%s: index %s of table %s is not used by this program; to drop it: DROP INDEX "
+                   "\"%s\" ON \"%s\"\n",
+                   name, index_name, table, index_name, table);
+        } else {
+            printf("%s: index %s of table %s is not used by this program; to drop it: DROP INDEX "
+                   "\"%s\"\n",
+                   name, index_name, table, index_name);
+        }
+    }
+    fflush(stdout);
+    cells_free(&found);
+    free(names);
+    free(names_text);
+}
+
 static const char *parameter_text(List *parameters, int64_t index) {
     if (parameters == NULL || index >= parameters->length) {
         return "";
@@ -3803,17 +3930,20 @@ static List *migration_command(Database *database, const char *schema, const cha
         if (failure != NULL) {
             return migration_failed(error, failure);
         }
-        connection_give_back(database, checked, false);
+        char *history = schema_section(schema, SECTION_HISTORY);
+        char *separator = strchr(history, '\x1f');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
         if (database->report && database->applied == 0) {
-            char *history = schema_section(schema, SECTION_HISTORY);
-            char *separator = strchr(history, '\x1f');
-            if (separator != NULL) {
-                *separator = '\0';
-            }
             printf("%s: up to date\n", history);
             fflush(stdout);
-            free(history);
         }
+        if (database->report) {
+            indexes_unused(checked, schema, history);
+        }
+        free(history);
+        connection_give_back(database, checked, false);
         return migration_done(0, info);
     }
     return migration_failed(error, text_format("unknown migration step %s", command));

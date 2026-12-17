@@ -60,6 +60,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
             imported_names: Vec::new(),
+            set_aside: Vec::new(),
         };
         return (checker::check_program(&empty).0, problems);
     }

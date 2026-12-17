@@ -386,6 +386,8 @@ fn mysql_like(variable: &str, kind: &str) {
     clear();
     race(&work, &url);
     clear();
+    indexes_checked(&work, kind, &url);
+    clear();
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -1477,5 +1479,140 @@ fn statements_are_written_per_backend() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Queries whose indexes the compiler derives (spec item 158).
+const INDEXED: &str = r#"from sql import connect, SqlError
+from system import environment
+
+database Board on connect(environment("INDEX_DATABASE") ?? "sqlite:board.db") {
+    table Team {
+        name: String unique
+    }
+    table Task {
+        team: Team on delete cascade
+        status: String
+        created: Int
+        title: String
+        code: String (index)
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    // Rows of an earlier run go first; the indexes stay.
+    Team.filter(Team.id > 0).delete()!
+    team = Team.create("core")!
+    Task.create(team.id, "open", 1, "first", "a")!
+    Task.create(team.id, "done", 2, "second", "b")!
+    open = Task.filter(Task.team == team && Task.status == "open").order_by(Task.created).all()!
+    // Served by the index above: it starts with `status` and `team_id`.
+    print(Task.filter(Task.status == "done" && Task.team == team).count()!)
+    print(Task.filter(Task.title.contains("e") || Task.created > 1).count()!)
+    first = Task.filter(Task.created < 5).order_by(Task.title).limit(1).all()!
+    print(first.map(title_of).join(""))
+    print(Team.get(Team.name == "core")!.name)
+    print(open.length())
+}
+
+fun title_of(task: Task) -> String {
+    task.title
+}
+
+run()!
+"#;
+
+const INDEXED_OUTPUT: &str = "1\n1\nfirst\ncore\n1\n";
+
+/// The `CREATE INDEX` statements a run of `program` sent to `url`.
+fn indexes_made(work: &Path, program: &Path, url: &str) -> Vec<String> {
+    let output = Command::new(program)
+        .current_dir(work)
+        .env("INDEX_DATABASE", url)
+        .env("DESTRIER_SQL_LOG", "1")
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        INDEXED_OUTPUT,
+        "on {url}; errors:\n{errors}"
+    );
+    assert!(!errors.contains("cannot create the index"), "{errors}");
+    let mut made: Vec<String> = errors
+        .lines()
+        .filter_map(|line| {
+            let start = line.find("CREATE INDEX")?;
+            Some(line[start..].to_string())
+        })
+        .collect();
+    made.sort();
+    made
+}
+
+/// Checks the indexes `INDEXED` makes on an empty database at `url`.
+fn indexes_checked(work: &Path, kind: &str, url: &str) {
+    let program = build(work, "indexed", INDEXED);
+    let made = indexes_made(work, &program, url);
+    let names: Vec<&str> = made
+        .iter()
+        .filter_map(|statement| statement.split('"').nth(1))
+        .collect();
+    // Equality columns, then the order: the reference column and the
+    // `status`-and-`team` count are served by that index too. An order
+    // comes before a range (`title`, not `created`); `||` with a text
+    // match makes none; `Team.name` is unique already, and `id > 0` reads
+    // the key.
+    assert_eq!(
+        names,
+        [
+            "dst_task_code",
+            "dst_task_team_id_status_created",
+            "dst_task_title",
+        ],
+        "on {kind}: {made:?}"
+    );
+    if kind.starts_with('m') {
+        assert!(
+            made.iter()
+                .any(|statement| statement.contains("\"code\"(191)")),
+            "a TEXT column is indexed by its start on {kind}: {made:?}"
+        );
+    }
+    // Indexes are made once: the next run finds them.
+    assert!(
+        indexes_made(work, &program, url).is_empty(),
+        "made again on {kind}"
+    );
+}
+
+#[test]
+fn indexes_are_derived_from_queries() {
+    let work = work("indexes");
+    indexes_checked(&work, "sqlite", "sqlite:board.db");
+    // MySQL and MariaDB are checked by their own tests, which empty their
+    // databases.
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let clear = build(
+        &work,
+        "clear",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    assert!(
+        run(&work, &clear, 1).status.success(),
+        "Postgres is emptied"
+    );
+    indexes_checked(&work, "postgres", &url);
+    assert!(
+        run(&work, &clear, 1).status.success(),
+        "Postgres is emptied"
+    );
     let _ = std::fs::remove_dir_all(&work);
 }

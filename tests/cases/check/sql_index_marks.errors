@@ -1,0 +1,15 @@
+error: only vector columns take a distance
+ --> check/sql_index_marks.dst:8:31
+  |
+8 |         code: String (index = l2)
+  |                               ^^ a distance
+  = help: write `(index)` for a plain column
+
+error: only a column of the table itself takes `(index)`
+ --> check/sql_index_marks.dst:9:25
+  |
+9 |         tags: List<Tag> (index)
+  |                         ^^^^^^^ not a column of this table
+  = help: a relation's link table and a translated column's table are indexed as their queries need
+
+2 errors found in check/sql_index_marks.dst

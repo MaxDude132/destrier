@@ -1,9 +1,9 @@
-error: only a vector column has a search index
- --> check/sql_vector_errors.dst:6:23
+error: only vector columns take a distance
+ --> check/sql_vector_errors.dst:6:32
   |
-6 |         title: String (index)
-  |                       ^^^^^^^ not a `Vector`
-  = help: other columns are found by their values: `unique` makes one an index
+6 |         title: String (index = l2)
+  |                                ^^ a distance
+  = help: write `(index)` for a plain column
 
 error: a vector column gives its number of dimensions
  --> check/sql_vector_errors.dst:7:16

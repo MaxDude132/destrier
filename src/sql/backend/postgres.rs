@@ -10,6 +10,14 @@ use crate::syntax::{MigrationStep, OnDelete, StepKind};
 pub struct Postgres;
 
 impl Backend for Postgres {
+    fn indexes_query(&self, tables: &[String]) -> String {
+        format!(
+            "SELECT indexname, tablename FROM pg_indexes WHERE schemaname = current_schema() AND indexname LIKE {} AND tablename IN ({})",
+            super::prefix_pattern(),
+            super::text_list(tables)
+        )
+    }
+
     fn driver(&self) -> &'static str {
         "postgres"
     }
@@ -66,7 +74,7 @@ impl Backend for Postgres {
         let mut indexes = Vec::new();
         for table in &schema.tables {
             for column in &table.columns {
-                if let Some(distance) = column.index {
+                if let Some(distance) = column.vector_index {
                     indexes.push((table.sql.clone(), column.name.clone(), distance));
                 }
             }
