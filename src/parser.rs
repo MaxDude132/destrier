@@ -77,6 +77,7 @@ pub fn parse_as_written(text: &str) -> (Program, Vec<Diagnostic>) {
     let (tokens, mut diagnostics) = lexer::lex(text);
     let mut parser = Parser::new(tokens);
     parser.resolve_enums = false;
+    parser.lower_items = false;
     let program = parser.program();
     diagnostics.append(&mut parser.diagnostics);
     diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
@@ -113,6 +114,9 @@ struct Parser {
     /// Whether to resolve `Enum.Variant` names after parsing (see
     /// [`crate::enums`]). The formatter wants the program as written.
     resolve_enums: bool,
+    /// Whether to lower list blocks and conditional list items to plain
+    /// lists (see [`crate::items`]). The formatter wants them as written.
+    lower_items: bool,
 }
 
 impl Parser {
@@ -123,6 +127,7 @@ impl Parser {
             diagnostics: Vec::new(),
             no_block: false,
             resolve_enums: true,
+            lower_items: true,
         }
     }
 
@@ -2188,7 +2193,10 @@ impl Parser {
             }
             match self.peek_kind() {
                 TokenKind::LeftParenthesis => {
-                    let arguments = self.arguments()?;
+                    let mut arguments = self.arguments()?;
+                    if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                        arguments.push(self.block_argument()?);
+                    }
                     let span = self.span_from(expression.span.start);
                     expression = Expression {
                         kind: ExpressionKind::Call {
@@ -2206,6 +2214,17 @@ impl Parser {
                         kind: ExpressionKind::Field {
                             object: Box::new(expression),
                             field,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LeftBrace if !self.no_block && is_callable_name(&expression) => {
+                    let arguments = vec![self.block_argument()?];
+                    let span = self.span_from(expression.span.start);
+                    expression = Expression {
+                        kind: ExpressionKind::Call {
+                            callee: Box::new(expression),
+                            arguments,
                         },
                         span,
                     };
@@ -2365,6 +2384,29 @@ impl Parser {
         })
     }
 
+    /// A block after a call: its lines are the items of the call's last
+    /// list argument (see [`crate::items`]).
+    fn block_argument(&mut self) -> Result<Argument> {
+        let open = self.peek().span;
+        let block = self.block()?;
+        let span = block.span;
+        let value = if self.lower_items {
+            crate::items::lower(block.statements, span)
+        } else {
+            Expression {
+                kind: ExpressionKind::Block(block),
+                span,
+            }
+        };
+        Ok(Argument {
+            name: Some(Identifier {
+                name: crate::items::BLOCK_ARGUMENT.to_string(),
+                span: open,
+            }),
+            value,
+        })
+    }
+
     fn arguments(&mut self) -> Result<Vec<Argument>> {
         let open = self.expect(&TokenKind::LeftParenthesis, "`(`")?.span;
         let mut arguments = Vec::new();
@@ -2508,6 +2550,15 @@ impl Parser {
                     Ok(())
                 })?;
                 self.expect_closing(&TokenKind::RightBracket, open, "`,` or `]` in the list")?;
+                if self.lower_items {
+                    for element in &elements {
+                        crate::items::mark_item(element.span);
+                    }
+                }
+                if self.lower_items && elements.iter().any(crate::items::is_conditional) {
+                    let statements = elements.into_iter().map(Statement::Expression).collect();
+                    return Ok(crate::items::lower(statements, self.span_from(start)));
+                }
                 ExpressionKind::List(elements)
             }
             TokenKind::LeftBrace => ExpressionKind::Block(self.block()?),
@@ -3030,6 +3081,16 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                 }
             }
         }
+    }
+}
+
+/// Whether a block after `expression` makes it a call: a name, or names
+/// joined by dots (`browser.div { ... }`).
+fn is_callable_name(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(_) => true,
+        ExpressionKind::Field { object, .. } => is_callable_name(object),
+        _ => false,
     }
 }
 
