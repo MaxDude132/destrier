@@ -18,9 +18,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # pgvector for the vector columns, its extension made by a superuser.
+      # The package follows the runner's Postgres version.
       - name: Start Postgres for the sql tests
         run: |
-          sudo apt-get install -y postgresql-16-pgvector
+          version=$(ls /usr/lib/postgresql | sort -n | tail -1)
+          sudo apt-get install -y "postgresql-$version-pgvector"
           sudo systemctl start postgresql.service
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
