@@ -62,6 +62,38 @@ def item(id: int) -> Item:
     return Item(id=row[0], name=row[1], price=row[2], stock=row[3])
 
 
+class Visit(BaseModel):
+    visits: int
+
+
+class SaleLine(BaseModel):
+    item: str
+    quantity: int
+
+
+visits = {}
+visits_lock = threading.Lock()
+
+
+@app.get("/visit")
+async def visit() -> Visit:
+    # Each uvicorn worker is its own process, so with 2 workers each counts
+    # its own visits: the Destrier store is shared by every request.
+    with visits_lock:
+        visits["home"] = visits.get("home", 0) + 1
+        return Visit(visits=visits["home"])
+
+
+@app.get("/sales/{day}")
+def sales(day: int) -> list[SaleLine]:
+    rows = connection().execute(
+        "SELECT item.name, sale.quantity FROM sale JOIN item ON item.id = sale.item_id"
+        " WHERE sale.day = ? ORDER BY sale.id LIMIT 20",
+        (day % 50,),
+    ).fetchall()
+    return [SaleLine(item=name, quantity=quantity) for name, quantity in rows]
+
+
 @app.post("/upload")
 async def upload(body: Upload) -> Received:
     return Received(name=body.name, lines=len(body.lines), characters=sum(map(len, body.lines)))
@@ -94,5 +126,16 @@ def fill(path):
             for n in range(1, 1001):
                 database.execute(
                     "INSERT INTO item (name, price, stock) VALUES (?, ?, ?)", (f"item {n}", n / 4.0, n % 17)
+                )
+    database.execute(
+        "CREATE TABLE IF NOT EXISTS sale (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL"
+        " REFERENCES item (id), day INTEGER NOT NULL, quantity INTEGER NOT NULL)"
+    )
+    database.execute("CREATE INDEX IF NOT EXISTS sale_day ON sale (day, id)")
+    if database.execute("SELECT COUNT(*) FROM sale").fetchone()[0] == 0:
+        with database:
+            for n in range(20000):
+                database.execute(
+                    "INSERT INTO sale (item_id, day, quantity) VALUES (?, ?, ?)", (n % 1000 + 1, n % 50, n % 7 + 1)
                 )
     database.close()

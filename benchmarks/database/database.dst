@@ -1,8 +1,7 @@
-// Database calls: run by run.py on each database it can reach.
-//
-// `email` is read by `filter`, so the compiler indexes it; `email_copy`
-// holds the same text and is read only by raw SQL, which is not read for
-// indexes: the two lookups differ by the index alone.
+// Database calls: run by run.py on each database it can reach, SQL or not
+// (SQLite, Postgres, MySQL, MariaDB, Redis, MongoDB): no raw SQL here, so
+// `connect` serves every backend. `email` is read by `filter`, so the
+// compiler indexes it; unindexed.dst times the same lookup without one.
 from sql import connect, SqlError
 from system import environment
 from time import now, Instant
@@ -10,7 +9,6 @@ from time import now, Instant
 database Bench on connect(environment("BENCH_DATABASE") ?? "sqlite::memory:") {
     table Account {
         email: String
-        email_copy: String
         team: Int
         score: Int
     }
@@ -49,7 +47,7 @@ fun report(name: String, count: Int, started: Instant, ended: Instant) -> Unit {
 fun fill(accounts: Int) -> Int ! SqlError {
     fun account(index: Int) -> Int ! SqlError {
         email = "user{index}@example.com"
-        made = Account.create(email, email, index % 50, index % 1000)!
+        made = Account.create(email, index % 50, index % 1000)!
         made.id
     }
     fun purchases(id: Int) -> Int ! SqlError {
@@ -79,15 +77,6 @@ fun by_indexed_column(count: Int, rows: Int) -> Int ! SqlError {
         email = "user{spread(index, rows)}@example.com"
         found = Account.filter(Account.email == email).first()!
         found ? found.score : 0
-    }
-    (0..count).to_list().map(one).all_or_failure()!.length()
-}
-
-fun by_unindexed_column(count: Int, rows: Int) -> Int ! SqlError {
-    fun one(index: Int) -> Int ! SqlError {
-        email = "user{spread(index, rows)}@example.com"
-        found = Bench.query("SELECT id, score FROM account WHERE email_copy = {email}")!
-        found.length()
     }
     (0..count).to_list().map(one).all_or_failure()!.length()
 }
@@ -144,12 +133,9 @@ fun run() -> Unit ! SqlError {
     b = by_indexed_column(count, rows)!
     t3 = stamp(b)
     report("filter on an indexed column", count, t2, t3)
-    c = by_unindexed_column(count, rows)!
-    t4 = stamp(c)
-    report("same filter, no index (raw SQL)", count, t3, t4)
     d = page_of_team(count)!
     t5 = stamp(d)
-    report("filter + order_by + limit 20", count, t4, t5)
+    report("filter + order_by + limit 20", count, t3, t5)
     e = purchases_of(count, rows)!
     t6 = stamp(e)
     report("rows of a reference (5 each)", count, t5, t6)

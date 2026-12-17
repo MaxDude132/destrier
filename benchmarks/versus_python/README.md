@@ -34,6 +34,8 @@ workers.
 | `parallel` | twelve independent `fibonacci(30/31)` calls (Python: in a row, and with processes) |
 | `sqlite` | 20,000 inserts in a transaction, 20,000 reads by key, 200 counts, one sorted read |
 | `startup` | print one line |
+| `class_keys` | count 500,000 points among 20,000 distinct ones, keyed by a class (Python: a frozen dataclass) |
+| `patterns` | 200,000 log lines searched with two regular expressions, then each line's SHA-256 |
 
 ## Results
 
@@ -54,6 +56,65 @@ CPython 3.13.18, median of 10 runs, seconds of wall time. All numbers are in
 | `sqlite` | 0.196 | 0.201 | 0.161 | 1.2x faster |
 | `strings` | 0.155 | 0.162 | 0.130 | 1.2x faster |
 | `maps` | 0.160 | 0.176 | 0.180 | 1.1x slower |
+
+### Rerun on 17 December
+
+Main at 65bad59 against main of 15 December (d462c23), built and run on the
+same 4-core container (Intel Xeon 2.1 GHz, slower than the one above: Python
+takes about 1.4 times as long), CPython 3.13, median of 10 runs (all numbers in
+`results-2026-12-17.json`). `class_keys`
+and `patterns` are new and cannot be built by the version of 15 December.
+
+| Benchmark | Python | 15 Dec, 1 thread | now, 1 thread | now, 4 threads | vs Python, 15 Dec (4 threads) | vs Python, now (4 threads) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `objects` | 3.546 | 0.148 | 0.140 | 0.080 | 43x faster | 44x faster |
+| `parallel` | 1.578 | 0.133 | 0.134 | 0.041 | 39x faster | 39x faster |
+| `recursion` | 1.145 | 0.089 | 0.093 | 0.033 | 39x faster | 35x faster |
+| `loops` | 2.773 | 0.111 | 0.105 | 0.106 | 27x faster | 26x faster |
+| `floats` | 1.229 | 0.050 | 0.047 | 0.047 | 25x faster | 26x faster |
+| `startup` | 0.016 | 0.002 | 0.002 | 0.002 | 7.8x faster | 6.8x faster |
+| `class_keys` | 0.771 | | 0.256 | 0.252 | | 3.1x faster |
+| `lists` | 0.262 | 0.116 | 0.123 | 0.113 | 2.5x faster | 2.3x faster |
+| `json_data` | 0.662 | 0.372 | 0.367 | 0.346 | 2.0x faster | 1.9x faster |
+| `maps` | 0.221 | 0.263 | 0.188 | 0.186 | 1.1x slower | 1.2x faster |
+| `sqlite` | 0.253 | 0.288 | 0.237 | 0.205 | 1.4x faster | 1.2x faster |
+| `strings` | 0.200 | 0.195 | 0.196 | 0.175 | 1.1x faster | 1.1x faster |
+| `patterns` | 0.348 | | 1.054 | 1.089 | | 3.1x slower |
+
+Destrier is now faster than Python on 12 of 13. `maps` went from 1.1x
+slower to 1.2x faster (PRs 153 and earlier: 0.263 to 0.188 s), and `sqlite`
+on one thread from 0.288 to 0.237 s. Timed again in turn (15 runs each),
+`recursion` and `parallel` are the same on both versions, `sqlite` on 4
+threads is within noise (0.188 against 0.202 s, ranges overlapping), and
+`lists` is 5% slower.
+
+`patterns` is the new weak spot: 3.1x slower than Python's `re` and
+`hashlib`. Under perf, 36% of its time is the regular expression engine
+(`regex_add` 24%, `destrier_regex_execute` 12%, a Pike VM that keeps every
+match in step, where Python's backtracking engine stops at the first) and
+12% copying (`memmove`); SHA-256 is 5%. Threads do not help: the work is
+three `map`s over the lines whose calls are short.
+
+Web server against FastAPI on this machine (requests or messages per
+second, median of 3 runs of 5 s):
+
+| Scenario | Destrier | FastAPI, 1 worker | FastAPI, 2 workers |
+| --- | ---: | ---: | ---: |
+| `json` | 109,266 | 10,065 | 21,815 |
+| `database` | 63,436 | 1,974 | 3,543 |
+| `store` | 69,190 | 10,481 | 20,541 |
+| `references` | 18,918 | 727 | 2,255 |
+| `connections` | 113,557 | 9,862 | 19,298 |
+| `websocket` | 158,520 | 47,759 | 111,522 |
+| `idle` | 101,866 | 10,105 | 21,144 |
+| `body_text` | 1,792 | 664 | 701 |
+| `body_json` | 501 | 283 | 591 |
+
+Destrier wins 8 of 9 against two FastAPI workers. `body_json` (a 1 MB JSON
+body read into a class) is 1.2x slower than two workers and 1.8x faster
+than one; on the machine above it beat both. With 2 workers, FastAPI's
+`store` counts per process, where Destrier's store is shared by every
+request.
 
 ### Over 15 December
 
