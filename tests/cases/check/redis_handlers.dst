@@ -1,6 +1,6 @@
 from redis import redis
 
-redis Cache on redis("redis://localhost") {
+database Cache on redis("redis://localhost") {
     channel Room(id: Int): String
     list Log: String
 }

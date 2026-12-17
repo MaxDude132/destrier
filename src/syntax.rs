@@ -400,6 +400,9 @@ pub enum DatabaseMember {
     Listed(Identifier),
     View(View),
     Trigger(Trigger),
+    /// `list Inbox(user: Int): Message`: a key of a database on Redis
+    /// (`redis(url)`), which only Redis has.
+    Key(RedisKey),
 }
 
 /// `table User { name: String unique  team: Team on delete cascade }`. Every

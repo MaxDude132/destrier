@@ -1,4 +1,4 @@
-//! Redis keys (`redis Cache on redis(url) { ... }`) and stores kept in
+//! Redis keys (`database Cache on redis(url) { ... }`) and stores kept in
 //! Redis, against a real server. They run when `DESTRIER_REDIS_URL` names
 //! a Redis server whose database may be emptied
 //! (`redis://localhost:6379/15`); otherwise they are skipped.
@@ -82,7 +82,7 @@ class Message {
     from_user: Int
 }
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     value Greeting: String
     counter Hits(page: String)
     list Inbox(user: Int): Message
@@ -170,7 +170,7 @@ class Session {
 store Sessions: Session on redis("URL")
 store Counts: Int on redis("URL")
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     counter Hits
     counter Attempts
     list Log: String
@@ -252,7 +252,7 @@ class Note {
     text: String
 }
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     channel News: Note
     list Seen: String
 }
@@ -277,7 +277,7 @@ class Note {
     text: String
 }
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     channel News: Note
     list Seen: String
 }
@@ -301,7 +301,7 @@ match dropped() {
 
 const SEEN: &str = r#"from redis import redis, RedisError
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     list Seen: String
 }
 
@@ -373,7 +373,7 @@ fn channels_reach_listeners_and_handlers() {
 
 const FLUSH: &str = r#"from redis import redis
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     counter Unused
 }
 
@@ -387,7 +387,7 @@ app = Server(title = "Counter")
 
 store Visits: Int on redis("URL")
 
-redis Cache on redis("URL") {
+database Cache on redis("URL") {
     counter Hits(page: String)
 }
 

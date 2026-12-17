@@ -1,8 +1,8 @@
-// Redis: keys declared in a `redis` block, and stores kept in Redis.
+// Redis: keys declared in a database on Redis, and stores kept in Redis.
 //
 //     from redis import redis, RedisError
 //
-//     redis Cache on redis(environment("REDIS_URL") ?? "redis://localhost") {
+//     database Cache on redis(environment("REDIS_URL") ?? "redis://localhost") {
 //         list Inbox(user: Int): Message
 //         counter Visits(page: String)
 //         channel News: String
@@ -14,6 +14,8 @@
 // The compiler turns each key into a class whose functions send Redis
 // commands; values are kept as JSON. All of it is native: the client speaks
 // RESP itself, over TLS (the bundled Mbed TLS) for rediss:// URLs.
+
+from sql import Location
 
 from time import Duration
 from json import JsonError
@@ -33,14 +35,11 @@ class RedisError {
     }
 }
 
-// Where a `redis` block's keys, or a store, live: `redis(url)`, with a URL
-// redis://[user:password@]host[:port][/database] or rediss:// for TLS.
-class RedisAddress {
-    url: String
-}
-
-fun redis(url: String) -> RedisAddress {
-    RedisAddress(url)
+// Where a database on Redis (its tables and keys), or a store, lives:
+// `redis(url)`, with a URL redis://[user:password@]host[:port][/database]
+// or rediss:// for TLS.
+fun redis(url: String) -> Location {
+    Location("redis", url)
 }
 
 // What a command sent with a block's `run` gives. `kind` is "nothing",

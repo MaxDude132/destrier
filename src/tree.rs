@@ -213,6 +213,12 @@ impl Printer {
                             DatabaseMember::Listed(name) => {
                                 printer.line(format!("Listed table {}", name.name))
                             }
+                            DatabaseMember::Key(key) => printer.line(format!(
+                                "{} {}({})",
+                                key.kind.word(),
+                                key.name.name,
+                                key.parameters.len()
+                            )),
                             DatabaseMember::View(view) => {
                                 printer.line(format!("View {}", view.name.name));
                                 printer.nested(|printer| printer.labelled("Query", &view.query));

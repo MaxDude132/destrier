@@ -6,7 +6,7 @@ class Message {
     from_user: Int
 }
 
-redis Cache on redis("redis://localhost") {
+database Cache on redis("redis://localhost") {
     value Greeting: String
     counter Hits(page: String)
     list Inbox(user: Int): Message

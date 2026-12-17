@@ -15,7 +15,7 @@ class Sessions
     current: Message?
     new: Message
   fun forget(key: String)
-class Cache
+class Cache#keys
   fun url() -> String
   fun run(words: List<String>) -> redis.Reply ! redis.RedisError
 class Greeting
@@ -80,5 +80,8 @@ class News
   fun redis_key() -> String
   fun publish(item: String) -> Unit ! redis.RedisError
   fun listen() -> Generator<String>
+class Cache
+  fun run(words: List<String>) -> redis.Reply ! redis.RedisError
+  fun location() -> sql.Location
 fun built_in.failure.map<S, E, F>(value: S ! E, change: (E) -> F) -> S ! F
 script

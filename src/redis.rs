@@ -50,7 +50,7 @@ pub const FUNCTIONS: [&str; 3] = ["redis_run", "redis_listen", "redis_subscribe"
 const LIBRARY_NAMES: [(&str, &str); 17] = [
     ("RedisError#", "redis.RedisError"),
     ("Reply#", "redis.Reply"),
-    ("Address#", "redis.RedisAddress"),
+    ("Address#", "sql.Location"),
     ("checked#", "redis.reply_checked"),
     ("done#", "redis.reply_done"),
     ("sure#", "redis.reply_sure"),
@@ -74,6 +74,13 @@ struct Handler {
     function: String,
     /// The handler's error type, when it can fail.
     error: Option<TypeExpression>,
+}
+
+/// Whether a database's location is `redis(url)`, which alone can hold
+/// keys (with `connect(url)`, the database may be elsewhere).
+pub fn on_redis(location: &Expression) -> bool {
+    matches!(&location.kind, ExpressionKind::Call { callee, .. }
+        if matches!(&callee.kind, ExpressionKind::Name(name) if name == "redis.redis"))
 }
 
 /// The short name a full name was declared with: `cache.Inbox` is `Inbox`.
@@ -101,6 +108,7 @@ fn literal(text: &str) -> String {
 /// channels.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
     let mut blocks = Vec::new();
+    let mut errors = Vec::new();
     let mut index = 0;
     while index < program.items.len() {
         if matches!(program.items[index], Item::Redis(_)) {
@@ -108,14 +116,52 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 unreachable!("just matched");
             };
             blocks.push(block);
-        } else {
-            index += 1;
+            continue;
         }
+        // A database's keys: only a database on Redis has them.
+        // Every database on Redis gets the class of what only Redis has.
+        if let Item::Database(database) = &mut program.items[index]
+            && (on_redis(&database.location)
+                || database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))))
+        {
+            let mut keys = Vec::new();
+            database.members.retain(|member| match member {
+                DatabaseMember::Key(key) => {
+                    keys.push(key.clone());
+                    false
+                }
+                _ => true,
+            });
+            if !keys.is_empty() && !on_redis(&database.location) {
+                errors.push(
+                    Diagnostic::error(
+                        format!(
+                            "only a database on Redis has keys such as `{}`",
+                            short(&keys[0].name.name)
+                        ),
+                        keys[0].span,
+                    )
+                    .with_label("a Redis key")
+                    .with_help(format!(
+                        "declare the database `on redis(url)`, or keep the keys in a database of their own on Redis"
+                    )),
+                );
+            }
+            blocks.push(RedisBlock {
+                name: database.name.clone(),
+                location: database.location.clone(),
+                keys,
+                span: database.span,
+            });
+        }
+        index += 1;
     }
     if blocks.is_empty() {
-        return Vec::new();
+        return errors;
     }
-    let mut errors = Vec::new();
     for block in &blocks {
         for key in &block.keys {
             if key.kind == RedisKind::Channel && !key.parameters.is_empty() {
@@ -158,7 +204,9 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     for (b, block) in blocks.iter().enumerate() {
         let class = format!("Block#{b}");
         let location = format!("Location#{b}");
-        names.insert(class.clone(), block.name.name.clone());
+        // The database's own class is the SQL one's: this one, under a name
+        // no file can write, holds what only Redis has (`run`).
+        names.insert(class.clone(), format!("{}#keys", block.name.name));
         names.insert(location.clone(), format!("{}#location", block.name.name));
         locations.insert(format!("Here#{b}"), block.location.clone());
         let target = literal(&block.name.name);
@@ -169,7 +217,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
 
 class {class} {{
     fun url() -> String {{
-        {location}().url
+        {location}().address
     }}
 
     fun run(words: List<String>) -> Reply# ! RedisError# {{
@@ -653,8 +701,8 @@ fn take_handlers(
                         format!("`@{}.on` takes one of its channels", short(block_name)),
                         annotation.span,
                     )
-                    .with_label("not a channel of this block")
-                    .with_help("declare it in the block, `channel News: String`, and name it"),
+                    .with_label("not a channel of this database")
+                    .with_help("declare it in the database, `channel News: String`, and name it"),
                 ),
             }
             false

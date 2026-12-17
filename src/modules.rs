@@ -1111,6 +1111,14 @@ impl Module {
         if let Some(span) = program.items.iter().find_map(|item| match item {
             Item::Store(store) => Some(store.span),
             Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
             _ => None,
         }) {
             program.items.push(Item::Import(Import {
@@ -1135,6 +1143,14 @@ impl Module {
         if let Some(span) = program.items.iter().find_map(|item| match item {
             Item::Store(store) if store.location.is_some() => Some(store.span),
             Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
             _ => None,
         }) {
             for (module, name) in [("json", "Json"), ("redis", "RedisError")] {
@@ -1183,10 +1199,19 @@ impl Module {
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
-                        if let DatabaseMember::Table(table) = member {
-                            declared
-                                .entry(table.name.name.clone())
-                                .or_insert(table.name.span);
+                        match member {
+                            DatabaseMember::Table(table) => {
+                                declared
+                                    .entry(table.name.name.clone())
+                                    .or_insert(table.name.span);
+                            }
+                            // The keys of a database on Redis too.
+                            DatabaseMember::Key(key) => {
+                                declared
+                                    .entry(key.name.name.clone())
+                                    .or_insert(key.name.span);
+                            }
+                            _ => {}
                         }
                     }
                     &database.name
@@ -1872,6 +1897,30 @@ pub fn replace_expressions(
 impl Renamer {
     /// A table's name, and the types, defaults and link tables of its
     /// columns.
+    /// A Redis key's name and the types it holds.
+    fn redis_key(&mut self, key: &mut RedisKey) {
+        self.rename(&mut key.name);
+        for parameter in &mut key.parameters {
+            if let Parameter::Named {
+                type_expression,
+                default,
+                ..
+            } = parameter
+            {
+                self.type_expression(type_expression);
+                if let Some(default) = default {
+                    let saved = std::mem::take(&mut self.locals);
+                    self.locals.push(HashSet::new());
+                    self.expression(default);
+                    self.locals = saved;
+                }
+            }
+        }
+        if let Some(value_type) = &mut key.value_type {
+            self.type_expression(value_type);
+        }
+    }
+
     fn table(&mut self, table: &mut Table) {
         self.rename(&mut table.name);
         for column in &mut table.columns {
@@ -2001,6 +2050,11 @@ impl Renamer {
                         DatabaseMember::Listed(name) => self.rename(name),
                         DatabaseMember::Trigger(trigger) => self.rename(&mut trigger.table),
                         DatabaseMember::View(_) => {}
+                        DatabaseMember::Key(key) => {
+                            let saved = std::mem::take(&mut self.locals);
+                            self.redis_key(key);
+                            self.locals = saved;
+                        }
                     }
                 }
                 self.locals = saved;
@@ -2027,26 +2081,7 @@ impl Renamer {
                 self.expression(&mut block.location);
                 self.locals = saved;
                 for key in &mut block.keys {
-                    self.rename(&mut key.name);
-                    for parameter in &mut key.parameters {
-                        if let Parameter::Named {
-                            type_expression,
-                            default,
-                            ..
-                        } = parameter
-                        {
-                            self.type_expression(type_expression);
-                            if let Some(default) = default {
-                                let saved = std::mem::take(&mut self.locals);
-                                self.locals.push(HashSet::new());
-                                self.expression(default);
-                                self.locals = saved;
-                            }
-                        }
-                    }
-                    if let Some(value_type) = &mut key.value_type {
-                        self.type_expression(value_type);
-                    }
+                    self.redis_key(key);
                 }
             }
             Item::Annotated(annotated) => {

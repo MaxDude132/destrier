@@ -948,8 +948,25 @@ impl<'p> Index<'p> {
                     ));
                     index.expression(&database.location, database.span);
                     for member in &database.members {
-                        if let DatabaseMember::Table(table) = member {
-                            index.table(table);
+                        match member {
+                            DatabaseMember::Table(table) => index.table(table),
+                            DatabaseMember::Key(key) => {
+                                index
+                                    .declarations
+                                    .push((key.name.name.clone(), key.name.span, key.span));
+                                for parameter in &key.parameters {
+                                    if let Parameter::Named {
+                                        type_expression, ..
+                                    } = parameter
+                                    {
+                                        index.type_expression(type_expression);
+                                    }
+                                }
+                                if let Some(value_type) = &key.value_type {
+                                    index.type_expression(value_type);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1737,7 +1754,9 @@ fn database_member_symbol(text: &str, member: &DatabaseMember) -> Value {
             trigger.span,
             trigger.name.span,
             Vec::new(),
-        ),
+        ),        DatabaseMember::Key(key) => {
+            symbol(text, &key.name.name, 8, key.span, key.name.span, Vec::new())
+        }
     }
 }
 

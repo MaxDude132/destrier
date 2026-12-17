@@ -16,7 +16,7 @@ class Message {
     sender: String
 }
 
-redis Cache on redis(environment("REDIS_URL") ?? "redis://localhost:6379") {
+database Cache on redis(environment("REDIS_URL") ?? "redis://localhost:6379") {
     counter Visits(page: String)
     list Inbox(user: Int): Message
     set Online: String
@@ -34,7 +34,7 @@ fun visit(page: String, user: Int) -> Int ! RedisError {
 ## Declaring keys
 
 ```text
-redis Name on redis(url) {
+database Name on redis(url) {
     kind Key: Type
     kind Family(parameter: Type, ...): Type
 }
@@ -70,7 +70,7 @@ A loop over `listen()` waits for each message, for as long as the program runs: 
 ```destrier check
 from redis import redis
 
-redis Cache on redis("redis://localhost:6379") {
+database Cache on redis("redis://localhost:6379") {
     channel News: String
 }
 
@@ -87,7 +87,7 @@ from redis import redis, RedisError
 
 app = Server(title = "Chat")
 
-redis Cache on redis("redis://localhost:6379") {
+database Cache on redis("redis://localhost:6379") {
     channel Said: String
 }
 
@@ -155,7 +155,7 @@ The block's `run(words)` sends any command at once (even inside an atomic block)
 ```destrier check
 from redis import redis, RedisError
 
-redis Cache on redis("redis://localhost:6379") {
+database Cache on redis("redis://localhost:6379") {
     counter Hits
 }
 

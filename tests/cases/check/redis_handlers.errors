@@ -9,14 +9,14 @@ error: `@Cache.on` takes one of its channels
   --> check/redis_handlers.dst:13:2
    |
 13 | @Cache.on(Log)
-   |  ^^^^^^^^^^^^^ not a channel of this block
-   = help: declare it in the block, `channel News: String`, and name it
+   |  ^^^^^^^^^^^^^ not a channel of this database
+   = help: declare it in the database, `channel News: String`, and name it
 
 error: `@Cache.on` takes one of its channels
   --> check/redis_handlers.dst:18:2
    |
 18 | @Cache.on(Missing)
-   |  ^^^^^^^^^^^^^^^^^ not a channel of this block
-   = help: declare it in the block, `channel News: String`, and name it
+   |  ^^^^^^^^^^^^^^^^^ not a channel of this database
+   = help: declare it in the database, `channel News: String`, and name it
 
 3 errors found in check/redis_handlers.dst

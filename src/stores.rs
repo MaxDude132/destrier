@@ -219,7 +219,7 @@ fn redis_store(
     names.insert(decode.clone(), format!("{full}#decode"));
     names.insert(location.clone(), format!("{full}#location"));
     for (written, library) in [
-        ("Address#", "redis.RedisAddress"),
+        ("Address#", "sql.Location"),
         ("sure#", "redis.reply_sure"),
         ("ensured#", "redis.reply_ensured"),
         ("conflict#", "redis.reply_conflict"),
@@ -235,7 +235,7 @@ fn redis_store(
     let target = format!("{full:?}");
     let the_key = format!("\"{short}:{{key}}\"");
     let run = |operation: &str, words: &str| {
-        format!("redis_run#({target}, \"{operation}\", {location}().url, {words})")
+        format!("redis_run#({target}, \"{operation}\", {location}().address, {words})")
     };
     format!(
         r#"fun {location}() -> Address# {{

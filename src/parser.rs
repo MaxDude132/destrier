@@ -435,7 +435,14 @@ impl Parser {
                     && matches!(self.nth_kind(1), TokenKind::Identifier(_))
                     && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
             {
-                Ok(Item::Redis(self.redis()?))
+                let span = self.peek().span;
+                let block = self.redis()?;
+                Err(Diagnostic::error("Redis keys are declared in a database", span)
+                    .with_label("a `redis` block")
+                    .with_help(format!(
+                        "write `database {} on redis(url) {{ ... }}`: a database on Redis holds its keys and tables",
+                        block.name.name
+                    )))
             }
             TokenKind::Identifier(word)
                 if word == "foreign" && matches!(self.nth_kind(1), TokenKind::String(_)) =>
@@ -1358,8 +1365,14 @@ impl Parser {
                     "table" => self.table().map(DatabaseMember::Table),
                     "view" => self.view().map(DatabaseMember::View),
                     "trigger" => self.trigger().map(DatabaseMember::Trigger),
-                    _ => Err(self
-                        .expected("`table`, `view`, `trigger`, `languages` or `migrate on open`")),
+                    word if RedisKind::from_word(word).is_some()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                    {
+                        self.redis_key().map(DatabaseMember::Key)
+                    }
+                    _ => Err(self.expected(
+                        "`table`, `view`, `trigger`, a Redis key (`value`, `counter`, `list`, `set`, `hash`, `channel`), `languages` or `migrate on open`",
+                    )),
                 };
             match member.and_then(|member| {
                 self.end_of_statement("table, view and trigger")

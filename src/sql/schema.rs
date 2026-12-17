@@ -717,7 +717,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                     });
                 }
             }
-            DatabaseMember::Table(_) | DatabaseMember::Listed(_) => {}
+            DatabaseMember::Table(_) | DatabaseMember::Listed(_) | DatabaseMember::Key(_) => {}
         }
     }
     if errors.is_empty() {

@@ -754,17 +754,7 @@ impl Formatter<'_> {
         let lines = self.lines(
             &block.keys,
             |key| key.span,
-            |key| {
-                let mut parts = vec![text(format!("{} {}", key.kind.word(), key.name.name))];
-                if !key.parameters.is_empty() {
-                    parts.push(self.parameters(&key.parameters));
-                }
-                if let Some(value_type) = &key.value_type {
-                    parts.push(text(": "));
-                    parts.push(self.type_expression(value_type));
-                }
-                concat(parts)
-            },
+            |key| self.redis_key(key),
             block.span.end,
         );
         concat(vec![
@@ -776,8 +766,22 @@ impl Formatter<'_> {
         ])
     }
 
+    /// `list Inbox(user: Int): Message`.
+    fn redis_key(&self, key: &RedisKey) -> Doc {
+        let mut parts = vec![text(format!("{} {}", key.kind.word(), key.name.name))];
+        if !key.parameters.is_empty() {
+            parts.push(self.parameters(&key.parameters));
+        }
+        if let Some(value_type) = &key.value_type {
+            parts.push(text(": "));
+            parts.push(self.type_expression(value_type));
+        }
+        concat(parts)
+    }
+
     fn database_member(&self, member: &DatabaseMember) -> Doc {
         match member {
+            DatabaseMember::Key(key) => self.redis_key(key),
             DatabaseMember::Table(table) => self.table(table),
             DatabaseMember::Listed(name) => text(format!("table {}", name.name)),
             DatabaseMember::View(view) => self.view(view),
@@ -1958,5 +1962,6 @@ fn member_span(member: &DatabaseMember) -> Span {
         DatabaseMember::Listed(name) => name.span,
         DatabaseMember::View(view) => view.span,
         DatabaseMember::Trigger(trigger) => trigger.span,
+        DatabaseMember::Key(key) => key.span,
     }
 }

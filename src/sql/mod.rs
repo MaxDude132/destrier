@@ -824,6 +824,18 @@ impl Generator<'_> {
         let schema = &self.schemas[index];
         let class = self.name(&schema.name);
         let sql = self.sql();
+        // A database on Redis: `run` sends any command (its keys' classes
+        // hold the rest).
+        let redis_run = if crate::redis::on_redis(&schema.location) {
+            let keys = self.name(&format!("{}#keys", schema.name));
+            let reply = self.name("redis.Reply");
+            let error = self.name("redis.RedisError");
+            format!(
+                "    fun run(words: List<String>) -> {reply} ! {error} {{\n        {keys}.run(words)!\n    }}\n\n"
+            )
+        } else {
+            String::new()
+        };
         let location = if self.historical[index] {
             format!("{sql}.sqlite(\"\")")
         } else {
@@ -831,7 +843,7 @@ impl Generator<'_> {
         };
         let _ = writeln!(
             self.source,
-            "class {class} {{\n    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
+            "class {class} {{\n{redis_run}    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
             literal(creation)
         );
         // The driver its statements are picked by: the real database's for
