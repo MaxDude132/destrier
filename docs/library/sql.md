@@ -661,12 +661,14 @@ Raw SQL reads a vector column as the database gives it: text on SQLite and Postg
 The compiler reads every query of the program, so it knows which indexes they need: each table gets them when the program first uses its database, on SQLite, Postgres, MySQL and MariaDB (not yet on MongoDB and Redis). Nothing is written for it.
 
 - A query's index holds the columns it compares with `==` (or reads with `contains` on a list of values, or compares with `none`), then the columns of its `order_by`, or else one column it compares with `<`, `<=`, `>` or `>=`. `Task.filter(Task.team == team && Task.status == "open").order_by(Task.created)` gives an index on `(team_id, status, created)`.
+- The columns of an `order_by` keep their directions, so that the database sorts nothing: `order_by(Project.position, Project.created_at.descending())` gives `(position, created_at DESC)`. An index is read backwards too, so when every column goes the same way (`order_by(Post.published.descending(), Post.created.descending())`) its columns are all ascending, and `(position, created_at DESC)` also serves `order_by(Project.position.descending(), Project.created_at)`.
 - One index serves every query whose `==` columns it starts with, in any order, followed by its order: the query above's index also serves `Task.filter(Task.status == "done" && Task.team == team)` and `Task.filter(Task.team == team)`, so they make none of their own. The compiler orders an index's columns so that it serves as many queries as it can.
 - A query comparing `id`, a `unique` column or a unique key's columns with `==` needs no index: the database has one already.
 - `||` gives an index for each side, when each side narrows the table: a side with only a text match (`contains`, `starts_with`...) reads every row anyway, so the other side gets none. Text matches, `!=` and `!` make no index, since an ordinary one would not help them.
 - Every reference column is indexed: deleting the row it refers to reads it, and so do queries through it. The link tables of [many-to-many relations](#many-to-many-relations) and the tables of [translated columns](#translated-columns) get the indexes their queries need too.
 - Rows come in the order of an `order_by` only: without one, the database picks, and an index can change its pick (an `||` read through two indexes, for example). Sort the rows whose order matters.
 - A query is read as one chain of calls: `Task.filter(...).order_by(...).limit(10)`. A query kept in a variable and narrowed later gives an index for each part.
+- A call of a function whose body is one query chain is read as the start of its caller's chain: with `fun projects_in_order() -> Project.Query { Project.order_by(Project.position, Project.created_at.descending()) }`, `projects_in_order().filter(Project.featured).limit(3)` gives one index, `(featured, position, created_at DESC)`. The caller's `order_by`, if it has one, replaces the function's. A function the program never calls counts as its own query.
 
 [Raw SQL](#raw-sql) is not read, so a column can be marked to be indexed whatever the queries are:
 
@@ -681,7 +683,7 @@ database Shop on sqlite(":memory:") {
 }
 ```
 
-The indexes are named `dst_`, the table's name, then the columns' (`dst_task_team_id_status_created`), and are only ever added: a program never drops one, since another program using the same database may need it. `dst migrate` lists the indexes named so that the program no longer uses, with the statement dropping each, for you to run when no program needs it:
+The indexes are named `dst_`, the table's name, then the columns', each descending one followed by `desc` (`dst_task_team_id_status_created`, `dst_project_position_created_at_desc`), and are only ever added: a program never drops one, since another program using the same database may need it. `dst migrate` lists the indexes named so that the program no longer uses, with the statement dropping each, for you to run when no program needs it:
 
 ```text
 Shop: index dst_task_status_created of table task is not used by this program; to drop it: DROP INDEX "dst_task_status_created"

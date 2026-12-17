@@ -119,7 +119,7 @@ fun references_batched(rounds: Int) -> Int ! SqlError {
 }
 
 // The same, written as a lookup per purchase: once one query per row (N+1),
-// now rewritten by the compiler into one query for all of them (item 160).
+// now rewritten by the compiler into one query for all of them (item 161).
 fun references_one_by_one(rounds: Int) -> Int ! SqlError {
     fun one(index: Int) -> Int ! SqlError {
         found = Purchase.filter(Purchase.day == index % 5 + 1).limit(500).all()!

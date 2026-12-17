@@ -1516,16 +1516,24 @@ fun run() -> Unit ! SqlError {
     print(first.map(title_of).join(""))
     print(Team.get(Team.name == "core")!.name)
     print(open.length())
+    // The function's order and the caller's filter make one index, in the
+    // directions of the order.
+    latest = tasks_in_order().filter(Task.title == "second").limit(1).all()!
+    print(latest.map(title_of).join(""))
 }
 
 fun title_of(task: Task) -> String {
     task.title
 }
 
+fun tasks_in_order() -> Task.Query {
+    Task.order_by(Task.status, Task.created.descending())
+}
+
 run()!
 "#;
 
-const INDEXED_OUTPUT: &str = "1\n1\nfirst\ncore\n1\n";
+const INDEXED_OUTPUT: &str = "1\n1\nfirst\ncore\n1\nsecond\n";
 
 /// The `CREATE INDEX` statements a run of `program` sent to `url`.
 fn indexes_made(work: &Path, program: &Path, url: &str) -> Vec<String> {
@@ -1565,15 +1573,22 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
     // `status`-and-`team` count are served by that index too. An order
     // comes before a range (`title`, not `created`); `||` with a text
     // match makes none; `Team.name` is unique already, and `id > 0` reads
-    // the key.
+    // the key. `tasks_in_order()` narrowed by its caller is one query, its
+    // order kept with its directions; that index serves `order_by(title)`
+    // too.
     assert_eq!(
         names,
         [
             "dst_task_code",
             "dst_task_team_id_status_created",
-            "dst_task_title",
+            "dst_task_title_status_created_desc",
         ],
         "on {kind}: {made:?}"
+    );
+    assert!(
+        made.iter()
+            .any(|statement| statement.contains("\"created\" DESC)")),
+        "a descending column on {kind}: {made:?}"
     );
     if kind.starts_with('m') {
         assert!(
