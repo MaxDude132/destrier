@@ -5583,10 +5583,13 @@ impl Checker {
                 let info = &self.types.classes[*id];
                 let fields = info.fields.clone();
                 // Generated code's own fields (`batch#`) are not JSON.
-                fields.iter().filter(|(name, _)| !name.contains('#')).find_map(|(name, field)| {
-                    self.json_problem(field, seen, reads)
-                        .map(|problem| format!("field `{name}`: {problem}"))
-                })
+                fields
+                    .iter()
+                    .filter(|(name, _)| !name.contains('#'))
+                    .find_map(|(name, field)| {
+                        self.json_problem(field, seen, reads)
+                            .map(|problem| format!("field `{name}`: {problem}"))
+                    })
             }
             // A shape is written as the fields it requires (what every value
             // of it is sure to have), but cannot be read: no class to make.
@@ -5691,20 +5694,30 @@ impl Checker {
     /// `#sql.sql_batch_*`: the rows a query read together (see
     /// `runtime/sql.c`, "Rows read together"). Those holding an object
     /// name its class with a literal first argument.
-    fn sql_batch_call(&mut self, name: &str, short: &str, arguments: &[Argument], span: Span) -> Type {
+    fn sql_batch_call(
+        &mut self,
+        name: &str,
+        short: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
         if matches!(short, "sql_batch_of" | "sql_column_of") {
             let mut parameters = vec![("value".to_string(), Type::Error)];
             if short == "sql_column_of" {
                 parameters.push(("field".to_string(), Type::String));
             }
-            let field = arguments.get(1).and_then(|argument| match &argument.value.kind {
-                ExpressionKind::String(parts) => match parts.as_slice() {
-                    [StringPart::Text(text)] => Some(text.clone()),
+            let field = arguments
+                .get(1)
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            });
-            let found = arguments.first().map(|argument| self.expression(&argument.value, true));
+                });
+            let found = arguments
+                .first()
+                .map(|argument| self.expression(&argument.value, true));
             for argument in arguments.iter().skip(1) {
                 self.expression(&argument.value, true);
             }
@@ -5733,13 +5746,15 @@ impl Checker {
         let mut parameters = Vec::new();
         let mut held = Type::Error;
         if matches!(short, "sql_batch_new" | "sql_batch_get" | "sql_batch_put") {
-            let class = arguments.first().and_then(|argument| match &argument.value.kind {
-                ExpressionKind::String(parts) => match parts.as_slice() {
-                    [StringPart::Text(text)] => Some(text.clone()),
+            let class = arguments
+                .first()
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            });
+                });
             let found = class.and_then(|class| {
                 self.types
                     .classes

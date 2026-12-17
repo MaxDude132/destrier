@@ -1494,7 +1494,11 @@ impl Generator<'_> {
         // The rows of a query share a batch, whose slot 0 holds the
         // query's cells, then one slot per reference and per relation.
         let slots = 1
-            + table.columns.iter().filter(|column| column.reference.is_some()).count()
+            + table
+                .columns
+                .iter()
+                .filter(|column| column.reference.is_some())
+                .count()
             + schema.sides(table_index).len();
         let _ = writeln!(
             out,
@@ -2479,7 +2483,10 @@ fn mentions(expression: &Expression, name: &str) -> bool {
         ExpressionKind::Name(found) => found == name,
         ExpressionKind::Field { object, .. } => mentions(object, name),
         ExpressionKind::Call { callee, arguments } => {
-            mentions(callee, name) || arguments.iter().any(|argument| mentions(&argument.value, name))
+            mentions(callee, name)
+                || arguments
+                    .iter()
+                    .any(|argument| mentions(&argument.value, name))
         }
         ExpressionKind::List(items) => items.iter().any(|item| mentions(item, name)),
         ExpressionKind::Binary { left, right, .. } => mentions(left, name) || mentions(right, name),
@@ -3423,14 +3430,24 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     /// the condition with a list in the value's place, the place of the
     /// value among the condition's values, the row and its field, the
     /// query's slot in the rows' batch and the column's place in the table.
-    fn batch_site(&mut self, condition: &Expression, table: TableId, span: Span) -> Option<BatchSite> {
+    fn batch_site(
+        &mut self,
+        condition: &Expression,
+        table: TableId,
+        span: Span,
+    ) -> Option<BatchSite> {
         if self.reads_relation(condition) {
             return None;
         }
         // The comparisons joined with `&&`, each with a way to put another
         // in its place.
         fn terms(expression: &Expression, found: &mut Vec<Expression>) {
-            if let ExpressionKind::Binary { operator: BinaryOperator::And, left, right } = &expression.kind {
+            if let ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left,
+                right,
+            } = &expression.kind
+            {
                 terms(left, found);
                 terms(right, found);
             } else {
@@ -3441,14 +3458,20 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         terms(condition, &mut found);
         let info = self.table_info(table);
         let (term, column, column_side, object, field_name) = found.iter().find_map(|term| {
-            let ExpressionKind::Binary { operator: BinaryOperator::Equal, left, right } = &term.kind else {
+            let ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left,
+                right,
+            } = &term.kind
+            else {
                 return None;
             };
             let column_of = |side: &Expression| match &side.kind {
                 ExpressionKind::Field { object, field } => match &object.kind {
-                    ExpressionKind::Name(name) if self.table_named(name) == Some(table) => {
-                        info.columns.iter().position(|column| column.name == field.name)
-                    }
+                    ExpressionKind::Name(name) if self.table_named(name) == Some(table) => info
+                        .columns
+                        .iter()
+                        .position(|column| column.name == field.name),
                     _ => None,
                 },
                 _ => None,
@@ -3479,11 +3502,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let marker = "keys#batch";
         let listed = Expression {
             kind: ExpressionKind::Call {
-                callee: Box::new(field(
-                    name_expression(marker, span),
-                    "contains",
-                    span,
-                )),
+                callee: Box::new(field(name_expression(marker, span), "contains", span)),
                 arguments: vec![Argument {
                     name: None,
                     value: column_side,
@@ -3496,7 +3515,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 return with.clone();
             }
             match &expression.kind {
-                ExpressionKind::Binary { operator: BinaryOperator::And, left, right } => Expression {
+                ExpressionKind::Binary {
+                    operator: BinaryOperator::And,
+                    left,
+                    right,
+                } => Expression {
                     kind: ExpressionKind::Binary {
                         operator: BinaryOperator::And,
                         left: Box::new(replace(left, term, with)),
@@ -3513,7 +3536,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let condition = self.condition(&alternative, table, &mut parameters);
         self.errors.truncate(saved);
         let condition = condition?;
-        let place = parameters.iter().position(|parameter| mentions(parameter, marker))?;
+        let place = parameters
+            .iter()
+            .position(|parameter| mentions(parameter, marker))?;
         let text = self.rendered(table.schema, span, |backend| backend.condition(&condition));
         let slot = self.generator.site_base() + self.generator.sites;
         let first = self.generator.site_positions + self.generator.sites * 2;

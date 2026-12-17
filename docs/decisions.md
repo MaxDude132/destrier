@@ -70,6 +70,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Items with effects run together when targets differ | 2026-12-14 | [item 79](spec-questions.md#item-79) |
 | Optional chaining left out for now; strings may span lines | 2026-12-14 | [item 80](spec-questions.md#item-80), [item 83](spec-questions.md#item-83) |
 | A block after a call fills its last `List` parameter; list items may be `if`, `?` and `for`; items convert through the item type's `from`. Page elements take attributes by name and children as a block; `dst fix` rewrites old pages | 2026-12-17 | [item 159](spec-questions.md#item-159) |
+| N+1 cannot happen: rows of one query load references and relations together, however reached; `filter`/`get` comparing a column with a row's field is rewritten into one `IN` query; any other query per row of a `for` loop over rows is a compile error | 2026-12-17 | [item 160](spec-questions.md#item-160) |
 
 ## Tooling
 

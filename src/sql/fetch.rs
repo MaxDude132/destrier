@@ -17,9 +17,9 @@
 use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
-use std::collections::HashSet;
 use crate::syntax::*;
 use crate::types::Type;
+use std::collections::HashSet;
 
 /// Where the written code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql fetch>";
@@ -27,7 +27,11 @@ pub const GENERATED_FILE: &str = "<sql fetch>";
 /// Writes out the reads of references the checker recorded. Gives the
 /// errors for queries that would run once per row of a loop and that the
 /// compiler cannot read for every row at once.
-pub fn rewrite(program: &mut Program, sources: &mut SourceMap, checked: &Checked) -> Vec<Diagnostic> {
+pub fn rewrite(
+    program: &mut Program,
+    sources: &mut SourceMap,
+    checked: &Checked,
+) -> Vec<Diagnostic> {
     let base = sources.end() + 1;
     let mut fetcher = Fetcher {
         checked,
@@ -102,6 +106,25 @@ fn reads_rows(method: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Whether the receiver chain of `callee` holds a query the compiler
+/// already reads for every row at once (`filter_batched#`).
+fn batched(callee: &Expression) -> bool {
+    let mut current = callee;
+    loop {
+        match &current.kind {
+            ExpressionKind::Field { object, field } => {
+                if field.name == "filter_batched#" {
+                    return true;
+                }
+                current = object;
+            }
+            ExpressionKind::Call { callee, .. } => current = callee,
+            ExpressionKind::PassUp(inner, _) => current = inner,
+            _ => return false,
+        }
+    }
+}
+
 /// Whether `expression` reads one of `names`.
 fn mentions(expression: &Expression, names: &HashSet<String>) -> bool {
     let any = |items: &[&Expression]| items.iter().any(|item| mentions(item, names));
@@ -109,18 +132,24 @@ fn mentions(expression: &Expression, names: &HashSet<String>) -> bool {
         ExpressionKind::Name(name) => names.contains(name),
         ExpressionKind::Field { object, .. } => mentions(object, names),
         ExpressionKind::Call { callee, arguments } => {
-            mentions(callee, names) || arguments.iter().any(|argument| mentions(&argument.value, names))
+            mentions(callee, names)
+                || arguments
+                    .iter()
+                    .any(|argument| mentions(&argument.value, names))
         }
         ExpressionKind::List(items) => items.iter().any(|item| mentions(item, names)),
         ExpressionKind::Binary { left, right, .. } => any(&[left, right]),
         ExpressionKind::Unary { operand, .. } => mentions(operand, names),
         ExpressionKind::Index { object, index } => any(&[object, index]),
-        ExpressionKind::PassUp(inner, _) | ExpressionKind::Fail(inner) | ExpressionKind::Spread(inner) => {
-            mentions(inner, names)
-        }
-        ExpressionKind::Choose { subject, when_present, when_absent, .. } => {
-            any(&[subject, when_present, when_absent])
-        }
+        ExpressionKind::PassUp(inner, _)
+        | ExpressionKind::Fail(inner)
+        | ExpressionKind::Spread(inner) => mentions(inner, names),
+        ExpressionKind::Choose {
+            subject,
+            when_present,
+            when_absent,
+            ..
+        } => any(&[subject, when_present, when_absent]),
         ExpressionKind::String(parts) => parts.iter().any(|part| match part {
             StringPart::Interpolation(inner) => mentions(inner, names),
             StringPart::Text(_) => false,
@@ -369,9 +398,13 @@ impl Fetcher<'_> {
                     || method.starts_with("execute#");
                 if self.writing == 0
                     && reads_rows(&method)
+                    && !batched(callee)
                     && let Some(found) = self.loops.iter().rev().find(|found| {
-                        found.rows && (mentions(callee, &found.tainted)
-                            || arguments.iter().any(|argument| mentions(&argument.value, &found.tainted)))
+                        found.rows
+                            && (mentions(callee, &found.tainted)
+                                || arguments
+                                    .iter()
+                                    .any(|argument| mentions(&argument.value, &found.tainted)))
                     })
                 {
                     let row = found.variable.clone();
@@ -382,7 +415,7 @@ impl Fetcher<'_> {
                         )
                         .with_label("one query per row (N+1)")
                         .with_help(format!(
-                            "compare a column with a field of `{row}` (`Order.filter(Order.user_id == {row}.id)`), which is read for every row at once, or read the rows before the loop with one query and look them up in it"
+                            "compare a column with a field of `{row}` (`Table.column == {row}.field`), which is read for every row at once, or read the rows before the loop with one query and look them up in it"
                         )),
                     );
                 }

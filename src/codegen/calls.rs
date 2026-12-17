@@ -1920,10 +1920,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let [class, rows, count] =
                     <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
                 // The batch takes the rows' reference.
-                let batch = self.call_runtime_value(
-                    "destrier_sql_batch_new",
-                    &[rows.value, count.value],
-                )?;
+                let batch =
+                    self.call_runtime_value("destrier_sql_batch_new", &[rows.value, count.value])?;
                 self.release(class.value, &CType::String)?;
                 self.release(count.value, &CType::Int)?;
                 Value {

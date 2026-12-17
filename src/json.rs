@@ -516,7 +516,9 @@ impl Generator<'_> {
                 let mut entries = Vec::new();
                 // Generated code's own fields (`batch#` of a table's rows)
                 // are left out.
-                for (field, field_type) in class_fields.iter().filter(|(name, _)| !name.contains('#')) {
+                for (field, field_type) in
+                    class_fields.iter().filter(|(name, _)| !name.contains('#'))
+                {
                     let write = self.writer(field_type);
                     entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
                 }

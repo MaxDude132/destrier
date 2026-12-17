@@ -468,7 +468,11 @@ impl Writer<'_> {
                         let mut properties = Map::new();
                         let mut required = Vec::new();
                         // Generated code's own fields (`batch#`) are not JSON.
-                        for field in declaration.fields.iter().filter(|field| !field.name.name.contains('#')) {
+                        for field in declaration
+                            .fields
+                            .iter()
+                            .filter(|field| !field.name.name.contains('#'))
+                        {
                             properties.insert(
                                 field.name.name.clone(),
                                 self.schema(&field.type_expression),

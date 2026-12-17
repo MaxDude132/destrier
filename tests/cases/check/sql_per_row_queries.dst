@@ -1,0 +1,28 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+        cap: Float
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+// A query per row of a loop that the compiler cannot read for every row at
+// once is an error; one comparing a column with a field of the row is not,
+// and neither is a write.
+fun run() -> Unit ! SqlError {
+    for user in User.all()! {
+        print(Order.filter(Order.user_id == user.id).count()!)
+        print(Order.filter(Order.total > user.cap).count()!)
+        id = user.id
+        print(Order.filter(Order.user_id == id).count()!)
+        Order.filter(Order.total > user.cap).update(total = 0.0)!
+    }
+    print("done")
+}
+
+run()!
