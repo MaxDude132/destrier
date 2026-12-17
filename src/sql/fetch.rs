@@ -15,21 +15,27 @@
 //! fetching ahead.
 
 use crate::checker::Checked;
+use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
+use std::collections::HashSet;
 use crate::syntax::*;
 use crate::types::Type;
 
 /// Where the written code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql fetch>";
 
-/// Writes out the reads of references the checker recorded.
-pub fn rewrite(program: &mut Program, sources: &mut SourceMap, checked: &Checked) {
+/// Writes out the reads of references the checker recorded. Gives the
+/// errors for queries that would run once per row of a loop and that the
+/// compiler cannot read for every row at once.
+pub fn rewrite(program: &mut Program, sources: &mut SourceMap, checked: &Checked) -> Vec<Diagnostic> {
     let base = sources.end() + 1;
     let mut fetcher = Fetcher {
         checked,
         loops: Vec::new(),
         next: base,
         count: 0,
+        errors: Vec::new(),
+        writing: 0,
     };
     let items = std::mem::take(&mut program.items);
     let mut written = Vec::with_capacity(items.len());
@@ -57,6 +63,7 @@ pub fn rewrite(program: &mut Program, sources: &mut SourceMap, checked: &Checked
     sources
         .files
         .push(SourceFile::new(GENERATED_FILE, " ".repeat(fetcher.next - base + 1)).at(base));
+    fetcher.errors
 }
 
 /// A `for` loop over rows, while its body is rewritten.
@@ -67,6 +74,11 @@ struct Loop {
     /// The references read on the loop's row, with the name of the binding
     /// holding what was fetched ahead.
     fetched: Vec<(String, String)>,
+    /// The loop's row and the names bound from it in the body.
+    tainted: HashSet<String>,
+    /// Whether the loop goes over a table's rows: a query reading them
+    /// one by one is an error there.
+    rows: bool,
 }
 
 struct Fetcher<'a> {
@@ -75,6 +87,47 @@ struct Fetcher<'a> {
     /// The next unused position, for the spans of written code.
     next: usize,
     count: usize,
+    errors: Vec<Diagnostic>,
+    /// Inside the receiver of a statement that writes (`update`,
+    /// `delete`, raw `execute`): writing once per row is no N+1.
+    writing: usize,
+}
+
+/// The calls of generated code that read the rows of a query: the condition
+/// methods and raw SQL (`Shop.query#3(...)`).
+fn reads_rows(method: &str) -> bool {
+    matches!(method, "filter#" | "exclude#" | "get#" | "order_by#")
+        || method
+            .strip_prefix("query#")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether `expression` reads one of `names`.
+fn mentions(expression: &Expression, names: &HashSet<String>) -> bool {
+    let any = |items: &[&Expression]| items.iter().any(|item| mentions(item, names));
+    match &expression.kind {
+        ExpressionKind::Name(name) => names.contains(name),
+        ExpressionKind::Field { object, .. } => mentions(object, names),
+        ExpressionKind::Call { callee, arguments } => {
+            mentions(callee, names) || arguments.iter().any(|argument| mentions(&argument.value, names))
+        }
+        ExpressionKind::List(items) => items.iter().any(|item| mentions(item, names)),
+        ExpressionKind::Binary { left, right, .. } => any(&[left, right]),
+        ExpressionKind::Unary { operand, .. } => mentions(operand, names),
+        ExpressionKind::Index { object, index } => any(&[object, index]),
+        ExpressionKind::PassUp(inner, _) | ExpressionKind::Fail(inner) | ExpressionKind::Spread(inner) => {
+            mentions(inner, names)
+        }
+        ExpressionKind::Choose { subject, when_present, when_absent, .. } => {
+            any(&[subject, when_present, when_absent])
+        }
+        ExpressionKind::String(parts) => parts.iter().any(|part| match part {
+            StringPart::Interpolation(inner) => mentions(inner, names),
+            StringPart::Text(_) => false,
+        }),
+        ExpressionKind::Is { value, .. } => mentions(value, names),
+        _ => false,
+    }
 }
 
 fn name(name: &str, span: Span) -> Expression {
@@ -101,6 +154,13 @@ impl Fetcher<'_> {
 
     /// The statement rewritten, after what must run before it.
     fn statement(&mut self, mut statement: Statement) -> Vec<Statement> {
+        if let Statement::Binding { name, value, .. } = &statement {
+            for found in &mut self.loops {
+                if mentions(value, &found.tainted) {
+                    found.tainted.insert(name.name.clone());
+                }
+            }
+        }
         let mut before = Vec::new();
         match &mut statement {
             Statement::Binding { value, .. } => self.maybe_loop(value, &mut before),
@@ -139,12 +199,18 @@ impl Fetcher<'_> {
         self.expression(iterable);
         let class = match self.checked.expression_types.get(&iterable.span) {
             Some(Type::List(item)) => match &**item {
-                Type::Class(class) => Some(self.checked.types.classes[*class].name.clone()),
+                Type::Class(class) => Some((
+                    self.checked.types.classes[*class].name.clone(),
+                    self.checked.types.classes[*class]
+                        .fields
+                        .iter()
+                        .any(|(name, _)| name == "batch#"),
+                )),
                 _ => None,
             },
             _ => None,
         };
-        let Some(class) = class else {
+        let Some((class, rows)) = class else {
             self.block(body);
             return;
         };
@@ -152,6 +218,8 @@ impl Fetcher<'_> {
             variable: variable.name.clone(),
             class: class.clone(),
             fetched: Vec::new(),
+            tainted: HashSet::from([variable.name.clone()]),
+            rows,
         });
         self.block(body);
         let done = self.loops.pop().expect("pushed above");
@@ -293,7 +361,38 @@ impl Fetcher<'_> {
                 self.expression(right);
             }
             ExpressionKind::Call { callee, arguments } => {
+                let method = match &callee.kind {
+                    ExpressionKind::Field { field, .. } => field.name.clone(),
+                    _ => String::new(),
+                };
+                let writes = matches!(method.as_str(), "update#" | "delete")
+                    || method.starts_with("execute#");
+                if self.writing == 0
+                    && reads_rows(&method)
+                    && let Some(found) = self.loops.iter().rev().find(|found| {
+                        found.rows && (mentions(callee, &found.tainted)
+                            || arguments.iter().any(|argument| mentions(&argument.value, &found.tainted)))
+                    })
+                {
+                    let row = found.variable.clone();
+                    self.errors.push(
+                        Diagnostic::error(
+                            format!("this query would run once for each `{row}` of the loop"),
+                            expression.span,
+                        )
+                        .with_label("one query per row (N+1)")
+                        .with_help(format!(
+                            "compare a column with a field of `{row}` (`Order.filter(Order.user_id == {row}.id)`), which is read for every row at once, or read the rows before the loop with one query and look them up in it"
+                        )),
+                    );
+                }
+                if writes {
+                    self.writing += 1;
+                }
                 self.expression(callee);
+                if writes {
+                    self.writing -= 1;
+                }
                 for argument in arguments {
                     self.expression(&mut argument.value);
                 }
