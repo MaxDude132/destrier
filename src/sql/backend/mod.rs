@@ -19,7 +19,7 @@ pub use redis::Redis;
 pub use sqlite::Sqlite;
 
 use super::analyze::{Kind, Operation};
-use super::indexes::{self, Index};
+use super::indexes::{self, Index, Key};
 use super::migrate::Change;
 use super::query::*;
 use super::schema::{Schema, Table, TableColumn, plain_text, quote};
@@ -433,14 +433,7 @@ pub trait Backend: Sync {
         let columns: Vec<String> = index
             .columns
             .iter()
-            .map(|key| {
-                let column = self.index_column(table, &key.name);
-                if key.descending {
-                    format!("{column} DESC")
-                } else {
-                    column
-                }
-            })
+            .map(|key| self.index_key(table, key))
             .collect();
         format!(
             "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
@@ -448,6 +441,18 @@ pub trait Backend: Sync {
             quote(&table.sql),
             columns.join(", ")
         )
+    }
+
+    /// A column of an index with its direction. Where `NULL` already sorts
+    /// first going up and last going down, as [`Backend::order`] asks for
+    /// columns that may be none, the direction alone says it.
+    fn index_key(&self, table: &Table, key: &Key) -> String {
+        let column = self.index_column(table, &key.name);
+        if key.descending {
+            format!("{column} DESC")
+        } else {
+            column
+        }
     }
 
     /// A column of an index, as `CREATE INDEX` names it.
