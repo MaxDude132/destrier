@@ -261,6 +261,27 @@ The pages are the same bytes. Memory is resident memory summed over the
 processes: each renderer is about 13 MB resident but 5 MB of its own
 (proportional set size), the rest being shared libraries.
 
+## Database calls
+
+`python3 benchmarks/database/run.py [--rows N] [--lookups N] [--runs N] [kinds]` times the table functions of `benchmarks/database/database.dst` (accounts with 5 purchases each) on SQLite in memory, a SQLite file, and the servers named by `DESTRIER_POSTGRES_URL`, `DESTRIER_MYSQL_URL` and `DESTRIER_MARIADB_URL` (emptied first). Indexes are those derived from the queries (item 158); `email_copy` is read only by raw SQL, so it has none, to show what an index saves.
+
+Microseconds per call, median of 3 runs, 20000 accounts, 2000 lookups, on the 4-core cloud machine (2026-12-17, Postgres 16 and MariaDB 10.11 on the same machine):
+
+| step | memory | sqlite | postgres | mariadb |
+| --- | --: | --: | --: | --: |
+| insert (account + 5 purchases) | 29.6 | 27.8 | 495.8 | 288.2 |
+| get by id | 3.9 | 4.3 | 75.2 | 51.3 |
+| filter on an indexed column | 4.2 | 4.7 | 74.0 | 61.4 |
+| same filter, no index (raw SQL) | 450.6 | 443.9 | 923.3 | 3565.1 |
+| filter + order_by + limit 20 | 19.3 | 21.0 | 97.9 | 93.5 |
+| rows of a reference (5 each) | 8.0 | 9.0 | 72.5 | 64.9 |
+| 500 rows + their references, batched | 1770 | 1788 | 3068 | 2257 |
+| 500 rows + a lookup per row (rewritten) | 2981 | 3048 | 4421 | 3741 |
+
+### N+1 (item 160)
+
+The last line, a helper calling `Account.get(Account.id == purchase.account_id)` for each of 500 rows, ran 501 queries before item 160: 2001, 2260, 39338 and 23913 µs. It now runs 2 (the rows, then every account they name with one `IN`): 9 times faster on Postgres, 6 on MariaDB. On SQLite, where a query costs about 4 µs, the bookkeeping per row (finding the row's part of the shared result) makes it 1.35 to 1.5 times slower than the 501 tiny queries were; a reference read (`purchase.account!`, the line above) costs no more than before. A first version wrote the `IN` as `COALESCE(id IN (...), FALSE)`, which no database serves with an index (4800 µs on SQLite); the rewritten query now writes a plain `IN`.
+
 ## Build settings: optimization level, LTO, PGO
 
 How programs are built was measured on the benchmarks above and those in

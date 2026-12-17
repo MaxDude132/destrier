@@ -146,6 +146,10 @@ pub enum Condition {
     InList {
         value: Value,
         list: Value,
+        /// The list is never empty and the condition never negated (the
+        /// rows' values of a query read for every row at once): written
+        /// as a plain `IN`, which an index serves.
+        plain: bool,
     },
     /// The value is one of these (or none of them, when `negated`).
     In {

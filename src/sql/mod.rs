@@ -4274,9 +4274,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             vec![encoded],
             span,
         ));
+        let plain = matches!(&list.kind, ExpressionKind::Name(listed) if listed == "keys#batch");
         Some(Condition::InList {
             value: name,
             list: Value::Parameter,
+            plain,
         })
     }
 

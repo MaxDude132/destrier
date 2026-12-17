@@ -611,12 +611,16 @@ pub fn condition_text<B: Backend + ?Sized>(backend: &B, condition: &Condition) -
             pattern,
             ignore_case,
         } => backend.like(value, pattern, *ignore_case),
-        Condition::InList { value, list } => {
-            format!(
-                "COALESCE({} IN ({}), FALSE)",
-                backend.value(value),
-                backend.value(list)
-            )
+        Condition::InList { value, list, plain } => {
+            if *plain {
+                format!("{} IN ({})", backend.value(value), backend.value(list))
+            } else {
+                format!(
+                    "COALESCE({} IN ({}), FALSE)",
+                    backend.value(value),
+                    backend.value(list)
+                )
+            }
         }
         Condition::In {
             value,
