@@ -2,7 +2,7 @@
 //! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
 //! Postgres (whose database they empty first, like `tests/sql.rs`); the
 //! same on MySQL and MariaDB with `DESTRIER_MYSQL_URL` and
-//! `DESTRIER_MARIADB_URL`.
+//! `DESTRIER_MARIADB_URL`, and on MongoDB with `DESTRIER_MONGO_URL`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -919,21 +919,31 @@ fn mysql_like(variable: &str, function: &str) {
         eprintln!("skipped: set {variable} to test {function}");
         return;
     };
-    let location = format!("{function}({url:?})");
     let name = url
         .rsplit('/')
         .next()
         .and_then(|last| last.split('?').next())
         .expect("the URL names a database")
         .to_string();
+    let emptying = format!(
+        "    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
+         Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
+    );
+    on_server(&url, function, &emptying, true);
+}
+
+/// The migration tests on a server's database, emptied by `emptying` (the
+/// body of a function of a database `Reset`). Without `sql` (MongoDB), the
+/// tests of views, triggers and raw SQL are left out.
+fn on_server(url: &str, function: &str, emptying: &str, sql: bool) {
+    let location = format!("{function}({url:?})");
     let reset_work = work(&format!("{function}-reset"));
     write(
         &reset_work,
         "reset.dst",
         &format!(
             "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
-             Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n}}\n\nrun()!\n"
+             fun run() -> Unit ! SqlError {{\n{emptying}}}\n\nrun()!\n"
         ),
     );
     let clear = || {
@@ -951,8 +961,10 @@ fn mysql_like(variable: &str, function: &str) {
     .iter()
     .map(|part| work(&format!("{function}-{part}")))
     .collect();
-    history(&folders[0], function, &location, &clear);
-    failing_migration_kept(&folders[1], function, &location, &clear);
+    if sql {
+        history(&folders[0], function, &location, &clear);
+        failing_migration_kept(&folders[1], function, &location, &clear);
+    }
     on_open(&folders[2], function, &location, &clear, true);
     dates(&folders[3], function, &location, &clear);
     translated(&folders[4], function, &location, &clear);
@@ -973,4 +985,18 @@ fn mysql() {
 #[test]
 fn mariadb() {
     mysql_like("DESTRIER_MARIADB_URL", "mariadb");
+}
+
+#[test]
+fn mongo() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test mongo");
+        return;
+    };
+    on_server(
+        &url,
+        "mongo",
+        "    Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n",
+        false,
+    );
 }

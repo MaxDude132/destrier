@@ -16,6 +16,7 @@
 // the number of rows, then every cell, row after row.
 
 #include <ctype.h>
+#include <setjmp.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -315,8 +316,8 @@ static char *unexpected_message(Expected *expected) {
 // (src/sql/backend/mod.rs, BACKENDS), which is the order of their sections
 // in a schema's text. DRIVER_INVALID: a `connect` URL of no known kind;
 // every use fails.
-enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_INVALID };
-#define DRIVER_COUNT 4
+enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_MYSQL, DRIVER_MARIADB, DRIVER_MONGO, DRIVER_INVALID };
+#define DRIVER_COUNT 5
 
 // The sections of a schema's text (src/sql/schema.rs, `sections`): each
 // driver's statements creating it, then each driver's query describing an
@@ -384,6 +385,8 @@ typedef struct Database {
     char *migrating;
     char *changed_schema;
     int applied;
+    // MongoDB: the schema's description (struct MongoMeta, mongo.c).
+    struct MongoMeta *_Atomic mongo_meta;
     struct Database *next;
 } Database;
 
@@ -417,6 +420,7 @@ static Database *database_for(const char *name, const char *driver, const char *
                            : strcmp(driver, "sqlite") == 0  ? DRIVER_SQLITE
                            : strcmp(driver, "mysql") == 0   ? DRIVER_MYSQL
                            : strcmp(driver, "mariadb") == 0 ? DRIVER_MARIADB
+                           : strcmp(driver, "mongo") == 0   ? DRIVER_MONGO
                                                             : DRIVER_INVALID;
         char *test_address = test_database_address(name, database->driver, address);
         if (test_address != NULL) {
@@ -522,6 +526,15 @@ static char *mysql_compare(Connection *connection, const char *schema, const cha
                            bool *empty);
 static char *mysql_create(Connection *connection, const char *schema, const char *name,
                           const char *also);
+static char *mongo_connect(Database *database, Connection *connection);
+static void mongo_disconnect(Connection *connection);
+static char *mongo_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns,
+                           int64_t *changed);
+static char *mongo_compare(Connection *connection, const char *schema, const char *name,
+                           bool *empty);
+static char *mongo_create(Connection *connection, const char *schema, const char *name,
+                          const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
@@ -533,6 +546,10 @@ static char *driver_execute(Connection *connection, const char *statement, List 
     }
     if (driver_is_mysql(connection->driver)) {
         return mysql_execute(connection, statement, parameters, expected, cells, columns,
+                             changed);
+    }
+    if (connection->driver == DRIVER_MONGO) {
+        return mongo_execute(connection, statement, parameters, expected, cells, columns,
                              changed);
     }
     return postgres_execute(connection, statement, parameters, expected, cells, columns,
@@ -554,6 +571,8 @@ static void connection_close(Connection *connection) {
         sqlite_disconnect(connection);
     } else if (driver_is_mysql(connection->driver)) {
         mysql_disconnect(connection);
+    } else if (connection->driver == DRIVER_MONGO) {
+        mongo_disconnect(connection);
     } else {
         postgres_disconnect(connection);
     }
@@ -679,10 +698,11 @@ static char *connection_take(Database *database, const char *schema, Connection 
         error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
                 : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
+                : database->driver == DRIVER_MONGO    ? mongo_connect(database, connection)
                                                       : text_format(
                                                             "unknown database URL `%s`: it starts "
-                                                            "with sqlite:, postgres://, mysql:// "
-                                                            "or mariadb://",
+                                                            "with sqlite:, postgres://, mysql://, "
+                                                            "mariadb:// or mongodb://",
                                                             database->address);
         if (error != NULL) {
             free(connection);
@@ -814,6 +834,8 @@ typedef struct Transaction {
 static void transaction_unlock(Transaction *transaction) {
     if (transaction->named) {
         free(driver_command(transaction->connection, "DO RELEASE_ALL_LOCKS()"));
+    } else if (transaction->alone && transaction->connection->driver == DRIVER_MONGO) {
+        free(driver_command(transaction->connection, "DESTRIER UNLOCK"));
     } else if (transaction->alone) {
         free(driver_command(transaction->connection,
                             "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
@@ -966,6 +988,7 @@ static char *group_connection(Database *database, const char *schema, Connection
             database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
             : driver_is_mysql(database->driver)
                 ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
+                : database->driver == DRIVER_MONGO ? "BEGIN"
                 : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
                               : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
@@ -973,9 +996,13 @@ static char *group_connection(Database *database, const char *schema, Connection
         // same lock alone before it begins, so that it waits for those
         // running to end and new ones wait for it: a block that keeps
         // meeting others (a row everyone changes) still gets through.
-        bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
-        error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
-                      : NULL;
+        // MongoDB has no such lock: a lock document does the same (mongo.c).
+        bool alone = atomic_retrying &&
+                     (database->driver == DRIVER_POSTGRES || database->driver == DRIVER_MONGO);
+        error = !alone                             ? NULL
+                : database->driver == DRIVER_MONGO ? driver_command(connection, "DESTRIER LOCK")
+                                                   : driver_command(connection,
+                                                                    "SELECT pg_advisory_lock(" ATOMIC_LOCK ")");
         // MySQL and MariaDB have no shared named lock: every atomic
         // transaction takes one of MYSQL_ATOMIC_SLOTS named locks, and one
         // running again takes them all, which does the same.
@@ -3147,6 +3174,8 @@ static char *driver_compare(Connection *connection, const char *schema, const ch
     return connection->driver == DRIVER_SQLITE ? sqlite_compare(connection, schema, name, empty)
            : driver_is_mysql(connection->driver)
                ? mysql_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_compare(connection, schema, name, empty)
                : postgres_compare(connection, schema, name, empty);
 }
 
@@ -3155,6 +3184,8 @@ static char *driver_create(Connection *connection, const char *schema, const cha
     return connection->driver == DRIVER_SQLITE ? sqlite_create(connection, schema, name, also)
            : driver_is_mysql(connection->driver)
                ? mysql_create(connection, schema, name, also)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_create(connection, schema, name, also)
                : postgres_create(connection, schema, name, also);
 }
 
@@ -3182,6 +3213,9 @@ static char *driver_query(Connection *connection, const char *statement, Cells *
 
 // MySQL keys only text of a known length.
 static const char *migration_table_statement(int driver) {
+    if (driver == DRIVER_MONGO) {
+        return "{\"create\": \"destrier_migration\"}";
+    }
     if (driver_is_mysql(driver)) {
         return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" VARCHAR(255) NOT "
                "NULL, \"name\" VARCHAR(255) NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY "
@@ -3197,6 +3231,20 @@ static char *migration_record(Connection *connection, const char *database,
                               const char *migration) {
     char *quoted_database = sql_text(database);
     char *quoted_name = sql_text(migration);
+    if (connection->driver == DRIVER_MONGO) {
+        // The time as the program knows it, in UTC.
+        time_t now = time(NULL);
+        struct tm moment;
+        gmtime_r(&now, &moment);
+        char applied[32];
+        strftime(applied, sizeof applied, "'%Y-%m-%d %H:%M:%S'", &moment);
+        char *statement = text_format("INSERT INTO " MIGRATION_TABLE
+                                      " (\"database\", \"name\", \"applied\") VALUES (%s, %s, %s)",
+                                      quoted_database, quoted_name, applied);
+        free(quoted_database);
+        free(quoted_name);
+        return statement;
+    }
     char *statement = text_format(
         "INSERT INTO " MIGRATION_TABLE " VALUES (%s, %s, %s)", quoted_database, quoted_name,
         connection->driver == DRIVER_SQLITE   ? "datetime('now')"
@@ -3219,6 +3267,8 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
         : driver_is_mysql(connection->driver)
             ? "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
               "TABLE_NAME = 'destrier_migration'"
+        : connection->driver == DRIVER_MONGO
+            ? "SELECT count(*) FROM \"destrier_migration\""
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
               "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
     char *failure = driver_query(connection, exists, &cells, &columns);
@@ -3428,7 +3478,7 @@ static char *run_each(Connection *connection, const char *script) {
             char *message = text_format("%s (in `%s`)", failure, shown);
             free(failure);
             failure = message;
-            if (driver_is_mysql(connection->driver)) {
+            if (driver_is_mysql(connection->driver) || connection->driver == DRIVER_MONGO) {
                 Text applied = {0};
                 for (size_t done = 0; done < index; done++) {
                     const char *text = statements[done][0] == '\x1c' ? "a key dropped"
@@ -3592,7 +3642,7 @@ static List *migration_command(Database *database, const char *schema, const cha
             if (failure == NULL) {
                 failure = driver_command(connection, "BEGIN IMMEDIATE");
             }
-        } else if (driver_is_mysql(database->driver)) {
+        } else if (driver_is_mysql(database->driver) || database->driver == DRIVER_MONGO) {
             // Changes of the schema commit by themselves: the transaction
             // only holds a `data` block's statements and the record. The
             // lock taken at the start keeps other programs out.
@@ -3649,7 +3699,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         if (failure != NULL) {
             return migration_failed(error, failure);
         }
-        if (driver_is_mysql(database->driver)) {
+        if (driver_is_mysql(database->driver) || database->driver == DRIVER_MONGO) {
             free(database->changed_schema);
             database->changed_schema = copy_text(script);
             static pthread_once_t registered = PTHREAD_ONCE_INIT;
@@ -3732,3 +3782,4 @@ static List *migration_command(Database *database, const char *schema, const cha
 }
 
 #include "mysql.c"
+#include "mongo.c"

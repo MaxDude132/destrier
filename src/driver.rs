@@ -35,6 +35,9 @@ const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 /// Its MySQL and MariaDB driver, included by `sql.c`.
 const MYSQL_RUNTIME: &str = include_str!("../runtime/mysql.c");
 
+/// Its MongoDB driver, included by `sql.c`.
+const MONGO_RUNTIME: &str = include_str!("../runtime/mongo.c");
+
 /// The runtime's part for web servers, added to programs that serve.
 const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 
@@ -527,6 +530,7 @@ pub fn link_program(
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
         std::fs::write(work.path.join("mysql.c"), MYSQL_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("mongo.c"), MONGO_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SQL".into());
     }
     let mut objects = vec![compiled.object.clone()];
@@ -750,6 +754,7 @@ fn compiled_runtime(
         WEB_HEADER,
         SQL_RUNTIME,
         MYSQL_RUNTIME,
+        MONGO_RUNTIME,
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,

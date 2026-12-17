@@ -5,10 +5,12 @@
 //! more backend here, listed in [`BACKENDS`], with its driver in the runtime
 //! (`runtime/sql.c`).
 
+mod mongo;
 mod mysql;
 mod postgres;
 mod sqlite;
 
+pub use mongo::{Mongo, excluded as mongo_excluded, unsupported as mongo_unsupported};
 pub use mysql::{EACH, MARIADB, MYSQL, Mysql, THEN};
 pub use postgres::Postgres;
 pub use sqlite::Sqlite;
@@ -625,7 +627,7 @@ fn trigger_timing(schema: &Schema, trigger: usize) -> (&'static str, &'static st
 /// Every backend, in the order of the runtime's sections for them (the
 /// creation statements, the statements of a migration) and the order the
 /// generated code tries them.
-pub static BACKENDS: [&dyn Backend; 4] = [&Sqlite, &Postgres, &MYSQL, &MARIADB];
+pub static BACKENDS: [&dyn Backend; 5] = [&Sqlite, &Postgres, &MYSQL, &MARIADB, &Mongo];
 
 /// The backend of a driver.
 pub fn backend(driver: &str) -> Option<&'static dyn Backend> {

@@ -40,6 +40,12 @@ jobs:
           docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
           for try in $(seq 1 60); do docker exec mysql9 mysql -uroot -proot -e "SELECT 1" && break; sleep 2; done
           for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
+      # MongoDB as a replica set of one, which transactions need.
+      - name: Start MongoDB for the sql tests
+        run: |
+          docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
       - run: cargo test
         env:
           DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
@@ -47,6 +53,7 @@ jobs:
           DESTRIER_MARIADB_URL: mariadb://destrier:secret@127.0.0.1:3307/destrier_test
           DESTRIER_MYSQL_VECTOR_URL: mysql://destrier:secret@127.0.0.1:3308/destrier_test
           DESTRIER_MARIADB_VECTOR_URL: mariadb://destrier:secret@127.0.0.1:3309/destrier_test
+          DESTRIER_MONGO_URL: mongodb://127.0.0.1:27017/destrier_test
           # The runner's default `clang` is a newer one without the
           # WebAssembly runtime library; clang-18 has it (installed above).
           DESTRIER_WEB_CC: clang-18

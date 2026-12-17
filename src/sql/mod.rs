@@ -352,6 +352,21 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             backends_of(&real.unwrap_or(&schemas[index]).location)
         })
         .collect();
+    let backends: Vec<Vec<&'static dyn Backend>> = backends;
+    for (index, schema) in schemas.iter().enumerate() {
+        if backends[index]
+            .iter()
+            .all(|backend| backend.driver() == "mongo")
+            && let Some(reason) = backend::mongo_unsupported(schema)
+        {
+            errors.push(
+                Diagnostic::error(reason, schema.span).with_label("this database is on MongoDB"),
+            );
+        }
+    }
+    if !errors.is_empty() {
+        return errors;
+    }
     let mut generator = Generator {
         schemas: &schemas,
         keys,
@@ -782,6 +797,29 @@ impl Generator<'_> {
     }
 
     fn database(&mut self, index: usize, creation: &str) {
+        // Raw SQL leaves MongoDB out of a database any backend may hold.
+        let mongo = self.backends[index]
+            .iter()
+            .position(|backend| backend.driver() == "mongo");
+        let only_mongo = mongo.is_some() && self.backends[index].len() == 1;
+        let raw = self.raw.iter().any(|statement| statement.schema == index);
+        let owned;
+        let mut creation = creation;
+        if raw && mongo.is_some() {
+            let position = BACKENDS
+                .iter()
+                .position(|backend| backend.driver() == "mongo")
+                .unwrap_or_default();
+            let mut sections: Vec<String> = creation.split('\x1e').map(str::to_string).collect();
+            if position < sections.len() {
+                sections[position] = backend::mongo_excluded(&format!(
+                    "the database {} runs raw SQL, which MongoDB has not got",
+                    self.schemas[index].short
+                ));
+            }
+            owned = sections.join("\x1e");
+            creation = &owned;
+        }
         let schema = &self.schemas[index];
         let class = self.name(&schema.name);
         let sql = self.sql();
@@ -879,6 +917,22 @@ impl Generator<'_> {
                     );
                 }
             }
+        }
+        if only_mongo {
+            // `Shop.command("{...}")`: a MongoDB command, as JSON, giving
+            // the reply as JSON. It may touch any collection.
+            let touches: Vec<(String, Operation)> = self.schemas[index]
+                .tables
+                .iter()
+                .map(|table| (table.sql.clone(), Operation::Update))
+                .collect();
+            let tables = self.schemas[index].reach(&touches);
+            let call = self.run(index, &tables, "json", "[]");
+            let error = format!("{sql}.SqlError");
+            let _ = writeln!(
+                self.source,
+                "    fun command(json: String) -> String ! {error} {{\n        rows# = {call}!\n        reply# = rows#.cell(0, 0)\n        reply#.slice(1, reply#.length())\n    }}\n"
+            );
         }
         self.source.push_str("}\n\n");
     }
@@ -2623,6 +2677,26 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         span: Span,
     ) -> Option<Expression> {
         let error = |message: &str, at: Span| Diagnostic::error(message.to_string(), at);
+        // A migration's `data` block may: MongoDB runs the SQL that
+        // `dst migrations make` writes there.
+        if !self.generator.historical[schema]
+            && self.generator.backends[schema]
+                .iter()
+                .all(|backend| backend.driver() == "mongo")
+        {
+            let short = self.schemas()[schema].short.clone();
+            self.errors.push(
+                error(
+                    &format!("`{method}` runs SQL, which MongoDB has not got"),
+                    span,
+                )
+                .with_label("this database is on MongoDB")
+                .with_help(format!(
+                    "send a MongoDB command as JSON with `{short}.command(\"\\{{...}}\")`"
+                )),
+            );
+            return None;
+        }
         let Some(first) = arguments
             .first()
             .filter(|argument| argument.name.is_none())

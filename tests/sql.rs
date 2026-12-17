@@ -10,6 +10,9 @@
 //! The MySQL and MariaDB tests do the same with `DESTRIER_MYSQL_URL`
 //! (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL`
 //! (`mariadb://...`); they drop and create again the database named.
+//! The MongoDB test does the same with `DESTRIER_MONGO_URL`
+//! (`mongodb://127.0.0.1:27017/name`, a replica set), dropping the
+//! database named; raw SQL and views are left out of the cases it runs.
 //! Vectors need MySQL 9 and MariaDB 11.7: their case runs on the servers
 //! named by `DESTRIER_MYSQL_VECTOR_URL` and `DESTRIER_MARIADB_VECTOR_URL`,
 //! and on Postgres, which needs pgvector (`CREATE EXTENSION vector` made by
@@ -447,6 +450,234 @@ fn mysql() {
 #[test]
 fn mariadb() {
     mysql_like("DESTRIER_MARIADB_URL", "mariadb");
+}
+
+/// `source` without the text from `from` up to `to` (not included).
+fn without(source: &str, from: &str, to: &str) -> String {
+    let start = source.find(from).expect("the part to leave out");
+    let end = start
+        + source[start..]
+            .find(to)
+            .expect("the end of the part to leave out");
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+/// `output` without the lines `from..to` (counted from 0).
+fn without_lines(output: &str, from: usize, to: usize) -> String {
+    output
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| *index < from || *index >= to)
+        .map(|(_, line)| format!("{line}\n"))
+        .collect()
+}
+
+#[test]
+fn mongo() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
+        return;
+    };
+    let work = work("mongo");
+    let location = format!("mongo({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut cases: Vec<(&str, String, String)> = [
+        "sql_references",
+        "sql_atomic",
+        "sql_query_functions",
+        "sql_update_order",
+        "sql_translated_relations",
+        "sql_relations",
+        "sql_case",
+        "sql_column_names",
+    ]
+    .into_iter()
+    .map(|name| {
+        let (source, expected) = case(name);
+        (name, source, expected)
+    })
+    .collect();
+    // The cases that also run raw SQL, without it.
+    let (source, expected) = case("sql_dates");
+    cases.push((
+        "sql_dates",
+        without(&source, "    rows = Blog.query(", "    print(to_json(leap"),
+        without_lines(&expected, 8, 12),
+    ));
+    let (source, expected) = case("sql_enums");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_enums",
+        without(&source, "    print(Board.query(", "}\n"),
+        without_lines(&expected, lines - 1, lines),
+    ));
+    let (source, expected) = case("sql_uuids");
+    cases.push((
+        "sql_uuids",
+        without(
+            &source,
+            "    rows = Shop.query(",
+            "    print(to_json(lamp))",
+        ),
+        without_lines(&expected, 4, 5),
+    ));
+    let (source, expected) = case("sql_translated");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_translated",
+        without(&source, "    // Raw SQL sees", "    news.delete()!").replace(
+            "    print(Site.query(\"SELECT language FROM post_translation\")!.length())\n",
+            "",
+        ),
+        without_lines(&expected, lines - 3, lines),
+    ));
+    for (case_name, source, expected) in cases {
+        let source = source
+            .replace("sqlite(\":memory:\")", &location)
+            .replace("from sql import sqlite, ", "from sql import mongo, ");
+        let program = build(&work, case_name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{case_name} on MongoDB with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{case_name} on MongoDB");
+        }
+    }
+
+    // The schema is checked against the collections' validators.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import mongo,"),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import mongo,"),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(errors.contains("user.age"), "{errors}");
+
+    // Commands as JSON; raw SQL is refused when the program is compiled,
+    // and leaves MongoDB out of a database `connect` chooses.
+    clear();
+    let commands = build(
+        &work,
+        "commands",
+        &format!(
+            r#"from sql import mongo, SqlError
+
+database Notes on {location} {{
+    table Note {{
+        text: String
+    }}
+}}
+
+fun run() -> Unit ! SqlError {{
+    Note.create("one")!
+    Note.create("two")!
+    reply = Notes.command("\{{\"count\": \"note\", \"query\": \{{\"text\": $1}}}}".replace("$1", "\"two\""))!
+    print(reply.contains("\"n\":1"))
+    failed = match Notes.command("\{{\"nonsense\": 1}}") {{
+        Failure(_) => "failed"
+        _ => "ran"
+    }}
+    print(failed)
+}}
+
+run()!
+"#
+        ),
+    );
+    let output = run(&work, &commands, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\nfailed\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let file = work.join("raw.dst");
+    std::fs::write(
+        &file,
+        format!(
+            "from sql import mongo, SqlError\n\ndatabase Notes on {location} {{\n    table Note {{\n        text: String\n    }}\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Notes.execute(\"DELETE FROM note\")!\n}}\n\nrun()!\n"
+        ),
+    )
+    .expect("written");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(&file)
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(!built.status.success());
+    assert!(
+        errors.contains("`execute` runs SQL, which MongoDB has not got"),
+        "{errors}"
+    );
+    let either = build(
+        &work,
+        "either",
+        "from sql import connect, SqlError\nfrom system import environment\n\n\
+         database Notes on connect(environment(\"NOTES\") ?? \"sqlite::memory:\") {\n    table Note {\n        text: String\n    }\n}\n\n\
+         fun run() -> Unit ! SqlError {\n    print(Notes.execute(\"DELETE FROM note\")!)\n}\n\nrun()!\n",
+    );
+    let output = Command::new(&either)
+        .current_dir(&work)
+        .env("NOTES", &url)
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        errors.contains("runs raw SQL, which MongoDB has not got"),
+        "{errors}"
+    );
+
+    clear();
+    race(&work, &url);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// Programs that each add 1 to one row many times at once, reading it

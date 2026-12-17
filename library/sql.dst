@@ -64,14 +64,23 @@ fun mariadb(url: String) -> Location {
     Location("mariadb", url)
 }
 
+// A MongoDB database (6.0 or later, run as a replica set so writes can be
+// grouped in transactions), by its URL:
+// `mongodb://user:password@host:27017/name?tls=true`. Tables are
+// collections; raw SQL, views and triggers are not available on it.
+fun mongo(url: String) -> Location {
+    Location("mongo", url)
+}
+
 // A database of any kind, by a URL whose start chooses it, so one program
 // can use SQLite in one place and Postgres in another:
 //
 //     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
 //
 // `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
-// `postgres://...` (also `postgresql://...`), `mysql://...` or
-// `mariadb://...`. Any other URL fails every statement with a `SqlError`.
+// `postgres://...` (also `postgresql://...`), `mysql://...`,
+// `mariadb://...` or `mongodb://...` (MongoDB is left out when the schema
+// uses raw SQL, views or triggers). Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
@@ -81,6 +90,9 @@ fun connect(url: String) -> Location {
     }
     if url.starts_with("mariadb://") {
         return Location("mariadb", url)
+    }
+    if url.starts_with("mongodb://") {
+        return Location("mongo", url)
     }
     if url.starts_with("sqlite:") {
         path = url.slice(7, url.length())
