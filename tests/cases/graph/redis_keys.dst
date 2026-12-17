@@ -1,0 +1,37 @@
+from redis import redis, RedisError
+from time import Duration
+
+class Message {
+    text: String
+    from_user: Int
+}
+
+database Cache on redis("redis://localhost") {
+    value Greeting: String
+    counter Hits(page: String)
+    list Inbox(user: Int): Message
+    set Online: String
+    hash Profiles: Message
+    channel News: String
+}
+
+store Sessions: Message on redis("redis://localhost")
+
+@Cache.on(News)
+fun told(item: String) -> Unit ! RedisError {
+    Inbox(1).push(Message(item, 0))!
+}
+
+fun visit(page: String) -> Int ! RedisError {
+    Greeting.put("hello", expires = Duration.of_minutes(5))!
+    Online.add(page)!
+    Profiles.put(page, Message(page, 1))!
+    Sessions.put(page, Message(page, 2))
+    Hits(page).add()!
+}
+
+fun read(user: Int) -> List<Message> ! RedisError {
+    first = Inbox(user).pop()!
+    rest = Inbox(user).items()!
+    first? { [first].append_all(rest) } else { rest }
+}

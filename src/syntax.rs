@@ -33,7 +33,7 @@ pub struct Program {
     pub imported_names: Vec<(Span, Span)>,
     /// The program's own statements when it only applies migrations (`dst
     /// migrate`): not run, but the indexes derived from its queries are
-    /// read from them too (spec item 155).
+    /// read from them too (spec item 158).
     pub set_aside: Vec<Item>,
 }
 
@@ -80,6 +80,9 @@ pub enum Item {
     /// memory by text key, shared by everything that runs. The `stores`
     /// pass turns it into a class of functions before checking.
     Store(StoreDeclaration),
+    /// `redis Cache on redis(url) { keys }`: declared keys of a Redis
+    /// server. The `redis` pass turns them into classes before checking.
+    Redis(RedisBlock),
 }
 
 /// `store Name: Type`, with settings in parentheses after the type.
@@ -90,7 +93,76 @@ pub struct StoreDeclaration {
     /// `limit = 1000`: the most keys kept; the least recently used key is
     /// dropped to make room.
     pub limit: Option<Expression>,
+    /// `on redis(url)`: the values live in Redis, shared by every instance
+    /// of the program, in place of its memory.
+    pub location: Option<Expression>,
     pub span: Span,
+}
+
+/// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`: keys
+/// of a Redis server, each declared with its kind and its values' type. The
+/// `redis` pass turns each key into a class before checking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedisBlock {
+    pub name: Identifier,
+    pub location: Expression,
+    pub keys: Vec<RedisKey>,
+    pub span: Span,
+}
+
+/// One key of a [`RedisBlock`]: `list Inbox(user: Int): Message`. With
+/// parameters it stands for a family of keys, one per argument
+/// (`Inbox:5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedisKey {
+    pub kind: RedisKind,
+    pub name: Identifier,
+    pub parameters: Vec<Parameter>,
+    /// The values' type; none for a counter.
+    pub value_type: Option<TypeExpression>,
+    pub span: Span,
+}
+
+/// What a [`RedisKey`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedisKind {
+    /// One value.
+    Value,
+    /// A whole number, changed in place.
+    Counter,
+    List,
+    Set,
+    /// Values by text field.
+    Hash,
+    /// Messages published to whoever listens; nothing is kept.
+    Channel,
+}
+
+impl RedisKind {
+    /// The word declaring a key of this kind.
+    pub fn word(self) -> &'static str {
+        match self {
+            RedisKind::Value => "value",
+            RedisKind::Counter => "counter",
+            RedisKind::List => "list",
+            RedisKind::Set => "set",
+            RedisKind::Hash => "hash",
+            RedisKind::Channel => "channel",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<RedisKind> {
+        [
+            RedisKind::Value,
+            RedisKind::Counter,
+            RedisKind::List,
+            RedisKind::Set,
+            RedisKind::Hash,
+            RedisKind::Channel,
+        ]
+        .into_iter()
+        .find(|kind| kind.word() == word)
+    }
 }
 
 /// `foreign "library" { declarations }`.
@@ -332,6 +404,9 @@ pub enum DatabaseMember {
     Listed(Identifier),
     View(View),
     Trigger(Trigger),
+    /// `list Inbox(user: Int): Message`: a key of a database on Redis
+    /// (`redis(url)`), which only Redis has.
+    Key(RedisKey),
 }
 
 /// `table User { name: String unique  team: Team on delete cascade }`. Every
@@ -358,10 +433,13 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
+    /// `Vector(1536)`: a vector column's number of dimensions.
+    pub dimensions: Option<(i64, Span)>,
     /// `(index)`: the database keeps an index on the column, for raw SQL
     /// the compiler cannot read (it derives the indexes of the queries it
-    /// does read, spec item 155). The name is a vector distance,
-    /// `(index = l2)`, which plain columns do not take.
+    /// does read, spec item 158). After a vector column, `(index)` or
+    /// `(index = l2)` is an approximate search index, by the distance given
+    /// (cosine when none is).
     pub index: Option<(Option<Identifier>, Span)>,
 }
 

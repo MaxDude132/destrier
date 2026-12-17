@@ -1,0 +1,22 @@
+error: a handler listens to one channel, and this one takes parameters
+ --> check/redis_handlers.dst:8:2
+  |
+8 | @Cache.on(Room)
+  |  ^^^^^^^^^^^^^^ a family of channels
+  = help: listen to one of them with `for item in Room(5).listen()`, in a background job
+
+error: `@Cache.on` takes one of its channels
+  --> check/redis_handlers.dst:13:2
+   |
+13 | @Cache.on(Log)
+   |  ^^^^^^^^^^^^^ not a channel of this database
+   = help: declare it in the database, `channel News: String`, and name it
+
+error: `@Cache.on` takes one of its channels
+  --> check/redis_handlers.dst:18:2
+   |
+18 | @Cache.on(Missing)
+   |  ^^^^^^^^^^^^^^^^^ not a channel of this database
+   = help: declare it in the database, `channel News: String`, and name it
+
+3 errors found in check/redis_handlers.dst

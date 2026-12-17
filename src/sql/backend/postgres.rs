@@ -1,9 +1,9 @@
 //! Postgres, spoken to over its wire protocol by the runtime.
 
-use super::{Backend, on_delete_sql, trigger_body, trigger_timing};
+use super::{Backend, has_vectors, on_delete_sql, trigger_body, trigger_timing, vector_index_name};
 use crate::sql::analyze::{Kind, Operation};
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
-use crate::sql::query::Value;
+use crate::sql::query::{Distance, Value};
 use crate::sql::schema::{Schema, quote};
 use crate::syntax::{MigrationStep, OnDelete, StepKind};
 
@@ -33,16 +33,74 @@ impl Backend for Postgres {
         )
     }
 
-    fn column_type(&self, kind: Kind) -> &'static str {
+    /// pgvector's operators, the vector given as text.
+    fn distance(&self, column: &Value, distance: Distance, vector: &Value) -> String {
+        let operator = match distance {
+            Distance::Cosine => "<=>",
+            Distance::L2 => "<->",
+            Distance::InnerProduct => "<#>",
+        };
+        format!(
+            "({} {operator} {}::vector)",
+            self.value(column),
+            self.value(vector)
+        )
+    }
+
+    fn column_type(&self, kind: Kind) -> String {
         match kind {
-            Kind::Int => "BIGINT",
-            Kind::Float => "DOUBLE PRECISION",
-            Kind::String => "TEXT",
-            Kind::Bool => "BOOLEAN",
-            Kind::Date => "DATE",
-            Kind::Instant => "TIMESTAMPTZ",
-            Kind::Uuid => "UUID",
+            Kind::Int => "BIGINT".to_string(),
+            Kind::Float => "DOUBLE PRECISION".to_string(),
+            Kind::String => "TEXT".to_string(),
+            Kind::Bool => "BOOLEAN".to_string(),
+            Kind::Date => "DATE".to_string(),
+            Kind::Instant => "TIMESTAMPTZ".to_string(),
+            Kind::Uuid => "UUID".to_string(),
+            Kind::Vector(size) => format!("vector({size})"),
         }
+    }
+
+    /// pgvector, for vector columns.
+    fn setup(&self, schema: &Schema) -> Vec<String> {
+        if has_vectors(schema) {
+            vec!["CREATE EXTENSION IF NOT EXISTS vector".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// An HNSW index for each vector column declared with `(index)`.
+    fn vector_indexes(&self, schema: &Schema) -> Vec<(String, String, Distance)> {
+        let mut indexes = Vec::new();
+        for table in &schema.tables {
+            for column in &table.columns {
+                if let Some(distance) = column.vector_index {
+                    indexes.push((table.sql.clone(), column.name.clone(), distance));
+                }
+            }
+        }
+        indexes
+    }
+
+    fn create_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        let operators = match distance {
+            Distance::Cosine => "vector_cosine_ops",
+            Distance::L2 => "vector_l2_ops",
+            Distance::InnerProduct => "vector_ip_ops",
+        };
+        format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw ({} {operators})",
+            quote(&vector_index_name(table, column, distance)),
+            quote(table),
+            quote(column)
+        )
+    }
+
+    fn drop_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        format!(
+            "DROP INDEX IF EXISTS {}",
+            quote(&vector_index_name(table, column, distance))
+        )
     }
 
     fn id_column(&self) -> &'static str {
@@ -87,7 +145,8 @@ impl Backend for Postgres {
     /// Each step in place, with `ALTER TABLE`, inside the views and
     /// triggers, which are made again for the whole file.
     fn migration(&self, change: &Change) -> Vec<String> {
-        let mut statements = self.drop_views_and_triggers(change.start);
+        let mut statements = self.setup(change.end);
+        statements.extend(self.drop_views_and_triggers(change.start));
         statements.extend(
             change
                 .links
@@ -124,6 +183,7 @@ impl Backend for Postgres {
                 }
             }
         }
+        statements.extend(self.vector_index_changes(change));
         statements.extend(self.view_statements(end));
         statements.extend(self.trigger_statements(end));
         statements
@@ -402,13 +462,14 @@ impl Postgres {
             }
             for column in &table.columns {
                 let ty = match column.kind {
-                    Kind::Int => "bigint",
-                    Kind::Float => "double precision",
-                    Kind::String => "text",
-                    Kind::Bool => "boolean",
-                    Kind::Date => "date",
-                    Kind::Instant => "timestamp with time zone",
-                    Kind::Uuid => "uuid",
+                    Kind::Int => "bigint".to_string(),
+                    Kind::Float => "double precision".to_string(),
+                    Kind::String => "text".to_string(),
+                    Kind::Bool => "boolean".to_string(),
+                    Kind::Date => "date".to_string(),
+                    Kind::Instant => "timestamp with time zone".to_string(),
+                    Kind::Uuid => "uuid".to_string(),
+                    Kind::Vector(size) => format!("vector({size})"),
                 };
                 let not_null = if column.optional { "" } else { " not null" };
                 lines.push(format!(

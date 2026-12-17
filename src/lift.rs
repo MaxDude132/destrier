@@ -85,7 +85,8 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::Foreign(_)
             | Item::Annotated(_)
             | Item::App(_)
-            | Item::Store(_) => {}
+            | Item::Store(_)
+            | Item::Redis(_) => {}
         }
     }
     for function in lifter.lifted {

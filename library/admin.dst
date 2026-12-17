@@ -1129,6 +1129,10 @@ fun body_of(table: Table, panel: Panel) -> String {
             "float" => Json.Number(text.to_float() ?? 0.0)
             "bool" => Json.Boolean(text == "true")
             "instant" => Json.Text(if text.length() == 16 { text + ":00Z" } else { text })
+            "vector" => match parse(text) {
+                Failure(_) => Json.Array([])
+                json => json
+            }
             _ => Json.Text(panel.values.get(column.field) ?? "")
         }
         column.field -> value

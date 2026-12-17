@@ -654,6 +654,10 @@ impl Formatter<'_> {
                     text(format!("store {}: ", store.name.name)),
                     self.type_expression(&store.value_type),
                 ];
+                if let Some(location) = &store.location {
+                    parts.push(text(" on "));
+                    parts.push(self.expression(location));
+                }
                 if let Some(limit) = &store.limit {
                     parts.push(text(" (limit = "));
                     parts.push(self.expression(limit));
@@ -661,6 +665,7 @@ impl Formatter<'_> {
                 }
                 concat(parts)
             }
+            Item::Redis(block) => self.redis(block),
             Item::Table(table) => self.table(table),
             Item::Migration(migration) => self.migration(migration),
             Item::Foreign(foreign) => self.foreign(foreign),
@@ -743,8 +748,40 @@ impl Formatter<'_> {
         ])
     }
 
+    /// `redis Name on location { keys }`, one key per line.
+    fn redis(&self, block: &RedisBlock) -> Doc {
+        let opening = self.opening_comment(block.location.span.end);
+        let lines = self.lines(
+            &block.keys,
+            |key| key.span,
+            |key| self.redis_key(key),
+            block.span.end,
+        );
+        concat(vec![
+            self.private(&block.name),
+            text(format!("redis {} on ", block.name.name)),
+            self.expression(&block.location),
+            text(" "),
+            self.body(block.span, 2, opening, lines),
+        ])
+    }
+
+    /// `list Inbox(user: Int): Message`.
+    fn redis_key(&self, key: &RedisKey) -> Doc {
+        let mut parts = vec![text(format!("{} {}", key.kind.word(), key.name.name))];
+        if !key.parameters.is_empty() {
+            parts.push(self.parameters(&key.parameters));
+        }
+        if let Some(value_type) = &key.value_type {
+            parts.push(text(": "));
+            parts.push(self.type_expression(value_type));
+        }
+        concat(parts)
+    }
+
     fn database_member(&self, member: &DatabaseMember) -> Doc {
         match member {
+            DatabaseMember::Key(key) => self.redis_key(key),
             DatabaseMember::Table(table) => self.table(table),
             DatabaseMember::Listed(name) => text(format!("table {}", name.name)),
             DatabaseMember::View(view) => self.view(view),
@@ -776,15 +813,30 @@ impl Formatter<'_> {
 
     /// `name: Type unique on delete cascade`.
     fn column(&self, column: &Column) -> Doc {
-        let mut parts = vec![self.field(&column.field)];
-        if column.unique {
-            parts.push(text(" unique"));
-        }
+        let mut parts = match column.dimensions {
+            // `embedding: Vector(1536)?`: the size inside the type.
+            Some((size, _)) => {
+                let field = &column.field;
+                let optional = matches!(field.type_expression.kind, TypeKind::Optional(_));
+                vec![
+                    text(format!(
+                        "{}: Vector({size}){}",
+                        field.name.name,
+                        if optional { "?" } else { "" }
+                    )),
+                    self.default_value(&field.default),
+                ]
+            }
+            None => vec![self.field(&column.field)],
+        };
         if let Some((distance, _)) = &column.index {
             parts.push(text(match distance {
                 Some(distance) => format!(" (index = {})", distance.name),
                 None => " (index)".to_string(),
             }));
+        }
+        if column.unique {
+            parts.push(text(" unique"));
         }
         if let Some((action, _)) = column.on_delete {
             parts.push(text(format!(" on delete {}", action.word())));
@@ -1892,6 +1944,7 @@ fn item_span(item: &Item) -> Span {
         Item::Annotated(annotated) => annotated.span,
         Item::App(app) => app.span,
         Item::Store(store) => store.span,
+        Item::Redis(block) => block.span,
     }
 }
 
@@ -1909,5 +1962,6 @@ fn member_span(member: &DatabaseMember) -> Span {
         DatabaseMember::Listed(name) => name.span,
         DatabaseMember::View(view) => view.span,
         DatabaseMember::Trigger(trigger) => trigger.span,
+        DatabaseMember::Key(key) => key.span,
     }
 }

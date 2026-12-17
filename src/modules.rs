@@ -41,7 +41,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 20] = [
+const LIBRARY: [(&str, &str); 21] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -54,6 +54,7 @@ const LIBRARY: [(&str, &str); 20] = [
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("random", include_str!("../library/random.dst")),
+    ("redis", include_str!("../library/redis.dst")),
     ("regex", include_str!("../library/regex.dst")),
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
@@ -67,8 +68,9 @@ const LIBRARY: [(&str, &str); 20] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 22] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 23] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
+    (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -1109,6 +1111,15 @@ impl Module {
         // comes along, under a name no file can write.
         if let Some(span) = program.items.iter().find_map(|item| match item {
             Item::Store(store) => Some(store.span),
+            Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
             _ => None,
         }) {
             program.items.push(Item::Import(Import {
@@ -1128,6 +1139,40 @@ impl Module {
                 span,
             }));
         }
+        // Redis keys, and stores kept in Redis, read and write their values
+        // as JSON through the `redis` module: both come along the same way.
+        if let Some(span) = program.items.iter().find_map(|item| match item {
+            Item::Store(store) if store.location.is_some() => Some(store.span),
+            Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
+            _ => None,
+        }) {
+            for (module, name) in [("json", "Json"), ("redis", "RedisError")] {
+                program.items.push(Item::Import(Import {
+                    level: 0,
+                    path: vec![Identifier {
+                        name: module.to_string(),
+                        span,
+                    }],
+                    names: vec![ImportName {
+                        name: name.to_string(),
+                        span,
+                        alias: Some(Identifier {
+                            name: format!("{name}#redis"),
+                            span,
+                        }),
+                    }],
+                    span,
+                }));
+            }
+        }
         let mut declared = HashMap::new();
         for item in &program.items {
             let name = match item {
@@ -1143,13 +1188,31 @@ impl Module {
                 Item::TypeDeclaration(declaration) => &declaration.name,
                 Item::Table(table) => &table.name,
                 Item::Store(store) => &store.name,
+                Item::Redis(block) => {
+                    // The keys are declared names too.
+                    for key in &block.keys {
+                        declared
+                            .entry(key.name.name.clone())
+                            .or_insert(key.name.span);
+                    }
+                    &block.name
+                }
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
-                        if let DatabaseMember::Table(table) = member {
-                            declared
-                                .entry(table.name.name.clone())
-                                .or_insert(table.name.span);
+                        match member {
+                            DatabaseMember::Table(table) => {
+                                declared
+                                    .entry(table.name.name.clone())
+                                    .or_insert(table.name.span);
+                            }
+                            // The keys of a database on Redis too.
+                            DatabaseMember::Key(key) => {
+                                declared
+                                    .entry(key.name.name.clone())
+                                    .or_insert(key.name.span);
+                            }
+                            _ => {}
                         }
                     }
                     &database.name
@@ -1835,6 +1898,30 @@ pub fn replace_expressions(
 impl Renamer {
     /// A table's name, and the types, defaults and link tables of its
     /// columns.
+    /// A Redis key's name and the types it holds.
+    fn redis_key(&mut self, key: &mut RedisKey) {
+        self.rename(&mut key.name);
+        for parameter in &mut key.parameters {
+            if let Parameter::Named {
+                type_expression,
+                default,
+                ..
+            } = parameter
+            {
+                self.type_expression(type_expression);
+                if let Some(default) = default {
+                    let saved = std::mem::take(&mut self.locals);
+                    self.locals.push(HashSet::new());
+                    self.expression(default);
+                    self.locals = saved;
+                }
+            }
+        }
+        if let Some(value_type) = &mut key.value_type {
+            self.type_expression(value_type);
+        }
+    }
+
     fn table(&mut self, table: &mut Table) {
         self.rename(&mut table.name);
         for column in &mut table.columns {
@@ -1964,6 +2051,11 @@ impl Renamer {
                         DatabaseMember::Listed(name) => self.rename(name),
                         DatabaseMember::Trigger(trigger) => self.rename(&mut trigger.table),
                         DatabaseMember::View(_) => {}
+                        DatabaseMember::Key(key) => {
+                            let saved = std::mem::take(&mut self.locals);
+                            self.redis_key(key);
+                            self.locals = saved;
+                        }
                     }
                 }
                 self.locals = saved;
@@ -1976,6 +2068,22 @@ impl Renamer {
             Item::Store(store) => {
                 self.rename(&mut store.name);
                 self.type_expression(&mut store.value_type);
+                if let Some(location) = &mut store.location {
+                    let saved = std::mem::take(&mut self.locals);
+                    self.locals.push(HashSet::new());
+                    self.expression(location);
+                    self.locals = saved;
+                }
+            }
+            Item::Redis(block) => {
+                self.rename(&mut block.name);
+                let saved = std::mem::take(&mut self.locals);
+                self.locals.push(HashSet::new());
+                self.expression(&mut block.location);
+                self.locals = saved;
+                for key in &mut block.keys {
+                    self.redis_key(key);
+                }
             }
             Item::Annotated(annotated) => {
                 for annotation in &mut annotated.annotations {

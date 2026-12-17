@@ -939,6 +939,7 @@ enum {
     MY_VARCHAR = 15,
     MY_BIT = 16,
     MY_NEWDECIMAL = 246,
+    MY_BLOB = 252,
     MY_VAR_STRING = 253,
     MY_STRING = 254,
 };
@@ -1483,6 +1484,9 @@ static char *my_execute_prepared(Mysql *mysql, MyPrepared *prepared, List *param
             case 'n':
                 my_byte(mysql, MY_NULL);
                 break;
+            case 'v':
+                my_byte(mysql, MY_BLOB);  // binary: four bytes a number
+                break;
             default:
                 my_byte(mysql, MY_VAR_STRING);
                 break;
@@ -1526,6 +1530,28 @@ static char *my_execute_prepared(Mysql *mysql, MyPrepared *prepared, List *param
                     instant[10] = ' ';
                 }
                 my_lenenc_bytes(mysql, instant, strlen(instant));
+                break;
+            }
+            case 'v': {
+                // A vector, `[1,2.5,3]`: as the database keeps it, each
+                // number a little-endian 32-bit float.
+                double *numbers = NULL;
+                int64_t size = vector_numbers(text, length, &numbers);
+                if (size < 0) {
+                    size = 0;
+                }
+                char *bytes = malloc((size_t)size * 4 + 1);
+                for (int64_t at = 0; at < size; at++) {
+                    float number = (float)numbers[at];
+                    uint32_t raw;
+                    memcpy(&raw, &number, 4);
+                    for (int shift = 0; shift < 4; shift++) {
+                        bytes[at * 4 + shift] = (char)((raw >> (8 * shift)) & 0xff);
+                    }
+                }
+                my_lenenc_bytes(mysql, bytes, (size_t)size * 4);
+                free(bytes);
+                free(numbers);
                 break;
             }
             default:

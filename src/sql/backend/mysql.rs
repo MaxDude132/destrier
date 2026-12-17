@@ -22,7 +22,10 @@
 //! - Schema changes are not transactional: a migration runs its statements
 //!   one by one, and one that fails says which were applied.
 
-use super::{Backend, condition_text, on_delete_sql, trigger_body, trigger_timing, value_text};
+use super::{
+    Backend, condition_text, json_distance, on_delete_sql, trigger_body, trigger_timing,
+    value_text, vector_index_name,
+};
 use crate::sql::analyze::{Kind, Operation};
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
 use crate::sql::query::*;
@@ -217,6 +220,39 @@ impl Backend for Mysql {
         }
     }
 
+    /// `VEC_ToText` on MariaDB, `VECTOR_TO_STRING` on MySQL.
+    fn vector_text(&self, column: &Value) -> String {
+        let function = if self.mariadb {
+            "VEC_ToText"
+        } else {
+            "VECTOR_TO_STRING"
+        };
+        format!("{function}({})", self.value(column))
+    }
+
+    /// MariaDB's own functions for cosine and Euclidean distances (which
+    /// its vector index serves); plain SQL otherwise. The runtime binds a
+    /// vector as the database's binary form, four bytes a number.
+    fn distance(&self, column: &Value, distance: Distance, vector: &Value) -> String {
+        match (self.mariadb, distance) {
+            (true, Distance::Cosine) => format!(
+                "VEC_DISTANCE_COSINE({}, {})",
+                self.value(column),
+                self.value(vector)
+            ),
+            (true, Distance::L2) => format!(
+                "VEC_DISTANCE_EUCLIDEAN({}, {})",
+                self.value(column),
+                self.value(vector)
+            ),
+            _ => json_distance(
+                &self.vector_text(column),
+                distance,
+                &self.vector_text(vector),
+            ),
+        }
+    }
+
     fn condition(&self, condition: &Condition) -> String {
         match condition {
             // The rows are read into a table of their own: MySQL neither
@@ -233,17 +269,64 @@ impl Backend for Mysql {
 
     // ----- Schemas -------------------------------------------------------
 
-    fn column_type(&self, kind: Kind) -> &'static str {
+    fn column_type(&self, kind: Kind) -> String {
         match kind {
-            Kind::Int => "BIGINT",
-            Kind::Float => "DOUBLE",
-            Kind::String => "TEXT",
-            Kind::Bool => "BOOLEAN",
-            Kind::Date => "DATE",
-            Kind::Instant => "DATETIME(6)",
+            Kind::Int => "BIGINT".to_string(),
+            Kind::Float => "DOUBLE".to_string(),
+            Kind::String => "TEXT".to_string(),
+            Kind::Bool => "BOOLEAN".to_string(),
+            Kind::Date => "DATE".to_string(),
+            Kind::Instant => "DATETIME(6)".to_string(),
             // Lowercase text, as SQLite keeps it (spec item 147).
-            Kind::Uuid => "CHAR(36)",
+            Kind::Uuid => "CHAR(36)".to_string(),
+            Kind::Vector(size) => format!("VECTOR({size})"),
         }
+    }
+
+    /// On MariaDB, which allows one vector index a table and builds none
+    /// for the inner product: the first indexed vector column of each
+    /// table by cosine or Euclidean distance. MySQL's come only with
+    /// HeatWave: none.
+    fn vector_indexes(&self, schema: &Schema) -> Vec<(String, String, Distance)> {
+        let mut indexes = Vec::new();
+        if !self.mariadb {
+            return indexes;
+        }
+        for table in &schema.tables {
+            let found = table.columns.iter().find(|column| {
+                matches!(column.vector_index, Some(Distance::Cosine | Distance::L2))
+            });
+            if let Some(column) = found {
+                indexes.push((
+                    table.sql.clone(),
+                    column.name.clone(),
+                    column.vector_index.expect("indexed"),
+                ));
+            }
+        }
+        indexes
+    }
+
+    fn create_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        let word = if distance == Distance::L2 {
+            "euclidean"
+        } else {
+            "cosine"
+        };
+        format!(
+            "CREATE VECTOR INDEX IF NOT EXISTS {} ON {} ({}) DISTANCE={word}",
+            quote(&vector_index_name(table, column, distance)),
+            quote(table),
+            quote(column)
+        )
+    }
+
+    fn drop_vector_index(&self, table: &str, column: &str, distance: Distance) -> String {
+        format!(
+            "DROP INDEX IF EXISTS {} ON {}",
+            quote(&vector_index_name(table, column, distance)),
+            quote(table)
+        )
     }
 
     fn id_column(&self) -> &'static str {
@@ -342,6 +425,7 @@ impl Backend for Mysql {
                 }
             }
         }
+        statements.extend(self.vector_index_changes(change));
         statements.extend(self.view_statements(end));
         statements.extend(self.trigger_statements(end));
         statements
@@ -377,9 +461,9 @@ fn keyed(schema: &Schema, table: usize, column: &TableColumn) -> bool {
 
 impl Mysql {
     /// A column's type, `VARCHAR(255)` for keyed text.
-    fn type_of(&self, schema: &Schema, table: usize, column: &TableColumn) -> &'static str {
+    fn type_of(&self, schema: &Schema, table: usize, column: &TableColumn) -> String {
         if column.kind == Kind::String && keyed(schema, table, column) {
-            "VARCHAR(255)"
+            "VARCHAR(255)".to_string()
         } else {
             self.column_type(column.kind)
         }
@@ -394,7 +478,7 @@ impl Mysql {
             return part;
         }
         part.push(' ');
-        part.push_str(self.type_of(schema, table, column));
+        part.push_str(&self.type_of(schema, table, column));
         if !column.optional {
             part.push_str(" NOT NULL");
         }
@@ -685,7 +769,8 @@ impl Mysql {
              information_schema.TABLES WHERE {tables} \
              UNION ALL SELECT CONCAT('column ', c.TABLE_NAME, '.', c.COLUMN_NAME, ' ', \
              IF(c.DATA_TYPE = 'varchar', CONCAT('varchar(', c.CHARACTER_MAXIMUM_LENGTH, ')'), \
-             IF(c.DATA_TYPE = 'datetime', CONCAT('datetime(', c.DATETIME_PRECISION, ')'), c.DATA_TYPE)), \
+             IF(c.DATA_TYPE = 'datetime', CONCAT('datetime(', c.DATETIME_PRECISION, ')'), \
+             IF(c.DATA_TYPE = 'vector', c.COLUMN_TYPE, c.DATA_TYPE))), \
              IF(c.IS_NULLABLE = 'NO', ' not null', '')) FROM information_schema.COLUMNS c \
              JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND \
              t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE <> 'VIEW' \
@@ -713,15 +798,16 @@ impl Mysql {
                 lines.push(format!("unique {} ({})", table.sql, names.join(",")));
             }
             for column in &table.columns {
-                let ty = match (column.kind, self.type_of(schema, index, column)) {
-                    (_, "VARCHAR(255)") => "varchar(255)",
-                    (Kind::Int, _) => "bigint",
-                    (Kind::Float, _) => "double",
-                    (Kind::String, _) => "text",
-                    (Kind::Bool, _) => "tinyint",
-                    (Kind::Date, _) => "date",
-                    (Kind::Instant, _) => "datetime(6)",
-                    (Kind::Uuid, _) => "char(36)",
+                let ty = match (column.kind, self.type_of(schema, index, column).as_str()) {
+                    (_, "VARCHAR(255)") => "varchar(255)".to_string(),
+                    (Kind::Int, _) => "bigint".to_string(),
+                    (Kind::Float, _) => "double".to_string(),
+                    (Kind::String, _) => "text".to_string(),
+                    (Kind::Bool, _) => "tinyint".to_string(),
+                    (Kind::Date, _) => "date".to_string(),
+                    (Kind::Instant, _) => "datetime(6)".to_string(),
+                    (Kind::Uuid, _) => "char(36)".to_string(),
+                    (Kind::Vector(size), _) => format!("vector({size})"),
                 };
                 let not_null = if column.optional && column.name != "id" {
                     ""

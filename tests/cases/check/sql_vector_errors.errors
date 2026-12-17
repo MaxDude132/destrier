@@ -1,0 +1,48 @@
+error: only vector columns take a distance
+ --> check/sql_vector_errors.dst:6:32
+  |
+6 |         title: String (index = l2)
+  |                                ^^ a distance
+  = help: write `(index)` for a plain column
+
+error: a vector column gives its number of dimensions
+ --> check/sql_vector_errors.dst:7:16
+  |
+7 |         plain: Vector
+  |                ^^^^^^ how many?
+  = help: like `embedding: Vector(1536)`
+
+error: a vector has 1 to 16000 dimensions
+ --> check/sql_vector_errors.dst:8:21
+  |
+8 |         huge: Vector(20000)
+  |                     ^^^^^^^ 20000 dimensions
+
+error: an indexed vector column cannot be optional
+ --> check/sql_vector_errors.dst:9:27
+  |
+9 |         loose: Vector(3)? (index)
+  |                           ^^^^^^^ an index
+  = help: MariaDB indexes only vectors every row has: drop the `?` or the index
+
+error: a vector column cannot be unique
+  --> check/sql_vector_errors.dst:10:9
+   |
+10 |         keyed: Vector(3) unique
+   |         ^^^^^ a vector
+   = help: search it by distance instead: `order_by(Doc.embedding.distance(v))`
+
+error: unknown distance `manhattan`
+  --> check/sql_vector_errors.dst:11:33
+   |
+11 |         odd: Vector(3) (index = manhattan)
+   |                                 ^^^^^^^^^ expected `cosine`, `l2` or `inner_product`
+
+error: an indexed vector has at most 2000 dimensions
+  --> check/sql_vector_errors.dst:13:28
+   |
+13 |         wide: Vector(3000) (index)
+   |                            ^^^^^^^ an index
+   = help: pgvector's HNSW index takes no more: search this one exactly, without the index
+
+7 errors found in check/sql_vector_errors.dst

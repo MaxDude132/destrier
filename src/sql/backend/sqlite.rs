@@ -22,16 +22,29 @@ impl Backend for Sqlite {
         "sqlite"
     }
 
-    fn column_type(&self, kind: Kind) -> &'static str {
+    fn column_type(&self, kind: Kind) -> String {
         match kind {
             Kind::Int | Kind::Bool => "INTEGER",
             Kind::Float => "REAL",
-            Kind::String | Kind::Date | Kind::Instant | Kind::Uuid => "TEXT",
+            // A vector as its text, `[1,2.5,3]`.
+            Kind::String | Kind::Date | Kind::Instant | Kind::Uuid | Kind::Vector(_) => "TEXT",
         }
+        .to_string()
     }
 
     fn id_column(&self) -> &'static str {
         "INTEGER PRIMARY KEY"
+    }
+
+    /// A vector's text has its column's number of dimensions.
+    fn column_check(&self, column: &crate::sql::schema::TableColumn) -> Option<String> {
+        let Kind::Vector(size) = column.kind else {
+            return None;
+        };
+        Some(format!(
+            "CHECK (json_array_length({}) = {size})",
+            quote(&column.name)
+        ))
     }
 
     fn bool_literal(&self, value: bool) -> &'static str {

@@ -64,14 +64,24 @@ fun mariadb(url: String) -> Location {
     Location("mariadb", url)
 }
 
+// A MongoDB database (6.0 or later, run as a replica set so writes can be
+// grouped in transactions), by its URL:
+// `mongodb://user:password@host:27017/name?tls=true`. Tables are
+// collections; raw SQL, views and triggers are not available on it.
+fun mongo(url: String) -> Location {
+    Location("mongo", url)
+}
+
 // A database of any kind, by a URL whose start chooses it, so one program
 // can use SQLite in one place and Postgres in another:
 //
 //     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
 //
 // `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
-// `postgres://...` (also `postgresql://...`), `mysql://...` or
-// `mariadb://...`. Any other URL fails every statement with a `SqlError`.
+// `postgres://...` (also `postgresql://...`), `mysql://...`,
+// `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`;
+// MongoDB and Redis are left out when the schema uses raw SQL, views or
+// triggers). Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
@@ -81,6 +91,12 @@ fun connect(url: String) -> Location {
     }
     if url.starts_with("mariadb://") {
         return Location("mariadb", url)
+    }
+    if url.starts_with("mongodb://") {
+        return Location("mongo", url)
+    }
+    if url.starts_with("redis://") || url.starts_with("rediss://") {
+        return Location("redis", url)
     }
     if url.starts_with("sqlite:") {
         path = url.slice(7, url.length())
@@ -289,6 +305,19 @@ class Rows {
         none
     }
 
+    fun vector(row: Int, column: Int) -> List<Float> ! SqlError {
+        self.optional_vector(row, column)! ?? fail self.failure(row, column, "a vector")
+    }
+
+    // A vector as its text, `[1,2.5,3]` (MySQL writes `1.00000e+00`).
+    fun optional_vector(row: Int, column: Int) -> List<Float>? ! SqlError {
+        text = self.optional_string(row, column)!
+        text? {
+            return vector_of(text) ?? fail self.failure(row, column, "a vector")
+        }
+        none
+    }
+
     fun instant(row: Int, column: Int) -> Instant ! SqlError {
         self.optional_instant(row, column)! ?? fail self.failure(row, column, "an Instant")
     }
@@ -387,6 +416,54 @@ fun encode_uuid(value: Uuid) -> String {
 
 fun encode_optional_uuid(value: Uuid?) -> String {
     value ? encode_uuid(value) : "n"
+}
+
+// A vector as its text, `[1,2.5,3]`, tagged `v`: MySQL and MariaDB are
+// given it as their binary form by the runtime.
+fun encode_vector(value: List<Float>) -> String {
+    "v[" + value.map(number_text).join(",") + "]"
+}
+
+fun encode_optional_vector(value: List<Float>?) -> String {
+    value ? encode_vector(value) : "n"
+}
+
+// A vector written or searched with, which must have its column's number
+// of dimensions: else a value tagged `e`, which the runtime fails with
+// before the database is asked.
+fun encode_vector_sized(value: List<Float>, size: Int) -> String {
+    if value.length() != size {
+        return "ea vector of size {value.length()} where one of size {size} goes"
+    }
+    encode_vector(value)
+}
+
+fun encode_optional_vector_sized(value: List<Float>?, size: Int) -> String {
+    value ? encode_vector_sized(value, size) : "n"
+}
+
+private fun number_text(number: Float) -> String {
+    "{number}"
+}
+
+// The numbers of a vector's text, `[1,2.5,3]`.
+fun vector_of(text: String) -> List<Float>? {
+    inside = text.trim()
+    if !inside.starts_with("[") || !inside.ends_with("]") {
+        return none
+    }
+    body = inside.slice(1, inside.length() - 1).trim()
+    if body.is_empty() {
+        empty: List<Float> = []
+        return empty
+    }
+    numbers_of(body.split(","), 0, [])
+}
+
+private fun numbers_of(pieces: List<String>, index: Int, done: List<Float>) -> List<Float>? {
+    piece = pieces.get(index) ?? return done
+    number = piece.trim().to_float() ?? return none
+    numbers_of(pieces, index + 1, done.append(number))
 }
 
 fun encode_optional_date(value: Date?) -> String {

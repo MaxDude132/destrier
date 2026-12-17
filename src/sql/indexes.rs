@@ -1,5 +1,5 @@
 //! The indexes of a declared database, derived from the queries the program
-//! makes (spec item 155). The compiler reads every `filter`, `exclude`,
+//! makes (spec item 158). The compiler reads every `filter`, `exclude`,
 //! `get` and `order_by` of the program, and every statement it writes
 //! itself (relations, translations, deletes), as the database-neutral
 //! values of [`super::query`]. Each gives a [`Use`] of a table: the columns
