@@ -57,6 +57,14 @@ pub struct Checked {
     /// Built-in functions and methods used as values, for which wrapper
     /// functions are generated (see [`crate::values`]).
     pub value_requests: Vec<ValueRequest>,
+    /// For each block written after a call (an argument named `#block`, by
+    /// the span of its `{`), the parameter it fills: the last one taking a
+    /// list (see [`crate::items`]).
+    pub block_parameters: HashMap<Span, String>,
+    /// List items the list's item type converts with its static `from`, by
+    /// span, with the name of that type.
+    /// The flag tells an enum (called as `Enum.from`) from a class.
+    pub item_conversions: HashMap<Span, (String, bool)>,
     /// `.map_failure(f)` calls and `!` that convert a failure through the
     /// target class's `from`, rewritten to calls of a helper (see
     /// [`crate::failures`]).
@@ -166,6 +174,8 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         equality_requests: std::mem::take(&mut checker.equality_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         value_requests: std::mem::take(&mut checker.value_requests),
+        block_parameters: std::mem::take(&mut checker.block_parameters),
+        item_conversions: std::mem::take(&mut checker.item_conversions),
         failure_requests: std::mem::take(&mut checker.failure_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
@@ -483,6 +493,11 @@ struct Checker {
     equality_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
+    block_parameters: HashMap<Span, String>,
+    item_conversions: HashMap<Span, (String, bool)>,
+    /// The item type of the list argument being checked, for the items its
+    /// static `from` converts (see [`crate::items`]).
+    item_hint: Option<Type>,
     failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
@@ -2645,7 +2660,9 @@ impl Checker {
                 value,
                 ..
             } => {
+                let hint = self.item_hint.take();
                 let value_type = self.expression(value, true);
+                self.item_hint = hint;
                 let ty = match type_expression {
                     Some(annotation) => {
                         let annotated = self.resolve_type(annotation, &[]);
@@ -2751,9 +2768,73 @@ impl Checker {
     /// value is thrown away, such as a statement in the middle of a block;
     /// branches then do not need to agree on a type.
     fn expression(&mut self, expression: &Expression, used: bool) -> Type {
-        let ty = self.expression_type(expression, used);
+        let mut ty = self.expression_type(expression, used);
+        if let Some(item) = self.item_hint.clone()
+            && crate::items::is_item(expression.span)
+            && let Some((name, converted)) = self.converts_item(&ty, &item)
+        {
+            self.item_conversions.insert(expression.span, name);
+            ty = converted;
+        }
         self.expression_types.insert(expression.span, ty.clone());
         ty
+    }
+
+    /// The type that converts a list item of type `ty` to `item`: `item`'s
+    /// class or enum, when `ty` does not fit it and it has a static
+    /// `from` taking `ty`.
+    fn converts_item(&mut self, ty: &Type, item: &Type) -> Option<((String, bool), Type)> {
+        if ty.is_error() || *ty == Type::Never || self.types.fits(ty, item) {
+            return None;
+        }
+        // What `from` gives: the class or enum, with its type parameters
+        // left to the code around (`Never`, as an empty list's item).
+        let (name, parameter, converted) = match item {
+            Type::Class(class) => {
+                let info = &self.types.classes[*class];
+                let base = info.instance_of.as_ref().map_or(*class, |(base, _)| *base);
+                let info = &self.types.classes[base];
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
+                let [(_, parameter)] = from.parameters.as_slice() else {
+                    return None;
+                };
+                let parameter = parameter.clone();
+                let name = info.name.clone();
+                let count = info.type_parameters.len();
+                let converted = if count == 0 {
+                    Type::Class(base)
+                } else {
+                    Type::Class(self.types.instantiate(base, vec![Type::Never; count]))
+                };
+                ((name, false), parameter, converted)
+            }
+            Type::Enum(id) => {
+                let info = &self.types.enums[*id];
+                let base = info.instance_of.as_ref().map_or(*id, |(base, _)| *base);
+                let info = &self.types.enums[base];
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
+                let [(_, parameter)] = from.parameters.as_slice() else {
+                    return None;
+                };
+                let parameter = parameter.clone();
+                let name = info.name.clone();
+                let count = info.type_parameters.len();
+                let converted = if count == 0 {
+                    Type::Enum(base)
+                } else {
+                    Type::Enum(self.types.instantiate_enum(base, vec![Type::Never; count]))
+                };
+                ((name, true), parameter, converted)
+            }
+            _ => return None,
+        };
+        self.types.fits(ty, &parameter).then_some((name, converted))
     }
 
     /// `with name = value, ... { body }`: each value is bound for the block
@@ -3773,6 +3854,15 @@ impl Checker {
                     }
                     if self.types.fits(&left_type, &right_type) {
                         return right_type;
+                    }
+                    // Lists of two variants of one enum (or other types
+                    // with a common type) join as their items would in
+                    // one list.
+                    if let (Type::List(left_item), Type::List(right_item)) =
+                        (&left_type, &right_type)
+                        && let Some(joined) = self.types.join_mut(left_item, right_item)
+                    {
+                        return Type::List(Box::new(joined));
                     }
                 }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
@@ -4827,6 +4917,26 @@ impl Checker {
     }
 
     fn call(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
+        // The items of a list argument are those of this call's own
+        // arguments, except through the calls listing a `for`'s items.
+        let keeps_items = match &callee.kind {
+            ExpressionKind::Name(name) => crate::items::is_flatten(name),
+            ExpressionKind::Field { object, field } => {
+                field.name == "to_list" && matches!(object.kind, ExpressionKind::For { .. })
+            }
+            _ => false,
+        };
+        let hint = if keeps_items {
+            self.item_hint.clone()
+        } else {
+            self.item_hint.take()
+        };
+        let ty = self.call_checked(callee, arguments, span);
+        self.item_hint = hint;
+        ty
+    }
+
+    fn call_checked(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
         // `(for item in items { ... }).to_list()` runs the loop at once.
         if let ExpressionKind::Field { object, field } = &callee.kind
             && field.name == "to_list"
@@ -5105,7 +5215,22 @@ impl Checker {
         let required = defaults.map_or(parameters.len(), |defaults| defaults.required);
         let mut matched: Vec<Option<(Type, Span)>> = vec![None; parameters.len()];
         for (position, argument) in arguments.iter().enumerate() {
+            let parameter = match &argument.name {
+                None => parameters.get(position),
+                Some(name) if name.name == crate::items::BLOCK_ARGUMENT => parameters
+                    .iter()
+                    .rfind(|(_, ty)| matches!(ty, Type::List(_))),
+                Some(name) => parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name),
+            };
+            let hint = match parameter {
+                Some((_, Type::List(item))) => Some((**item).clone()),
+                _ => None,
+            };
+            let saved = std::mem::replace(&mut self.item_hint, hint);
             let ty = self.expression(&argument.value, true);
+            self.item_hint = saved;
             let slot = match &argument.name {
                 None => {
                     if position >= parameters.len() {
@@ -5127,6 +5252,29 @@ impl Checker {
                         continue;
                     }
                     position
+                }
+                Some(name) if name.name == crate::items::BLOCK_ARGUMENT => {
+                    match parameters
+                        .iter()
+                        .rposition(|(_, ty)| matches!(ty, Type::List(_)))
+                    {
+                        Some(slot) => {
+                            self.block_parameters
+                                .insert(name.span, parameters[slot].0.clone());
+                            slot
+                        }
+                        None => {
+                            self.error(
+                                Diagnostic::error(
+                                    format!("{description} takes no list, so it can't take a block"),
+                                    name.span,
+                                )
+                                .with_label("a block here gives the items of a list")
+                                .with_help("a block after a call fills its last parameter of type `List<T>`"),
+                            );
+                            continue;
+                        }
+                    }
                 }
                 Some(name) => match parameters
                     .iter()

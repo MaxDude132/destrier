@@ -22,9 +22,6 @@ from browser import Page,
     main,
     strong,
     small,
-    text,
-    classes,
-    href,
     fetch,
     title,
     set_meta,
@@ -47,61 +44,49 @@ class Site {
 app = Page(Site(), missing, update, opened = Msg.Opened)
 
 fun frame(site: Site, content: List<Html<Msg>>) -> Html<Msg> {
-    div(
-        [classes("site")],
-        [
-            header(
-                [classes("top")],
-                [
-                    nav(
-                        [],
-                        [
-                            link_to(url_for(home), [text("Home")]),
-                            link_to(url_for(projects), [text("Projects")]),
-                            link_to(url_for(blog), [text("Blog")]),
-                        ],
-                    ),
-                ],
-            ),
-            main([classes("content")], content),
-            footer([classes("bottom")], [small([], [text("Made with Destrier")])]),
-        ],
-    )
+    div(classes = "site") {
+        header(classes = "top") {
+            nav {
+                link_to(url_for(home)) { "Home" }
+                link_to(url_for(projects)) { "Projects" }
+                link_to(url_for(blog)) { "Blog" }
+            }
+        }
+        main(classes = "content", children = content)
+        footer(classes = "bottom") { small { "Made with Destrier" } }
+    }
 }
 
 fun technology(each: Technology) -> Html<Msg> {
-    li(
-        [classes("technology level-{each.level}")],
-        [strong([], [text(each.name)]), span([classes("level")], [text("{each.level} / 5")])],
-    )
+    li(classes = "technology level-{each.level}") {
+        strong { each.name }
+        span(classes = "level") { "{each.level} / 5" }
+    }
 }
 
 fun feature(each: Feature) -> Html<Msg> {
-    article([classes("feature")], [h3([], [text(each.title)]), p([], [text(each.text)])])
+    article(classes = "feature") {
+        h3 { each.title }
+        p { each.text }
+    }
 }
 
 fun project(each: Project) -> Html<Msg> {
     fun used(name: String) -> Html<Msg> {
-        li([classes("tag")], [text(name)])
+        li(classes = "tag") { name }
     }
-    article(
-        [classes("project")],
-        [
-            h3([], [a([href("/en/projects/{each.slug}/")], [text(each.name)])]),
-            p([classes("summary")], [text(each.summary)]),
-            ul([classes("tags")], each.technologies.map(used)),
-        ],
-    )
+    article(classes = "project") {
+        h3 { a(href = "/en/projects/{each.slug}/") { each.name } }
+        p(classes = "summary") { each.summary }
+        ul(classes = "tags", children = each.technologies.map(used))
+    }
 }
 
 fun post_item(each: Post) -> Html<Msg> {
-    article(
-        [classes("post-item")],
-        [
-            h3([], [link_to(url_for(post, slug = each.slug), [text(each.title)])]),
-            p([], [text(each.summary)]),
-        ],
-    )
+    article(classes = "post-item") {
+        h3 { link_to(url_for(post, slug = each.slug)) { each.title } }
+        p { each.summary }
+    }
 }
 
 @app.route("/en/")
@@ -109,28 +94,25 @@ fun home(site: Site) -> Html<Msg> {
     frame(
         site,
         [
+            section(classes = "hero") {
+                h1 { "Hello, I build things" }
+                p { "A portfolio of projects, notes and posts." }
+            },
+            section(classes = "technologies") {
+                h2 { "Technologies" }
+                ul(children = site.home.technologies.map(technology))
+            },
             section(
-                [classes("hero")],
-                [
-                    h1([], [text("Hello, I build things")]),
-                    p([], [text("A portfolio of projects, notes and posts.")]),
-                ],
+                classes = "features",
+                children = [h2 { "What I do" }] + site.home.features.map(feature),
             ),
             section(
-                [classes("technologies")],
-                [h2([], [text("Technologies")]), ul([], site.home.technologies.map(technology))],
+                classes = "projects",
+                children = [h2 { "Projects" }] + site.home.projects.map(project),
             ),
             section(
-                [classes("features")],
-                [h2([], [text("What I do")])] + site.home.features.map(feature),
-            ),
-            section(
-                [classes("projects")],
-                [h2([], [text("Projects")])] + site.home.projects.map(project),
-            ),
-            section(
-                [classes("posts")],
-                [h2([], [text("Latest posts")])] + site.home.posts.map(post_item),
+                classes = "posts",
+                children = [h2 { "Latest posts" }] + site.home.posts.map(post_item),
             ),
         ],
     )
@@ -138,12 +120,12 @@ fun home(site: Site) -> Html<Msg> {
 
 @app.route("/en/projects/")
 fun projects(site: Site) -> Html<Msg> {
-    frame(site, [h1([], [text("Projects")])] + site.home.projects.map(project))
+    frame(site, [h1 { "Projects" }] + site.home.projects.map(project))
 }
 
 @app.route("/en/blog/")
 fun blog(site: Site) -> Html<Msg> {
-    frame(site, [h1([], [text("Blog")])] + site.home.posts.map(post_item))
+    frame(site, [h1 { "Blog" }] + site.home.posts.map(post_item))
 }
 
 @app.route("/en/blog/{slug}/")
@@ -155,13 +137,18 @@ fun post(site: Site, slug: String) -> Html<Msg> {
         none => missing(site)
         found => frame(
             site,
-            [article([classes("post")], [h1([], [text(found.title)]), p([], [text(found.body)])])],
+            [
+                article(classes = "post") {
+                    h1 { found.title }
+                    p { found.body }
+                },
+            ],
         )
     }
 }
 
 fun missing(site: Site) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(site: Site, message: Msg) -> Step<Site, Msg> {
