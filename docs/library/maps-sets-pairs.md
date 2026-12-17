@@ -56,7 +56,7 @@ Keys must be `Int`, `Float`, `String` or `Bool`, or a class with `equals` and `c
 | `values()` | `List<V>` | In the order of their keys |
 | `entries()` | `List<Pair<K, V>>` | Sorted by key |
 
-A list of pairs becomes a map with `to_map()`. A `for` over a map goes through `entries()`: one `Pair` per entry, in key order. Two maps are `==` when they hold the same keys with `==` values; two sets when they hold the same items.
+A list of pairs becomes a map with `to_map()`. A `for` over a map goes through `entries()`: one `Pair` per entry, in key order. A `for` statement whose items run one after the other walks the map itself, so no list of every entry is made first. Updating a value with what a lookup of the same key just gave (`counts.with(word, (counts.get(word) ?? 0) + 1)`) does not search the map a second time when nothing else holds it. Two maps are `==` when they hold the same keys with `==` values; two sets when they hold the same items.
 
 ```destrier
 prices = Map("tea" -> 3, "cake" -> 5)

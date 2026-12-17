@@ -1679,6 +1679,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_filter_keys" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type], false)
             }
+            "destrier_map_entries" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_map_cursor" => pointer_return.fn_type(&[pointer], false),
+            "destrier_map_cursor_next" => bool_type.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_zip" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }

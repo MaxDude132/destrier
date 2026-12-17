@@ -1,0 +1,77 @@
+// Loops over maps walk the tree, updates after a lookup reuse its path, and
+// class keys compare without counting references (spec item 159).
+class Version {
+    major: Int
+    minor: Int
+
+    fun equals(other: Version) -> Bool { self.major == other.major && self.minor == other.minor }
+    fun compare(other: Version) -> Int {
+        if self.major != other.major { self.major - other.major } else { self.minor - other.minor }
+    }
+    fun to_string() -> String { "{self.major}.{self.minor}" }
+}
+
+// A compare that keeps its values (its parameters are not borrowed).
+class Tagged {
+    name: String
+
+    fun equals(other: Tagged) -> Bool { self.name == other.name }
+    fun compare(other: Tagged) -> Int {
+        kept = Map(self.name -> self, other.name -> other)
+        if kept.length() == 1 { 0 } else if self.name < other.name { -1 } else { 1 }
+    }
+}
+
+fun first_over(map: Map<String, Int>, limit: Int) -> String {
+    for entry in map {
+        if entry.second > limit {
+            return entry.first
+        }
+    }
+    "none"
+}
+
+fun count(counts: Map<String, Int>, word: String) -> Map<String, Int> {
+    counts.with(word, (counts.get(word) ?? 0) + 1)
+}
+
+prices = Map("pear" -> 3, "apple" -> 5, "a much longer fruit name" -> 9, "fig" -> 1)
+for entry in prices {
+    print("{entry.first}: {entry.second}")
+}
+no_prices: Map<String, Int> = Map()
+for entry in no_prices {
+    print("never {entry.first}")
+}
+print(first_over(prices, 4))
+print(first_over(prices, 100))
+for outer in Map(1 -> "one", 2 -> "two") {
+    for inner in Map("x" -> outer.first) {
+        print("{outer.second} {inner.first} {inner.second}")
+    }
+}
+
+words = ["b", "a", "b", "a very long word here", "c", "b", "a very long word here"]
+no_counts: Map<String, Int> = Map()
+counts = words.fold(no_counts, count)
+print(counts)
+
+// An update after a lookup must not change another map sharing the tree.
+before = counts
+after = before.with("b", (before.get("b") ?? 0) + 10)
+print(before.get("b") ?? 0)
+print(after.get("b") ?? 0)
+// A lookup in one map, then an update of another.
+other = Map("b" -> 0)
+print(other.with("b", (counts.get("b") ?? 0) + 1))
+// A lookup of one key, then an update of another.
+print(counts.with("z", (counts.get("a") ?? 0)).get("z") ?? -1)
+
+versions = Map(Version(1, 2) -> "old", Version(2, 0) -> "new", Version(1, 10) -> "mid")
+for entry in versions {
+    print("{entry.first} {entry.second}")
+}
+print([Version(3, 1), Version(0, 9), Version(3, 0)].sorted())
+tags = Set(Tagged("b"), Tagged("a"), Tagged("b"))
+print(tags.length())
+print(tags.contains(Tagged("a")))
