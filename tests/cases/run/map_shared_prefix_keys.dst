@@ -1,0 +1,99 @@
+// String keys that share long starts: each tree node keeps 8 bytes of its
+// key from where the keys that can reach it stop sharing (runtime.c,
+// `key_skip`), found from the two keys bounding the node, and a lookup
+// keeps how much of its key it shares with the bounds it passed. Keys here
+// share starts of every length around 8 and 16 bytes, are added in a
+// scattered and in a sorted order (nodes on the edges of the tree have one
+// bound only), removed from maps that something else holds and from maps
+// nothing else holds (rotations and removals move nodes to new bounds), and
+// looked up by equal text that is not the stored string. The key order must
+// stay the strings' own order, the one `sorted()` gives.
+fun key(n: Int) -> String {
+    match n % 8 {
+        0 => "customer_field_{n % 7}_{n}"
+        1 => "c{n}"
+        2 => "customer_{n}"
+        3 => "customer_field_{n % 3}_xxxxxxxxxxxxxxxxxxxxxxxx_{n}"
+        4 => "customer"
+        5 => "custom{n % 11}"
+        6 => "/api/v2/customers/{n}/orders"
+        _ => "/api/v2/customers/{n % 13}"
+    }
+}
+
+fun add(map: Map<String, Int>, key: String) -> Map<String, Int> {
+    map.with(key, key.length())
+}
+
+fun drop(map: Map<String, Int>, key: String) -> Map<String, Int> {
+    map.without(key)
+}
+
+// How many of `keys` the map has, each with its length as value; the
+// text looked up is a copy, not the stored string.
+fun found(map: Map<String, Int>, keys: List<String>) -> Int {
+    fun step(total: Int, key: String) -> Int {
+        copy = "{key}"
+        total + (if map.get(copy) == key.length() { 1 } else { 0 })
+    }
+    keys.fold(0, step)
+}
+
+fun in_order(map: Map<String, Int>) -> Bool {
+    map.keys().join("|") == map.keys().sorted().join("|")
+}
+
+scattered = (for n in 0..3000 { key(n * 1237 % 3000) }).to_list()
+sorted = scattered.sorted()
+distinct = scattered.to_set()
+empty: Map<String, Int> = Map()
+
+a = scattered.fold(empty, add)
+b = sorted.fold(empty, add)
+print(a.length() == distinct.length())
+print(in_order(a))
+print(a.keys().join("|") == b.keys().join("|"))
+print(found(a, scattered) == scattered.length())
+print(found(b, scattered) == scattered.length())
+print(a.keys().take(5))
+
+// Near misses: none of these are keys.
+misses = ["customer_field_0_9", "customer_", "customer_field_", "/api/v2/customers/",
+    "/api/v2/customers/6/order", "customer_field_1_xxxxxxxxxxxxxxxxxxxxxxxx_", "custom",
+    "customes", "customer_field_0_8x", "c3000", "/api/v2/customers/14"]
+print(found(a, misses))
+
+// Removals from a map something else holds (`a` is read again below),
+// then from one nothing else holds (`b`).
+gone = (for n in 0..1500 { key(n * 7 % 3000) }).to_list()
+smaller = gone.fold(a, drop)
+fun kept_after(gone: List<String>) -> (String) -> Bool {
+    gone_set = gone.to_set()
+    fun kept(k: String) -> Bool {
+        !gone_set.contains(k)
+    }
+    kept
+}
+left = scattered.filter(kept_after(gone))
+print(in_order(smaller))
+print(found(smaller, left) == left.length())
+print(found(smaller, gone))
+print(a.length() == distinct.length())
+b2 = gone.fold(b, drop)
+print(in_order(b2))
+print(b2.keys().join("|") == smaller.keys().join("|"))
+
+// Counting, the usual get then with of one key.
+fun bump(map: Map<String, Int>, n: Int) -> Map<String, Int> {
+    k = key(n % 900)
+    map.with(k, (map.get(k) ?? 0) + 1)
+}
+counts = (0..9000).fold(empty, bump)
+print(in_order(counts))
+print(counts.values().sum())
+print(counts.get("customer") ?? 0)
+
+// A set of strings takes the same path.
+names = scattered.to_set()
+print(names.contains("/api/v2/customers/6/orders"))
+print(names.contains("/api/v2/customers/6/orderz"))
