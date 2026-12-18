@@ -2,7 +2,7 @@
   "name": "destrier",
   "displayName": "Destrier",
   "description": "Destrier language support: syntax colors, errors as you type, formatting, hover types, go to definition and the debugger",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "publisher": "destrier",
   "license": "UNLICENSED",
   "private": true,
