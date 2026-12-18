@@ -1294,8 +1294,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let key = self.convert(key, key_type, span)?;
         let slot = self.entry_alloca(key_type)?;
         self.builder.build_store(slot, key)?;
+        // Inside a `with`'s arguments, the lookup keeps where it found the
+        // key, so that the `with` replaces the value without a second descent.
+        let function = if self.tracked_map_finds > 0 {
+            "destrier_map_find_tracked"
+        } else {
+            "destrier_map_find"
+        };
         let found = self
-            .call_runtime_value("destrier_map_find", &[map, slot.into()])?
+            .call_runtime_value(function, &[map, slot.into()])?
             .into_pointer_value();
         self.release(key, key_type)?;
         Ok(found)
@@ -1472,13 +1479,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "with" => {
                 // Taken before the arguments, whose own calls set it again.
                 let consumed = self.consumable_receiver.take();
-                let Some(values) = self.arguments_of(
+                self.tracked_map_finds += 1;
+                let values = self.arguments_of(
                     &["key", "value"],
                     &[key_type.clone(), value_type.clone()],
                     arguments,
                     span,
-                )?
-                else {
+                );
+                self.tracked_map_finds -= 1;
+                let Some(values) = values? else {
                     return Ok(Some(self.never_value()));
                 };
                 let result = self.map_with(

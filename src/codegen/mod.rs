@@ -381,6 +381,9 @@ pub struct Generator<'ctx, 'program> {
     /// Set while lowering a library method whose receiver is a binding read
     /// for the last time, or a temporary: the method may take the reference.
     consumable_receiver: Option<calls::Consumable>,
+    /// Above 0 while the arguments of a map's `with` are generated: their
+    /// lookups keep where they found their key (library.rs `map_find`).
+    tracked_map_finds: u32,
     /// Set by a library method that took its temporary receiver's reference,
     /// so that it is not released after the call.
     receiver_moved: bool,
@@ -541,6 +544,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             borrowing,
             borrowed_read: None,
             consumable_receiver: None,
+            tracked_map_finds: 0,
             receiver_moved: false,
             plans,
             pure_functions,
@@ -1671,6 +1675,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_map_length" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_map_find"
+            | "destrier_map_find_tracked"
             | "destrier_map_without"
             | "destrier_map_without_owned"
             | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),

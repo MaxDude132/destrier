@@ -2549,22 +2549,57 @@ static void log_drop(Group *group) {
     }
 }
 
-// Growing text for one line.
+// Growing text for one line: on the stack until it outgrows `room`.
 typedef struct LogText {
     char *bytes;
     size_t length;
     size_t capacity;
+    char room[512];
 } LogText;
+
+static void log_text_start(LogText *text) {
+    text->bytes = text->room;
+    text->length = 0;
+    text->capacity = sizeof text->room;
+    text->room[0] = '\0';
+}
+
+static void log_text_end(LogText *text) {
+    if (text->bytes != text->room) {
+        free(text->bytes);
+    }
+}
+
+// The text in memory of its own, for a caller that keeps it.
+static char *log_text_take(LogText *text) {
+    if (text->bytes != text->room) {
+        char *bytes = text->bytes;
+        text->bytes = text->room;
+        return bytes;
+    }
+    char *bytes = allocate_bytes(text->length + 1);
+    memcpy(bytes, text->room, text->length + 1);
+    return bytes;
+}
 
 static void log_add(LogText *text, const char *bytes, size_t length) {
     if (text->length + length + 1 > text->capacity) {
-        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        size_t capacity = text->capacity * 2;
         while (capacity < text->length + length + 1) {
             capacity *= 2;
         }
-        text->bytes = realloc(text->bytes, capacity);
-        if (text->bytes == NULL) {
-            out_of_memory();
+        if (text->bytes == text->room) {
+            char *grown = malloc(capacity);
+            if (grown == NULL) {
+                out_of_memory();
+            }
+            memcpy(grown, text->room, text->length);
+            text->bytes = grown;
+        } else {
+            text->bytes = realloc(text->bytes, capacity);
+            if (text->bytes == NULL) {
+                out_of_memory();
+            }
         }
         text->capacity = capacity;
     }
@@ -2577,11 +2612,18 @@ static void log_add_text(LogText *text, const char *bytes) {
     log_add(text, bytes, strlen(bytes));
 }
 
-// A JSON string, quotes included.
+// A JSON string, quotes included. Runs of characters that need no escape
+// are added at once.
 static void log_add_json(LogText *text, const char *bytes) {
     log_add(text, "\"", 1);
-    for (const unsigned char *at = (const unsigned char *)bytes; *at != '\0'; at++) {
-        char escaped[8];
+    const unsigned char *run = (const unsigned char *)bytes;
+    const unsigned char *at = run;
+    for (; *at != '\0'; at++) {
+        if (*at >= 0x20 && *at != '"' && *at != '\\') {
+            continue;
+        }
+        log_add(text, (const char *)run, (size_t)(at - run));
+        run = at + 1;
         switch (*at) {
         case '"':
             log_add(text, "\\\"", 2);
@@ -2598,15 +2640,14 @@ static void log_add_json(LogText *text, const char *bytes) {
         case '\t':
             log_add(text, "\\t", 2);
             break;
-        default:
-            if (*at < 0x20) {
-                snprintf(escaped, sizeof escaped, "\\u%04x", *at);
-                log_add_text(text, escaped);
-            } else {
-                log_add(text, (const char *)at, 1);
-            }
+        default: {
+            char escaped[8];
+            snprintf(escaped, sizeof escaped, "\\u%04x", *at);
+            log_add_text(text, escaped);
+        }
         }
     }
+    log_add(text, (const char *)run, (size_t)(at - run));
     log_add(text, "\"", 1);
 }
 
@@ -2614,14 +2655,15 @@ static void log_add_json(LogText *text, const char *bytes) {
 // like a JSON string.
 static void log_add_value(LogText *text, const char *value) {
     bool plain = value[0] != '\0';
-    for (const unsigned char *at = (const unsigned char *)value; *at != '\0'; at++) {
+    const unsigned char *at = (const unsigned char *)value;
+    for (; *at != '\0'; at++) {
         if (*at <= ' ' || *at == '"' || *at == '=' || *at == '\\' || *at == 0x7f) {
             plain = false;
             break;
         }
     }
     if (plain) {
-        log_add_text(text, value);
+        log_add(text, value, (size_t)(at - (const unsigned char *)value));
     } else {
         log_add_json(text, value);
     }
@@ -2629,28 +2671,48 @@ static void log_add_value(LogText *text, const char *value) {
 
 // A message in a text line: one line, with line breaks written `\n`.
 static void log_add_message(LogText *text, const char *message) {
-    for (const char *at = message; *at != '\0'; at++) {
-        if (*at == '\n') {
-            log_add(text, "\\n", 2);
-        } else if (*at == '\r') {
-            log_add(text, "\\r", 2);
-        } else {
-            log_add(text, at, 1);
+    const char *run = message;
+    const char *at = message;
+    for (; *at != '\0'; at++) {
+        if (*at != '\n' && *at != '\r') {
+            continue;
         }
+        log_add(text, run, (size_t)(at - run));
+        log_add(text, *at == '\n' ? "\\n" : "\\r", 2);
+        run = at + 1;
     }
+    log_add(text, run, (size_t)(at - run));
 }
 
+// Two digits of `value` at `out`.
+static void log_two_digits(char *out, int value) {
+    out[0] = (char)('0' + value / 10);
+    out[1] = (char)('0' + value % 10);
+}
+
+// The time now, as 2026-12-17T10:30:00.123Z. The date and second are
+// written once per second and thread; most lines only add milliseconds.
 static void log_add_time(LogText *text) {
+    static _Thread_local time_t written_second = -1;
+    static _Thread_local char written[32];
     struct timespec moment;
     clock_gettime(CLOCK_REALTIME, &moment);
-    struct tm parts;
-    time_t seconds = moment.tv_sec;
-    gmtime_r(&seconds, &parts);
-    char written[40];
-    snprintf(written, sizeof written, "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-             parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min,
-             parts.tm_sec, moment.tv_nsec / 1000000);
-    log_add_text(text, written);
+    if (moment.tv_sec != written_second) {
+        struct tm parts;
+        time_t seconds = moment.tv_sec;
+        gmtime_r(&seconds, &parts);
+        snprintf(written, sizeof written, "%04d-%02d-%02dT%02d:%02d:%02d.", parts.tm_year + 1900,
+                 parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec);
+        written_second = moment.tv_sec;
+    }
+    size_t length = strlen(written);
+    char line[40];
+    memcpy(line, written, length);
+    int milliseconds = (int)(moment.tv_nsec / 1000000);
+    line[length] = (char)('0' + milliseconds / 100);
+    log_two_digits(line + length + 1, milliseconds % 100);
+    line[length + 3] = 'Z';
+    log_add(text, line, length + 4);
 }
 
 // One field of a line. `number` marks a value written as a JSON number.
@@ -2660,41 +2722,99 @@ typedef struct LogField {
     bool number;
 } LogField;
 
+// Whether standard output (0) and standard error (1) are terminals, and
+// whether NO_COLOR is set: asked once, not for every line.
+static int log_terminals[2] = {-1, -1};
+static int log_no_color = -1;
+
+static bool log_terminal(int output) {
+    if (output == LOG_FILE) {
+        return false;
+    }
+    int slot = output == LOG_STANDARD ? 0 : 1;
+    int known = __atomic_load_n(&log_terminals[slot], __ATOMIC_RELAXED);
+    if (known < 0) {
+        known = isatty(slot == 0 ? STDOUT_FILENO : STDERR_FILENO) ? 1 : 0;
+        __atomic_store_n(&log_terminals[slot], known, __ATOMIC_RELAXED);
+    }
+    return known == 1;
+}
+
+static bool log_colors_off(void) {
+    int known = __atomic_load_n(&log_no_color, __ATOMIC_RELAXED);
+    if (known < 0) {
+        known = getenv("NO_COLOR") != NULL ? 1 : 0;
+        __atomic_store_n(&log_no_color, known, __ATOMIC_RELAXED);
+    }
+    return known == 1;
+}
+
+#include <limits.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
+#ifndef PIPE_BUF
+#define PIPE_BUF 512
+#endif
+
+// Writes a whole line to a file descriptor. A line that fits in one
+// atomic pipe write needs no lock: lines from several threads never mix.
+static void log_write_line(int descriptor, const char *text, size_t length) {
+    bool locked = length > PIPE_BUF;
+    if (locked) {
+        pthread_mutex_lock(&log_lock);
+    }
+    while (length > 0) {
+        ssize_t written = write(descriptor, text, length);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            break;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+    if (locked) {
+        pthread_mutex_unlock(&log_lock);
+    }
+}
+
 // Writes (or holds) one line. `format` is "text", "json" or "" (text when
 // the output is a terminal, JSON otherwise).
 static void log_line(int output, const char *path, const char *format, int level,
                      const char *logger, const char *message, const LogField *fields,
                      size_t field_count) {
-    bool terminal = output == LOG_STANDARD       ? isatty(STDOUT_FILENO)
-                    : output == LOG_ERROR_OUTPUT ? isatty(STDERR_FILENO)
-                                                 : false;
-    bool json = strcmp(format, "json") == 0 || (strcmp(format, "text") != 0 && !terminal);
+    bool terminal = log_terminal(output);
+    bool json = (format[0] == 'j' && strcmp(format, "json") == 0) ||
+                (strcmp(format, "text") != 0 && !terminal);
     // Colors only on a terminal, and not when NO_COLOR is set.
-    bool color = terminal && getenv("NO_COLOR") == NULL;
-    LogText text = {0};
+    bool color = terminal && !log_colors_off();
+    LogText text;
+    log_text_start(&text);
     if (json) {
-        log_add_text(&text, "{\"time\":\"");
+        log_add(&text, "{\"time\":\"", 9);
         log_add_time(&text);
-        log_add_text(&text, "\",\"level\":\"");
+        log_add(&text, "\",\"level\":\"", 11);
         log_add_text(&text, log_level_names[level]);
-        log_add_text(&text, "\"");
+        log_add(&text, "\"", 1);
         if (logger[0] != '\0') {
-            log_add_text(&text, ",\"logger\":");
+            log_add(&text, ",\"logger\":", 10);
             log_add_json(&text, logger);
         }
-        log_add_text(&text, ",\"message\":");
+        log_add(&text, ",\"message\":", 11);
         log_add_json(&text, message);
         for (size_t index = 0; index < field_count; index++) {
-            log_add_text(&text, ",");
+            log_add(&text, ",", 1);
             log_add_json(&text, fields[index].name);
-            log_add_text(&text, ":");
+            log_add(&text, ":", 1);
             if (fields[index].number) {
                 log_add_text(&text, fields[index].value);
             } else {
                 log_add_json(&text, fields[index].value);
             }
         }
-        log_add_text(&text, "}\n");
+        log_add(&text, "}\n", 2);
     } else {
         static const char *const colors[] = {"\033[2m", "\033[32m", "\033[33m", "\033[31m"};
         static const char *const labels[] = {"DEBUG  ", "INFO   ", "WARNING", "ERROR  "};
@@ -2717,7 +2837,7 @@ static void log_line(int output, const char *path, const char *format, int level
         }
         log_add_message(&text, message);
         for (size_t index = 0; index < field_count; index++) {
-            log_add_text(&text, " ");
+            log_add(&text, " ", 1);
             if (color) {
                 log_add_text(&text, "\033[2m");
             }
@@ -2725,7 +2845,7 @@ static void log_line(int output, const char *path, const char *format, int level
             log_add_text(&text, color ? "=\033[0m" : "=");
             log_add_value(&text, fields[index].value);
         }
-        log_add_text(&text, "\n");
+        log_add(&text, "\n", 1);
     }
     if (current_group != NULL) {
         if (output != LOG_FILE) {
@@ -2734,13 +2854,13 @@ static void log_line(int output, const char *path, const char *format, int level
             hold_text(current_group, &stream, 1);
             hold_text(current_group, (const char *)&text.length, sizeof text.length);
             hold_text(current_group, text.bytes, text.length);
-            free(text.bytes);
+            log_text_end(&text);
             return;
         }
         HeldLog *held = allocate_bytes(sizeof(HeldLog));
         held->path = copy_text(path);
-        held->text = text.bytes;
         held->length = text.length;
+        held->text = log_text_take(&text);
         held->next = NULL;
         HeldLog **slot = &current_group->logs;
         while (*slot != NULL) {
@@ -2749,29 +2869,21 @@ static void log_line(int output, const char *path, const char *format, int level
         *slot = held;
         return;
     }
-    if (output == LOG_STANDARD) {
-        // After what was printed before it; one `write`, so that lines from
-        // several threads never mix.
-        pthread_mutex_lock(&log_lock);
-        fflush(stdout);
-        const char *at = text.bytes;
-        size_t left = text.length;
-        while (left > 0) {
-            ssize_t written = write(STDOUT_FILENO, at, left);
-            if (written < 0 && errno == EINTR) {
-                continue;
-            }
-            if (written <= 0) {
-                break;
-            }
-            at += written;
-            left -= (size_t)written;
-        }
-        pthread_mutex_unlock(&log_lock);
+    if (output == LOG_FILE) {
+        log_put(path, text.bytes, text.length);
     } else {
-        log_put(output == LOG_FILE ? path : NULL, text.bytes, text.length);
+        // After what was printed before it, in one `write`. `fflush` only
+        // when something waits: it takes the lock on `stdout`.
+#ifdef __GLIBC__
+        if (__fpending(stdout) != 0)
+#endif
+        {
+            fflush(stdout);
+        }
+        log_write_line(output == LOG_STANDARD ? STDOUT_FILENO : STDERR_FILENO, text.bytes,
+                       text.length);
     }
-    free(text.bytes);
+    log_text_end(&text);
 }
 
 static int log_level_of(const char *name) {
@@ -2892,7 +3004,8 @@ static void log_server_line(int level, const char *message, const LogField *extr
         return;
     }
     size_t total = log_server_field_count + extra_count;
-    LogField *all = allocate_bytes((total + 1) * sizeof(LogField));
+    LogField room[16];
+    LogField *all = total <= 16 ? room : allocate_bytes((total + 1) * sizeof(LogField));
     memcpy(all, log_server_fields, log_server_field_count * sizeof(LogField));
     memcpy(all + log_server_field_count, extra, extra_count * sizeof(LogField));
     // Request lines are written by the server's own threads, outside any
@@ -2902,7 +3015,9 @@ static void log_server_line(int level, const char *message, const LogField *extr
     log_line(log_server_output, log_server_path, log_server_format, level, log_server_name,
              message, all, total);
     current_group = group;
-    free(all);
+    if (all != room) {
+        free(all);
+    }
 }
 
 // A line without its line break, or NULL at the end of input.
@@ -6773,9 +6888,53 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
     return result;
 }
 
+// Empty maps that are never freed, one per kind of map, shared by every
+// `Map()`: an empty map is never changed in place (only_holder is false for
+// it), so a default `aria: Map<String, String> = Map()` allocates nothing.
+// A kind whose slot another kind took gets maps of its own.
+#define EMPTY_MAP_SLOTS 64
+static _Atomic(Map *) empty_maps[EMPTY_MAP_SLOTS];
+
 // An empty map. `value_type` is NULL for a set.
 Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
                     CompareFunction compare) {
+    if (value_type == NULL) {
+        value_type = &no_value;
+    }
+    size_t slot = (((uintptr_t)key_type >> 4) ^ ((uintptr_t)value_type >> 3) ^
+                   ((uintptr_t)compare >> 2)) %
+                  EMPTY_MAP_SLOTS;
+    Map *shared = atomic_load_explicit(&empty_maps[slot], memory_order_acquire);
+    if (shared != NULL) {
+        if (shared->key_type == key_type && shared->value_type == value_type &&
+            shared->compare == compare) {
+            return shared;
+        }
+    } else {
+        Map *made = object_malloc(sizeof(Map));
+        if (made == NULL) {
+            out_of_memory();
+        }
+        atomic_init(&made->header.count, -1);
+        made->header.drop = map_drop;
+        made->key_type = key_type;
+        made->value_type = value_type;
+        made->types = map_types(key_type, value_type);
+        made->compare = compare;
+        made->root = NULL;
+        made->length = 0;
+        Map *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(&empty_maps[slot], &expected, made,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            return made;
+        }
+        object_free(made);
+        if (expected->key_type == key_type && expected->value_type == value_type &&
+            expected->compare == compare) {
+            return expected;
+        }
+    }
     Map *map = destrier_allocate((int64_t)sizeof(Map), map_drop);
     map->key_type = key_type;
     map->value_type = value_type == NULL ? &no_value : value_type;
@@ -6803,6 +6962,23 @@ static _Thread_local struct {
 
 // The value slot for `key` (borrowed) inside the map, or NULL.
 void *destrier_map_find(Map *map, void *key) {
+    MapNode *node = map->root;
+    uint64_t prefix = key_prefix(map, key);
+    while (node != NULL) {
+        int64_t order = compare_to_node(map, key, prefix, node);
+        if (order == 0) {
+            return node->entry + value_offset(map->key_type);
+        }
+        node = order < 0 ? node->left : node->right;
+    }
+    return NULL;
+}
+
+// `destrier_map_find` that also keeps where it found the key, for a
+// `with` of the same key right after it. The compiler calls it for a `get`
+// inside the arguments of a `with` (`counts.with(key, (counts.get(key) ??
+// 0) + 1)`): keeping the turns costs plain lookups about a tenth.
+void *destrier_map_find_tracked(Map *map, void *key) {
     MapNode *node = map->root;
     uint64_t prefix = key_prefix(map, key);
     // Directions taken, one bit per level (left = 0), kept only when the
