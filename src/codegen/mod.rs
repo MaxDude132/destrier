@@ -141,7 +141,7 @@ pub fn generate_for<'ctx, 'program>(
     source: Option<&'program crate::source::SourceMap>,
     threads: bool,
 ) -> Result<Module<'ctx>> {
-    let graph = crate::graph::build(program, checked);
+    let graph = crate::graph::build_or_kept(program, checked);
     let mode = crate::probes::mode().filter(|_| source.is_some() && threads);
     let lines = match (mode, source) {
         (Some(_), Some(source)) => Some(crate::probes::Lines::of(program, source)),

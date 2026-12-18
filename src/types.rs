@@ -773,8 +773,28 @@ impl Types {
         }
     }
 
+    /// Whether `actual` has the shape `expected`: what [`Self::missing_member`]
+    /// finds nothing for, without writing out why not, as `fits` asks this
+    /// very often.
     fn has_members(&self, actual: &Type, expected: &Type) -> bool {
-        self.missing_member(actual, expected).is_none()
+        if let Type::Enum(_) = expected {
+            return false;
+        }
+        let Some(required) = self.requirements(expected) else {
+            return true;
+        };
+        let Some(offered) = self.members(actual) else {
+            return false;
+        };
+        required.fields.iter().all(|(name, required_type)| {
+            offered
+                .field(name)
+                .is_some_and(|offered_type| self.fits(offered_type, required_type))
+        }) && required.methods.iter().all(|required_method| {
+            offered
+                .method(&required_method.name)
+                .is_some_and(|offered_method| self.signature_fits(offered_method, required_method))
+        })
     }
 
     /// Explains why `actual` does not have the shape `expected`, naming the

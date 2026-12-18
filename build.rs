@@ -20,6 +20,23 @@ fn main() {
         .define("MI_BUILD_RELEASE", None)
         .define("NDEBUG", None)
         .compile("destrier_alloc");
+    // mimalloc for `dst` itself: the compiler allocates a great deal (types,
+    // names, LLVM's objects), and glibc's malloc took a fifth of a build.
+    // On Linux it takes the place of malloc for the whole process, LLVM
+    // included; elsewhere only Rust's allocations use it (src/main.rs).
+    let mut own = cc::Build::new();
+    own.file("runtime/mimalloc/src/static.c")
+        .include("runtime/mimalloc/include")
+        .opt_level(3)
+        .debug(false)
+        .warnings(false)
+        .define("MI_DEBUG", "0")
+        .define("MI_BUILD_RELEASE", None)
+        .define("NDEBUG", None);
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        own.define("MI_MALLOC_OVERRIDE", None);
+    }
+    own.compile("dst_mimalloc");
     // The regex engine, also in `dst` itself, so that the type checker
     // reports bad literal patterns with the parser programs use.
     println!("cargo:rerun-if-changed=runtime/regex.c");

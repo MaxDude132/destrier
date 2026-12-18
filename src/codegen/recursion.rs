@@ -99,38 +99,58 @@ impl Recursion {
         }
         edges.insert(UNKNOWN.to_string(), used_as_values);
 
-        // A function is recursive when it reaches itself; it reaches
-        // recursion when it reaches a recursive function.
-        let reach = |start: &str| -> HashSet<String> {
-            let mut seen = HashSet::new();
-            let mut stack: Vec<String> = edges
-                .get(start)
-                .map(|callees| callees.iter().cloned().collect())
-                .unwrap_or_default();
-            while let Some(next) = stack.pop() {
-                if seen.insert(next.clone())
-                    && let Some(callees) = edges.get(&next)
-                {
-                    stack.extend(callees.iter().cloned());
+        // A function is recursive when it reaches itself: it is in a cycle
+        // of the call graph, or calls itself. It reaches recursion when it
+        // reaches a recursive function. The cycles come from the strongly
+        // connected components, and what reaches them from following the
+        // edges backwards: both in time linear in the edges, where reading
+        // every function's whole reach was quadratic.
+        let names: Vec<&String> = edges.keys().collect();
+        let index: HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(number, name)| (name.as_str(), number))
+            .collect();
+        let successors: Vec<Vec<usize>> = names
+            .iter()
+            .map(|name| {
+                edges[*name]
+                    .iter()
+                    .filter_map(|callee| index.get(callee.as_str()).copied())
+                    .collect()
+            })
+            .collect();
+        let component = strongly_connected(&successors);
+        let mut sizes = vec![0usize; successors.len()];
+        for &found in &component {
+            sizes[found] += 1;
+        }
+        let recursive: Vec<bool> = (0..successors.len())
+            .map(|node| sizes[component[node]] > 1 || successors[node].contains(&node))
+            .collect();
+        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); successors.len()];
+        for (node, callees) in successors.iter().enumerate() {
+            for &callee in callees {
+                predecessors[callee].push(node);
+            }
+        }
+        let mut reaches = recursive.clone();
+        let mut stack: Vec<usize> = (0..successors.len())
+            .filter(|&node| recursive[node])
+            .collect();
+        while let Some(node) = stack.pop() {
+            for &caller in &predecessors[node] {
+                if !reaches[caller] {
+                    reaches[caller] = true;
+                    stack.push(caller);
                 }
             }
-            seen
-        };
-        let reaches: HashMap<String, HashSet<String>> = edges
-            .keys()
-            .map(|name| (name.clone(), reach(name)))
-            .collect();
-        let recursive: HashSet<&String> = reaches
+        }
+        let reaching: HashSet<String> = names
             .iter()
-            .filter(|(name, reached)| reached.contains(*name))
-            .map(|(name, _)| name)
-            .collect();
-        let reaching: HashSet<String> = reaches
-            .iter()
-            .filter(|(name, reached)| {
-                recursive.contains(name) || reached.iter().any(|other| recursive.contains(other))
-            })
-            .map(|(name, _)| name.clone())
+            .enumerate()
+            .filter(|(node, _)| reaches[*node])
+            .map(|(_, name)| (*name).clone())
             .collect();
         let values_reach = reaching.contains(UNKNOWN);
         let reaching_methods = methods
@@ -267,4 +287,62 @@ fn callees_of(
 
 fn is_built_in(name: &str) -> bool {
     crate::modules::built_in_function(name).is_some()
+}
+
+/// The strongly connected component of each node of a graph given by its
+/// successors (Tarjan's algorithm, without recursion so that long call
+/// chains cannot overflow the stack).
+fn strongly_connected(successors: &[Vec<usize>]) -> Vec<usize> {
+    const UNSEEN: usize = usize::MAX;
+    let count = successors.len();
+    let mut order = vec![UNSEEN; count];
+    let mut low = vec![0; count];
+    let mut on_stack = vec![false; count];
+    let mut component = vec![UNSEEN; count];
+    let mut stack = Vec::new();
+    let mut next = 0;
+    let mut components = 0;
+    for root in 0..count {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        // (node, index of the next successor to look at)
+        let mut work = vec![(root, 0)];
+        order[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (node, ref mut position)) = work.last_mut() {
+            if let Some(&successor) = successors[node].get(*position) {
+                *position += 1;
+                if order[successor] == UNSEEN {
+                    order[successor] = next;
+                    low[successor] = next;
+                    next += 1;
+                    stack.push(successor);
+                    on_stack[successor] = true;
+                    work.push((successor, 0));
+                } else if on_stack[successor] {
+                    low[node] = low[node].min(order[successor]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == order[node] {
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component[member] = components;
+                    if member == node {
+                        break;
+                    }
+                }
+                components += 1;
+            }
+        }
+    }
+    component
 }
