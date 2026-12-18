@@ -119,7 +119,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 24] = [
     ("security", &["security_run"], true),
     ("storage", &["security_run", "bytes_text"], true),
     ("oauth", &["security_run"], true),
-    ("hashing", &["security_run", "bytes_text"], true),
+    ("hashing", &["hash_run"], true),
     ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("log", &["log_run"], true),

@@ -80,25 +80,17 @@ fun hmac_sha1(data: Data, secret: String) -> String {
 // ----- What the module uses --------------------------------------------------
 
 private fun digest(algorithm: String, data: Data) -> String {
-    run("digest", [algorithm], data.to_bytes())
+    hex = hash_run(algorithm, "", data.to_bytes())
+    if hex.is_empty() {
+        panic("hashing: unknown hash {algorithm}")
+    }
+    hex
 }
 
 private fun keyed(algorithm: String, data: Data, secret: String) -> String {
-    run("hmac", [algorithm, secret], data.to_bytes())
-}
-
-// The fields go first, each with its length; the data follows them whole
-// (not as a field), since bytes need not be UTF-8.
-private fun run(operation: String, arguments: List<String>, data: Bytes) -> String {
-    fun field(text: String) -> String {
-        "{text.length()}:{text}"
+    hex = hash_run("hmac:" + algorithm, secret, data.to_bytes())
+    if hex.is_empty() {
+        panic("hashing: unknown hash {algorithm}")
     }
-    answer = security_run(operation, arguments.map(field).join("") + bytes_text(data))
-    // `2:ok` then the hexadecimal digits as one field.
-    if !answer.starts_with("2:ok") {
-        panic("hashing: {answer}")
-    }
-    rest = answer.slice(4, answer.length())
-    colon = rest.index_of(":") ?? panic("hashing: {answer}")
-    rest.slice(colon + 1, rest.length())
+    hex
 }

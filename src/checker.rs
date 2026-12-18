@@ -5948,6 +5948,14 @@ impl Checker {
                 Type::List(Box::new(Type::Int)),
             ),
             "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
+            "hash_run" => (
+                vec![
+                    ("algorithm".to_string(), Type::String),
+                    ("secret".to_string(), Type::String),
+                    ("data".to_string(), Type::Bytes),
+                ],
+                Type::String,
+            ),
             "regex_names" => (
                 vec![("pattern".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
