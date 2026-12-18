@@ -29,3 +29,5 @@ for text in ["a", "7", "zz", "x", "12"] {
         box => print("{box.name}: {box.items.length()} items")
     }
 }
+
+// Run again on one thread.

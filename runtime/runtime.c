@@ -8231,6 +8231,9 @@ struct BlockProfile {
     // shallowest stack depth (see `stack_depth`) at which a run gained too
     // little, or 0 while no run did.
     _Atomic int64_t depth_limit;
+    // The order `run_in_order` runs the block's nodes in, worked out on its
+    // first run in order (see `in_order_plan`), or NULL.
+    _Atomic(int32_t *) order;
 };
 
 typedef struct BlockInfo {
@@ -8858,50 +8861,106 @@ int32_t destrier_run_block(const BlockInfo *info, void *frame) {
     return run_in_order(info, frame);
 }
 
-// What a block run in order keeps track of.
-typedef struct InOrder {
-    const BlockInfo *info;
-    void *frame;
-    Block *block;
-    int32_t *waiting;  // per helper: edges not done yet, or -1 once it ran
-    int64_t *work;     // per node, when the run is measured, or NULL
-} InOrder;
-
-static int32_t run_measured(InOrder *run, int32_t node) {
-    if (run->work == NULL) {
-        return run->info->nodes[node].run(run->frame, run->block, node);
+// The order a block's nodes run in on one thread: each statement in source
+// order, each followed by the helpers that it was the last thing they waited
+// for (and the helpers waiting for those in turn), then the helpers that
+// wait for no statement. The edges are the same on every run, so this is
+// worked out once per block and kept in its profile; running in order is
+// then a loop over the plan. The plan is its length, then that many nodes.
+static int32_t *plan_in_order(const BlockInfo *info) {
+    int32_t count = info->node_count;
+    int32_t statements = info->statement_count;
+    int32_t helper_count = count - statements;
+    int32_t *waiting = allocate_bytes((size_t)helper_count * sizeof(int32_t) + 1);
+    for (int32_t index = 0; index < helper_count; index++) {
+        waiting[index] = info->nodes[statements + index].predecessors;
     }
-    int64_t started = now();
-    int64_t outer_waited = waited;
-    int64_t outer_awaited = awaited_work;
-    int32_t result = run->info->nodes[node].run(run->frame, run->block, node);
-    run->work[node] = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
-    return result;
+    int64_t capacity = (int64_t)count + 1;
+    int32_t *plan = allocate_bytes((size_t)capacity * sizeof(int32_t));
+    int64_t length = 0;
+    // The nodes whose helpers are still to look at, deepest last.
+    int32_t *stack = allocate_bytes((size_t)count * sizeof(int32_t) + 1);
+    int32_t *positions = allocate_bytes((size_t)count * sizeof(int32_t) + 1);
+    for (int32_t statement = 0; statement <= statements; statement++) {
+        int32_t depth = 0;
+        if (statement < statements) {
+            plan[++length] = statement;
+            stack[0] = statement;
+            positions[0] = 0;
+            depth = 1;
+        } else {
+            // Helpers waiting for no statement (run without the ones they
+            // release, as before).
+            for (int32_t index = 0; index < helper_count; index++) {
+                if (waiting[index] != -1) {
+                    if (length + 1 >= capacity) {
+                        capacity *= 2;
+                        plan = realloc(plan, (size_t)capacity * sizeof(int32_t));
+                        if (plan == NULL) {
+                            out_of_memory();
+                        }
+                    }
+                    plan[++length] = statements + index;
+                }
+            }
+        }
+        while (depth > 0) {
+            const NodeInfo *node_info = &info->nodes[stack[depth - 1]];
+            if (positions[depth - 1] == node_info->successor_count) {
+                depth--;
+                continue;
+            }
+            int32_t helper = node_info->successors[positions[depth - 1]++].node;
+            if (helper < statements || --waiting[helper - statements] != 0) {
+                continue;
+            }
+            waiting[helper - statements] = -1;
+            if (length + 1 >= capacity) {
+                capacity *= 2;
+                plan = realloc(plan, (size_t)capacity * sizeof(int32_t));
+                if (plan == NULL) {
+                    out_of_memory();
+                }
+            }
+            plan[++length] = helper;
+            if (depth < count) {
+                stack[depth] = helper;
+                positions[depth] = 0;
+                depth++;
+            }
+        }
+    }
+    plan[0] = (int32_t)length;
+    free(stack);
+    free(positions);
+    free(waiting);
+    return plan;
 }
 
-// Runs the helpers waiting for `node` that wait for nothing else any more,
-// and those waiting for them in turn.
-static void run_ready_helpers(InOrder *run, int32_t node) {
-    const BlockInfo *info = run->info;
-    const NodeInfo *node_info = &info->nodes[node];
-    for (int32_t index = 0; index < node_info->successor_count; index++) {
-        int32_t helper = node_info->successors[index].node;
-        if (helper < info->statement_count) {
-            continue;
-        }
-        if (--run->waiting[helper - info->statement_count] == 0) {
-            run_measured(run, helper);
-            run->waiting[helper - info->statement_count] = -1;
-            run_ready_helpers(run, helper);
-        }
+// The block's plan, kept in its profile. Only for blocks the compiler made:
+// a block the runtime builds (`keyed_run`) has no helpers and needs none.
+static const int32_t *in_order_plan(const BlockInfo *info) {
+    int32_t *plan = atomic_load_explicit(&info->profile->order, memory_order_acquire);
+    if (plan != NULL) {
+        return plan;
     }
+    plan = plan_in_order(info);
+    int32_t *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&info->profile->order, &expected, plan,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        // Another thread kept its own, which is the same.
+        free(plan);
+        plan = expected;
+    }
+    return plan;
 }
 
 // Runs a block's nodes in source order on this thread, returning like
 // `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
 // panic in a node goes straight up: the nodes before it are done, and the
-// ones after it would be skipped. One run in 256 times each node, to learn
-// what the pool could gain.
+// ones after it would be skipped. With more than one thread, one run in 256
+// times each node, to learn what the pool could gain; with one thread there
+// is nothing to learn, and a run is a loop of calls.
 static int32_t run_in_order(const BlockInfo *info, void *frame) {
     if (statistics) {
         atomic_fetch_add(&sequential_blocks, 1);
@@ -8911,54 +8970,59 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
         }
     }
     int32_t count = info->node_count;
-    int32_t helper_count = count - info->statement_count;
-    bool timed = info->profile != NULL && (tick & 255) == 0;
-    // Room for the helpers' counts and, when measured, two numbers a node.
-    size_t bytes = (size_t)helper_count * sizeof(int32_t) +
-                   (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);
-    _Alignas(8) char few[256];
-    char *memory = bytes <= sizeof(few) ? few : allocate_bytes(bytes);
+    int32_t statements = info->statement_count;
+    const NodeInfo *nodes = info->nodes;
+    const int32_t *plan = NULL;
+    int32_t *own_plan = NULL;
+    if (statements < count) {
+        if (info->profile != NULL) {
+            plan = in_order_plan(info);
+        } else {
+            plan = own_plan = plan_in_order(info);
+        }
+    }
+    int32_t steps = plan != NULL ? plan[0] : count;
     Block block;
     block.info = info;
     block.frame = frame;
     block.parallel = false;
-    InOrder run = {info, frame, &block, NULL, NULL};
-    if (timed) {
-        run.work = (int64_t *)memory;
-        memset(run.work, 0, (size_t)count * sizeof(int64_t));
-        run.waiting = (int32_t *)(memory + (size_t)count * 2 * sizeof(int64_t));
-    } else {
-        run.waiting = (int32_t *)memory;
-    }
-    for (int32_t index = 0; index < helper_count; index++) {
-        run.waiting[index] = info->nodes[info->statement_count + index].predecessors;
-    }
     int32_t exit = -1;
-    for (int32_t node = 0; node < info->statement_count; node++) {
-        if (run_measured(&run, node) != 0) {
-            exit = node;
-            break;
-        }
-        if (helper_count > 0) {
-            run_ready_helpers(&run, node);
-        }
-    }
-    if (exit < 0) {
-        // Helpers waiting for no statement.
-        for (int32_t index = 0; index < helper_count; index++) {
-            if (run.waiting[index] != -1) {
-                run_measured(&run, info->statement_count + index);
+    bool timed = info->profile != NULL && thread_count > 1 && (tick & 255) == 0;
+    if (!timed) {
+        for (int32_t step = 0; step < steps; step++) {
+            int32_t node = plan != NULL ? plan[step + 1] : step;
+            if (nodes[node].run(frame, &block, node) != 0 && node < statements) {
+                exit = node;
+                break;
             }
         }
-    }
-    if (timed) {
-        int64_t gain = parallel_gain(info, run.work, run.work + count);
+    } else {
+        // Two numbers a node: its work, and room for `parallel_gain`.
+        // On the stack when small, as a panic leaves without freeing.
+        _Alignas(8) char few[256];
+        size_t bytes = (size_t)count * 2 * sizeof(int64_t);
+        int64_t *work = bytes <= sizeof(few) ? (int64_t *)few : allocate_bytes(bytes);
+        memset(work, 0, (size_t)count * sizeof(int64_t));
+        for (int32_t step = 0; step < steps; step++) {
+            int32_t node = plan != NULL ? plan[step + 1] : step;
+            int64_t started = now();
+            int64_t outer_waited = waited;
+            int64_t outer_awaited = awaited_work;
+            int32_t result = nodes[node].run(frame, &block, node);
+            work[node] = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+            if (result != 0 && node < statements) {
+                exit = node;
+                break;
+            }
+        }
+        int64_t gain = parallel_gain(info, work, work + count);
         record_run(info->profile, gain);
         record_depth(info->profile, stack_depth(), gain);
+        if (work != (int64_t *)few) {
+            free(work);
+        }
     }
-    if (memory != few) {
-        free(memory);
-    }
+    free(own_plan);
     if (statistics && --node_depth == 0) {
         atomic_fetch_sub(&busy_threads, 1);
     }
@@ -9185,6 +9249,14 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     return 0;
 }
 
+// Whether this thread's blocks and batches can only run here: the pool has
+// one thread, or the thread is outside it. Then nothing is timed, and a
+// `map` or `filter` over a list is a plain loop.
+static inline bool runs_alone(void) {
+    ensure_pool();
+    return thread_count <= 1 || serial_thread;
+}
+
 // Below this many nanoseconds of work in its calls, a batch runs on the
 // calling thread. Higher than for blocks: a batch is handed out again each
 // time a generator refills, and a batch of 1024 calls of 25 to 30 ns each
@@ -9196,6 +9268,12 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
 // The profile holds the average work of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
     ensure_pool();
+    if (runs_alone()) {
+        // Nothing to learn: the calls run here whatever they cost.
+        batch->chunk = batch->count;
+        batch_chunk(batch, NULL, 0);
+        return;
+    }
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
     int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
     bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
@@ -9385,7 +9463,7 @@ void destrier_fold_free(void *partials) {
 // `profile` is NULL unless the compiler knows the function is pure.
 List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
                        BlockProfile *profile) {
-    if (profile == NULL || list->length < 2) {
+    if (profile == NULL || list->length < 2 || runs_alone()) {
         return list_map_in_order(list, function, adapter, result);
     }
     List *mapped = destrier_list_new(result, list->length);
@@ -9400,7 +9478,7 @@ List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const T
 }
 
 List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
-    if (profile == NULL || list->length < 2) {
+    if (profile == NULL || list->length < 2 || runs_alone()) {
         return list_filter_in_order(list, function, adapter);
     }
     const TypeInfo *element = list->element;

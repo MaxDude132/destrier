@@ -13,3 +13,5 @@ print("slow {slow}")
 first = parse("x")!
 second = parse("y")!
 print("never {first} {second}")
+
+// Run again on one thread.
