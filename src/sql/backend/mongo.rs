@@ -15,6 +15,7 @@
 
 use super::Backend;
 use crate::sql::analyze::Kind;
+use crate::sql::indexes::{Index, PREFIX};
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
 use crate::sql::schema::{Schema, Table, TableColumn};
 use crate::syntax::OnDelete;
@@ -408,6 +409,43 @@ impl Backend for Mongo {
 
     fn id_column(&self) -> &'static str {
         "long"
+    }
+
+    /// A derived index: `createIndexes` with the columns' fields (`id` is
+    /// `_id`), 1 going up and -1 going down. The runtime runs it outside
+    /// any transaction, as it does every change of the schema.
+    fn create_index(&self, schema: &Schema, index: &Index) -> String {
+        let table = &schema.tables[index.table];
+        let keys: Vec<String> = index
+            .columns
+            .iter()
+            .map(|key| {
+                let field = if key.name == "id" {
+                    "_id"
+                } else {
+                    key.name.as_str()
+                };
+                format!("{}: {}", json(field), if key.descending { -1 } else { 1 })
+            })
+            .collect();
+        format!(
+            "{{\"createIndexes\": {}, \"indexes\": [{{\"key\": {{{}}}, \"name\": {}}}]}}",
+            json(&table.sql),
+            keys.join(", "),
+            json(&index.name)
+        )
+    }
+
+    /// MongoDB has no query listing indexes across collections: the
+    /// runtime reads `destrierIndexes` as `listIndexes` of each one, giving
+    /// the name and collection of those starting with [`PREFIX`].
+    fn indexes_query(&self, tables: &[String]) -> String {
+        let names: Vec<String> = tables.iter().map(|table| json(table)).collect();
+        format!(
+            "{{\"destrierIndexes\": [{}], \"prefix\": {}}}",
+            names.join(", "),
+            json(PREFIX)
+        )
     }
 
     fn create_trigger(&self, _schema: &Schema, _trigger: usize) -> Vec<String> {
