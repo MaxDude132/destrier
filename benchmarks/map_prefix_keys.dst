@@ -1,0 +1,26 @@
+// Lookups by computed keys that share a long start, the way paths, URLs
+// and column names do: 200,000 keys "/api/v2/customers/{n}/orders", read
+// 3 million times in a scattered order, by equal text built apart from the
+// map's keys (as from a request).
+fun key(n: Int) -> String {
+    "/api/v2/customers/{n}/orders"
+}
+
+fun build(keys: List<String>) -> Map<String, Int> {
+    fun add(map: Map<String, Int>, key: String) -> Map<String, Int> {
+        map.with(key, key.length())
+    }
+    empty: Map<String, Int> = Map()
+    keys.fold(empty, add)
+}
+
+fun run(m: Map<String, Int>, keys: List<String>) -> Int {
+    fun look(total: Int, n: Int) -> Int {
+        total + (m.get(keys.get(n * 7919 % 200000) ?? "") ?? 0)
+    }
+    (0..3000000).fold(0, look)
+}
+
+keys = (for n in 0..200000 { key(n * 104729 % 200000) }).to_list()
+lookups = (for n in 0..200000 { key(n) }).to_list()
+print(run(build(keys), lookups))

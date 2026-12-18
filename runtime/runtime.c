@@ -481,6 +481,18 @@ static inline int64_t string_order(const String *left, const String *right) {
             return a < b ? -1 : 1;
         }
     }
+    if (index < shorter && shorter >= 8) {
+        // The last 8 bytes, whose start was already found equal.
+        uint64_t a, b;
+        memcpy(&a, left->bytes + shorter - 8, 8);
+        memcpy(&b, right->bytes + shorter - 8, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            return a < b ? -1 : 1;
+        }
+        index = shorter;
+    }
     for (; index < shorter; index++) {
         unsigned char a = (unsigned char)left->bytes[index];
         unsigned char b = (unsigned char)right->bytes[index];
@@ -6469,14 +6481,17 @@ typedef struct MapTypes {
 typedef struct MapNode {
     Object header;
     const MapTypes *types;
-    int32_t height;
-    // For string keys, the key's first 8 bytes and its length (at most
-    // UINT32_MAX, enough to compare with keys of up to 8 bytes; see
-    // `compare_to_node`), so a lookup rarely has to read the key itself.
+    int16_t height;
+    // For string keys: `key_word` is 8 bytes of the key from byte
+    // `key_skip`, and `key_length` its length (at most
+    // UINT32_MAX, enough to compare with keys of up to `key_skip` + 8
+    // bytes); see `compare_to_node`. A lookup rarely has to read the key
+    // itself.
+    uint16_t key_skip;
     uint32_t key_length;
     struct MapNode *left;
     struct MapNode *right;
-    uint64_t key_prefix;
+    uint64_t key_word;
     // The key, then the value at `value_offset`.
     _Alignas(8) char entry[];
 } MapNode;
@@ -6603,53 +6618,229 @@ static inline int64_t compare_keys(const Map *map, const void *left, const void 
 }
 
 // String keys are ordered by their bytes (`string_order`). Each node keeps
-// its key's first 8 bytes as a big-endian number, padded with zeros, and
-// the key's length, and a lookup works out the same for its key once, so
-// most steps down the tree compare two numbers and never read the node's key
-// string, which is the cache miss that made lookups slow. When the two
-// prefixes are equal and either key has at most 8 bytes, the shorter key is
-// the start of the longer one, so the lengths decide; only two longer keys
-// with the same first 8 bytes read the strings. The order is unchanged.
+// 8 bytes of its key as a big-endian number, padded with zeros, and the
+// key's length, so most steps down the tree compare two numbers and never
+// read the node's key string, which is the cache miss that made lookups
+// slow. The order is unchanged.
+//
+// Which 8 bytes: keys often share a long start ("customer_name",
+// "customer_email", ...), where the first 8 bytes tell nothing apart. A
+// lookup keeps how many bytes its key shares with the nearest smaller and
+// the nearest larger key it passed (`KeyProbe`): every key in the subtree
+// below lies between those two, so it shares at least the smaller of the
+// two counts with the key looked up. A node keeps the 8 bytes after the
+// start that all keys that can reach it share (`key_skip`, the bytes its
+// two bounding keys share when it was placed; 0 for keys of up to 8
+// bytes, whose first 8 bytes are the whole key), so a
+// lookup that knows its key shares that start compares the next 8 bytes
+// at once. Rotations give the nodes they move the skip of their new
+// bounds. When the lookup cannot tell (on the two edges of the tree, which
+// have one bound only, or at a node a removal moved up under wider bounds),
+// it compares the strings from the start it knows is shared, which is always
+// right: `key_skip` only decides how fast a step is, never its answer.
 static inline bool string_keys(const Map *map) {
     return map->compare == destrier_compare_string;
 }
 
-static inline uint64_t string_prefix(const String *text) {
+// Bytes `skip` to `skip + 8` of `text` (which has at least `skip` bytes),
+// big-endian, padded with zeros.
+static inline uint64_t string_word(const String *text, int64_t skip) {
     uint64_t value = 0;
-    memcpy(&value, text->bytes, text->length < 8 ? (size_t)text->length : 8);
+    int64_t left = text->length - skip;
+    if (left >= 8) {
+        memcpy(&value, text->bytes + skip, 8);
+    } else if (text->length >= 8) {
+        // The last 8 bytes, shifted down to the `left` wanted.
+        memcpy(&value, text->bytes + text->length - 8, 8);
+        value = left > 0 ? value >> (8 * (8 - left)) : 0;
+    } else {
+        for (int64_t index = 0; index < left; index++) {
+            value |= (uint64_t)(unsigned char)text->bytes[skip + index] << (8 * index);
+        }
+    }
     return __builtin_bswap64(value);
 }
 
-// The prefix of a key being looked up, inserted or removed (0 when the keys
-// are not strings, where it is not used).
-static inline uint64_t key_prefix(const Map *map, const void *key) {
-    return string_keys(map) ? string_prefix(*(String *const *)key) : 0;
+#define KEY_SKIP_LIMIT UINT16_MAX
+
+// A string key being looked up, inserted or removed, and what the steps
+// so far learnt about it.
+typedef struct KeyProbe {
+    const void *key;
+    // The key's word at `skip` (see `string_word`): steps under one node
+    // mostly use the same skip, so it is worked out again only on change.
+    uint64_t word;
+    int64_t skip;
+    // Bytes the key shares with the nearest smaller (`low`) and larger
+    // (`high`) key passed on the way down; 0 while there is none.
+    int64_t low;
+    int64_t high;
+} KeyProbe;
+
+static inline KeyProbe key_probe(const Map *map, const void *key) {
+    KeyProbe probe = {key, 0, 0, 0, 0};
+    if (string_keys(map)) {
+        probe.word = string_word(*(String *const *)key, 0);
+    }
+    return probe;
+}
+
+// The skip a node placed where `probe` ended gets: the shared start of its
+// two bounding keys.
+static inline uint16_t probe_skip(const KeyProbe *probe) {
+    int64_t shared = probe->low < probe->high ? probe->low : probe->high;
+    return (uint16_t)(shared > KEY_SKIP_LIMIT ? KEY_SKIP_LIMIT : shared);
+}
+
+// The byte order of two strings that share their first `from` bytes, and
+// how many bytes they share (`*shared`).
+static inline int64_t string_order_from(const String *left, const String *right, int64_t from,
+                                        int64_t *shared) {
+    int64_t shorter = left->length < right->length ? left->length : right->length;
+    if (left == right) {
+        *shared = shorter;
+        return 0;
+    }
+    int64_t index = from;
+    for (; index + 8 <= shorter; index += 8) {
+        uint64_t a, b;
+        memcpy(&a, left->bytes + index, 8);
+        memcpy(&b, right->bytes + index, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            *shared = index + __builtin_clzll(a ^ b) / 8;
+            return a < b ? -1 : 1;
+        }
+    }
+    if (index < shorter && shorter >= 8) {
+        // The last bytes: the 8 that end at `shorter`, whose start was
+        // already found equal, instead of a loop over each byte.
+        uint64_t a, b;
+        memcpy(&a, left->bytes + shorter - 8, 8);
+        memcpy(&b, right->bytes + shorter - 8, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            *shared = shorter - 8 + __builtin_clzll(a ^ b) / 8;
+            return a < b ? -1 : 1;
+        }
+        index = shorter;
+    }
+    for (; index < shorter; index++) {
+        unsigned char a = (unsigned char)left->bytes[index];
+        unsigned char b = (unsigned char)right->bytes[index];
+        if (a != b) {
+            *shared = index;
+            return a < b ? -1 : 1;
+        }
+    }
+    *shared = shorter;
+    return left->length < right->length ? -1 : (left->length > right->length ? 1 : 0);
+}
+
+// The place of a node in the tree: the entries of the nearest smaller and
+// larger keys above it (NULL while there is none), between which every key
+// below it lies.
+typedef struct KeyRange {
+    const char *low;
+    const char *high;
+} KeyRange;
+
+static const KeyRange whole_tree = {NULL, NULL};
+
+static inline KeyRange below_left(KeyRange range, const char *entry) {
+    return (KeyRange){range.low, entry};
+}
+
+static inline KeyRange below_right(KeyRange range, const char *entry) {
+    return (KeyRange){entry, range.high};
+}
+
+// The skip of the node with `entry` at `range`: the start its two bounding
+// keys share. Rotations and removals move nodes to a new range, where this
+// gives them the skip a new node there would get; it reads both keys, unless
+// the node's key has at most 8 bytes (always skip 0).
+static inline uint16_t range_skip(const Map *map, const char *entry, KeyRange range) {
+    if (!string_keys(map) || range.low == NULL || range.high == NULL ||
+        (*(String *const *)entry)->length <= 8) {
+        return 0;
+    }
+    int64_t shared;
+    string_order_from(*(String *const *)range.low, *(String *const *)range.high, 0, &shared);
+    return (uint16_t)(shared > KEY_SKIP_LIMIT ? KEY_SKIP_LIMIT : shared);
 }
 
 static inline void set_key_summary(const Map *map, MapNode *node) {
     if (string_keys(map)) {
         const String *key = *(String *const *)node->entry;
-        node->key_prefix = string_prefix(key);
+        if (key->length <= 8) {
+            node->key_skip = 0;
+        }
+        node->key_word = string_word(key, node->key_skip);
         node->key_length = key->length > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)key->length;
     }
 }
 
-// `compare_keys(map, key, node->entry)`, where `prefix` is
-// `key_prefix(map, key)`.
-static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t prefix,
-                                      const MapNode *node) {
-    if (string_keys(map)) {
-        if (prefix != node->key_prefix) {
-            return prefix < node->key_prefix ? -1 : 1;
-        }
-        const String *text = *(String *const *)key;
-        if (text->length <= 8 || node->key_length <= 8) {
-            int64_t length = (int64_t)node->key_length;
-            return text->length < length ? -1 : (text->length > length ? 1 : 0);
-        }
-        return string_order(text, *(String *const *)node->entry);
+// `compare_keys(map, probe->key, node->entry)`, keeping what the step
+// tells about the key in `probe`.
+static inline __attribute__((always_inline)) int64_t compare_to_node(const Map *map, KeyProbe *probe,
+                                                                    const MapNode *node) {
+    if (!string_keys(map)) {
+        return compare_keys(map, probe->key, node->entry);
     }
-    return compare_keys(map, key, node->entry);
+    const String *text = *(String *const *)probe->key;
+    if (text->length <= 8) {
+        // The first 8 bytes are the whole key: compared with those of a
+        // node they decide (with the lengths when equal), and there is
+        // nothing to keep for later steps, as a node placed by this key
+        // gets skip 0.
+        if (node->key_skip != 0) {
+            return string_order(text, *(String *const *)node->entry);
+        }
+        if (probe->word != node->key_word) {
+            return probe->word < node->key_word ? -1 : 1;
+        }
+        int64_t length = (int64_t)node->key_length;
+        return text->length < length ? -1 : (text->length > length ? 1 : 0);
+    }
+    int64_t known = probe->low < probe->high ? probe->low : probe->high;
+    int64_t skip = (int64_t)node->key_skip;
+    int64_t order;
+    int64_t shared;
+    if (skip <= known) {
+        if (skip != probe->skip) {
+            probe->skip = skip;
+            probe->word = string_word(text, skip);
+        }
+        uint64_t word = probe->word;
+        int64_t length = (int64_t)node->key_length;
+        if (word != node->key_word) {
+            order = word < node->key_word ? -1 : 1;
+            shared = skip + __builtin_clzll(word ^ node->key_word) / 8;
+            // Padding zeros are not bytes of the key.
+            int64_t shorter = text->length < length ? text->length : length;
+            if (shared > shorter) {
+                shared = shorter;
+            }
+        } else if (text->length <= skip + 8 || length <= skip + 8) {
+            // The two keys share their first `skip` bytes and the next
+            // bytes up to the end of the shorter one, which is the start
+            // of the other: the lengths decide.
+            order = text->length < length ? -1 : (text->length > length ? 1 : 0);
+            shared = text->length < length ? text->length : length;
+        } else {
+            order = string_order_from(text, *(String *const *)node->entry, skip + 8, &shared);
+        }
+    } else {
+        order = string_order_from(text, *(String *const *)node->entry, known, &shared);
+    }
+    if (order < 0) {
+        probe->high = shared;
+    } else if (order > 0) {
+        probe->low = shared;
+    }
+    return order;
 }
 
 // ----- Interned keys -----
@@ -6766,10 +6957,11 @@ static inline MapNode *share(MapNode *node) {
     return node;
 }
 
-// A node over two owned subtrees. The entry is copied: retained when
-// `retain`, else its references move in.
+// A node over two owned subtrees, with `skip` for its key summary (see
+// `compare_to_node`). The entry is copied: retained when `retain`, else its
+// references move in.
 static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char *entry,
-                      bool retain) {
+                      bool retain, uint16_t skip) {
     int64_t size = entry_size(map->key_type, map->value_type);
     MapNode *node = destrier_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
     node->types = map->types;
@@ -6777,7 +6969,8 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     node->right = right;
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
-    node->height = (int32_t)(1 + (left_height > right_height ? left_height : right_height));
+    node->height = (int16_t)(1 + (left_height > right_height ? left_height : right_height));
+    node->key_skip = skip;
     memcpy(node->entry, entry, (size_t)size);
     set_key_summary(map, node);
     if (retain) {
@@ -6786,21 +6979,28 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     return node;
 }
 
-// `build`, rotating when one side is more than one level taller.
+// `build`, rotating when one side is more than one level taller. `skip`
+// belongs to the place of the node, at `range`: the node rotated up into it
+// takes it, and nodes rotated down get the skip of their new range.
 static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const char *entry,
-                        bool retain) {
+                        bool retain, uint16_t skip, KeyRange range) {
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
     if (left_height > right_height + 1) {
         MapNode *result;
         if (node_height(left->left) >= node_height(left->right)) {
             result = build(map, share(left->left),
-                           build(map, share(left->right), right, entry, retain), left->entry, true);
+                           build(map, share(left->right), right, entry, retain,
+                                 range_skip(map, entry, below_right(range, left->entry))),
+                           left->entry, true, skip);
         } else {
             MapNode *middle = left->right;
-            result = build(map, build(map, share(left->left), share(middle->left), left->entry, true),
-                           build(map, share(middle->right), right, entry, retain), middle->entry,
-                           true);
+            result = build(map,
+                           build(map, share(left->left), share(middle->left), left->entry, true,
+                                 range_skip(map, left->entry, below_left(range, middle->entry))),
+                           build(map, share(middle->right), right, entry, retain,
+                                 range_skip(map, entry, below_right(range, middle->entry))),
+                           middle->entry, true, skip);
         }
         destrier_release(left);
         return result;
@@ -6808,63 +7008,73 @@ static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const cha
     if (right_height > left_height + 1) {
         MapNode *result;
         if (node_height(right->right) >= node_height(right->left)) {
-            result = build(map, build(map, left, share(right->left), entry, retain),
-                           share(right->right), right->entry, true);
+            result = build(map,
+                           build(map, left, share(right->left), entry, retain,
+                                 range_skip(map, entry, below_left(range, right->entry))),
+                           share(right->right), right->entry, true, skip);
         } else {
             MapNode *middle = right->left;
-            result = build(map, build(map, left, share(middle->left), entry, retain),
-                           build(map, share(middle->right), share(right->right), right->entry, true),
-                           middle->entry, true);
+            result = build(map,
+                           build(map, left, share(middle->left), entry, retain,
+                                 range_skip(map, entry, below_left(range, middle->entry))),
+                           build(map, share(middle->right), share(right->right), right->entry,
+                                 true, range_skip(map, right->entry, below_right(range, middle->entry))),
+                           middle->entry, true, skip);
         }
         destrier_release(right);
         return result;
     }
-    return build(map, left, right, entry, retain);
+    return build(map, left, right, entry, retain, skip);
 }
 
 // The tree with an owned entry added or replacing the one with its key.
-static MapNode *map_insert(const Map *map, MapNode *node, char *entry, uint64_t prefix,
-                           bool *added) {
+static MapNode *map_insert(const Map *map, MapNode *node, char *entry, KeyProbe *probe,
+                           bool *added, KeyRange range) {
     if (node == NULL) {
         *added = true;
         intern_key(map, entry);
-        return build(map, NULL, NULL, entry, false);
+        return build(map, NULL, NULL, entry, false, probe_skip(probe));
     }
-    int64_t order = compare_to_node(map, entry, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        return balance(map, map_insert(map, node->left, entry, prefix, added), share(node->right),
-                       node->entry, true);
+        return balance(map,
+                       map_insert(map, node->left, entry, probe, added,
+                                  below_left(range, node->entry)),
+                       share(node->right), node->entry, true, node->key_skip, range);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_insert(map, node->right, entry, prefix, added),
-                       node->entry, true);
+        return balance(map, share(node->left),
+                       map_insert(map, node->right, entry, probe, added,
+                                  below_right(range, node->entry)),
+                       node->entry, true, node->key_skip, range);
     }
     *added = false;
     keep_stored_key(map, entry, node);
-    return build(map, share(node->left), share(node->right), entry, false);
+    return build(map, share(node->left), share(node->right), entry, false, node->key_skip);
 }
 
 // The tree without its smallest entry, which is copied (retained) to `out`.
-static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out) {
+static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out, KeyRange range) {
     if (node->left == NULL) {
         memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
         retain_entry(map->key_type, map->value_type, out);
         return share(node->right);
     }
-    return balance(map, map_remove_smallest(map, node->left, out), share(node->right),
-                   node->entry, true);
+    return balance(map, map_remove_smallest(map, node->left, out, below_left(range, node->entry)),
+                   share(node->right), node->entry, true, node->key_skip, range);
 }
 
 // The tree without the entry for `key`, which must be in it.
-static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t prefix) {
-    int64_t order = compare_to_node(map, key, prefix, node);
+static MapNode *map_remove(const Map *map, MapNode *node, KeyProbe *probe, KeyRange range) {
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        return balance(map, map_remove(map, node->left, key, prefix), share(node->right),
-                       node->entry, true);
+        return balance(map, map_remove(map, node->left, probe, below_left(range, node->entry)),
+                       share(node->right), node->entry, true, node->key_skip, range);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_remove(map, node->right, key, prefix),
-                       node->entry, true);
+        return balance(map, share(node->left),
+                       map_remove(map, node->right, probe, below_right(range, node->entry)),
+                       node->entry, true, node->key_skip, range);
     }
     if (node->left == NULL) {
         return share(node->right);
@@ -6873,8 +7083,9 @@ static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t pr
         return share(node->left);
     }
     char entry[entry_size(map->key_type, map->value_type)];
-    MapNode *right = map_remove_smallest(map, node->right, entry);
-    return balance(map, share(node->left), right, entry, false);
+    MapNode *right = map_remove_smallest(map, node->right, entry, below_right(range, node->entry));
+    // The next key takes the removed key's place, and its range.
+    return balance(map, share(node->left), right, entry, false, range_skip(map, entry, range), range);
 }
 
 static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
@@ -6961,11 +7172,82 @@ static _Thread_local struct {
 } last_found;
 
 // The value slot for `key` (borrowed) inside the map, or NULL.
-void *destrier_map_find(Map *map, void *key) {
-    MapNode *node = map->root;
-    uint64_t prefix = key_prefix(map, key);
+// `destrier_map_find` for string keys: `compare_to_node` with its steps
+// kept in locals, as lookups are most of what maps do.
+static const MapNode *find_string(const MapNode *node, const String *text) {
+    uint64_t word = string_word(text, 0);
+    int64_t length = text->length;
+    if (length <= 8) {
+        while (node != NULL) {
+            int64_t order;
+            if (__builtin_expect(node->key_skip != 0, 0)) {
+                order = string_order(text, *(String *const *)node->entry);
+            } else if (word != node->key_word) {
+                order = word < node->key_word ? -1 : 1;
+            } else {
+                int64_t other = (int64_t)node->key_length;
+                order = length < other ? -1 : (length > other ? 1 : 0);
+            }
+            if (order == 0) {
+                return node;
+            }
+            node = order < 0 ? node->left : node->right;
+        }
+        return NULL;
+    }
+    int64_t low = 0;
+    int64_t high = 0;
+    int64_t word_skip = 0;
     while (node != NULL) {
-        int64_t order = compare_to_node(map, key, prefix, node);
+        int64_t known = low < high ? low : high;
+        int64_t skip = (int64_t)node->key_skip;
+        int64_t other = (int64_t)node->key_length;
+        int64_t order;
+        int64_t shared;
+        if (__builtin_expect(skip <= known, 1)) {
+            if (skip != word_skip) {
+                word_skip = skip;
+                word = string_word(text, skip);
+            }
+            uint64_t stored = node->key_word;
+            if (word != stored) {
+                order = word < stored ? -1 : 1;
+                shared = skip + __builtin_clzll(word ^ stored) / 8;
+                // Padding zeros are not bytes of either key.
+                shared = shared < other ? shared : other;
+                shared = shared < length ? shared : length;
+            } else if (other <= skip + 8 || length <= skip + 8) {
+                order = length < other ? -1 : (length > other ? 1 : 0);
+                shared = length < other ? length : other;
+            } else {
+                order = string_order_from(text, *(String *const *)node->entry, skip + 8, &shared);
+            }
+        } else {
+            order = string_order_from(text, *(String *const *)node->entry, known, &shared);
+        }
+        if (order == 0) {
+            return node;
+        }
+        if (order < 0) {
+            high = shared;
+            node = node->left;
+        } else {
+            low = shared;
+            node = node->right;
+        }
+    }
+    return NULL;
+}
+
+void *destrier_map_find(Map *map, void *key) {
+    if (string_keys(map)) {
+        const MapNode *found = find_string(map->root, *(String *const *)key);
+        return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
+    }
+    MapNode *node = map->root;
+    KeyProbe probe = key_probe(map, key);
+    while (node != NULL) {
+        int64_t order = compare_to_node(map, &probe, node);
         if (order == 0) {
             return node->entry + value_offset(map->key_type);
         }
@@ -6980,14 +7262,14 @@ void *destrier_map_find(Map *map, void *key) {
 // 0) + 1)`): keeping the turns costs plain lookups about a tenth.
 void *destrier_map_find_tracked(Map *map, void *key) {
     MapNode *node = map->root;
-    uint64_t prefix = key_prefix(map, key);
+    KeyProbe probe = key_probe(map, key);
     // Directions taken, one bit per level (left = 0), kept only when the
     // key is found. An AVL tree 64 levels deep would hold over 2^44 nodes,
     // more than any memory, so one word is enough.
     uint64_t turns = 0;
     int64_t depth = 0;
     while (node != NULL) {
-        int64_t order = compare_to_node(map, key, prefix, node);
+        int64_t order = compare_to_node(map, &probe, node);
         if (order == 0) {
             last_found.map = map;
             last_found.node = node;
@@ -7012,7 +7294,8 @@ Map *destrier_map_with(Map *map, void *key, void *value) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
     bool added = false;
-    MapNode *root = map_insert(map, map->root, entry, key_prefix(map, entry), &added);
+    KeyProbe probe = key_probe(map, entry);
+    MapNode *root = map_insert(map, map->root, entry, &probe, &added, whole_tree);
     return map_with_root(map, root, map->length + (added ? 1 : 0));
 }
 
@@ -7022,8 +7305,8 @@ Map *destrier_map_without(Map *map, void *key) {
         destrier_retain(map);
         return map;
     }
-    return map_with_root(map, map_remove(map, map->root, key, key_prefix(map, key)),
-                        map->length - 1);
+    KeyProbe probe = key_probe(map, key);
+    return map_with_root(map, map_remove(map, map->root, &probe, whole_tree), map->length - 1);
 }
 
 // ----- Maps changed in place --------------------------------------------------
@@ -7046,7 +7329,8 @@ static MapNode *own_node(const Map *map, MapNode *node) {
     if (only_holder(node)) {
         return node;
     }
-    MapNode *copy = build(map, share(node->left), share(node->right), node->entry, true);
+    MapNode *copy =
+        build(map, share(node->left), share(node->right), node->entry, true, node->key_skip);
     destrier_release(node);
     return copy;
 }
@@ -7054,27 +7338,48 @@ static MapNode *own_node(const Map *map, MapNode *node) {
 static inline void set_height(MapNode *node) {
     int64_t left = node_height(node->left);
     int64_t right = node_height(node->right);
-    node->height = (int32_t)(1 + (left > right ? left : right));
+    node->height = (int16_t)(1 + (left > right ? left : right));
 }
 
-// A node only its parent holds whose children changed, rotated in place when
-// one side is more than one level taller.
-static MapNode *rebalance_owned(const Map *map, MapNode *node) {
+// Gives a node only its parent holds the skip of a new place (see
+// `balance`). Keys of up to 8 bytes (and keys that are not strings, whose
+// `key_length` is 0) keep skip 0.
+static inline void move_skip(const Map *map, MapNode *node, uint16_t skip) {
+    if (node->key_length > 8 && node->key_skip != skip) {
+        node->key_skip = skip;
+        set_key_summary(map, node);
+    }
+}
+
+// `move_skip` to the skip of a new range.
+static inline void move_range(const Map *map, MapNode *node, KeyRange range) {
+    if (node->key_length > 8) {
+        move_skip(map, node, range_skip(map, node->entry, range));
+    }
+}
+
+// A node only its parent holds, at `range`, whose children changed,
+// rotated in place when one side is more than one level taller.
+static MapNode *rebalance_owned(const Map *map, MapNode *node, KeyRange range) {
     int64_t left_height = node_height(node->left);
     int64_t right_height = node_height(node->right);
+    uint16_t skip = node->key_skip;
     if (left_height > right_height + 1) {
         MapNode *left = own_node(map, node->left);
         if (node_height(left->left) < node_height(left->right)) {
             MapNode *middle = own_node(map, left->right);
             left->right = middle->left;
             set_height(left);
+            move_range(map, left, below_left(range, middle->entry));
             middle->left = left;
             left = middle;
         }
         node->left = left->right;
         set_height(node);
+        move_range(map, node, below_right(range, left->entry));
         left->right = node;
         set_height(left);
+        move_skip(map, left, skip);
         return left;
     }
     if (right_height > left_height + 1) {
@@ -7083,13 +7388,16 @@ static MapNode *rebalance_owned(const Map *map, MapNode *node) {
             MapNode *middle = own_node(map, right->left);
             right->left = middle->right;
             set_height(right);
+            move_range(map, right, below_right(range, middle->entry));
             middle->right = right;
             right = middle;
         }
         node->right = right->left;
         set_height(node);
+        move_range(map, node, below_left(range, right->entry));
         right->left = node;
         set_height(right);
+        move_skip(map, right, skip);
         return right;
     }
     set_height(node);
@@ -7097,19 +7405,21 @@ static MapNode *rebalance_owned(const Map *map, MapNode *node) {
 }
 
 // `map_insert` on an owned subtree that only its parent holds.
-static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uint64_t prefix,
-                                 bool *added) {
+static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, KeyProbe *probe,
+                                 bool *added, KeyRange range) {
     if (node == NULL) {
         *added = true;
         intern_key(map, entry);
-        return build(map, NULL, NULL, entry, false);
+        return build(map, NULL, NULL, entry, false, probe_skip(probe));
     }
     node = own_node(map, node);
-    int64_t order = compare_to_node(map, entry, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        node->left = map_insert_owned(map, node->left, entry, prefix, added);
+        node->left =
+            map_insert_owned(map, node->left, entry, probe, added, below_left(range, node->entry));
     } else if (order > 0) {
-        node->right = map_insert_owned(map, node->right, entry, prefix, added);
+        node->right = map_insert_owned(map, node->right, entry, probe, added,
+                                       below_right(range, node->entry));
     } else {
         *added = false;
         keep_stored_key(map, entry, node);
@@ -7119,11 +7429,12 @@ static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uin
     }
     // A replaced value leaves every height as it was: no need to read the
     // children of each node on the path again.
-    return *added ? rebalance_owned(map, node) : node;
+    return *added ? rebalance_owned(map, node, range) : node;
 }
 
 // The smallest entry moved out to `out`, and the subtree without it.
-static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *out) {
+static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *out,
+                                          KeyRange range) {
     node = own_node(map, node);
     if (node->left == NULL) {
         MapNode *right = node->right;
@@ -7134,21 +7445,21 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
         destrier_release(node);
         return right;
     }
-    node->left = map_remove_smallest_owned(map, node->left, out);
-    return rebalance_owned(map, node);
+    node->left = map_remove_smallest_owned(map, node->left, out, below_left(range, node->entry));
+    return rebalance_owned(map, node, range);
 }
 
 // `map_remove` on an owned subtree that only its parent holds.
-static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint64_t prefix) {
+static MapNode *map_remove_owned(const Map *map, MapNode *node, KeyProbe *probe, KeyRange range) {
     node = own_node(map, node);
-    int64_t order = compare_to_node(map, key, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        node->left = map_remove_owned(map, node->left, key, prefix);
-        return rebalance_owned(map, node);
+        node->left = map_remove_owned(map, node->left, probe, below_left(range, node->entry));
+        return rebalance_owned(map, node, range);
     }
     if (order > 0) {
-        node->right = map_remove_owned(map, node->right, key, prefix);
-        return rebalance_owned(map, node);
+        node->right = map_remove_owned(map, node->right, probe, below_right(range, node->entry));
+        return rebalance_owned(map, node, range);
     }
     if (node->left == NULL || node->right == NULL) {
         MapNode *child = node->left == NULL ? node->right : node->left;
@@ -7158,9 +7469,12 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
         return child;
     }
     release_entry(map->key_type, map->value_type, node->entry);
-    node->right = map_remove_smallest_owned(map, node->right, node->entry);
+    // The next key moves into the entry; the rotations on the way back up
+    // run after it did, so they read it as the bound of the right side.
+    node->right =
+        map_remove_smallest_owned(map, node->right, node->entry, below_right(range, node->entry));
     set_key_summary(map, node);
-    return rebalance_owned(map, node);
+    return rebalance_owned(map, node, range);
 }
 
 // Replaces the entry of the key the thread's last lookup found in `map`
@@ -7169,7 +7483,10 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
 // the way; false, changing nothing, otherwise. A key has one place in the
 // tree, so a path from the root ending at an equal key is the key's path,
 // whatever happened to the map since the lookup.
-static bool replace_found(Map *map, char *entry, uint64_t prefix) {
+static bool replace_found(Map *map, char *entry, const KeyProbe *probe) {
+    // A copy: what this step learns is not about the place the key's
+    // insert goes down to.
+    KeyProbe fresh = *probe;
     if (last_found.map != map) {
         return false;
     }
@@ -7186,7 +7503,7 @@ static bool replace_found(Map *map, char *entry, uint64_t prefix) {
         node = right ? node->right : node->left;
     }
     if (node != last_found.node || !only_holder(node) ||
-        compare_to_node(map, entry, prefix, node) != 0) {
+        compare_to_node(map, &fresh, node) != 0) {
         return false;
     }
     keep_stored_key(map, entry, node);
@@ -7208,12 +7525,12 @@ Map *destrier_map_with_owned(Map *map, void *key, void *value) {
     if (map->value_type->size > 0) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
-    uint64_t prefix = key_prefix(map, entry);
-    if (replace_found(map, entry, prefix)) {
+    KeyProbe probe = key_probe(map, entry);
+    if (replace_found(map, entry, &probe)) {
         return map;
     }
     bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, prefix, &added);
+    map->root = map_insert_owned(map, map->root, entry, &probe, &added, whole_tree);
     map->length += added ? 1 : 0;
     return map;
 }
@@ -7225,7 +7542,8 @@ Map *destrier_map_without_owned(Map *map, void *key) {
         destrier_release(map);
         return result;
     }
-    map->root = map_remove_owned(map, map->root, key, key_prefix(map, key));
+    KeyProbe probe = key_probe(map, key);
+    map->root = map_remove_owned(map, map->root, &probe, whole_tree);
     map->length--;
     return map;
 }
