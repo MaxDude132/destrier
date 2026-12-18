@@ -384,7 +384,9 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
-            security: module.get_function("destrier_security_run").is_some(),
+            security: ["destrier_security_run", "destrier_hash_run"]
+                .iter()
+                .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
             redis: [
                 "destrier_redis_run",

@@ -1877,6 +1877,7 @@ impl<'a> Analyzer<'a> {
                 | "regex_run"
                 | "regex_error"
                 | "regex_names"
+                | "hash_run"
                 // The rows read together: a cache of what the program reads,
                 // whose reads count as the table reads that fill it.
                 | "sql_batch_new"

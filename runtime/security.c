@@ -312,6 +312,30 @@ static void security_hex(SecurityText *text, const unsigned char *bytes, size_t 
     }
 }
 
+// The digest of `data` with the algorithm named `algorithm` (sha256,
+// sha3-512, md5...), or with "hmac:" before the name, its HMAC with
+// `secret`, in lowercase hex; "" for an unknown algorithm. The `hashing`
+// module's direct path: no fields to write or read.
+String *destrier_hash_run(String *algorithm, String *secret, String *data) {
+    const char *name = algorithm->bytes;
+    bool keyed = strncmp(name, "hmac:", 5) == 0;
+    if (keyed) {
+        name += 5;
+    }
+    unsigned char digest[64];
+    size_t size = destrier_digest(name, (const unsigned char *)secret->bytes,
+                                  (size_t)secret->length, keyed,
+                                  (const unsigned char *)data->bytes, (size_t)data->length,
+                                  digest);
+    static const char digits[] = "0123456789abcdef";
+    char hex[129];
+    for (size_t index = 0; index < size; index++) {
+        hex[index * 2] = digits[digest[index] >> 4];
+        hex[index * 2 + 1] = digits[digest[index] & 15];
+    }
+    return destrier_string_new(hex, (int64_t)size * 2);
+}
+
 String *destrier_security_run(String *operation, String *arguments) {
     const char *starts[5] = {0};
     size_t lengths[5] = {0};

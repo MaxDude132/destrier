@@ -38,6 +38,9 @@ typedef struct RegexClass {
     int capacity;
     bool negated;
     bool fold;
+    // Whether each ASCII character is in the class, negation and case
+    // folding included (filled once the pattern is compiled).
+    uint64_t ascii[2];
 } RegexClass;
 
 enum {
@@ -76,6 +79,17 @@ typedef struct RegexProgram {
     int class_count;
     int groups;      // capturing groups, not counting the whole match
     char **names;    // per group (1-based, index 0 unused): its name or NULL
+    // What a search can skip to (filled once compiled): the bytes every
+    // match starts with, or else, when `starts_known`, the bytes a match
+    // can start with. A pattern that can match the empty text has neither.
+    unsigned char *prefix;
+    size_t prefix_length;
+    bool starts_known;
+    uint8_t starts[256];
+    // The memory of the matching machine, kept from one search to the
+    // next. A program is only used by one thread at a time (the runtime
+    // keeps one per thread), so it can own it.
+    struct RegexScratch *scratch;
 } RegexProgram;
 
 // ----- Characters ------------------------------------------------------------
@@ -1099,6 +1113,156 @@ static void regex_compile_node(RegexCompiler *compiler, const RegexNode *node) {
     }
 }
 
+// ----- What a search can skip -------------------------------------------------
+
+typedef struct RegexScratch RegexScratch;
+static void regex_scratch_free(RegexScratch *scratch);
+
+// The UTF-8 bytes of `code` into `out` (4 bytes of room); gives how many.
+static size_t regex_encode(uint32_t code, unsigned char *out) {
+    if (code < 0x80) {
+        out[0] = (unsigned char)code;
+        return 1;
+    }
+    if (code < 0x800) {
+        out[0] = (unsigned char)(0xC0 | (code >> 6));
+        out[1] = (unsigned char)(0x80 | (code & 0x3F));
+        return 2;
+    }
+    if (code < 0x10000) {
+        out[0] = (unsigned char)(0xE0 | (code >> 12));
+        out[1] = (unsigned char)(0x80 | ((code >> 6) & 0x3F));
+        out[2] = (unsigned char)(0x80 | (code & 0x3F));
+        return 3;
+    }
+    out[0] = (unsigned char)(0xF0 | (code >> 18));
+    out[1] = (unsigned char)(0x80 | ((code >> 12) & 0x3F));
+    out[2] = (unsigned char)(0x80 | ((code >> 6) & 0x3F));
+    out[3] = (unsigned char)(0x80 | (code & 0x3F));
+    return 4;
+}
+
+// Adds to `starts` the first byte of `code` in UTF-8.
+static void regex_add_start(uint8_t *starts, uint32_t code) {
+    unsigned char bytes[4];
+    regex_encode(code, bytes);
+    starts[bytes[0]] = 1;
+}
+
+// Fills the bytes a match can start with; false when it can start with any
+// character or match the empty text.
+static bool regex_find_starts(const RegexProgram *program, uint8_t *starts) {
+    bool *seen = calloc((size_t)program->length, sizeof(bool));
+    int *stack = malloc((size_t)(program->length + 1) * sizeof(int));
+    if (seen == NULL || stack == NULL) {
+        abort();
+    }
+    bool known = true;
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0 && known) {
+        int pc = stack[--top];
+        if (pc < 0 || pc >= program->length || seen[pc]) {
+            continue;
+        }
+        seen[pc] = true;
+        const RegexInstruction *instruction = &program->code[pc];
+        switch (instruction->op) {
+        case REGEX_JUMP:
+            stack[top++] = instruction->x;
+            break;
+        case REGEX_SPLIT:
+            stack[top++] = instruction->y;
+            stack[top++] = instruction->x;
+            break;
+        case REGEX_SAVE:
+        case REGEX_ASSERT:
+            // An assertion only removes starts: going past it keeps the
+            // set wide enough.
+            stack[top++] = pc + 1;
+            break;
+        case REGEX_CHAR:
+            regex_add_start(starts, instruction->code);
+            if (instruction->fold) {
+                regex_add_start(starts, regex_case(instruction->code, true));
+            }
+            break;
+        case REGEX_CLASS: {
+            const RegexClass *class = &program->classes[instruction->code];
+            for (int code = 0; code < 128; code++) {
+                if (class->ascii[code >> 6] >> (code & 63) & 1) {
+                    starts[code] = 1;
+                }
+            }
+            // Any character past ASCII may be in it: every lead byte.
+            for (int byte = 0xC0; byte < 0x100; byte++) {
+                starts[byte] = 1;
+            }
+            break;
+        }
+        default:
+            // Any character, or the end of the match.
+            known = false;
+            break;
+        }
+    }
+    free(seen);
+    free(stack);
+    return known;
+}
+
+// Works out what searches with `program` can skip, and the classes' ASCII
+// tables.
+static void regex_analyze(RegexProgram *program) {
+    for (int index = 0; index < program->class_count; index++) {
+        RegexClass *class = &program->classes[index];
+        class->ascii[0] = class->ascii[1] = 0;
+        for (uint32_t code = 0; code < 128; code++) {
+            if (regex_class_has(class, code)) {
+                class->ascii[code >> 6] |= (uint64_t)1 << (code & 63);
+            }
+        }
+    }
+    // The characters every match starts with: the first instructions, up
+    // to the first that can branch, test or take more than one character.
+    size_t room = 0;
+    for (int pc = 0; pc < program->length;) {
+        const RegexInstruction *instruction = &program->code[pc];
+        if (instruction->op == REGEX_SAVE) {
+            pc++;
+        } else if (instruction->op == REGEX_JUMP) {
+            if (instruction->x <= pc) {
+                break;
+            }
+            pc = instruction->x;
+        } else if (instruction->op == REGEX_CHAR && !instruction->fold) {
+            if (program->prefix_length + 4 > room) {
+                room = room == 0 ? 16 : room * 2;
+                program->prefix = realloc(program->prefix, room);
+                if (program->prefix == NULL) {
+                    abort();
+                }
+            }
+            program->prefix_length +=
+                regex_encode(instruction->code, program->prefix + program->prefix_length);
+            pc++;
+        } else {
+            break;
+        }
+    }
+    if (program->prefix_length == 0) {
+        memset(program->starts, 0, sizeof program->starts);
+        int count = 0;
+        if (regex_find_starts(program, program->starts)) {
+            for (int byte = 0; byte < 256; byte++) {
+                count += program->starts[byte];
+            }
+        }
+        // Skipping pays only when most bytes cannot start a match.
+        program->starts_known = count > 0 && count <= 160;
+    }
+}
+
 void destrier_regex_free(RegexProgram *program) {
     if (program == NULL) {
         return;
@@ -1114,6 +1278,10 @@ void destrier_regex_free(RegexProgram *program) {
         }
     }
     free(program->names);
+    free(program->prefix);
+    if (program->scratch != NULL) {
+        regex_scratch_free(program->scratch);
+    }
     free(program);
 }
 
@@ -1161,6 +1329,7 @@ RegexProgram *destrier_regex_compile(const char *pattern, size_t length, char **
         return NULL;
     }
     *error = NULL;
+    regex_analyze(program);
     return program;
 }
 
@@ -1181,21 +1350,86 @@ typedef struct RegexThreads {
     int count;
 } RegexThreads;
 
+// A job of the backtracking search: try instruction `pc` at `at`, or, when
+// `slot` >= 0, give that slot back its `value`.
+typedef struct RegexJob {
+    int pc;
+    int slot;
+    int64_t value;
+} RegexJob;
+
+typedef struct RegexStackEntry {
+    int pc;
+    int slot;
+    int64_t value;
+} RegexStackEntry;
+
+// The memory of a search, kept with its program (see `RegexProgram`).
+struct RegexScratch {
+    // Which instructions were added at the current position: those marked
+    // with `generation`.
+    unsigned *marks;
+    unsigned generation;
+    // The stack of `regex_add`: an instruction to explore (`slot` < 0), or a
+    // slot to give back its value.
+    RegexStackEntry *stack;
+    int64_t *work;
+    RegexThreads lists[2];
+    // For the backtracking search: which (instruction, position) pairs were
+    // tried, and the jobs left.
+    uint64_t *visited;
+    size_t visited_words;
+    struct RegexJob *jobs;
+    size_t jobs_capacity;
+};
+
+static void regex_scratch_free(RegexScratch *scratch) {
+    free(scratch->visited);
+    free(scratch->jobs);
+    free(scratch->marks);
+    free(scratch->stack);
+    free(scratch->work);
+    for (int index = 0; index < 2; index++) {
+        free(scratch->lists[index].pcs);
+        free(scratch->lists[index].slots);
+    }
+    free(scratch);
+}
+
+static RegexScratch *regex_scratch(RegexProgram *program) {
+    if (program->scratch != NULL) {
+        return program->scratch;
+    }
+    size_t size = (size_t)program->length;
+    size_t slot_count = (size_t)(program->groups + 1) * 2;
+    RegexScratch *scratch = calloc(1, sizeof(RegexScratch));
+    if (scratch == NULL) {
+        abort();
+    }
+    scratch->marks = calloc(size, sizeof(unsigned));
+    scratch->stack = malloc((2 * size + 2) * sizeof(RegexStackEntry));
+    scratch->work = malloc(slot_count * sizeof(int64_t));
+    for (int index = 0; index < 2; index++) {
+        scratch->lists[index].pcs = malloc(size * sizeof(int));
+        scratch->lists[index].slots = malloc(size * slot_count * sizeof(int64_t));
+    }
+    if (scratch->marks == NULL || scratch->stack == NULL || scratch->work == NULL ||
+        scratch->lists[0].pcs == NULL || scratch->lists[0].slots == NULL ||
+        scratch->lists[1].pcs == NULL || scratch->lists[1].slots == NULL) {
+        abort();
+    }
+    program->scratch = scratch;
+    return scratch;
+}
+
 typedef struct RegexMachine {
     const RegexProgram *program;
     const unsigned char *text;
     size_t length;
     int slot_count;
-    // Which instructions were added at the current position.
     unsigned *marks;
     unsigned generation;
-    // The stack of `regex_add`: an instruction to explore (`slot` < 0), or a
-    // slot to give back its value.
-    struct {
-        int pc;
-        int slot;
-        int64_t value;
-    } *stack;
+    RegexStackEntry *stack;
     int64_t *work;
 } RegexMachine;
 
@@ -1229,43 +1463,45 @@ static bool regex_holds(const RegexMachine *machine, uint32_t kind, size_t at) {
     }
 }
 
+static inline void regex_copy_slots(int64_t *to, const int64_t *from, int count) {
+    for (int slot = 0; slot < count; slot++) {
+        to[slot] = from[slot];
+    }
+}
+
 // Adds the threads that `pc` leads to at position `at`, with the slots in
 // `machine->work`, following jumps, splits, saves and assertions.
 static void regex_add(RegexMachine *machine, RegexThreads *threads, int start_pc, size_t at) {
     const RegexInstruction *code = machine->program->code;
+    unsigned *marks = machine->marks;
+    unsigned generation = machine->generation;
+    int64_t *work = machine->work;
+    int slot_count = machine->slot_count;
+    RegexStackEntry *stack = machine->stack;
     int top = 0;
-    machine->stack[top].pc = start_pc;
-    machine->stack[top].slot = -1;
-    top++;
-    while (top > 0) {
-        top--;
-        if (machine->stack[top].slot >= 0) {
-            machine->work[machine->stack[top].slot] = machine->stack[top].value;
-            continue;
-        }
-        int pc = machine->stack[top].pc;
-        while (true) {
-            if (machine->marks[pc] == machine->generation) {
-                break;
-            }
-            machine->marks[pc] = machine->generation;
+    int pc = start_pc;
+    while (true) {
+        // Follow `pc` until it ends in a thread or a dead end.
+        while (marks[pc] != generation) {
+            marks[pc] = generation;
             const RegexInstruction *instruction = &code[pc];
-            if (instruction->op == REGEX_JUMP) {
+            uint8_t op = instruction->op;
+            if (op == REGEX_JUMP) {
                 pc = instruction->x;
-            } else if (instruction->op == REGEX_SPLIT) {
-                machine->stack[top].pc = instruction->y;
-                machine->stack[top].slot = -1;
+            } else if (op == REGEX_SPLIT) {
+                stack[top].pc = instruction->y;
+                stack[top].slot = -1;
                 top++;
                 pc = instruction->x;
-            } else if (instruction->op == REGEX_SAVE) {
-                if (instruction->x < machine->slot_count) {
-                    machine->stack[top].slot = instruction->x;
-                    machine->stack[top].value = machine->work[instruction->x];
+            } else if (op == REGEX_SAVE) {
+                if (instruction->x < slot_count) {
+                    stack[top].slot = instruction->x;
+                    stack[top].value = work[instruction->x];
                     top++;
-                    machine->work[instruction->x] = (int64_t)at;
+                    work[instruction->x] = (int64_t)at;
                 }
                 pc++;
-            } else if (instruction->op == REGEX_ASSERT) {
+            } else if (op == REGEX_ASSERT) {
                 if (!regex_holds(machine, instruction->code, at)) {
                     break;
                 }
@@ -1273,16 +1509,28 @@ static void regex_add(RegexMachine *machine, RegexThreads *threads, int start_pc
             } else {
                 int index = threads->count++;
                 threads->pcs[index] = pc;
-                memcpy(threads->slots + (size_t)index * (size_t)machine->slot_count,
-                       machine->work, (size_t)machine->slot_count * sizeof(int64_t));
+                regex_copy_slots(threads->slots + (size_t)index * (size_t)slot_count, work,
+                                 slot_count);
                 break;
             }
+        }
+        // Then the next branch, giving back the slots saved on the way.
+        while (true) {
+            if (top == 0) {
+                return;
+            }
+            top--;
+            if (stack[top].slot < 0) {
+                pc = stack[top].pc;
+                break;
+            }
+            work[stack[top].slot] = stack[top].value;
         }
     }
 }
 
-static bool regex_step_matches(const RegexInstruction *instruction, const RegexProgram *program,
-                               uint32_t code) {
+static inline bool regex_step_matches(const RegexInstruction *instruction,
+                                      const RegexProgram *program, uint32_t code) {
     switch (instruction->op) {
     case REGEX_CHAR:
         return instruction->fold ? regex_case(code, false) == instruction->code
@@ -1291,51 +1539,245 @@ static bool regex_step_matches(const RegexInstruction *instruction, const RegexP
         return true;
     case REGEX_ANY_BUT_LINE:
         return code != '\n';
-    case REGEX_CLASS:
-        return regex_class_has(&program->classes[instruction->code], code);
+    case REGEX_CLASS: {
+        const RegexClass *class = &program->classes[instruction->code];
+        if (code < 128) {
+            return class->ascii[code >> 6] >> (code & 63) & 1;
+        }
+        return regex_class_has(class, code);
+    }
     default:
         return false;
+    }
+}
+
+// The first position from `at` where a match could start, or `length` + 1
+// when there is none.
+static size_t regex_skip(const RegexProgram *program, const unsigned char *text, size_t length,
+                         size_t at) {
+    if (program->prefix_length > 0) {
+        if (at > length || length - at < program->prefix_length) {
+            return length + 1;
+        }
+        // `memchr` for its first byte, then the rest (`memmem` is not in
+        // every C library).
+        const unsigned char *prefix = program->prefix;
+        size_t count = program->prefix_length;
+        size_t last = length - count;
+        while (at <= last) {
+            const unsigned char *found = memchr(text + at, prefix[0], last - at + 1);
+            if (found == NULL) {
+                break;
+            }
+            at = (size_t)(found - text);
+            if (memcmp(found + 1, prefix + 1, count - 1) == 0) {
+                return at;
+            }
+            at++;
+        }
+        return length + 1;
+    }
+    while (at < length && !program->starts[text[at]]) {
+        at++;
+    }
+    return at < length ? at : length + 1;
+}
+
+// The most (instruction, position) pairs the backtracking search tracks:
+// past that, the text is long enough for the Pike machine to be as fast.
+#define REGEX_BACKTRACK_BITS (256 * 1024)
+
+static inline void regex_push_job(RegexScratch *scratch, size_t *top, int pc, int slot,
+                                  int64_t value) {
+    if (*top == scratch->jobs_capacity) {
+        scratch->jobs_capacity = scratch->jobs_capacity == 0 ? 64 : scratch->jobs_capacity * 2;
+        scratch->jobs = realloc(scratch->jobs, scratch->jobs_capacity * sizeof(RegexJob));
+        if (scratch->jobs == NULL) {
+            abort();
+        }
+    }
+    scratch->jobs[*top].pc = pc;
+    scratch->jobs[*top].slot = slot;
+    scratch->jobs[*top].value = value;
+    (*top)++;
+}
+
+// The search of `destrier_regex_execute` for short texts, as RE2's "bit
+// state": a depth-first search that tries the branches in the order the
+// Pike machine ranks them, so it finds the same match, and never tries an
+// instruction at a position twice, so it stays linear. Without threads to
+// copy, it is several times faster on short texts. Positions are kept in
+// the jobs as `pc` + the position times the program's length.
+static bool regex_backtrack(RegexProgram *program, RegexScratch *scratch, const char *text,
+                            size_t length, size_t start, bool anchored, bool whole,
+                            bool starts_text, bool can_skip, int64_t *slots) {
+    int slot_count = slots == NULL ? 0 : (program->groups + 1) * 2;
+    size_t size = (size_t)program->length;
+    size_t span = length - start + 1;
+    size_t words = (span * size + 63) / 64;
+    if (words > scratch->visited_words) {
+        free(scratch->visited);
+        scratch->visited = malloc(words * sizeof(uint64_t));
+        if (scratch->visited == NULL) {
+            abort();
+        }
+        scratch->visited_words = words;
+    }
+    uint64_t *visited = scratch->visited;
+    memset(visited, 0, words * sizeof(uint64_t));
+    const unsigned char *bytes = (const unsigned char *)text;
+    const RegexInstruction *code = program->code;
+    int64_t *work = scratch->work;
+    RegexMachine machine = {.program = program, .text = bytes, .length = length};
+    size_t from = start;
+    while (true) {
+        if (can_skip) {
+            from = regex_skip(program, bytes, length, from);
+            if (from > length) {
+                return false;
+            }
+        }
+        for (int slot = 0; slot < slot_count; slot++) {
+            work[slot] = -1;
+        }
+        size_t top = 0;
+        int pc = 0;
+        size_t at = from;
+        while (true) {
+            // Follow `pc` at `at` until it fails or matches.
+            while (true) {
+                size_t bit = (size_t)pc * span + (at - start);
+                uint64_t mask = (uint64_t)1 << (bit & 63);
+                if (visited[bit >> 6] & mask) {
+                    break;
+                }
+                visited[bit >> 6] |= mask;
+                const RegexInstruction *instruction = &code[pc];
+                uint8_t op = instruction->op;
+                if (op == REGEX_JUMP) {
+                    pc = instruction->x;
+                } else if (op == REGEX_SPLIT) {
+                    regex_push_job(scratch, &top, instruction->y, -1, (int64_t)at);
+                    pc = instruction->x;
+                } else if (op == REGEX_SAVE) {
+                    if (instruction->x < slot_count) {
+                        regex_push_job(scratch, &top, 0, instruction->x, work[instruction->x]);
+                        work[instruction->x] = (int64_t)at;
+                    }
+                    pc++;
+                } else if (op == REGEX_ASSERT) {
+                    if (!regex_holds(&machine, instruction->code, at)) {
+                        break;
+                    }
+                    pc++;
+                } else if (op == REGEX_MATCH) {
+                    if (whole && at != length) {
+                        break;
+                    }
+                    regex_copy_slots(slots == NULL ? work : slots, work, slot_count);
+                    return true;
+                } else {
+                    if (at >= length) {
+                        break;
+                    }
+                    uint32_t character = bytes[at];
+                    size_t width = 1;
+                    if (character >= 0x80) {
+                        character = regex_decode(bytes + at, length - at, &width);
+                    }
+                    if (!regex_step_matches(instruction, program, character)) {
+                        break;
+                    }
+                    pc++;
+                    at += width;
+                }
+            }
+            // Then the next branch, giving back the slots saved on the way.
+            bool more = false;
+            while (top > 0) {
+                RegexJob *job = &scratch->jobs[--top];
+                if (job->slot >= 0) {
+                    work[job->slot] = job->value;
+                    continue;
+                }
+                pc = job->pc;
+                at = (size_t)job->value;
+                more = true;
+                break;
+            }
+            if (!more) {
+                break;
+            }
+        }
+        if (anchored || starts_text || from >= length) {
+            return false;
+        }
+        size_t width = 1;
+        if (bytes[from] >= 0x80) {
+            regex_decode(bytes + from, length - from, &width);
+        }
+        from += width;
     }
 }
 
 // Searches `text` from byte `start` for the leftmost match (the one Perl
 // would find). `anchored` makes it start at `start`; `whole` makes it end at
 // the end of the text. Fills `slots` (2 per group, group 0 the whole match,
-// byte offsets or -1) and returns whether there was a match.
-bool destrier_regex_execute(const RegexProgram *program, const char *text, size_t length,
+// byte offsets or -1) and returns whether there was a match. With `slots`
+// NULL, only says whether there is a match, which is faster.
+bool destrier_regex_execute(RegexProgram *program, const char *text, size_t length,
                             size_t start, bool anchored, bool whole, int64_t *slots) {
-    int slot_count = (program->groups + 1) * 2;
-    int size = program->length;
+    int slot_count = slots == NULL ? 0 : (program->groups + 1) * 2;
+    RegexScratch *scratch = regex_scratch(program);
     RegexMachine machine = {
         .program = program,
         .text = (const unsigned char *)text,
         .length = length,
         .slot_count = slot_count,
+        .marks = scratch->marks,
+        .generation = scratch->generation,
+        .stack = scratch->stack,
+        .work = scratch->work,
     };
-    machine.marks = calloc((size_t)size, sizeof(unsigned));
-    machine.stack = malloc((size_t)(2 * size + 2) * sizeof(*machine.stack));
-    machine.work = malloc((size_t)slot_count * sizeof(int64_t));
-    RegexThreads lists[2];
-    for (int index = 0; index < 2; index++) {
-        lists[index].pcs = malloc((size_t)size * sizeof(int));
-        lists[index].slots = malloc((size_t)size * (size_t)slot_count * sizeof(int64_t));
-        lists[index].count = 0;
-    }
-    if (machine.marks == NULL || machine.stack == NULL || machine.work == NULL ||
-        lists[0].pcs == NULL || lists[0].slots == NULL || lists[1].pcs == NULL ||
-        lists[1].slots == NULL) {
-        abort();
-    }
-    RegexThreads *current = &lists[0];
-    RegexThreads *next = &lists[1];
+    RegexThreads *current = &scratch->lists[0];
+    RegexThreads *next = &scratch->lists[1];
+    current->count = 0;
+    next->count = 0;
     bool matched = false;
     // A pattern starting with `\A` can only match at the text's start.
-    bool starts_text = size > 1 && program->code[1].op == REGEX_ASSERT &&
+    bool starts_text = program->length > 1 && program->code[1].op == REGEX_ASSERT &&
                        program->code[1].code == REGEX_TEXT_START;
+    bool can_skip = !anchored && !starts_text &&
+                    (program->prefix_length > 0 || program->starts_known);
+    if (start <= length && (length - start + 1) * (size_t)program->length <= REGEX_BACKTRACK_BITS) {
+        return regex_backtrack(program, scratch, text, length, start, anchored, whole,
+                               starts_text, can_skip, slots);
+    }
     size_t at = start;
-    machine.generation = 1;
+    // A new generation for the threads added at `at` (marks left by an
+    // earlier search are for other positions).
+    bool fresh = true;
     while (true) {
+        if (current->count == 0 && can_skip && !matched) {
+            // No thread alive: go straight to where a match can start.
+            size_t skipped = regex_skip(program, machine.text, length, at);
+            if (skipped > length) {
+                break;
+            }
+            fresh = fresh || skipped != at;
+            at = skipped;
+        }
+        if (fresh) {
+            machine.generation++;
+            if (machine.generation == 0) {
+                memset(machine.marks, 0, (size_t)program->length * sizeof(unsigned));
+                machine.generation = 1;
+            }
+            fresh = false;
+        }
         if (!matched && (at == start || (!anchored && !starts_text))) {
+            // Threads already added at `at` (by the step before) come first;
+            // the marks keep this one from adding them again.
             for (int slot = 0; slot < slot_count; slot++) {
                 machine.work[slot] = -1;
             }
@@ -1349,11 +1791,17 @@ bool destrier_regex_execute(const RegexProgram *program, const char *text, size_
         uint32_t code = 0;
         size_t width = 0;
         if (at < length) {
-            code = regex_decode(machine.text + at, length - at, &width);
+            unsigned char first = machine.text[at];
+            if (first < 0x80) {
+                code = first;
+                width = 1;
+            } else {
+                code = regex_decode(machine.text + at, length - at, &width);
+            }
         }
         machine.generation++;
         if (machine.generation == 0) {
-            memset(machine.marks, 0, (size_t)size * sizeof(unsigned));
+            memset(machine.marks, 0, (size_t)program->length * sizeof(unsigned));
             machine.generation = 1;
         }
         next->count = 0;
@@ -1365,13 +1813,18 @@ bool destrier_regex_execute(const RegexProgram *program, const char *text, size_
                 if (whole && at != length) {
                     continue;
                 }
-                memcpy(slots, thread_slots, (size_t)slot_count * sizeof(int64_t));
+                if (slots == NULL) {
+                    // Any match will do.
+                    scratch->generation = machine.generation;
+                    return true;
+                }
+                regex_copy_slots(slots, thread_slots, slot_count);
                 matched = true;
                 // Threads after this one are worse matches.
                 break;
             }
             if (at < length && regex_step_matches(instruction, program, code)) {
-                memcpy(machine.work, thread_slots, (size_t)slot_count * sizeof(int64_t));
+                regex_copy_slots(machine.work, thread_slots, slot_count);
                 regex_add(&machine, next, pc + 1, at + width);
             }
         }
@@ -1383,13 +1836,7 @@ bool destrier_regex_execute(const RegexProgram *program, const char *text, size_
         }
         at += width;
     }
-    free(machine.marks);
-    free(machine.stack);
-    free(machine.work);
-    for (int index = 0; index < 2; index++) {
-        free(lists[index].pcs);
-        free(lists[index].slots);
-    }
+    scratch->generation = machine.generation;
     return matched;
 }
 
@@ -1420,8 +1867,23 @@ static uint64_t regex_hash(const char *bytes, size_t length) {
     return hash;
 }
 
+static _Thread_local RegexCached *regex_cache_last;
+static RegexCached *regex_cached_find(String *pattern, size_t length);
+
 static RegexCached *regex_cached(String *pattern) {
     size_t length = (size_t)pattern->length;
+    // Most calls use the pattern of the call before: no need to hash it.
+    RegexCached *last = regex_cache_last;
+    if (last != NULL && last->pattern != NULL && last->length == length &&
+        memcmp(last->pattern, pattern->bytes, length) == 0) {
+        return last;
+    }
+    RegexCached *entry = regex_cached_find(pattern, length);
+    regex_cache_last = entry;
+    return entry;
+}
+
+static RegexCached *regex_cached_find(String *pattern, size_t length) {
     uint64_t hash = regex_hash(pattern->bytes, length);
     for (int index = 0; index < REGEX_CACHE_SIZE; index++) {
         RegexCached *entry = &regex_cache[index];
@@ -1528,12 +1990,24 @@ static size_t regex_byte_of(String *text, int64_t start) {
 // first match, 1 every match that does not overlap the one before, 2 a
 // match of the whole text. The list holds, per match, the start and end of
 // the match then of each group, in characters (-1 for a group that took no
-// part).
+// part). Modes 3 (somewhere in the text) and 4 (the whole text) only say
+// whether there is a match: the list is [0] when there is one, else empty.
 List *destrier_regex_run(String *pattern, String *text, int64_t start_word, int64_t mode_word,
                          const TypeInfo *info) {
     RegexProgram *program = regex_program(pattern);
     int64_t start = is_small(start_word) ? small_value(start_word) : INT64_MAX;
     int64_t mode = is_small(mode_word) ? small_value(mode_word) : 0;
+    if (mode == 3 || mode == 4) {
+        size_t from = mode == 4 ? 0 : regex_byte_of(text, start);
+        bool found = from <= (size_t)text->length &&
+                     destrier_regex_execute(program, text->bytes, (size_t)text->length, from,
+                                            mode == 4, mode == 4, NULL);
+        List *list = destrier_list_new(info, found ? 1 : 0);
+        if (found) {
+            ((int64_t *)list->data)[0] = 1;  // 0, as a small Int
+        }
+        return list;
+    }
     size_t slot_count = (size_t)(program->groups + 1) * 2;
     int64_t *found = NULL;
     size_t found_count = 0;
