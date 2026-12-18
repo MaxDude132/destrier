@@ -607,6 +607,33 @@ static inline int64_t starts_in_word(uint64_t word) {
     return 8 - (int64_t)((continuations * 0x0101010101010101ULL) >> 56);
 }
 
+// How many bytes at the start of `bytes` are ASCII (below 0x80), looked at
+// 32 bytes at a time: most text, and most of every request and body, is.
+static inline int64_t ascii_run(const unsigned char *bytes, int64_t length) {
+    int64_t index = 0;
+    for (; index + 32 <= length; index += 32) {
+        uint64_t a, b, c, d;
+        memcpy(&a, bytes + index, 8);
+        memcpy(&b, bytes + index + 8, 8);
+        memcpy(&c, bytes + index + 16, 8);
+        memcpy(&d, bytes + index + 24, 8);
+        if (((a | b | c | d) & 0x8080808080808080ULL) != 0) {
+            break;
+        }
+    }
+    for (; index + 8 <= length; index += 8) {
+        uint64_t word;
+        memcpy(&word, bytes + index, 8);
+        if ((word & 0x8080808080808080ULL) != 0) {
+            break;
+        }
+    }
+    while (index < length && bytes[index] < 0x80) {
+        index++;
+    }
+    return index;
+}
+
 // The characters in UTF-8 text, 8 bytes at a time.
 static int64_t utf8_characters(const char *bytes, int64_t length) {
     int64_t count = 0;
@@ -2739,6 +2766,11 @@ static void log_pass_on(Group *group) {
         *slot = held;
         return;
     }
+    if (held == NULL) {
+        // Nothing to write after what was printed: `fflush` would only
+        // take `stdout`'s lock, which every thread's groups would wait on.
+        return;
+    }
     fflush(stdout);
     while (held != NULL) {
         HeldLog *next = held->next;
@@ -4590,6 +4622,10 @@ static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t len
 int64_t destrier_bytes_text_error(String *bytes) {
     const unsigned char *data = (const unsigned char *)bytes->bytes;
     for (int64_t at = 0; at < bytes->length;) {
+        at += ascii_run(data + at, bytes->length - at);
+        if (at == bytes->length) {
+            break;
+        }
         int64_t size = utf8_sequence(data, at, bytes->length);
         if (size == 0) {
             return at;
