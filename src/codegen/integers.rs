@@ -134,6 +134,21 @@ impl<'ctx> Generator<'ctx, '_> {
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
+        self.int_arithmetic_owned(operator, a, b, [false, false])
+    }
+
+    /// `+`, `-` or `*` on two `Int` words, releasing those `owned` says
+    /// the caller owns. Only the slow path can hold a big number to
+    /// release, so the release is made there: the fast path, which knows
+    /// both words are small, has nothing left to test once it is done
+    /// (a release after the paths join would test each tag again).
+    pub(super) fn int_arithmetic_owned(
+        &mut self,
+        operator: BinaryOperator,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
+    ) -> Result<IntValue<'ctx>> {
         let i64_type = self.context.i64_type();
         let one = i64_type.const_int(1, false);
         // The small case on the words themselves: with a = 2x+1 and b = 2y+1,
@@ -179,6 +194,7 @@ impl<'ctx> Generator<'ctx, '_> {
         let slow = self
             .call_runtime_value(runtime, &[a.into(), b.into()])?
             .into_int_value();
+        self.release_owned_ints(a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -193,12 +209,39 @@ impl<'ctx> Generator<'ctx, '_> {
         self.int_arithmetic(BinaryOperator::Subtract, zero, a)
     }
 
+    /// Releases the words of a slow path that the caller owns.
+    fn release_owned_ints(
+        &mut self,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
+    ) -> Result<()> {
+        for (word, owned) in [(a, owned[0]), (b, owned[1])] {
+            if owned && !word.is_const() {
+                self.count_int(word, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `/` or `%` on two borrowed words, the divisor not zero; owned.
     pub(super) fn int_divide(
         &mut self,
         operator: BinaryOperator,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        self.int_divide_owned(operator, a, b, [false, false])
+    }
+
+    /// `/` or `%`, releasing the words `owned` names (see
+    /// `int_arithmetic_owned`).
+    pub(super) fn int_divide_owned(
+        &mut self,
+        operator: BinaryOperator,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
     ) -> Result<IntValue<'ctx>> {
         let divide = operator == BinaryOperator::Divide;
         let name = if divide {
@@ -245,6 +288,7 @@ impl<'ctx> Generator<'ctx, '_> {
         let slow = self
             .call_runtime_value(name, &[a.into(), b.into()])?
             .into_int_value();
+        self.release_owned_ints(a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -292,6 +336,18 @@ impl<'ctx> Generator<'ctx, '_> {
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
+        self.int_compare_owned(predicate, a, b, [false, false])
+    }
+
+    /// A comparison releasing the words `owned` names (see
+    /// `int_arithmetic_owned`).
+    pub(super) fn int_compare_owned(
+        &mut self,
+        predicate: IntPredicate,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
+    ) -> Result<IntValue<'ctx>> {
         let small = self.both_small(a, b)?;
         Ok(self
             .choose_path(
@@ -302,6 +358,7 @@ impl<'ctx> Generator<'ctx, '_> {
                     let order = this
                         .call_runtime_value("destrier_int_compare", &[a.into(), b.into()])?
                         .into_int_value();
+                    this.release_owned_ints(a, b, owned)?;
                     Ok(this
                         .builder
                         .build_int_compare(
