@@ -1,0 +1,87 @@
+// Similarity search on a Vector column: the 10 nearest of 10,000 vectors of
+// 64 numbers, by cosine distance. `Doc` has no index, so every database
+// measures every row; `IndexedDoc` asks for one (`(index)`): HNSW on
+// Postgres (pgvector), VECTOR INDEX on MariaDB 11.7+, exact elsewhere.
+from sql import connect, SqlError
+from system import environment
+from time import now, Instant
+
+database Bench on connect(environment("BENCH_DATABASE") ?? "sqlite::memory:") {
+    table Doc {
+        title: String
+        embedding: Vector(64)
+    }
+    table IndexedDoc {
+        title: String
+        embedding: Vector(64) (index)
+    }
+}
+
+fun size() -> Int {
+    (environment("BENCH_VECTORS") ?? "10000").to_int() ?? 10000
+}
+
+fun searches() -> Int {
+    (environment("BENCH_SEARCHES") ?? "200").to_int() ?? 200
+}
+
+fun vector(seed: Int) -> List<Float> {
+    fun part(i: Int) -> Float {
+        ((seed * 7919 + i * 104729) % 1000).to_float() / 1000.0 - 0.5
+    }
+    (0..64).map(part).to_list()
+}
+
+fun stamp(after: Int) -> Instant {
+    now()
+}
+
+fun report(name: String, count: Int, started: Instant, ended: Instant) -> Unit {
+    seconds = ended.since(started).total_seconds()
+    per = seconds * 1000000.0 / count.to_float()
+    print("{name}\t{count}\t{seconds}\t{per}")
+}
+
+fun fill(count: Int) -> Int ! SqlError {
+    fun one(index: Int) -> Int ! SqlError {
+        values = vector(index)
+        Doc.create("doc {index}", values)!
+        IndexedDoc.create("doc {index}", values)!.id
+    }
+    atomic {
+        (0..count).to_list().map(one).all_or_failure()!
+    }.length()
+}
+
+fun exact(count: Int) -> Int ! SqlError {
+    fun one(index: Int) -> Int ! SqlError {
+        query = vector(index * 13 + 5)
+        Doc.order_by(Doc.embedding.distance(query)).limit(10).all()!.length()
+    }
+    (0..count).to_list().map(one).all_or_failure()!.length()
+}
+
+fun indexed(count: Int) -> Int ! SqlError {
+    fun one(index: Int) -> Int ! SqlError {
+        query = vector(index * 13 + 5)
+        IndexedDoc.order_by(IndexedDoc.embedding.distance(query)).limit(10).all()!.length()
+    }
+    (0..count).to_list().map(one).all_or_failure()!.length()
+}
+
+fun run() -> Unit ! SqlError {
+    rows = size()
+    count = searches()
+    t0 = now()
+    made = fill(rows)!
+    t1 = stamp(made)
+    report("insert 2 rows with a vector of 64", rows, t0, t1)
+    a = exact(count)!
+    t2 = stamp(a)
+    report("10 nearest, no index", count, t1, t2)
+    b = indexed(count)!
+    t3 = stamp(b)
+    report("10 nearest, (index)", count, t2, t3)
+}
+
+run()!

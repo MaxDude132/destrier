@@ -1,0 +1,40 @@
+// Patterns and hashes: 200,000 log lines searched with two regular
+// expressions, then each line's SHA-256.
+from regex import Regex
+from hashing import sha256
+
+fun line(n: Int) -> String {
+    "2026-12-{n % 28 + 1} user{n}@example.com paid {n % 997} EUR"
+}
+
+fun add(total: Int, value: Int) -> Int {
+    total + value
+}
+
+fun total_paid(lines: List<String>) -> Int {
+    paid = Regex(r"user(\d+)@example\.com paid (\d+) EUR")
+    fun amount(text: String) -> Int {
+        found = paid.find(text)
+        found ? (found.group(2) ?? "0").to_int() ?? 0 : 0
+    }
+    lines.map(amount).fold(0, add)
+}
+
+fun ending_in_seven(lines: List<String>) -> Int {
+    sevens = Regex(r"user\d*7@")
+    fun has_seven(text: String) -> Bool {
+        sevens.found_in(text)
+    }
+    lines.filter(has_seven).length()
+}
+
+fun starts_with_zero(hash: String) -> Bool {
+    hash.starts_with("0")
+}
+
+lines = (0..200000).map(line).to_list()
+print(total_paid(lines))
+print(ending_in_seven(lines))
+hashes = lines.map(sha256)
+print(hashes.filter(starts_with_zero).length())
+print(hashes[7]!)

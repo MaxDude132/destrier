@@ -1,0 +1,105 @@
+// Shared state: a store in the program's memory against the same store kept
+// in Redis, and Redis keys declared in a database block. Redis only. Each
+// step takes the time the one before ended, so the steps run one after the
+// other (they touch different keys, which could otherwise run together).
+from redis import redis, RedisError
+from system import environment
+from time import now, Instant
+
+class Message {
+    text: String
+    sender: Int
+}
+
+database Cache on redis(environment("BENCH_DATABASE") ?? "redis://localhost:6379") {
+    counter Visits(page: Int)
+    value Latest(user: Int): Message
+    list Inbox(user: Int): Message
+}
+
+store Local: Int
+store Shared: Int on redis(environment("BENCH_DATABASE") ?? "redis://localhost:6379")
+
+fun operations() -> Int {
+    (environment("BENCH_LOOKUPS") ?? "2000").to_int() ?? 2000
+}
+
+fun stamp(after: Int) -> Instant {
+    now()
+}
+
+fun report(name: String, count: Int, started: Instant, ended: Instant) -> Unit {
+    seconds = ended.since(started).total_seconds()
+    per = seconds * 1000000.0 / count.to_float()
+    print("{name}\t{count}\t{seconds}\t{per}")
+}
+
+fun bump(count: Int?) -> Int {
+    (count ?? 0) + 1
+}
+
+fun local_store(count: Int, started: Instant) -> Int {
+    fun one(index: Int) -> Int {
+        Local.change("page {index % 100}", bump)
+    }
+    (0..count).to_list().map(one).length()
+}
+
+fun redis_store(count: Int, started: Instant) -> Int {
+    fun one(index: Int) -> Int {
+        Shared.change("page {index % 100}", bump)
+    }
+    (0..count).to_list().map(one).length()
+}
+
+fun counters(count: Int, started: Instant) -> Int ! RedisError {
+    fun one(index: Int) -> Int ! RedisError {
+        Visits(index % 100).add()!
+    }
+    (0..count).to_list().map(one).all_or_failure()!.length()
+}
+
+fun values(count: Int, started: Instant) -> Int ! RedisError {
+    fun one(index: Int) -> Int ! RedisError {
+        Latest(index % 100).put(Message("hello {index}", index))!
+        found = Latest(index % 100).get()!
+        found ? found.sender : 0
+    }
+    (0..count).to_list().map(one).all_or_failure()!.length()
+}
+
+fun queue(count: Int, started: Instant) -> Int ! RedisError {
+    fun push(index: Int) -> Int ! RedisError {
+        Inbox(index % 10).push(Message("job {index}", index))!
+        index
+    }
+    fun pop(index: Int) -> Int ! RedisError {
+        found = Inbox(index % 10).pop()!
+        found ? found.sender : 0
+    }
+    pushed = (0..count).to_list().map(push).all_or_failure()!
+    popped = (0..count).to_list().map(pop).all_or_failure()!
+    pushed.length() + popped.length()
+}
+
+fun run() -> Unit ! RedisError {
+    count = operations()
+    t0 = now()
+    a = local_store(count, t0)
+    t1 = stamp(a)
+    report("store in memory: change", count, t0, t1)
+    b = redis_store(count, t1)
+    t2 = stamp(b)
+    report("store on Redis: change", count, t1, t2)
+    c = counters(count, t2)!
+    t3 = stamp(c)
+    report("counter key: add", count, t2, t3)
+    d = values(count, t3)!
+    t4 = stamp(d)
+    report("value key: put + get (JSON)", count, t3, t4)
+    e = queue(count, t4)!
+    t5 = stamp(e)
+    report("list key: push, then pop", count * 2, t4, t5)
+}
+
+run()!
