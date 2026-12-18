@@ -1364,6 +1364,7 @@ void destrier_redis_subscribe(String *target, String *url, String *key, Closure 
     subscription->handler = handler;
     subscription->adapter = adapter;
     pthread_t thread;
+    destrier_sharing_forever();
     if (pthread_create(&thread, NULL, rd_handler_thread, subscription) != 0) {
         destrier_panic_text("redis: cannot start a channel's handler");
     }
